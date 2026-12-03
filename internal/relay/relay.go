@@ -51,14 +51,14 @@ type Metrics struct {
 
 // Server proxies one upstream under one gate's limits.
 type Server struct {
-	gate     gates.Gate
-	upstream *url.URL
-	client   *http.Client
-	slots    chan struct{}
-	slotsMax int
-	slotTTL  time.Duration
+	gate      gates.Gate
+	upstream  *url.URL
+	client    *http.Client
+	slots     chan struct{}
+	slotsMax  int
+	slotTTL   time.Duration
 	perCaller *ratelimit.Limiter
-	Metrics  Metrics
+	Metrics   Metrics
 }
 
 // New validates the configuration. A gate that is not enforcing is an error:
@@ -212,6 +212,12 @@ func stream(w http.ResponseWriter, body io.Reader) {
 		}
 	}
 }
+
+// Sweep evicts idle caller buckets, bounding the relay's own memory.
+func (s *Server) Sweep(maxIdle time.Duration) { s.perCaller.Sweep(maxIdle) }
+
+// Callers reports how many caller buckets are held, for metrics.
+func (s *Server) Callers() int { return s.perCaller.Keys() }
 
 func isServed(path string) bool {
 	for _, served := range Paths {
