@@ -153,7 +153,7 @@ func (s *Server) acquireSlot() (func(), bool) {
 
 func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 	target := *s.upstream
-	target.Path = strings.TrimSuffix(s.upstream.Path, "/") + r.URL.Path
+	target.Path = joinPath(s.upstream.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
 	outbound, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
@@ -218,6 +218,21 @@ func (s *Server) Sweep(maxIdle time.Duration) { s.perCaller.Sweep(maxIdle) }
 
 // Callers reports how many caller buckets are held, for metrics.
 func (s *Server) Callers() int { return s.perCaller.Keys() }
+
+// joinPath appends the caller's path to the upstream's base path without
+// doubling a prefix they share. A provider whose base URL already ends in /v1
+// must receive /v1/chat/completions, not /v1/v1/chat/completions.
+func joinPath(base, request string) string {
+	trimmed := strings.TrimSuffix(base, "/")
+	switch {
+	case trimmed == "":
+		return request
+	case strings.HasPrefix(request, trimmed+"/"), request == trimmed:
+		return request
+	default:
+		return trimmed + request
+	}
+}
 
 func isServed(path string) bool {
 	for _, served := range Paths {

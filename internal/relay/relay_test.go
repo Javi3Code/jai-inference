@@ -82,6 +82,49 @@ func TestPassThroughKeepsBodyHeadersAndStatus(t *testing.T) {
 	}
 }
 
+func TestUpstreamReceivesTheCallersPathWithoutADoubledPrefix(t *testing.T) {
+	// The provider's base URL already ends in /v1, and the relay re-serves the
+	// same surface: the request must arrive once, not twice.
+	var seen []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	gate := enforcing(gates.Limits{})
+	base, _ := url.Parse(upstream.URL + "/v1")
+	server, err := New(Config{Gate: gate, Upstream: base, Transport: upstream.Client().Transport})
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+
+	for _, path := range Paths {
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}")))
+	}
+	want := []string{"/v1/models", "/v1/chat/completions", "/v1/embeddings"}
+	for i, path := range want {
+		if i >= len(seen) || seen[i] != path {
+			t.Fatalf("the upstream must receive %q, got %q (all: %v)", path, seen, seen)
+		}
+	}
+}
+
+func TestJoinPath(t *testing.T) {
+	cases := []struct{ base, request, want string }{
+		{"", "/v1/models", "/v1/models"},
+		{"/", "/v1/models", "/v1/models"},
+		{"/v1", "/v1/models", "/v1/models"},
+		{"/v1/", "/v1/chat/completions", "/v1/chat/completions"},
+		{"/gateway", "/v1/models", "/gateway/v1/models"},
+	}
+	for _, tc := range cases {
+		if got := joinPath(tc.base, tc.request); got != tc.want {
+			t.Fatalf("joinPath(%q, %q) = %q, want %q", tc.base, tc.request, got, tc.want)
+		}
+	}
+}
+
 func TestConcurrencyLimitAnswers429WithRetryAfter(t *testing.T) {
 	blocked := make(chan struct{})
 	var started sync.WaitGroup
