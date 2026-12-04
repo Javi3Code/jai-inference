@@ -12,9 +12,9 @@ func artifact(t *testing.T, gates ...string) []byte {
 	return []byte(`{"schema":"` + Schema + `","generatedFrom":{"manifest":"platform/agents/ai-suite-orchestrator.json","preset":"local-first"},"gates":[` + strings.Join(gates, ",") + `]}`)
 }
 
-const nanEnforcedFalse = `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":false,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
+const nanEnforcedFalse = `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","enforced":false,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
 
-const omlxEnforced = `{"id":"omlx-limit","kind":"rate-limit","upstream":"omlx","proxy":{"id":"omlx-client","baseUrl":"http://127.0.0.1:8082/v1"},"limits":{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300},"provider":{"id":"omlx","baseUrl":"http://127.0.0.1:8082/v1","models":["qwen3.6"]}}`
+const omlxEnforced = `{"id":"omlx-limit","kind":"rate-limit","upstream":"omlx","upstreamBaseUrl":"http://127.0.0.1:8000/v1","proxy":{"id":"omlx-client","baseUrl":"http://127.0.0.1:8082/v1"},"limits":{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300},"provider":{"id":"omlx","baseUrl":"http://127.0.0.1:8082/v1","models":["qwen3.6"]}}`
 
 func TestParsesTheRealArtifactShape(t *testing.T) {
 	doc, err := Parse(artifact(t, omlxEnforced, nanEnforcedFalse))
@@ -96,7 +96,7 @@ func TestRejectsWhatItCannotHonour(t *testing.T) {
 			want:     "no proxy baseUrl",
 		},
 		"zero limit": {
-			artifact: string(artifact(t, `{"id":"g","kind":"rate-limit","upstream":"nan","proxy":{"id":"p","baseUrl":"http://127.0.0.1:1/v1"},"limits":{"maxConcurrent":0}}`)),
+			artifact: string(artifact(t, `{"id":"g","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"p","baseUrl":"http://127.0.0.1:1/v1"},"limits":{"maxConcurrent":0}}`)),
 			want:     "must be >= 1",
 		},
 		"missing id": {
@@ -124,5 +124,21 @@ func TestUngatedUpstreamSaysSo(t *testing.T) {
 	}
 	if _, err := doc.Enforcing("nan"); err == nil || !strings.Contains(err.Error(), "no gate meters upstream nan") {
 		t.Fatalf("an ungated upstream must be named, got %v", err)
+	}
+}
+
+func TestAMeteringGateMustSayWhereItForwards(t *testing.T) {
+	// Without this field the relay can only forward to the proxy address it was
+	// given, which is itself.
+	_, err := Parse([]byte(`{"schema":"` + Schema + `","gates":[{"id":"g","kind":"rate-limit","upstream":"nan","proxy":{"id":"p","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{}}]}`))
+	if err == nil || !strings.Contains(err.Error(), "without upstreamBaseUrl") {
+		t.Fatalf("a metering gate without a forward target must be rejected, got %v", err)
+	}
+}
+
+func TestASelfProxyIsRejected(t *testing.T) {
+	_, err := Parse([]byte(`{"schema":"` + Schema + `","gates":[{"id":"g","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"http://127.0.0.1:8083/v1","proxy":{"id":"p","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{}}]}`))
+	if err == nil || !strings.Contains(err.Error(), "self-proxy") {
+		t.Fatalf("forwarding to its own proxy must be rejected, got %v", err)
 	}
 }

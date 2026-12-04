@@ -16,7 +16,7 @@ func artifact(t *testing.T, enforced bool) string {
 	if !enforced {
 		flag = "false"
 	}
-	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"platform/agents/ai-suite-orchestrator.json","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":` + flag + `,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}]}`
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"platform/agents/ai-suite-orchestrator.json","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":` + flag + `,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300},"upstreamBaseUrl":"https://api.nan.builders/v1","provider":{"id":"nan","baseUrl":"http://127.0.0.1:8083/v1","models":["glm5.3"]}}]}`
 	path := filepath.Join(t.TempDir(), "gates.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write artifact: %v", err)
@@ -61,5 +61,21 @@ func TestStartupLineStatesWhichLimitsAreInForce(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the startup line must state %q so an operator can see what is enforced, got %q", want, line)
 		}
+	}
+}
+
+func TestRefusesToForwardToItself(t *testing.T) {
+	// The dangerous configuration is a gate whose forward target is the relay's
+	// own listener: the artifact says so, so nothing binds and the test cannot
+	// hang on a live server.
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":true,"upstreamBaseUrl":"http://127.0.0.1:8083/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8084/v1"},"limits":{},"provider":{"id":"nan","baseUrl":"http://127.0.0.1:8083/v1","models":["glm5.3"]}}]}`
+	path := filepath.Join(t.TempDir(), "gates.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	var out bytes.Buffer
+	err := run([]string{"--gates", path, "--listen", "127.0.0.1:8083"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "own listener") {
+		t.Fatalf("a relay pointed at its own listener must refuse to start, got %v", err)
 	}
 }

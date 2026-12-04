@@ -20,7 +20,7 @@ func ptr(value int) *int { return &value }
 
 // enforcing builds a gate with the limits a test needs.
 func enforcing(limits gates.Limits) gates.Gate {
-	gate := gates.Gate{ID: "nan-limit", Kind: "rate-limit", Upstream: "nan", Limits: limits}
+	gate := gates.Gate{ID: "nan-limit", Kind: "rate-limit", Upstream: "nan", UpstreamBaseURL: "https://api.nan.builders/v1", Limits: limits}
 	gate.Proxy.ID = "nan-proxy"
 	gate.Proxy.BaseURL = "http://127.0.0.1:8083/v1"
 	gate.Provider.ID = "nan"

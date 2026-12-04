@@ -59,18 +59,24 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	// Enforcing is the whole point: a declared-but-not-enforcing gate is
-	// reported, never served.
+	// reported, never served. The forward target is the gate's own field, never
+	// the provider's baseUrl: the platform rewrites that to this proxy.
 	gate, err := doc.Enforcing(*provider)
 	if err != nil {
 		return err
 	}
-	upstreamURL := gate.Provider.BaseURL
+	upstreamURL := gate.UpstreamBaseURL
 	if *upstreamOverride != "" {
 		upstreamURL = *upstreamOverride
 	}
 	target, err := url.Parse(upstreamURL)
 	if err != nil || target.Host == "" {
 		return fmt.Errorf("upstream %q is not a usable base URL", upstreamURL)
+	}
+
+	// A relay that forwards to its own listener meters nothing and loops.
+	if sameAddress(*listen, target.Host) {
+		return fmt.Errorf("upstream %s is this relay's own listener %s: set the gate's upstreamBaseUrl to the provider", target.Host, *listen)
 	}
 
 	service, err := relay.New(relay.Config{Gate: gate, Upstream: target})
@@ -135,6 +141,28 @@ func describeLimits(limits gates.Limits) string {
 	add("slotTtl", limits.SlotTTLSecs, "s")
 	encoded, _ := json.Marshal(parts)
 	return string(encoded)
+}
+
+// sameAddress reports whether two host:port pairs name the same listener,
+// treating an empty host as loopback the way net.Listen does.
+func sameAddress(listen, upstream string) bool {
+	normalize := func(address string) string {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return address
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		if host == "localhost" {
+			host = "127.0.0.1"
+		}
+		if host == "::1" {
+			host = "127.0.0.1"
+		}
+		return net.JoinHostPort(host, port)
+	}
+	return normalize(listen) == normalize(upstream)
 }
 
 func sweepLine() string {

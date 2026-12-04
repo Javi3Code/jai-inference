@@ -33,6 +33,10 @@ type Gate struct {
 	ID       string `json:"id"`
 	Kind     string `json:"kind"`
 	Upstream string `json:"upstream"`
+	// UpstreamBaseURL is where the proxy forwards once the caller is admitted.
+	// It cannot come from the provider's own baseUrl: the platform rewrites that
+	// one to this proxy, so the real address travels with the gate.
+	UpstreamBaseURL string `json:"upstreamBaseUrl,omitempty"`
 	// Enforced is a pointer so an absent field can mean "true" without losing
 	// the ability to say "false".
 	Enforced *bool `json:"enforced,omitempty"`
@@ -89,6 +93,12 @@ func Parse(raw []byte) (*Document, error) {
 		}
 		if gate.Proxy.BaseURL == "" {
 			return nil, fmt.Errorf("gate %s has no proxy baseUrl", gate.ID)
+		}
+		if gate.Kind == "rate-limit" && gate.UpstreamBaseURL == "" {
+			return nil, fmt.Errorf("gate %s is a metering gate without upstreamBaseUrl: it does not say where to forward", gate.ID)
+		}
+		if gate.UpstreamBaseURL != "" && gate.UpstreamBaseURL == gate.Proxy.BaseURL {
+			return nil, fmt.Errorf("gate %s forwards to its own proxy %s: a self-proxy meters nothing", gate.ID, gate.Proxy.BaseURL)
 		}
 		if other, dup := seen[gate.Upstream]; dup {
 			return nil, fmt.Errorf("gates %s and %s both meter upstream %s", other, gate.ID, gate.Upstream)
