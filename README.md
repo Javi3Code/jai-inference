@@ -62,3 +62,36 @@ go vet ./... && go test ./...
 
 Tests never dial the real provider: every upstream is an `httptest` server, and
 no test binds outside loopback.
+
+## Operations
+
+The relay is a foreground process that must be running **before** the platform
+points the provider at it; a provider base URL that names a dead relay is a
+provider that does not answer.
+
+```bash
+# Build once, from the repo root.
+go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy   # bin/ is gitignored
+
+# Render the artifact where you keep runtime state, then start.
+# (In jai_full_agent: the file is generated, never committed.)
+node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <gates.json>
+./scripts/start.sh <gates.json> 127.0.0.1:8083
+
+# What it says about itself.
+curl -s localhost:8083/healthz
+curl -s localhost:8083/metrics
+```
+
+The startup line names the gate, the upstream and the limits in force, and
+lists `unstated` for any dimension the manifest left empty. Two refusals are
+deliberate: no `--gates` (the limits come from the manifest, never a default)
+and a gate with `enforced: false` (intent without a proxy is not a limit).
+
+It is **not** a boot service: nothing here registers it with launchd, systemd or
+a supervisor. If the machine restarts, the relay is down until an operator
+starts it again — so flip a gate to `enforced: true` only when that is the
+arrangement you want. To stop it, signal the `exec`ed process: `kill <pid>`.
+
+Limits live in the artifact, not here: changing a number means editing the
+manifest, re-rendering, and restarting the relay.
