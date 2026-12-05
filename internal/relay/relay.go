@@ -108,6 +108,8 @@ func New(cfg Config) (*Server, error) {
 
 // ServeHTTP routes only the known paths and meters every one of them.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+
 	if !isServed(r.URL.Path) {
 		writeOpenAIError(w, http.StatusNotFound, "unknown_path", fmt.Sprintf("%s is not proxied by this relay", r.URL.Path))
 		return
@@ -121,6 +123,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if wait := s.perCaller.RetryAfter(caller); wait > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 		}
+		s.recordRefusal(r, started, "rate_limit")
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "per-minute budget for this caller is spent")
 		return
 	}
@@ -128,12 +131,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	release, ok := s.acquireSlot()
 	if !ok {
 		s.Metrics.RejectedBusy.Add(1)
+		s.recordRefusal(r, started, "concurrency")
 		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", fmt.Sprintf("up to %d requests may run at once", s.slotsMax))
 		return
 	}
 	defer release()
 
 	s.forward(w, r)
+}
+
+// recordRefusal logs a request the relay refused before it reached the
+// upstream. A refusal is a failure with no tokens: leaving it out of the log
+// would understate the failure rate and hide the relay's own load.
+func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string) {
+	if s.usage == nil {
+		return
+	}
+	_ = s.usage.Write(telemetry.Record{
+		Timestamp:      started.UTC(),
+		Path:           r.URL.Path,
+		Status:         http.StatusTooManyRequests,
+		DurationMillis: time.Since(started).Milliseconds(),
+		Rejected:       reason,
+	})
 }
 
 // acquireSlot takes a concurrency slot. The TTL guarantees a slot comes back

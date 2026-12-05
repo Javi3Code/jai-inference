@@ -28,6 +28,7 @@ type Record struct {
 	Model            string    `json:"model,omitempty"`
 	PromptTokens     *int      `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int      `json:"completion_tokens,omitempty"`
+	Rejected      string `json:"rejected,omitempty"`
 	UsageSeen        bool      `json:"usage_seen"`
 	UpstreamError    bool      `json:"upstream_error,omitempty"`
 }

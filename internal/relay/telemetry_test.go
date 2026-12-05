@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Javi3Code/nan-proxy/internal/gates"
@@ -158,5 +159,110 @@ func TestNoLoggerWritesNothing(t *testing.T) {
 	}
 	if server.usage != nil {
 		t.Fatal("a relay built without a logger must not hold one")
+	}
+}
+
+// TestRateLimitRefusalIsRecorded pins the gap a failure rate would otherwise
+// hide: a request the relay refuses never reaches the forward path, so it must
+// be logged by the refusal path itself.
+func TestRateLimitRefusalIsRecorded(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	one := 1
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	call := func() int {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		return recorder.Code
+	}
+	if code := call(); code != http.StatusOK {
+		t.Fatalf("the first request is inside the budget, got %d", code)
+	}
+	if code := call(); code != http.StatusTooManyRequests {
+		t.Fatalf("the second request must be refused, got %d", code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want the served request and the refusal", len(records))
+	}
+	refusal := records[1]
+	if refusal.Rejected != "rate_limit" || refusal.Status != http.StatusTooManyRequests {
+		t.Fatalf("the refusal was not recorded as a rate-limit refusal: %+v", refusal)
+	}
+	if refusal.PromptTokens != nil || refusal.CompletionTokens != nil {
+		t.Fatalf("a refused request invented token counts: %+v", refusal)
+	}
+}
+
+// TestConcurrencyRefusalIsRecorded is the same duty for the busy-slot branch.
+func TestConcurrencyRefusalIsRecorded(t *testing.T) {
+	blocked := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started.Done()
+		<-blocked
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	defer close(blocked)
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	oneSlot := 1
+	server, err := New(Config{Gate: enforcing(gates.Limits{MaxConcurrent: &oneSlot}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	go server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	started.Wait()
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second request must be refused while the slot is held, got %d", recorder.Code)
+	}
+
+	records := readLog(t, path)
+	var busy []telemetry.Record
+	for _, record := range records {
+		if record.Rejected == "concurrency" {
+			busy = append(busy, record)
+		}
+	}
+	if len(busy) != 1 {
+		t.Fatalf("got %d concurrency refusals recorded, want exactly 1 (all: %+v)", len(busy), records)
+	}
+	if busy[0].Status != http.StatusTooManyRequests {
+		t.Fatalf("the busy refusal carries status %d, want 429", busy[0].Status)
 	}
 }
