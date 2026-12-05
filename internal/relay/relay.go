@@ -25,6 +25,7 @@ import (
 
 	"github.com/Javi3Code/nan-proxy/internal/gates"
 	"github.com/Javi3Code/nan-proxy/internal/ratelimit"
+	"github.com/Javi3Code/nan-proxy/internal/telemetry"
 )
 
 // Paths are the OpenAI-compatible routes this relay serves. Anything else is a
@@ -39,6 +40,10 @@ type Config struct {
 	// Transport is optional (tests pass one to reach an httptest server); the
 	// default disables buffering so a streamed response is not collected.
 	Transport http.RoundTripper
+	// Usage is optional: when set, one line per proxied request is appended so
+	// a separate local tool can compute tokens per second and failure rates.
+	// Nil (the default) records nothing and changes no behaviour.
+	Usage *telemetry.Logger
 }
 
 // Metrics are the counters a /metrics endpoint exposes.
@@ -58,6 +63,7 @@ type Server struct {
 	slotsMax  int
 	slotTTL   time.Duration
 	perCaller *ratelimit.Limiter
+	usage     *telemetry.Logger
 	Metrics   Metrics
 }
 
@@ -96,6 +102,7 @@ func New(cfg Config) (*Server, error) {
 	if server.slotsMax > 0 {
 		server.slots = make(chan struct{}, server.slotsMax)
 	}
+	server.usage = cfg.Usage
 	return server, nil
 }
 
@@ -152,13 +159,44 @@ func (s *Server) acquireSlot() (func(), bool) {
 }
 
 func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	recorder := &telemetry.StatusRecorder{ResponseWriter: w, Status: http.StatusOK}
+
+	var capture *telemetry.Capture
+	if s.usage != nil {
+		capture = telemetry.NewCapture(0)
+	}
+	upstreamFailed := false
+	defer func() {
+		if capture == nil {
+			return
+		}
+		prompt, completion, seen := capture.Usage()
+		_ = s.usage.Write(telemetry.Record{
+			Timestamp:        started.UTC(),
+			Path:             r.URL.Path,
+			Status:           recorder.Status,
+			DurationMillis:   time.Since(started).Milliseconds(),
+			Model:            capture.Model(),
+			PromptTokens:     prompt,
+			CompletionTokens: completion,
+			UsageSeen:        seen,
+			UpstreamError:    upstreamFailed,
+		})
+	}()
+
 	target := *s.upstream
 	target.Path = joinPath(s.upstream.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	outbound, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	var body io.Reader = r.Body
+	if capture != nil {
+		body = capture.RequestBody(r.Body)
+	}
+
+	outbound, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "the request could not be rebuilt for the upstream")
+		writeOpenAIError(recorder, http.StatusBadRequest, "invalid_request", "the request could not be rebuilt for the upstream")
 		return
 	}
 	// Only the caller's own headers travel: the relay adds nothing that would
@@ -176,19 +214,25 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 			return // the caller left; the slot is already released by defer
 		}
 		s.Metrics.UpstreamFails.Add(1)
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", "the upstream provider did not answer")
+		upstreamFailed = true
+		writeOpenAIError(recorder, http.StatusBadGateway, "upstream_unavailable", "the upstream provider did not answer")
 		return
 	}
 	defer response.Body.Close()
 
 	for name, values := range response.Header {
 		for _, value := range values {
-			w.Header().Add(name, value)
+			recorder.Header().Add(name, value)
 		}
 	}
-	w.WriteHeader(response.StatusCode)
+	recorder.WriteHeader(response.StatusCode)
 
-	stream(w, response.Body)
+	var responseBody io.Reader = response.Body
+	if capture != nil {
+		responseBody = capture.ResponseBody(response.Body)
+	}
+
+	stream(recorder, responseBody)
 }
 
 // stream copies the body out as it arrives. A buffered copy would turn

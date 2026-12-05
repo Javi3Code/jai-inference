@@ -21,6 +21,7 @@ import (
 
 	"github.com/Javi3Code/nan-proxy/internal/gates"
 	"github.com/Javi3Code/nan-proxy/internal/relay"
+	"github.com/Javi3Code/nan-proxy/internal/telemetry"
 )
 
 const (
@@ -79,7 +80,19 @@ func run(args []string, stdout io.Writer) error {
 		return fmt.Errorf("upstream %s is this relay's own listener %s: set the gate's upstreamBaseUrl to the provider", target.Host, *listen)
 	}
 
-	service, err := relay.New(relay.Config{Gate: gate, Upstream: target})
+	// Telemetry is opt-in: NAN_PROXY_USAGE_LOG names the JSONL file a separate
+	// local tool reads to compute tokens per second and failure rates. Unset
+	// (the default) records nothing and changes no behaviour.
+	var usageLog *telemetry.Logger
+	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" {
+		usageLog, err = telemetry.Open(path)
+		if err != nil {
+			return fmt.Errorf("usage log %q is not writable: %w", path, err)
+		}
+		defer usageLog.Close()
+	}
+
+	service, err := relay.New(relay.Config{Gate: gate, Upstream: target, Usage: usageLog})
 	if err != nil {
 		return err
 	}
