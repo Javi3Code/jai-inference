@@ -13,7 +13,7 @@ the adapter directly.
 
 ## Tasks
 
-- T1, S1–S2, inline (omlx repo, branch feat/rate-limited-proxy): RED tests
+- T1, S1–S2, inline (omlx repo): RED tests
   for limits resolution (env > env.json `limits` object > defaults) and for
   the serve 503 path when the limiter never admits; then wire: path dep on
   the adapter, `Limits` in config.rs layered like the rest, `RateLimiter`
@@ -70,3 +70,23 @@ the adapter directly.
 - L9 (final): consolidated hardening candidate on main (63a3293) APPROVED
   by lineage review-193043039f059acb, authority burned, zero findings.
   Feature omlx-adapter-wire closed: our repo main @ 63a3293.
+- L10 (correction, after the fact): the branch `feat/rate-limited-proxy`
+  never survived as a branch — it does not exist locally or on origin, and
+  `git branch -a --contains 3845db7` reports only `main`, `origin/main` and
+  the docs branch. `3845db7` reached `main`, and the whole proxy was then
+  removed on purpose in `5726d38` ("refactor(omlx-client): drop the serve
+  proxy and use the server's own port and path"), recorded as ADR 0001
+  `scripts/omlx_provider/docs/adr/0001-drop-serve-proxy.md`, status
+  accepted. So the adapter's only live consumer is the nan plugin; nothing
+  consumes it from the OMLX client today. L4 and T1 above named the branch
+  as though it existed — corrected here rather than rewriting the log.
+  `.gitmodules` in the workspace root also pinned `branch =
+  feat/rate-limited-proxy` for the local_llm submodule; it is `main` now.
+  Two defects the removed code carried, recorded so a future revival fixes
+  them instead of inheriting them: the lease is reclaimed by a TTL measured
+  from acquire while `READ_TIMEOUT` is per syscall, so a live SSE stream
+  outlives its slot and upstream concurrency exceeds `max_concurrent`
+  (reproduced with `max_concurrent:1, slot_ttl_secs:1`: two concurrent
+  streams); and `Limits` defaults to `max_concurrent: 16`, above the
+  server's own `scheduler.max_concurrent_requests` of 8, while malformed or
+  zero `limits` values are accepted silently.
