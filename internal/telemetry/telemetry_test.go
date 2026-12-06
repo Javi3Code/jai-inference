@@ -107,7 +107,7 @@ func TestTailStaysBoundedAndStillFindsTheFinalUsage(t *testing.T) {
 // TestLoggerAppendsOneJSONLinePerRecord covers the machine-readable surface.
 func TestLoggerAppendsOneJSONLinePerRecord(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
-	logger, err := Open(path)
+	logger, err := Open(path, DefaultMaxBytes)
 	if err != nil {
 		t.Fatalf("open failed: %v", err)
 	}
@@ -183,5 +183,58 @@ func TestStatusRecorderKeepsTheResponseFlushable(t *testing.T) {
 	}
 	if inner.flushes.Load() != 1 {
 		t.Fatalf("flushes = %d, want 1", inner.flushes.Load())
+	}
+}
+
+// TestLogRotatesInsteadOfGrowingForever pins the operational bound: the active
+// file never exceeds the cap, the previous one moves aside, and no record is
+// split across the rotation.
+func TestLogRotatesInsteadOfGrowingForever(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, 512)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	for index := 0; index < 40; index++ {
+		if err := logger.Write(Record{Path: "/v1/chat/completions", Status: 200, DurationMillis: int64(index)}); err != nil {
+			t.Fatalf("write %d failed: %v", index, err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	active, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("active log is missing: %v", err)
+	}
+	if active.Size() > 512 {
+		t.Fatalf("active log grew to %d bytes, cap was 512", active.Size())
+	}
+
+	rotated, err := os.Stat(path + ".1")
+	if err != nil {
+		t.Fatalf("nothing was rotated aside: %v", err)
+	}
+	if rotated.Size() == 0 {
+		t.Fatal("the rotated log is empty")
+	}
+
+	// Every line in both files must be complete JSON: a split record would
+	// break the reader that consumes this log.
+	for _, candidate := range []string{path + ".1", path} {
+		raw, err := os.ReadFile(candidate)
+		if err != nil {
+			t.Fatalf("read %s failed: %v", candidate, err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var record Record
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("%s has a split or broken line: %v", candidate, err)
+			}
+		}
 	}
 }

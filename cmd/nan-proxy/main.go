@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -85,7 +86,7 @@ func run(args []string, stdout io.Writer) error {
 	// (the default) records nothing and changes no behaviour.
 	var usageLog *telemetry.Logger
 	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" {
-		usageLog, err = telemetry.Open(path)
+		usageLog, err = telemetry.Open(path, usageLogMaxBytes())
 		if err != nil {
 			return fmt.Errorf("usage log %q is not writable: %w", path, err)
 		}
@@ -190,4 +191,19 @@ func sweep(service *relay.Server) {
 	for range ticker.C {
 		service.Sweep(sweepMaxIdle)
 	}
+}
+
+// usageLogMaxBytes reads the optional cap on the usage log. Zero means the
+// package default: rotation keeps a quiet month from filling the disk, and the
+// cap is a size, never a loss of the record being written.
+func usageLogMaxBytes() int64 {
+	value := os.Getenv("NAN_PROXY_USAGE_LOG_MAX_BYTES")
+	if value == "" {
+		return 0
+	}
+	bytes, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || bytes <= 0 {
+		return 0
+	}
+	return bytes
 }

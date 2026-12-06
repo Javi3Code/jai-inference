@@ -52,7 +52,7 @@ func TestForwardedRequestIsRecordedOnceWithItsModelAndUsage(t *testing.T) {
 	defer upstream.Close()
 
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
-	logger, err := telemetry.Open(path)
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
 	if err != nil {
 		t.Fatalf("open failed: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {
 		t.Fatalf("bad upstream url: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
-	logger, err := telemetry.Open(path)
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
 	if err != nil {
 		t.Fatalf("open failed: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestRateLimitRefusalIsRecorded(t *testing.T) {
 	defer upstream.Close()
 
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
-	logger, err := telemetry.Open(path)
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
 	if err != nil {
 		t.Fatalf("open failed: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestConcurrencyRefusalIsRecorded(t *testing.T) {
 	defer close(blocked)
 
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
-	logger, err := telemetry.Open(path)
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
 	if err != nil {
 		t.Fatalf("open failed: %v", err)
 	}

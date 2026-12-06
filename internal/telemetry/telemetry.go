@@ -28,7 +28,7 @@ type Record struct {
 	Model            string    `json:"model,omitempty"`
 	PromptTokens     *int      `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int      `json:"completion_tokens,omitempty"`
-	Rejected      string `json:"rejected,omitempty"`
+	Rejected         string    `json:"rejected,omitempty"`
 	UsageSeen        bool      `json:"usage_seen"`
 	UpstreamError    bool      `json:"upstream_error,omitempty"`
 }
@@ -36,17 +36,35 @@ type Record struct {
 // Logger appends records as JSON lines. A nil *Logger records nothing, which
 // is how telemetry stays off by default.
 type Logger struct {
-	mu   sync.Mutex
-	file *os.File
+	mu       sync.Mutex
+	file     *os.File
+	path     string
+	maxBytes int64
+	size     int64
 }
 
-// Open appends to path, creating the file when it is absent.
-func Open(path string) (*Logger, error) {
+// DefaultMaxBytes bounds the log when the caller asks for no bound of its own:
+// an unbounded file is an incident waiting for a quiet month.
+const DefaultMaxBytes int64 = 64 << 20
+
+// Open appends to path with a bounded size. When the next record would push the
+// file past maxBytes, the file is rotated to path+".1" (replacing any previous
+// rotation) and a fresh file starts, so a long-running proxy cannot fill the
+// disk and no record is ever split across the two. A non-positive maxBytes uses
+// DefaultMaxBytes.
+func Open(path string, maxBytes int64) (*Logger, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &Logger{file: file}, nil
+	logger := &Logger{file: file, path: path, maxBytes: maxBytes}
+	if info, err := file.Stat(); err == nil {
+		logger.size = info.Size()
+	}
+	return logger, nil
 }
 
 // Write appends one line. A nil receiver is a no-op so callers never branch.
@@ -61,8 +79,32 @@ func (l *Logger) Write(record Record) error {
 	line = append(line, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, err = l.file.Write(line)
+	if l.size > 0 && l.size+int64(len(line)) > l.maxBytes {
+		if err := l.rotateLocked(); err != nil {
+			return err
+		}
+	}
+	written, err := l.file.Write(line)
+	l.size += int64(written)
 	return err
+}
+
+// rotateLocked closes the active file, moves it aside and starts a fresh one.
+// The caller holds the mutex.
+func (l *Logger) rotateLocked() error {
+	if err := l.file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(l.path, l.path+".1"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	l.file = file
+	l.size = 0
+	return nil
 }
 
 // Close closes the log file. A nil receiver is a no-op.
