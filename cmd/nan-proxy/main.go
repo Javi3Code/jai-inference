@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Javi3Code/nan-proxy/internal/budget"
 	"github.com/Javi3Code/nan-proxy/internal/gates"
 	"github.com/Javi3Code/nan-proxy/internal/relay"
 	"github.com/Javi3Code/nan-proxy/internal/telemetry"
@@ -81,6 +82,22 @@ func run(args []string, stdout io.Writer) error {
 		return fmt.Errorf("upstream %s is this relay's own listener %s: set the gate's upstreamBaseUrl to the provider", target.Host, *listen)
 	}
 
+	// The image budget is resolved before anything binds: an unusable limit or a
+	// damaged counter must stop the process, never be papered over with a default
+	// nobody chose.
+	limits, err := budgetLimits()
+	if err != nil {
+		return err
+	}
+	statePath := budgetStatePath()
+	if statePath == "" {
+		return errors.New("no budget state directory could be resolved: set NAN_PROXY_BUDGET_STATE to a writable file")
+	}
+	imageBudget, err := budget.Open(statePath, limits)
+	if err != nil {
+		return fmt.Errorf("image budget: %w", err)
+	}
+
 	// Telemetry is opt-in: NAN_PROXY_USAGE_LOG names the JSONL file a separate
 	// local tool reads to compute tokens per second and failure rates. Unset
 	// (the default) records nothing and changes no behaviour.
@@ -93,7 +110,7 @@ func run(args []string, stdout io.Writer) error {
 		defer usageLog.Close()
 	}
 
-	service, err := relay.New(relay.Config{Gate: gate, Upstream: target, Usage: usageLog})
+	service, err := relay.New(relay.Config{Gate: gate, Upstream: target, Usage: usageLog, Budget: imageBudget})
 	if err != nil {
 		return err
 	}
@@ -109,12 +126,14 @@ func run(args []string, stdout io.Writer) error {
 		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_concurrency_total %d\n", service.Metrics.RejectedBusy.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_rate_total %d\n", service.Metrics.RejectedRate.Load())
+		fmt.Fprintf(w, "nan_proxy_rejected_budget_total %d\n", service.Metrics.RejectedBudget.Load())
 		fmt.Fprintf(w, "nan_proxy_upstream_failures_total %d\n", service.Metrics.UpstreamFails.Load())
 	})
 
 	// State the configuration before binding: an operator reading a failed start
 	// needs to know which gate and which numbers were in force.
 	fmt.Fprintf(stdout, "nan-proxy: %s → %s under gate %s (%s)\n", *listen, target.Host, gate.ID, describeLimits(gate.Limits))
+	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine())
 
 	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -137,6 +156,42 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	return nil
+}
+
+// budgetLimits reads the two image ceilings. An unset variable takes the
+// package default; a variable that is set but unreadable stops the process,
+// because a typo must not quietly become a limit nobody chose.
+func budgetLimits() (budget.Limits, error) {
+	images, err := positiveEnv("NAN_PROXY_IMAGES_PER_MONTH", budget.DefaultImagesPerMonth)
+	if err != nil {
+		return budget.Limits{}, err
+	}
+	credits, err := positiveEnv("NAN_PROXY_CREDITS_PER_DAY", budget.DefaultCreditsPerDay)
+	if err != nil {
+		return budget.Limits{}, err
+	}
+	return budget.Limits{ImagesPerMonth: images, CreditsPerDay: credits}, nil
+}
+
+func positiveEnv(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 1 {
+		return 0, fmt.Errorf("%s=%q is not a positive integer: an image budget is a stated limit, never a guess", name, value)
+	}
+	return parsed, nil
+}
+
+// budgetStatePath is where the counters live: an explicit path wins, otherwise
+// the state directory, never the repository.
+func budgetStatePath() string {
+	if path := os.Getenv("NAN_PROXY_BUDGET_STATE"); path != "" {
+		return path
+	}
+	return budget.DefaultStatePath()
 }
 
 // describeLimits states the limits in force, so an operator reading the startup

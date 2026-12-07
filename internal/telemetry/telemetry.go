@@ -9,6 +9,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -28,9 +29,12 @@ type Record struct {
 	Model            string    `json:"model,omitempty"`
 	PromptTokens     *int      `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int      `json:"completion_tokens,omitempty"`
-	Rejected         string    `json:"rejected,omitempty"`
-	UsageSeen        bool      `json:"usage_seen"`
-	UpstreamError    bool      `json:"upstream_error,omitempty"`
+	// Images is how many images an images response declared. Absent when the
+	// response carried none, never zero-invented.
+	Images        int    `json:"images,omitempty"`
+	Rejected      string `json:"rejected,omitempty"`
+	UsageSeen     bool   `json:"usage_seen"`
+	UpstreamError bool   `json:"upstream_error,omitempty"`
 }
 
 // Logger appends records as JSON lines. A nil *Logger records nothing, which
@@ -118,10 +122,13 @@ func (l *Logger) Close() error {
 }
 
 var (
-	modelPattern      = regexp.MustCompile(`"model"\s*:\s*"([^"]{1,200})"`)
-	promptPattern     = regexp.MustCompile(`"prompt_tokens"\s*:\s*(\d{1,18})`)
-	completionPattern = regexp.MustCompile(`"completion_tokens"\s*:\s*(\d{1,18})`)
-	usagePattern      = regexp.MustCompile(`"usage"\s*:`)
+	modelPattern = regexp.MustCompile(`"model"\s*:\s*"([^"]{1,200})"`)
+	// multipartModelPattern is the same field on the image-edit surface: there
+	// the model travels as a form field, so the JSON pattern never matches it.
+	multipartModelPattern = regexp.MustCompile(`name="model"[^\r\n]*(?:\r\n[^\r\n]+)*\r\n\r\n([^\r\n]{1,200})`)
+	promptPattern         = regexp.MustCompile(`"prompt_tokens"\s*:\s*(\d{1,18})`)
+	completionPattern     = regexp.MustCompile(`"completion_tokens"\s*:\s*(\d{1,18})`)
+	usagePattern          = regexp.MustCompile(`"usage"\s*:`)
 )
 
 // Capture observes one request: a bounded prefix of the request body and a
@@ -167,13 +174,16 @@ func (c *Capture) ResponseBody(body io.Reader) io.Reader {
 	}}
 }
 
-// Model reports the model the request named, or "" when it named none.
+// Model reports the model the request named, or "" when it named none. A JSON
+// request names it as a field; an image edit names it as a form field.
 func (c *Capture) Model() string {
-	match := modelPattern.FindSubmatch(c.prefix)
-	if match == nil {
-		return ""
+	if match := modelPattern.FindSubmatch(c.prefix); match != nil {
+		return string(match[1])
 	}
-	return string(match[1])
+	if match := multipartModelPattern.FindSubmatch(c.prefix); match != nil {
+		return string(match[1])
+	}
+	return ""
 }
 
 // Usage reports the token counts the response carried. Both are nil when the
@@ -209,6 +219,68 @@ func (o *observer) Read(p []byte) (int, error) {
 		o.sink(p[:read])
 	}
 	return read, err
+}
+
+// imageKeys are the two mutually exclusive keys an images response entry
+// carries: bytes inline, or a link. Counting them counts the images without
+// parsing megabytes of base64.
+var imageKeys = [][]byte{[]byte(`"b64_json"`), []byte(`"url"`)}
+
+// imageKeyOverlap is one byte less than the longest key: enough to complete a
+// key split across two reads, too short to be mistaken for a new one.
+const imageKeyOverlap = len(`"b64_json"`) - 1
+
+// ImageCount derives how many images a response declared. Each entry is
+// megabytes of base64, so holding the body would break the bounded-memory
+// promise; a sliding window over the stream sees every key and costs a handful
+// of bytes.
+//
+// A response that carries no image key answers zero, which is the honest
+// reading: no image was delivered.
+type ImageCount struct {
+	leftover []byte
+	count    int
+}
+
+// NewImageCount builds a counter.
+func NewImageCount() *ImageCount { return &ImageCount{} }
+
+// Observe tees the response through the counter. The caller reads the returned
+// reader as usual and the body is unchanged.
+func (c *ImageCount) Observe(body io.Reader) io.Reader {
+	return &observer{source: body, sink: c.scan}
+}
+
+// Count reports the images seen so far.
+func (c *ImageCount) Count() int { return c.count }
+
+func (c *ImageCount) scan(chunk []byte) {
+	window := make([]byte, 0, len(c.leftover)+len(chunk))
+	window = append(window, c.leftover...)
+	window = append(window, chunk...)
+
+	// Only a key that reaches into this read is new: one that ends inside the
+	// carried-over prefix was counted when it arrived.
+	carried := len(c.leftover)
+	for _, key := range imageKeys {
+		for offset := 0; offset < len(window); {
+			found := bytes.Index(window[offset:], key)
+			if found < 0 {
+				break
+			}
+			begin := offset + found
+			if begin+len(key) > carried {
+				c.count++
+			}
+			offset = begin + 1
+		}
+	}
+
+	keep := imageKeyOverlap
+	if len(window) < keep {
+		keep = len(window)
+	}
+	c.leftover = append(c.leftover[:0], window[len(window)-keep:]...)
 }
 
 // StatusRecorder remembers the status code written to the caller and keeps the

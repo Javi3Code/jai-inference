@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 )
 
 // TestCaptureKeepsRequestBodyByteForByte pins the contract that matters most:
@@ -183,6 +184,51 @@ func TestStatusRecorderKeepsTheResponseFlushable(t *testing.T) {
 	}
 	if inner.flushes.Load() != 1 {
 		t.Fatalf("flushes = %d, want 1", inner.flushes.Load())
+	}
+}
+
+// TestImageCountCountsEveryImageAcrossChunkBoundaries counts what the response
+// declared without buffering it: read one byte at a time, so every key straddles
+// a chunk boundary, which is where a naive scanner loses a count.
+func TestImageCountCountsEveryImageAcrossChunkBoundaries(t *testing.T) {
+	body := `{"created":1700000000,"data":[{"b64_json":"QUJD"},{"url":"https://example.invalid/b.png"},{"b64_json":"REVG"}]}`
+	count := NewImageCount()
+
+	forwarded, err := io.ReadAll(count.Observe(iotest.OneByteReader(strings.NewReader(body))))
+	if err != nil {
+		t.Fatalf("read through the counter failed: %v", err)
+	}
+	if string(forwarded) != body {
+		t.Fatalf("observing the response changed it: got %q", forwarded)
+	}
+	if got := count.Count(); got != 3 {
+		t.Fatalf("images = %d, want 3", got)
+	}
+}
+
+// TestImageCountIsZeroWhenTheResponseCarriesNoImages keeps a missing count
+// missing instead of inventing one.
+func TestImageCountIsZeroWhenTheResponseCarriesNoImages(t *testing.T) {
+	count := NewImageCount()
+	body := `{"error":{"message":"no image"}}`
+	if _, err := io.ReadAll(count.Observe(strings.NewReader(body))); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := count.Count(); got != 0 {
+		t.Fatalf("images = %d, want 0", got)
+	}
+}
+
+// TestMultipartModelIsDerivedFromTheFormField is the edits case: the model
+// travels as a form field, not as JSON, and telemetry must still name it.
+func TestMultipartModelIsDerivedFromTheFormField(t *testing.T) {
+	body := "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-1\r\n--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na cat\r\n--b--\r\n"
+	capture := NewCapture(0)
+	if _, err := io.ReadAll(capture.RequestBody(strings.NewReader(body))); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if model := capture.Model(); model != "flux-1" {
+		t.Fatalf("model = %q, want flux-1", model)
 	}
 }
 

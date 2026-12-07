@@ -62,7 +62,7 @@ func TestForwardedRequestIsRecordedOnceWithItsModelAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bad upstream url: %v", err)
 	}
-	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger})
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
 	if err != nil {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {
 	}
 	defer logger.Close()
 
-	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Usage: logger})
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Usage: logger, Budget: testGuard(t)})
 	if err != nil {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestRateLimitRefusalIsRecorded(t *testing.T) {
 		t.Fatalf("bad upstream url: %v", err)
 	}
 	one := 1
-	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger})
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
 	if err != nil {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestConcurrencyRefusalIsRecorded(t *testing.T) {
 		t.Fatalf("bad upstream url: %v", err)
 	}
 	oneSlot := 1
-	server, err := New(Config{Gate: enforcing(gates.Limits{MaxConcurrent: &oneSlot}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger})
+	server, err := New(Config{Gate: enforcing(gates.Limits{MaxConcurrent: &oneSlot}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
 	if err != nil {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
