@@ -4,7 +4,7 @@ This workspace operates under a specific trusted boundary between the repository
 
 ## Boundaries
 - **Git Root:** the `jai-inference` monorepo repository root (`jai_org_tools/jai-inference`)
-- **Project Subtree:** `tools/omlx/`
+- **Project Subtree:** `providers/omlx/`
 - **Discovery:** Pi discovers skills from `.agents/skills/` by walking up to the Git root (`docs/skills.md:61`).
 
 ## Noisy Output

@@ -3,7 +3,7 @@
 Use when provider code changed (new commands, fixes) and the machine-local
 binary + Pi wiring must be refreshed. Idempotent; every step says what it did.
 
-All commands run from `tools/omlx/`.
+All commands run from `providers/omlx/`.
 
 ## 1. Build and install the binary
 

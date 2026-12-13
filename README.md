@@ -1,29 +1,27 @@
 # jai-inference
 
-The inference monorepo: the core rate limiter, provider adapters, proxies and
-standalone tools of the local AI stack, organized by layer.
+The inference monorepo: the core rate limiter and the provider components of
+the local AI stack, organized by layer.
 
 ## Layout
 
 ```
 rate-limiter-adapter/       — the core rate limiter crate (Rust workspace root)
 providers/
-  └── nan/                  — nan (nan.builders) provider rate-limiter adapter
-tools/
   ├── omlx/                 — omlx-client: augments the OMLX CLI (chat with
   │                           reasoning control, model discovery, stats, Pi
   │                           config sync); migrated from
   │                           local_llm/scripts/omlx_provider (bf0ae12)
-  └── nan-proxy/            — Go local relay that puts measured limits in front
+  └── nan/                  — Go local relay that puts measured limits in front
                               of the nan provider; moved in with full history
                               via git subtree (e0c0c0a)
 .agents/skills/
   └── omlx-provider-master/ — the provider-related omlx skill (moved in adb18e6)
 ```
 
-`providers/` holds rate-limiter adapters; `tools/` holds standalone tools and
-proxies. Smart-retrieval is no longer part of this monorepo; it lives in the
-sibling repo `jai_org_tools/smart-retrieval`.
+`providers/` holds the provider components: `omlx` (the omlx-client Rust crate)
+and `nan` (the Go relay). Smart-retrieval is no longer part of this monorepo; it
+lives in the sibling repo `jai_org_tools/smart-retrieval`.
 
 ## rate-limiter-adapter (core)
 
@@ -62,19 +60,9 @@ drop(slot); // returns the slot to the pool
 
 ## providers/nan
 
-The nan provider rate-limiter adapter, built on the core crate:
-
-```rust
-use jai_inference_nan_provider::{NanConfig, NanProvider};
-
-let config = NanConfig::builder()
-    .api_key(&api_key)
-    .max_concurrent(3)
-    .max_requests_per_minute(60)
-    .build();
-let provider = NanProvider::new(config);
-let response = provider.chat("model-id", "your prompt").expect("chat failed");
-```
+The nan (nan.builders) provider component: a Go local relay that puts measured
+limits in front of the nan provider. Build and test it from this directory with
+`go build ./...` and `go test ./...`.
 
 ## License
 

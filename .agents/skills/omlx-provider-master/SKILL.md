@@ -14,7 +14,7 @@ Invoke this skill when managing the `omlx-client` lifecycle, configuring the loc
 **Do NOT activate for:**
 - General questions about the OMLX server that do not involve managing the client or Pi.
 - Bypassing the repository's README for general setup instructions.
-- Tasks outside the `tools/omlx` scope.
+- Tasks outside the `providers/omlx` scope.
 
 ## Hard Rules
 
