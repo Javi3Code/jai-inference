@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smart-retrieval"
+version = "0.1.0"
+description = "Provider-agnostic semantic retrieval: embeddings + rerank over any candidate list, with a stdlib fallback."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["engram", "memory", "embeddings", "rerank", "retrieval", "nan"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.optional-dependencies]
+nan = ["openai>=1.0"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+  "smart_retrieval",
+  "providers",
+  "stores",
+  "fusion",
+  "gating",
+  "tiering",
+  "memory",
+  "sources",
+  "telemetry",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "tools"]
+addopts = "-q"

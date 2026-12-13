@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="894" viewBox="0 0 900 894" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
+<rect width="900" height="894" fill="#0d1017"/>
+<text x="32" y="44" fill="#f2f4f7" font-size="23" font-weight="700">recall@5 by query class</text>
+<text x="32" y="68" fill="#9ba3ae" font-size="12.5">paraphrase is why this module exists; conceptual is what it costs</text>
+<text x="32" y="112" fill="#60a5fa" font-size="14" font-weight="700">lexical</text>
+<line x1="32" y1="122" x2="808" y2="121" stroke="#262c38"/>
+<line x1="196.0" y1="130" x2="196.0" y2="298" stroke="#262c38" stroke-width="1"/>
+<line x1="349.0" y1="130" x2="349.0" y2="298" stroke="#262c38" stroke-width="1"/>
+<line x1="502.0" y1="130" x2="502.0" y2="298" stroke="#262c38" stroke-width="1"/>
+<line x1="655.0" y1="130" x2="655.0" y2="298" stroke="#262c38" stroke-width="1"/>
+<line x1="808.0" y1="130" x2="808.0" y2="298" stroke="#262c38" stroke-width="1"/>
+<text x="182" y="154" fill="#9ba3ae" font-size="12.5" text-anchor="end">keyword fallback</text>
+<rect x="196" y="136" width="599.8" height="26" rx="4" fill="#7c8798" opacity="0.82"/>
+<text x="805.8" y="154" fill="#f2f4f7" font-size="12.5" font-weight="400">0.980</text>
+<text x="182" y="188" fill="#f2f4f7" font-size="12.5" text-anchor="end">full-corpus ranking</text>
+<rect x="196" y="170" width="612.0" height="26" rx="4" fill="#a78bfa" opacity="1"/>
+<text x="818.0" y="188" fill="#f2f4f7" font-size="12.5" font-weight="700">1.000</text>
+<text x="182" y="222" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram</text>
+<rect x="196" y="204" width="599.8" height="26" rx="4" fill="#f59e0b" opacity="0.82"/>
+<text x="805.8" y="222" fill="#f2f4f7" font-size="12.5" font-weight="400">0.980</text>
+<text x="182" y="256" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram + vectors</text>
+<rect x="196" y="238" width="599.8" height="26" rx="4" fill="#34d399" opacity="0.82"/>
+<text x="805.8" y="256" fill="#f2f4f7" font-size="12.5" font-weight="400">0.980</text>
+<text x="182" y="290" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram + pipeline</text>
+<rect x="196" y="272" width="599.8" height="26" rx="4" fill="#60a5fa" opacity="0.82"/>
+<text x="805.8" y="290" fill="#f2f4f7" font-size="12.5" font-weight="400">0.980</text>
+<text x="32" y="356" fill="#60a5fa" font-size="14" font-weight="700">paraphrase</text>
+<line x1="32" y1="366" x2="808" y2="365" stroke="#262c38"/>
+<line x1="196.0" y1="374" x2="196.0" y2="542" stroke="#262c38" stroke-width="1"/>
+<line x1="349.0" y1="374" x2="349.0" y2="542" stroke="#262c38" stroke-width="1"/>
+<line x1="502.0" y1="374" x2="502.0" y2="542" stroke="#262c38" stroke-width="1"/>
+<line x1="655.0" y1="374" x2="655.0" y2="542" stroke="#262c38" stroke-width="1"/>
+<line x1="808.0" y1="374" x2="808.0" y2="542" stroke="#262c38" stroke-width="1"/>
+<text x="182" y="398" fill="#9ba3ae" font-size="12.5" text-anchor="end">keyword fallback</text>
+<rect x="196" y="380" width="24.5" height="26" rx="4" fill="#7c8798" opacity="0.82"/>
+<text x="230.5" y="398" fill="#f2f4f7" font-size="12.5" font-weight="400">0.040</text>
+<text x="182" y="432" fill="#f2f4f7" font-size="12.5" text-anchor="end">full-corpus ranking</text>
+<rect x="196" y="414" width="514.1" height="26" rx="4" fill="#a78bfa" opacity="1"/>
+<text x="720.1" y="432" fill="#f2f4f7" font-size="12.5" font-weight="700">0.840</text>
+<text x="182" y="466" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram</text>
+<rect x="196" y="448" width="73.4" height="26" rx="4" fill="#f59e0b" opacity="0.82"/>
+<text x="279.4" y="466" fill="#f2f4f7" font-size="12.5" font-weight="400">0.120</text>
+<text x="182" y="500" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram + vectors</text>
+<rect x="196" y="482" width="122.4" height="26" rx="4" fill="#34d399" opacity="0.82"/>
+<text x="328.4" y="500" fill="#f2f4f7" font-size="12.5" font-weight="400">0.200</text>
+<text x="182" y="534" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram + pipeline</text>
+<rect x="196" y="516" width="122.4" height="26" rx="4" fill="#60a5fa" opacity="0.82"/>
+<text x="328.4" y="534" fill="#f2f4f7" font-size="12.5" font-weight="400">0.200</text>
+<text x="32" y="600" fill="#60a5fa" font-size="14" font-weight="700">conceptual</text>
+<line x1="32" y1="610" x2="808" y2="609" stroke="#262c38"/>
+<line x1="196.0" y1="618" x2="196.0" y2="786" stroke="#262c38" stroke-width="1"/>
+<line x1="349.0" y1="618" x2="349.0" y2="786" stroke="#262c38" stroke-width="1"/>
+<line x1="502.0" y1="618" x2="502.0" y2="786" stroke="#262c38" stroke-width="1"/>
+<line x1="655.0" y1="618" x2="655.0" y2="786" stroke="#262c38" stroke-width="1"/>
+<line x1="808.0" y1="618" x2="808.0" y2="786" stroke="#262c38" stroke-width="1"/>
+<text x="182" y="642" fill="#9ba3ae" font-size="12.5" text-anchor="end">keyword fallback</text>
+<rect x="196" y="624" width="403.9" height="26" rx="4" fill="#7c8798" opacity="0.82"/>
+<text x="609.9" y="642" fill="#f2f4f7" font-size="12.5" font-weight="400">0.660</text>
+<text x="182" y="676" fill="#9ba3ae" font-size="12.5" text-anchor="end">full-corpus ranking</text>
+<rect x="196" y="658" width="416.2" height="26" rx="4" fill="#a78bfa" opacity="0.82"/>
+<text x="622.2" y="676" fill="#f2f4f7" font-size="12.5" font-weight="400">0.680</text>
+<text x="182" y="710" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram</text>
+<rect x="196" y="692" width="403.9" height="26" rx="4" fill="#f59e0b" opacity="0.82"/>
+<text x="609.9" y="710" fill="#f2f4f7" font-size="12.5" font-weight="400">0.660</text>
+<text x="182" y="744" fill="#9ba3ae" font-size="12.5" text-anchor="end">Engram + vectors</text>
+<rect x="196" y="726" width="391.7" height="26" rx="4" fill="#34d399" opacity="0.82"/>
+<text x="597.7" y="744" fill="#f2f4f7" font-size="12.5" font-weight="400">0.640</text>
+<text x="182" y="778" fill="#f2f4f7" font-size="12.5" text-anchor="end">Engram + pipeline</text>
+<rect x="196" y="760" width="440.6" height="26" rx="4" fill="#60a5fa" opacity="1"/>
+<text x="646.6" y="778" fill="#f2f4f7" font-size="12.5" font-weight="700">0.720</text>
+<text x="32" y="870" fill="#9ba3ae" font-size="11.5">Generated by bench/make_charts.py from bench/results/summary.json — every bar is a measured value.</text>
+</svg>

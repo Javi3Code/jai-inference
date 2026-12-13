@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "smart_retrieval": {
+      "command": "python3",
+      "args": [
+        "/absolute/path/to/smart-retrieval/tools/smart_retrieval_mcp.py"
+      ],
+      "env": {
+        "NAN_API_KEY": "${NAN_API_KEY}"
+      },
+      "exposure": "direct",
+      "timeout": 120,
+      "description": "Semantic search and related-memory discovery over Engram memory (embeddings + rerank, keyword fallback)."
+    }
+  }
+}

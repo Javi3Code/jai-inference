@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Render the ablation results as SVG charts, straight from latest.json.
+
+No dependencies, no hand-drawn numbers: every bar is a value the benchmark
+actually measured. Re-run after a benchmark to refresh the images:
+
+    python3 bench/make_charts.py
+
+Writes bench/results/ablation.svg and bench/results/by_class.svg.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RESULTS = HERE / "results"
+
+BG = "#0d1017"
+INK = "#f2f4f7"
+MUTED = "#9ba3ae"
+GRID = "#262c38"
+ACCENT = "#60a5fa"
+
+ARM_COLORS = {
+    "keyword": "#7c8798",
+    "semantic": "#a78bfa",
+    "engram": "#f59e0b",
+    "engram+vectors": "#34d399",
+    "engram+pipeline": "#60a5fa",
+}
+ARM_SHORT = {
+    "keyword": "keyword fallback",
+    "semantic": "full-corpus ranking",
+    "engram": "Engram",
+    "engram+vectors": "Engram + vectors",
+    "engram+pipeline": "Engram + pipeline",
+}
+ARM_ORDER = ["keyword", "semantic", "engram", "engram+vectors", "engram+pipeline"]
+
+METRICS = [("recall@1", "recall@1"), ("recall@5", "recall@5"), ("recall@10", "recall@10"), ("ndcg@5", "nDCG@5")]
+
+
+def esc(t: str) -> str:
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def doc(width: int, height: int, body: list[str]) -> str:
+    return "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif">',
+            f'<rect width="{width}" height="{height}" fill="{BG}"/>',
+            *body,
+            "</svg>",
+        ]
+    )
+
+
+def legend(arms: list[str], x: int, y: int) -> list[str]:
+    out, cx = [], x
+    for arm in arms:
+        out.append(f'<rect x="{cx}" y="{y - 9}" width="11" height="11" rx="3" fill="{ARM_COLORS[arm]}"/>')
+        out.append(f'<text x="{cx + 17}" y="{y}" fill="{MUTED}" font-size="12.5">{esc(ARM_SHORT[arm])}</text>')
+        cx += 20 + len(ARM_SHORT[arm]) * 6.9
+    return out
+
+
+def bar_chart(
+    arms: list[str],
+    series: list[tuple[str, dict[str, float]]],
+    title: str,
+    subtitle: str,
+    reference: tuple[float, str] | None = None,
+    ref_metric: str | None = None,
+) -> str:
+    width = 900
+    gutter = 156          # arm labels
+    left = 40 + gutter
+    right = 92
+    plot_w = width - left - right
+    row_h, row_gap = 26, 8
+    group_header = 40
+    group_gap = 34
+    top = 96
+    group_h = group_header + len(arms) * (row_h + row_gap)
+    height = top + len(series) * (group_h + group_gap) + 66
+
+    b: list[str] = []
+    b.append(f'<text x="32" y="44" fill="{INK}" font-size="23" font-weight="700">{esc(title)}</text>')
+    b.append(f'<text x="32" y="68" fill="{MUTED}" font-size="12.5">{esc(subtitle)}</text>')
+    # No legend: every bar already carries its arm name, and an absolute-positioned
+    # legend collided with itself as soon as an arm name grew.
+
+    y = top
+    for label, values in series:
+        b.append(f'<text x="32" y="{y + 16}" fill="{ACCENT}" font-size="14" font-weight="700">{esc(label)}</text>')
+        b.append(f'<line x1="32" y1="{y + 26}" x2="{width - right}" y2="{y + 25}" stroke="{GRID}"/>')
+        bar_y = y + group_header
+
+        # gridlines behind the bars
+        for tick in (0.0, 0.25, 0.5, 0.75, 1.0):
+            gx = left + tick * plot_w
+            b.append(f'<line x1="{gx:.1f}" y1="{bar_y - 6}" x2="{gx:.1f}" y2="{bar_y + len(arms) * (row_h + row_gap) - row_gap}" stroke="{GRID}" stroke-width="1"/>')
+
+        best = max(values.values()) if values else 0.0
+        for arm in arms:
+            v = values.get(arm)
+            if v is None:
+                bar_y += row_h + row_gap
+                continue
+            w = max(0.0, min(1.0, v)) * plot_w
+            is_best = abs(v - best) < 1e-9
+            opacity = "1" if is_best else "0.82"
+            b.append(f'<text x="{left - 14}" y="{bar_y + row_h - 8}" fill="{INK if is_best else MUTED}" font-size="12.5" text-anchor="end">{esc(ARM_SHORT[arm])}</text>')
+            b.append(f'<rect x="{left}" y="{bar_y}" width="{w:.1f}" height="{row_h}" rx="4" fill="{ARM_COLORS[arm]}" opacity="{opacity}"/>')
+            b.append(f'<text x="{left + w + 10:.1f}" y="{bar_y + row_h - 8}" fill="{INK}" font-size="12.5" font-weight="{700 if is_best else 400}">{v:.3f}</text>')
+            bar_y += row_h + row_gap
+
+        if reference and ref_metric and label == ref_metric:
+            rx = left + max(0.0, min(1.0, reference[0])) * plot_w
+            b.append(f'<line x1="{rx:.1f}" y1="{y + 22}" x2="{rx:.1f}" y2="{bar_y - row_gap + 6}" stroke="#f87171" stroke-width="1.6" stroke-dasharray="5 4"/>')
+            b.append(f'<text x="{rx:.1f}" y="{y + 15}" fill="#f87171" font-size="11.5" text-anchor="end">{esc(reference[1])}</text>')
+
+        y += group_h + group_gap
+
+    b.append(f'<text x="32" y="{height - 24}" fill="{MUTED}" font-size="11.5">Generated by bench/make_charts.py from bench/results/summary.json — every bar is a measured value.</text>')
+    return doc(width, height, b)
+
+
+def main() -> int:
+    data = json.loads((RESULTS / "summary.json").read_text())
+    arms_data = data["arms"]
+    arms = [a for a in ARM_ORDER if a in arms_data]
+    if not arms:
+        print("no arms in latest.json")
+        return 1
+
+    series = []
+    for key, label in METRICS:
+        values = {a: arms_data[a][key] for a in arms if key in arms_data[a]}
+        if values:
+            series.append((label, values))
+
+    meta = data["metadata"]
+    reach = data.get("engram_first_stage_reachability@40")
+    subtitle = f"{meta['query_count']} queries · {meta['corpus_size']} memories · identical candidate pool per arm"
+    if reach is not None:
+        subtitle += f" · Engram reachability@40 {reach:.2f}"
+
+    reference = (reach, "Engram reachability is the ceiling") if reach is not None else None
+    (RESULTS / "ablation.svg").write_text(
+        bar_chart(arms, series, "What each route gives", subtitle, reference, "recall@1"),
+        encoding="utf-8",
+    )
+
+    classes = []
+    for cls in ("lexical", "paraphrase", "conceptual"):
+        # by_class holds a metric dict per arm; the class chart shows one metric.
+        per_arm = {}
+        for a in arms:
+            value = arms_data[a].get("by_class", {}).get(cls, {}).get("recall@5")
+            if value is not None:
+                per_arm[a] = value
+        if per_arm:
+            classes.append((cls, per_arm))
+    if classes:
+        (RESULTS / "by_class.svg").write_text(
+            bar_chart(arms, classes, "recall@5 by query class", "paraphrase is why this module exists; conceptual is what it costs"),
+            encoding="utf-8",
+        )
+
+    print(f"wrote ablation.svg and by_class.svg for arms: {', '.join(arms)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

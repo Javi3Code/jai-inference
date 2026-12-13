@@ -1,0 +1,75 @@
+{"query": "How to configure the NAN_API_KEY?", "relevant_ids": [1], "class": "lexical", "rationale": "Matches 'NAN_API_KEY' directly."}
+{"query": "Integraci\u00f3n de Engram con Pi", "relevant_ids": [6], "class": "lexical", "rationale": "Matches 'Engram' and 'Pi' directly."}
+{"query": "using pyproject.toml for packaging", "relevant_ids": [26], "class": "lexical", "rationale": "Matches 'pyproject.toml' and 'packaging'."}
+{"query": "git worktree management", "relevant_ids": [21], "class": "lexical", "rationale": "Matches 'git worktree'."}
+{"query": "threshold de reranking", "relevant_ids": [3], "class": "lexical", "rationale": "Matches 'reranking' and 'threshold'."}
+{"query": "subagent delegation protocol", "relevant_ids": [16], "class": "lexical", "rationale": "Matches 'subagent' and 'delegation'."}
+{"query": "security of API tokens", "relevant_ids": [31, 32], "class": "lexical", "rationale": "Both entries describe protecting access material; the literal phrase is in 31."}
+{"query": "receta de carbonara aut\u00e9ntica", "relevant_ids": [41], "class": "lexical", "rationale": "Matches 'carbonara'."}
+{"query": "Procedures for setting up the smart service's access info?", "relevant_ids": [1], "class": "paraphrase", "rationale": "Describes the intent without using 'NAN_API_KEY' or 'configure'."}
+{"query": "C\u00f3mo conectar la memoria con la interfaz de usuario", "relevant_ids": [6], "class": "paraphrase", "rationale": "Asks about the connection between memory and UI without using 'Engram' or 'Pi'."}
+{"query": "managing requirements in recent scripting languages", "relevant_ids": [26], "class": "paraphrase", "rationale": "Refers to packaging/dependencies without 'Python' or 'pyproject.toml'."}
+{"query": "methods for protecting secret access keys", "relevant_ids": [31], "class": "paraphrase", "rationale": "Uses 'secret access keys' instead of 'API tokens' and 'keychain'."}
+{"query": "instrucciones para cocinar pasta italiana cl\u00e1sica", "relevant_ids": [41], "class": "paraphrase", "rationale": "General description without 'carbonara' or 'guanciale'."}
+{"query": "metodolog\u00eda de desarrollo basada en tareas limitadas", "relevant_ids": [11], "class": "paraphrase", "rationale": "Uses 'metodolog\u00eda' y 'tareas limitadas' instead of 'ODD framework' and 'bounded tasks'."}
+{"query": "maintaining several active states of work in parallel", "relevant_ids": [21], "class": "paraphrase", "rationale": "Describes the benefit of doc 21 with no content word it contains."}
+{"query": "permanencia de datos entre ejecuciones", "relevant_ids": [6, 8], "class": "paraphrase", "rationale": "Cross-session persistence: 6 and 8 are both defensible targets."}
+{"query": "relation between reranking scores and semantic search quality", "relevant_ids": [3, 37], "class": "conceptual", "rationale": "Connects reranking calibration to semantic retrieval benefits."}
+{"query": "c\u00f3mo influye el proveedor de embeddings en la interfaz de Pi", "relevant_ids": [2, 7], "class": "conceptual", "rationale": "Connects NaN provider details with Pi's TUI."}
+{"query": "securing agent communications in the ODD framework", "relevant_ids": [12, 32], "class": "conceptual", "rationale": "Relates ODD interaction contract with secret management."}
+{"query": "Python project structure for memory modules", "relevant_ids": [26, 8], "class": "conceptual", "rationale": "Relates Python packaging to agent memory modules."}
+{"query": "managing code changes during bounded tasks", "relevant_ids": [11, 21], "class": "conceptual", "rationale": "Relates ODD bounded tasks with Git worktrees."}
+{"query": "comparaci\u00f3n entre el fallback de palabras clave y el rerank sem\u00e1ntico", "relevant_ids": [36, 38], "class": "conceptual", "rationale": "Compares keyword fallback with semantic reranking."}
+{"query": "how to protect long-term memory observations", "relevant_ids": [8, 35], "class": "conceptual", "rationale": "Relates Engram memory capture to data security."}
+{"query": "delegaci\u00f3n de tareas y gesti\u00f3n de credenciales", "relevant_ids": [16, 31], "class": "conceptual", "rationale": "Relates subagent delegation with keychain/token security."}
+{"query": "Docker containerization for consistency", "relevant_ids": [51], "class": "lexical", "rationale": "Matches 'Docker containerization'."}
+{"query": "Unit testing best practices", "relevant_ids": [53], "class": "lexical", "rationale": "Matches 'Unit testing'."}
+{"query": "CI/CD pipelines delivery", "relevant_ids": [52], "class": "lexical", "rationale": "Matches 'CI/CD pipelines'."}
+{"query": "asyncio and concurrency", "relevant_ids": [58], "class": "lexical", "rationale": "Matches 'asyncio'."}
+{"query": "Kubernetes orchestration", "relevant_ids": [68], "class": "lexical", "rationale": "Matches 'Kubernetes orchestration'."}
+{"query": "TypeScript for web apps", "relevant_ids": [66], "class": "lexical", "rationale": "Matches 'TypeScript'."}
+{"query": "SQL vs NoSQL comparison", "relevant_ids": [67], "class": "lexical", "rationale": "Matches 'SQL vs NoSQL'."}
+{"query": "Microservices architecture", "relevant_ids": [63], "class": "lexical", "rationale": "Matches 'Microservices architecture'."}
+{"query": "API rate limiting", "relevant_ids": [61], "class": "lexical", "rationale": "Matches 'API rate limiting'."}
+{"query": "Cache invalidation strategies", "relevant_ids": [62], "class": "lexical", "rationale": "Matches 'Cache invalidation'."}
+{"query": "JSONL format usage", "relevant_ids": [59], "class": "lexical", "rationale": "Matches 'JSONL'."}
+{"query": "Linux command line", "relevant_ids": [60], "class": "lexical", "rationale": "Matches 'Linux command line'."}
+{"query": "Machine learning models", "relevant_ids": [69], "class": "lexical", "rationale": "Matches 'Machine learning models'."}
+{"query": "Webhooks integration", "relevant_ids": [65], "class": "lexical", "rationale": "Matches 'Webhooks'."}
+{"query": "Data normalization", "relevant_ids": [64], "class": "lexical", "rationale": "Matches 'Data normalization'."}
+{"query": "Memory compaction", "relevant_ids": [55], "class": "lexical", "rationale": "Matches 'Memory compaction'."}
+{"query": "Environment variable secrets", "relevant_ids": [32], "class": "lexical", "rationale": "Matches 'environment variable' and 'secrets'."}
+{"query": "How to avoid direct entry of private info in software?", "relevant_ids": [32], "class": "paraphrase", "rationale": "Avoids 'secrets', 'environment', 'variables', 'manage', 'sensitive', 'credentials'."}
+{"query": "Utilizing separate software bundles for reliable application runs", "relevant_ids": [51], "class": "paraphrase", "rationale": "Avoids 'Docker', 'containerization', 'ensures', 'development', 'environment', 'consistent'."}
+{"query": "Implementing tiny checks to confirm programmatic logic", "relevant_ids": [53], "class": "paraphrase", "rationale": "Avoids 'Unit', 'testing', 'best', 'practices'."}
+{"query": "Streamlining deployment through repetitive release processes", "relevant_ids": [52], "class": "paraphrase", "rationale": "Avoids 'CI/CD', 'pipelines', 'help', 'delivering', 'high-quality', 'code', 'continuously', 'automated'."}
+{"query": "Executing many operations simultaneously without pausing", "relevant_ids": [58], "class": "paraphrase", "rationale": "Avoids 'asyncio', 'managing', 'concurrency', 'requires', 'careful', 'handling', 'event', 'loops'."}
+{"query": "Controlling large groups of isolated software packages", "relevant_ids": [68], "class": "paraphrase", "rationale": "Avoids 'Kubernetes', 'orchestration', 'managing', 'containerized', 'applications'."}
+{"query": "Providing structural assurance for browser-based coding", "relevant_ids": [66], "class": "paraphrase", "rationale": "Avoids 'TypeScript', 'frontend', 'adding', 'type', 'safety', 'large-scale', 'web', 'applications'."}
+{"query": "Deciding on database varieties for information persistence", "relevant_ids": [67], "class": "paraphrase", "rationale": "Avoids 'SQL', 'NoSQL', 'choosing', 'between', 'relational', 'non-relational', 'storage', 'depends', 'data', 'structure', 'scale', 'requirements'."}
+{"query": "Constructing networks composed of numerous tiny units", "relevant_ids": [63], "class": "paraphrase", "rationale": "Avoids 'Microservices', 'architecture', 'building', 'systems', 'many', 'small', 'services', 'offer', 'scalability', 'add', 'complexity', 'deployment', 'monitoring'."}
+{"query": "Regulating how often remote requests arrive", "relevant_ids": [61], "class": "paraphrase", "rationale": "Avoids 'API', 'rate', 'limiting', 'controlling', 'frequency', 'external', 'service', 'calls', 'be', 'aware', 'building', 'integrations', 'third-party', 'providers'."}
+{"query": "Refreshing or purging old entries in a short-term repository", "relevant_ids": [62], "class": "paraphrase", "rationale": "Avoids 'Cache', 'invalidation', 'updating', 'removing', 'stale', 'data', 'temporary', 'storage', 'designing', 'efficient', 'strategies', 'harder', 'cache', 'itself'."}
+{"query": "One way to organize records as sequential lines", "relevant_ids": [59], "class": "paraphrase", "rationale": "Avoids 'JSONL', 'format', 'line-delimited', 'text', 'data', 'streams', 'great', 'parses', 'easy'."}
+{"query": "Operating via terminal-based input sequences", "relevant_ids": [60], "class": "paraphrase", "rationale": "Avoids 'Linux', 'command', 'line', 'navigating', 'computer', 'system', 'text', 'instructions', 'mastering', 'command', 'line', 'increases', 'productivity', 'developers'."}
+{"query": "Picking math-based logic for automated thinking", "relevant_ids": [69], "class": "paraphrase", "rationale": "Avoids 'Machine', 'learning', 'models', 'selecting', 'algorithms', 'artificial', 'intelligence', 'tasks', 'choosing', 'right', 'llm', 'depends', 'task', 'requirements', 'cost', 'considerations'."}
+{"query": "Instantaneous alerts sent through web protocols", "relevant_ids": [65], "class": "paraphrase", "rationale": "Avoids 'Webhooks', 'integration', 'real-time', 'event', 'notification', 'http', 'requests', 'allow', 'services', 'communicate', 'events'."}
+{"query": "Structuring details to minimize duplicate entries", "relevant_ids": [64], "class": "paraphrase", "rationale": "Avoids 'Data', 'normalization', 'organizing', 'information', 'reduce', 'repetition', 'helps', 'redundancy', 'consistency'."}
+{"query": "Reducing volume of kept records for efficiency", "relevant_ids": [55], "class": "paraphrase", "rationale": "Avoids 'Memory', 'compaction', 'shrinking', 'stored', 'data', 'save', 'space', 'engram', 'periodically', 'compacts', 'old', 'memories', 'optimize', 'retrieval', 'speed'."}
+{"query": "Relationship between reranking calibration and retrieval quality", "relevant_ids": [3, 38], "class": "conceptual", "rationale": "Relates reranking calibration to semantic retrieval benefits."}
+{"query": "How embeddings impact the user interface", "relevant_ids": [2, 7], "class": "conceptual", "rationale": "Relates NaN provider details with Pi's TUI."}
+{"query": "Securing communication in the ODD framework", "relevant_ids": [12, 32], "class": "conceptual", "rationale": "Relates ODD interaction contract with secret management."}
+{"query": "Python module structure for memory management", "relevant_ids": [26, 8], "class": "conceptual", "rationale": "Relates Python packaging to agent memory modules."}
+{"query": "Managing code changes during bounded tasks", "relevant_ids": [11, 21], "class": "conceptual", "rationale": "Relates ODD bounded tasks with Git worktrees."}
+{"query": "Comparison of keyword fallback and semantic reranking", "relevant_ids": [36, 38], "class": "conceptual", "rationale": "Compares keyword fallback with semantic reranking."}
+{"query": "How to protect long-term memory observations", "relevant_ids": [8, 35], "class": "conceptual", "rationale": "Relates Engram memory capture to data security."}
+{"query": "Task delegation and credential management", "relevant_ids": [16, 31], "class": "conceptual", "rationale": "Relates subagent delegation with keychain/token security."}
+{"query": "Impact of semantic search on discovery vs keyword search", "relevant_ids": [37, 4], "class": "conceptual", "rationale": "Compares semantic and keyword retrieval approaches."}
+{"query": "Managing dependencies in large Python projects", "relevant_ids": [29, 26], "class": "conceptual", "rationale": "Relates dependency management to Python projects."}
+{"query": "Security of agent-to-parent interaction", "relevant_ids": [12, 17], "class": "conceptual", "rationale": "Relates contract enforcement to parent-agent orchestration."}
+{"query": "The role of reranking in precision and recall", "relevant_ids": [3, 40], "class": "conceptual", "rationale": "Relates reranking to search precision and recall."}
+{"query": "Benefits of using topic keys for organization", "relevant_ids": [57, 8], "class": "conceptual", "rationale": "Relates topic keys to memory lifecycle and retrieval."}
+{"query": "Handling concurrency in Python with asyncio", "relevant_ids": [58, 10], "class": "conceptual", "rationale": "Relates asyncio to automatic memory capture."}
+{"query": "Impact of environment variables on API security", "relevant_ids": [32, 31], "class": "conceptual", "rationale": "Relates environment variables to keychain security."}
+{"query": "How semantic similarity improves discovery", "relevant_ids": [56, 37], "class": "conceptual", "rationale": "Relates semantic similarity to retrieval benefits."}
+{"query": "Relationship between data normalization and consistency", "relevant_ids": [64, 27], "class": "conceptual", "rationale": "Relates data normalization to virtual environments/isolation."}

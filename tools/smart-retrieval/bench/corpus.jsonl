@@ -1,0 +1,70 @@
+{"id": 1, "title": "NaN API Configuration", "content": "Configure the NAN_API_KEY environment variable to use the NaNProvider for semantic search."}
+{"id": 2, "title": "Semantic Search Endpoint", "content": "The NaN provider uses the /v1/embeddings and /v1/rerank endpoints for smart retrieval."}
+{"id": 3, "title": "Reranking Calibration", "content": "A threshold of 0.6 for rerank scores is suggested to balance precision and recall."}
+{"id": 4, "title": "Hybrid Search Approach", "content": "Mixing keyword results with semantic scores produces a more robust retrieval tier."}
+{"id": 5, "title": "Embedding Vector Dimensions", "content": "NaN embeddings return 4096-dimensional vectors for high-fidelity semantic matching."}
+{"id": 6, "title": "Engram Integration", "content": "Integrating Engram with Pi allows for persistent memory across different agent sessions."}
+{"id": 7, "title": "Pi TUI Components", "content": "The Pi terminal interface uses specialized components for displaying memory logs."}
+{"id": 8, "title": "Memory Session Lifecycle", "content": "Each session in Engram captures observations that are then indexed for future retrieval."}
+{"id": 9, "title": "Prompt Templates in Pi", "content": "Pi uses specialized prompt templates to maintain context during long-running tasks."}
+{"id": 10, "title": "Automatic Memory Capture", "content": "Pi automatically captures relevant tool outputs to populate the Engram memory store."}
+{"id": 11, "title": "ODD Task Framework", "content": "The ODD framework structures development into bounded tasks with clear acceptance criteria."}
+{"id": 12, "title": "Contract Enforcement", "content": "Strict adherence to the interaction contract is required for all agent-parent communications."}
+{"id": 13, "title": "Task Logging in ODD", "content": "Every decision and implementation step must be recorded in the ODD log section."}
+{"id": 14, "title": "Acceptance Criteria Verification", "content": "Tasks are only complete when all specified verification commands pass successfully."}
+{"id": 15, "title": "Bounded Implementation", "content": "Implementation must remain within the allowed edit surfaces to avoid scope creep."}
+{"id": 16, "title": "Subagent Delegation", "content": "Delegating work to subagents requires a clear notification of the objective and constraints."}
+{"id": 17, "title": "Parent-Agent Interaction", "content": "The parent agent orchestrates the workflow and makes final decisions on candidate reviews."}
+{"id": 18, "title": "Interaction Required Status", "content": "When ambiguity exists, the agent must return interaction_required instead of guessing."}
+{"id": 19, "title": "Status Reporting", "content": "All task completions must include a structured summary of files changed and evidence."}
+{"id": 20, "title": "Agent Memory Retrieval", "content": "Retrieving relevant past observations is critical for maintaining agent consistency."}
+{"id": 21, "title": "Git Worktree Management", "content": "Utilizing git worktree allows for managing multiple development branches without switching context."}
+{"id": 22, "title": "Atomic Commits", "content": "Each task should ideally be completed in a single atomic commit to maintain history."}
+{"id": 23, "title": "Branching Strategy", "content": "Use feature branches for all new developments to keep the main branch stable."}
+{"id": 24, "title": "Git Rebase vs Merge", "content": "Rebasing is preferred for keeping a clean, linear commit history in feature branches."}
+{"id": 25, "title": "Diff Analysis", "content": "Reviewing the git diff is an essential part of the verification process."}
+{"id": 26, "title": "Python Packaging with pyproject.toml", "content": "Modern Python projects should use pyproject.toml for dependency and build configuration."}
+{"id": 27, "title": "Virtual Environments", "content": "Always use a virtual environment to isolate project dependencies and avoid conflicts."}
+{"id": 28, "title": "Python 3.11 Features", "content": "Leveraging Python 3.11 features like advanced type hinting improves code clarity."}
+{"id": 29, "title": "Dependency Management", "content": "Explicitly defining dependencies in pyproject.toml ensures reproducible builds."}
+{"id": 30, "title": "Module Imports", "content": "Ensure your PYTHONPATH is correctly set to allow absolute module imports."}
+{"id": 31, "title": "Keychain Security", "content": "Storing sensitive API tokens in the system keychain is safer than plain text files."}
+{"id": 32, "title": "Environment Variable Secrets", "content": "Never hardcode secrets; use environment variables to manage sensitive credentials."}
+{"id": 33, "title": "Permission Control", "content": "Strict permission control is necessary to protect sensitive user data."}
+{"id": 34, "title": "Token Management", "content": "Rotate API tokens regularly to minimize the impact of a potential leak."}
+{"id": 35, "title": "Secure Data Handling", "content": "Always handle personal data according to the project's security guidelines."}
+{"id": 36, "title": "Keyword Search Fallback", "content": "When semantic search fails, the system falls back to a keyword-based approach."}
+{"id": 37, "title": "Semantic Retrieval Benefits", "content": "Semantic retrieval improves discovery by capturing the underlying meaning of queries."}
+{"id": 38, "title": "Reranking Score Calibration", "content": "Reranking scores must be calibrated to ensure they align with similarity metrics."}
+{"id": 39, "title": "Query Expansion", "content": "Expanding queries can improve keyword search performance in some scenarios."}
+{"id": 40, "title": "Search Precision and Recall", "content": "Balancing precision and recall is the core challenge of any retrieval system."}
+{"id": 41, "title": "Carbonara Recipe", "content": "Para una auténtica carbonara, usa guanciale y pecorino romano, nunca nata."}
+{"id": 42, "title": "Morning Running", "content": "Hice un entrenamiento de intervalos de 5km esta mañana en el parque."}
+{"id": 43, "title": "Tokyo Travel", "content": "Visiting Tokyo in spring is beautiful due to the cherry blossom season."}
+{"id": 44, "title": "Mountain Hiking", "content": "The hike up the mountain was challenging but the view from the top was worth it."}
+{"id": 45, "title": "Piano Practice", "content": "Practicando escalas de piano para mejorar la agilidad de los dedos."}
+{"id": 46, "title": "Gardening Tips", "content": "Las plantas de interior necesitan luz indirecta y un riego moderado."}
+{"id": 47, "title": "Coffee Brewing", "content": "Using a V60 pour-over method yields a very clean coffee cup."}
+{"id": 48, "title": "Yoga Flow", "content": "A morning yoga flow helps in setting a positive intention for the day."}
+{"id": 49, "title": "Photography Basics", "content": "Understanding the exposure triangle is fundamental for photography."}
+{"id": 50, "title": "Space Exploration", "content": "The James Webb Telescope provides unprecedented views of the early universe."}
+{"id": 51, "title": "Docker Containerization", "content": "Using Docker ensures that the development environment is consistent everywhere."}
+{"id": 52, "title": "CI/CD Pipelines", "content": "Automated CI/CD pipelines help in delivering high-quality code continuously."}
+{"id": 53, "title": "Unit Testing Best Practices", "content": "Write small, focused tests that assert specific behaviors of your code."}
+{"id": 54, "title": "Debugging with Logs", "content": "Detailed logging is essential for debugging complex asynchronous systems."}
+{"id": 55, "title": "Memory Compaction", "content": "Engram periodically compacts old memories to optimize retrieval speed."}
+{"id": 56, "title": "Semantic Similarity Search", "content": "Searching by semantic similarity allows finding related notes even without exact matches."}
+{"id": 57, "title": "Topic Keys in Engram", "content": "Using stable topic keys helps in organizing and updating memories over time."}
+{"id": 58, "title": "Async Python", "content": "Managing concurrency with asyncio requires careful handling of event loops."}
+{"id": 59, "title": "JSONL Format", "content": "JSONL is a great format for large datasets as it is line-delimited and easy to parse."}
+{"id": 60, "title": "Linux Command Line", "content": "Mastering the command line increases productivity for developers."}
+{"id": 61, "title": "API Rate Limiting", "content": "Be aware of API rate limits when building integrations with third-party providers."}
+{"id": 62, "title": "Cache Invalidation", "content": "Designing efficient cache invalidation strategies is often harder than the cache itself."}
+{"id": 63, "title": "Microservices Architecture", "content": "Microservices offer scalability but add complexity to deployment and monitoring."}
+{"id": 64, "title": "Data Normalization", "content": "Normalizing data helps in reducing redundancy and improving consistency."}
+{"id": 65, "title": "Webhooks Integration", "content": "Webhooks allow services to communicate about events in real-time."}
+{"id": 66, "title": "TypeScript for Frontend", "content": "Using TypeScript adds type safety to large-scale web applications."}
+{"id": 67, "title": "SQL vs NoSQL", "content": "Choosing between SQL and NoSQL depends on the data structure and scale requirements."}
+{"id": 68, "title": "Kubernetes Orchestration", "content": "Kubernetes is the industry standard for managing containerized applications."}
+{"id": 69, "title": "Machine Learning Models", "content": "Choosing the right LLM depends on the task requirements and cost considerations."}
+{"id": 70, "title": "Git Merges", "content": "A clean merge strategy helps in maintaining a readable project history."}
