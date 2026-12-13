@@ -14,17 +14,16 @@ tools/
   │                           reasoning control, model discovery, stats, Pi
   │                           config sync); migrated from
   │                           local_llm/scripts/omlx_provider (bf0ae12)
-  ├── nan-proxy/            — Go local relay that puts measured limits in front
-  │                           of the nan provider; moved in with full history
-  │                           via git subtree (e0c0c0a)
-  └── smart-retrieval/      — Python smart-retrieval package + Pi extension;
-                              moved in with full history via git subtree (e3a4b3f)
+  └── nan-proxy/            — Go local relay that puts measured limits in front
+                              of the nan provider; moved in with full history
+                              via git subtree (e0c0c0a)
 .agents/skills/
   └── omlx-provider-master/ — the provider-related omlx skill (moved in adb18e6)
 ```
 
 `providers/` holds rate-limiter adapters; `tools/` holds standalone tools and
-proxies.
+proxies. Smart-retrieval is no longer part of this monorepo; it lives in the
+sibling repo `jai_org_tools/smart-retrieval`.
 
 ## rate-limiter-adapter (core)
 
