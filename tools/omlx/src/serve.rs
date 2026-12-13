@@ -1,0 +1,1136 @@
+//! `omlx-client serve`: a minimal forwarding proxy in front of the OMLX server.
+//!
+//! A client points at `http://127.0.0.1:<port>` (same path prefix as the
+//! upstream base URL) and every request is forwarded with this binary's own
+//! credentials — the client's key never reaches the upstream. Streaming
+//! answers pass through byte for byte, so SSE keeps its cadence. `/healthz`
+//! answers locally, without touching the upstream.
+//!
+//! The proxy exists to enforce the jai rate limiter: concurrency and RPM
+//! limits are in-memory, so a per-invocation CLI client cannot share them
+//! across processes — a long-running host is the only sound place for them.
+//! Request bodies are forwarded byte for byte: the proxy never rewrites
+//! history, which keeps the OMLX server's prefix cache intact. `--request-log`
+//! appends one metadata-only JSON line per forwarded request (never bodies,
+//! headers or credentials). `GET /stats` answers locally, unthrottled and
+//! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
+//! window plus the limiter snapshot. Every response that reached the limiter
+//! carries backpressure headers — `X-Omlx-Queue-Wait-Ms` (milliseconds the
+//! request blocked acquiring a lease, 0 when it did not queue) and
+//! `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`) — so an agent can tell
+//! "queued behind you" from "server slow" and adapt instead of timing out
+//! blindly. An optional `max_tokens_per_minute` limit adds token-aware
+//! admission (the LiteLLM `tpm_limit` pattern): every request reserves its
+//! estimate — body chars/4 plus `max_tokens`, else a documented fallback —
+//! against a sliding one-minute budget before taking a lease, and settles
+//! the real usage when the exchange ends, so a 40K-token context turn
+//! cannot starve 30-token tool pings. Session watching and compaction
+//! (removed in `5726d38`, ADR 0001) stay removed: this is forwarding +
+//! limits + `/healthz` + `/stats`, nothing else.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+
+use crate::config::{self, Config};
+use crate::http::{self, Request};
+use jai_inference_rate_limiter_adapter::RateLimiter;
+
+const USAGE: &str = "\
+usage: omlx-client serve [--port N] [--request-log PATH]
+
+    --port <N>           port to listen on (default: 8082, config serve.port);
+                         1-65535, not 0
+    --request-log <PATH> append one JSON line per forwarded request: ts, model,
+                         status, wait_time_ms, and prompt/completion tokens when
+                         the upstream usage block is parseable. Bodies, headers
+                         and credentials are never logged; a failed append warns
+                         once on stderr and never breaks serving.
+    -h, --help
+
+Sits between an OpenAI-compatible client and the OMLX server: every
+request is forwarded to the configured base URL with this binary's
+credentials, and streaming answers pass through unchanged. Request
+bodies are forwarded byte for byte — the proxy never rewrites history,
+so the OMLX server's prefix cache stays intact. Concurrency, RPM and
+token limits come from `limits` in the config or OMLX_LIMITS_JSON
+(default: max_concurrent 16, no RPM cap, no token cap, slot_ttl
+600s); a request beyond the limit waits (backpressure) instead of
+failing. An optional max_tokens_per_minute adds token-aware admission:
+every request reserves its estimate (body chars/4 plus max_tokens,
+else a 1024 fallback) against a sliding one-minute budget before
+taking a lease, and settles the real usage when the answer completes,
+so a 40K-token context turn cannot starve 30-token tool pings.
+/healthz answers locally, unthrottled. /stats answers locally the same way
+with live observability: requests served, errors, TTFT (ms from the
+request fully read to the first upstream response body byte) and
+tok/s over the last 64 forwarded requests, plus the limiter
+snapshot (in_use/max_concurrent) and the token reservation
+(reserved/max_tokens_per_minute). Bodies are never exposed.
+
+Every response that reached the limiter carries two backpressure headers:
+`X-Omlx-Queue-Wait-Ms` (milliseconds the request blocked in admission —
+token budget, then lease; 0 when it did not queue) and
+`X-Omlx-Limiter-In-Use`
+(in_use/max_concurrent), so a client can tell 'queued behind you' from
+'server slow' and adapt instead of timing out blindly.
+
+The client must use the same path prefix as the upstream base URL.
+";
+
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a response stream to keep in memory for the best-effort
+/// usage extraction of the request log and the tok/s estimate. The usage
+/// block rides the final chunk, so a tail is enough — the stream itself is
+/// never buffered.
+const LOG_TAIL_BYTES: usize = 32 * 1024;
+/// Bounded recent window of per-request observability samples behind /stats.
+const STATS_WINDOW: usize = 64;
+/// Completion tokens reserved when the request carries no `max_tokens`.
+/// The fallback is deliberately generous: under-reserving would let a
+/// heavy turn through uncharged, while over-reserving only costs a short
+/// wait that the settle refunds.
+const DEFAULT_COMPLETION_RESERVE: u64 = 1024;
+/// Width of the sliding token budget window: one minute, like RPM.
+const TOKEN_WINDOW: Duration = Duration::from_secs(60);
+/// How often a blocked admission re-checks the token window.
+const TOKEN_POLL: Duration = Duration::from_millis(25);
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut port: Option<u16> = None;
+    let mut request_log_path: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--port" => {
+                let value = args.get(index + 1).ok_or_else(|| "--port needs a value".to_string())?;
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port > 0)
+                        .ok_or_else(|| format!("--port expects a number between 1 and 65535, got {value:?}"))?,
+                );
+                index += 1;
+            }
+            "--request-log" => {
+                let value = args.get(index + 1).ok_or_else(|| "--request-log needs a value".to_string())?;
+                request_log_path = Some(value.clone());
+                index += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+        }
+        index += 1;
+    }
+
+    let config = Arc::new(config::resolve()?);
+    // CLI flags beat the config chain; the config chain beats the defaults.
+    let port = port.unwrap_or(config.serve.port);
+    let limiter = Arc::new(RateLimiter::new(config.limits.adapter_config()));
+    // Token-aware admission is opt-in: a budget only exists when the limits
+    // name one (OMLX_LIMITS_JSON > config file > default disabled).
+    let token_budget = config
+        .limits
+        .max_tokens_per_minute
+        .map(|max| Arc::new(TokenBudget::new(max)));
+    // The request log is best effort: a path that cannot be opened warns and
+    // disables the log, it never keeps the proxy from serving.
+    let request_log = match &request_log_path {
+        Some(path) => match RequestLog::open(path) {
+            Ok(log) => Some(Arc::new(log)),
+            Err(err) => {
+                eprintln!("omlx-client: {err}; continuing without a request log");
+                None
+            }
+        },
+        None => None,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|err| format!("cannot listen on 127.0.0.1:{port}: {err}"))?;
+    let stats = Arc::new(ProxyStats::new(config.limits.max_concurrent, token_budget.clone()));
+    eprintln!(
+        "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}){}",
+        config.base_url,
+        config.limits.max_concurrent,
+        config
+            .limits
+            .max_requests_per_minute
+            .map_or(String::new(), |rpm| format!(", max {rpm} requests/min")),
+        config
+            .limits
+            .max_tokens_per_minute
+            .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min"))
+    );
+
+    // One thread per connection: requests are long-lived streams, and the
+    // upstream half of each one blocks for the whole generation. The rate
+    // limiter bounds how many of them touch the upstream at once.
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let config = Arc::clone(&config);
+        let limiter = Arc::clone(&limiter);
+        let stats = Arc::clone(&stats);
+        let request_log = request_log.clone();
+        let token_budget = token_budget.clone();
+        std::thread::spawn(move || {
+            handle(
+                stream,
+                &config,
+                &limiter,
+                request_log.as_deref(),
+                &stats,
+                token_budget.as_deref(),
+            )
+        });
+    }
+    Ok(())
+}
+
+fn handle(
+    mut client: TcpStream,
+    config: &Config,
+    limiter: &RateLimiter,
+    request_log: Option<&RequestLog>,
+    stats: &ProxyStats,
+    token_budget: Option<&TokenBudget>,
+) {
+    if let Err(err) = route(&mut client, config, limiter, request_log, stats, token_budget) {
+        eprintln!("omlx-client: {err}");
+    }
+}
+
+fn route(
+    client: &mut TcpStream,
+    config: &Config,
+    limiter: &RateLimiter,
+    request_log: Option<&RequestLog>,
+    stats: &ProxyStats,
+    token_budget: Option<&TokenBudget>,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(
+        client
+            .try_clone()
+            .map_err(|err| format!("cannot use the connection: {err}"))?,
+    );
+    let head = http::read_request_head(&mut reader)
+        .map_err(|err| format!("reading the request head: {err}"))?;
+    let bare_path = head.path.split('?').next().unwrap_or("").to_string();
+
+    // Health is the proxy's own endpoint: it answers locally, unthrottled,
+    // without touching the upstream or acquiring a slot.
+    if bare_path == "/healthz" {
+        return write_json(client, 200, &json!({"ok": true}));
+    }
+
+    // Live observability: the same deal as /healthz — local, unthrottled,
+    // no lease. Aggregates only; bodies and credentials never appear here.
+    if bare_path == "/stats" {
+        return write_json(client, 200, &stats.snapshot());
+    }
+
+    let body = match read_request_body(&mut reader, &head) {
+        Ok(body) => body,
+        Err(failure) => {
+            let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
+            return Err(failure.1);
+        }
+    };
+
+    // The lease spans the whole upstream exchange and drops when this frame
+    // ends: concurrency and RPM are enforced against the OMLX server, while
+    // a slow client reading its own body stays free. It is acquired after
+    // the request body is read and before the upstream connection opens.
+    // Blocking here is the point: a full proxy applies backpressure instead
+    // of shedding load. The in-flight counter feeds the /stats limiter
+    // snapshot; the adapter itself exposes no occupancy read.
+    let t_start = Instant::now();
+    stats.in_use.fetch_add(1, Ordering::Relaxed);
+    let _in_use = InUseGuard(&stats.in_use);
+    // Token-aware admission first, then the concurrency lease: the token
+    // budget is the scarce resource for agent turns that vary by three
+    // orders of magnitude, and reserving before the lease keeps a heavy
+    // context turn from holding a slot while it waits for budget. Both
+    // waits are backpressure (blocking, never a rejection), and the
+    // queue-wait header reports their sum.
+    let admission_start = Instant::now();
+    let mut admission = TokenAdmission::new(token_budget, body.as_deref());
+    let _lease = match acquire_lease(limiter) {
+        Ok(lease) => lease,
+        Err(err) => {
+            let wait_time_ms = admission_start.elapsed().as_millis() as u64;
+            stats.error();
+            let _ = write_json_headers(
+                client,
+                503,
+                &json!({"error": {"message": err}}),
+                &backpressure_headers(wait_time_ms, stats),
+            );
+            return Err(err);
+        }
+    };
+    let wait_time_ms = admission_start.elapsed().as_millis() as u64;
+    // Read-only peek at the model id for the request log; the body itself is
+    // forwarded byte for byte below, never rewritten.
+    let model = model_of(body.as_deref());
+
+    let request = Request {
+        method: &head.method,
+        path: &head.path,
+        api_key: config.api_key.as_deref(),
+        body: body.as_deref(),
+        content_type: head.header("content-type"),
+    };
+
+    let mut upstream = match http::open(&config.endpoint, &request) {
+        Ok(connection) => connection,
+        Err(err) => {
+            stats.error();
+            let _ = write_json_headers(
+                client,
+                502,
+                &json!({"error": {"message": err}}),
+                &backpressure_headers(wait_time_ms, stats),
+            );
+            return Err(format!("upstream request failed: {err}"));
+        }
+    };
+
+    let content_type = upstream
+        .head
+        .header("content-type")
+        .unwrap_or("application/json")
+        .to_string();
+    http::write_response_head(client, upstream.head.status, &content_type, &backpressure_headers(wait_time_ms, stats))
+        .map_err(|err| format!("writing the response head: {err}"))?;
+
+    // Forward body bytes as they arrive and flush each chunk, so a streamed
+    // answer reaches the client at the upstream's cadence, not ours. The
+    // bounded tail feeds both the request-log usage extraction and the tok/s
+    // estimate; the stream itself is never buffered. The first and last body
+    // chunks give TTFT and the generation wall time.
+    let mut writer = FlushWriter { stream: client };
+    let mut tail: Vec<u8> = Vec::new();
+    let mut first_chunk: Option<Instant> = None;
+    let mut last_chunk: Option<Instant> = None;
+    let mut body_bytes: u64 = 0;
+    let mut ttft_ms: Option<u64> = None;
+    let forward_result = upstream
+        .read_body(&mut |chunk| {
+            let now = Instant::now();
+            if first_chunk.is_none() {
+                first_chunk = Some(now);
+                ttft_ms = Some(t_start.elapsed().as_millis() as u64);
+            }
+            last_chunk = Some(now);
+            body_bytes += chunk.len() as u64;
+            writer.write_all(chunk)?;
+            writer.flush()?;
+            tail.extend_from_slice(chunk);
+            if tail.len() > LOG_TAIL_BYTES {
+                let excess = tail.len() - LOG_TAIL_BYTES;
+                tail.drain(..excess);
+            }
+            Ok(())
+        });
+    if let Err(err) = forward_result {
+        stats.error();
+        // Client disconnect or mid-stream failure: settle with the heuristic
+        // over the bytes actually received — the completion reserve is
+        // refunded minus that estimate (documented choice: a partial stream
+        // charges what was delivered, never the whole reserve).
+        admission.settle(heuristic_tokens(body_bytes));
+        return Err(format!("forwarding the response body: {err}"));
+    }
+    let usage = usage_from_tail(&tail);
+    // Settle the token reservation with the real charge: the upstream usage
+    // block when parseable from the bounded tail, else the ~4-bytes-per-token
+    // heuristic over the response body (documented approximation).
+    admission.settle(match usage {
+        Some((_, completion)) => completion,
+        None => heuristic_tokens(body_bytes),
+    });
+    stats.served();
+    if let Some(ttft) = ttft_ms {
+        stats.record(RequestSample {
+            ttft_ms: ttft,
+            tok_s: tok_s_of(usage, body_bytes, first_chunk, last_chunk),
+        });
+    }
+    if let Some(log) = request_log {
+        log.record(&request_log_row(
+            model.as_deref(),
+            upstream.head.status,
+            wait_time_ms,
+            usage,
+        ));
+    }
+    Ok(())
+}
+
+/// One forwarded request's observability sample: TTFT in milliseconds (from
+/// the request fully read to the first upstream response body byte) and an
+/// optional tok/s (None when the generation wall time is not measurable).
+#[derive(Clone, Copy)]
+struct RequestSample {
+    ttft_ms: u64,
+    tok_s: Option<f64>,
+}
+
+/// The live aggregates behind GET /stats: counters plus a bounded recent
+/// window of samples. Everything is in-memory and metadata-only — bodies,
+/// headers and credentials never enter it.
+struct ProxyStats {
+    requests_served: AtomicU64,
+    errors: AtomicU64,
+    /// Requests currently holding or waiting for a lease. The adapter exposes
+    /// no occupancy read, so the proxy counts its own frames.
+    in_use: AtomicUsize,
+    max_concurrent: usize,
+    /// The token budget behind /stats' `tokens` section, when enabled.
+    token_budget: Option<Arc<TokenBudget>>,
+    window: Mutex<VecDeque<RequestSample>>,
+}
+
+impl ProxyStats {
+    fn new(max_concurrent: usize, token_budget: Option<Arc<TokenBudget>>) -> Self {
+        Self {
+            requests_served: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            in_use: AtomicUsize::new(0),
+            max_concurrent,
+            token_budget,
+            window: Mutex::new(VecDeque::with_capacity(STATS_WINDOW)),
+        }
+    }
+
+    fn served(&self) {
+        self.requests_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record(&self, sample: RequestSample) {
+        if let Ok(mut window) = self.window.lock() {
+            if window.len() == STATS_WINDOW {
+                window.pop_front();
+            }
+            window.push_back(sample);
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let window = self.window.lock().ok();
+        let mut count = json!(0usize);
+        let mut avg_ttft = serde_json::Value::Null;
+        let mut min_ttft = serde_json::Value::Null;
+        let mut avg_tok = serde_json::Value::Null;
+        if let Some(window) = window.as_ref().filter(|window| !window.is_empty()) {
+            count = json!(window.len());
+            let sum: u64 = window.iter().map(|sample| sample.ttft_ms).sum();
+            avg_ttft = json!((sum as f64 / window.len() as f64).round() as u64);
+            min_ttft = json!(window.iter().map(|sample| sample.ttft_ms).min().unwrap_or(0));
+            let toks: Vec<f64> = window.iter().filter_map(|sample| sample.tok_s).collect();
+            if !toks.is_empty() {
+                avg_tok = json!((toks.iter().sum::<f64>() / toks.len() as f64 * 100.0).round() / 100.0);
+            }
+        }
+        json!({
+            "requests_served": self.requests_served.load(Ordering::Relaxed),
+            "errors": self.errors.load(Ordering::Relaxed),
+            "window": {
+                "count": count,
+                "avg_ttft_ms": avg_ttft,
+                "min_ttft_ms": min_ttft,
+                "avg_tok_s": avg_tok,
+            },
+            "limiter": {
+                "in_use": self.in_use.load(Ordering::Relaxed),
+                "max_concurrent": self.max_concurrent,
+            },
+            "tokens": {
+                "reserved": self.token_budget.as_ref().map_or(json!(0u64), |budget| json!(budget.reserved())),
+                "max_tokens_per_minute": self.token_budget.as_ref().map_or(serde_json::Value::Null, |budget| json!(budget.max_tokens_per_minute)),
+            },
+        })
+    }
+}
+
+/// A sliding one-minute token budget — the LiteLLM `tpm_limit` pattern:
+/// reserve the estimate before the request touches the upstream, settle the
+/// real charge when the exchange ends. Agent turns vary by three orders of
+/// magnitude (a 30-token tool ping vs a 40K-token context turn); RPM and
+/// concurrency treat them as equal, so one heavy session starves the rest.
+/// The budget makes each turn pay for what it consumes.
+struct TokenBudget {
+    max_tokens_per_minute: usize,
+    /// (id, reserved at, charged tokens) of live reservations, oldest first.
+    entries: Mutex<Vec<(u64, Instant, u64)>>,
+    next_id: AtomicU64,
+}
+
+impl TokenBudget {
+    fn new(max_tokens_per_minute: usize) -> Self {
+        Self {
+            max_tokens_per_minute,
+            entries: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Block until `estimate` fits the sliding one-minute window, then
+    /// reserve it. `None` means no reservation was made: an estimate of
+    /// zero has nothing to reserve, an estimate that could never fit the
+    /// whole window is forwarded unreserved rather than blocked forever,
+    /// and a poisoned budget never hangs the proxy.
+    fn reserve(&self, estimate: u64) -> Option<Reservation<'_>> {
+        if estimate == 0 || estimate as usize >= self.max_tokens_per_minute {
+            return None;
+        }
+        loop {
+            let mut entries = match self.entries.lock() {
+                Ok(entries) => entries,
+                Err(_) => return None,
+            };
+            let now = Instant::now();
+            entries.retain(|(_, at, _)| now.duration_since(*at) < TOKEN_WINDOW);
+            let used: u64 = entries.iter().map(|(_, _, charged)| *charged).sum();
+            if used + estimate <= self.max_tokens_per_minute as u64 {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                entries.push((id, now, estimate));
+                return Some(Reservation { budget: self, id, settled: Cell::new(false) });
+            }
+            drop(entries);
+            std::thread::sleep(TOKEN_POLL);
+        }
+    }
+
+    /// The tokens currently reserved inside the window (the /stats read).
+    fn reserved(&self) -> u64 {
+        let Ok(entries) = self.entries.lock() else { return 0 };
+        let now = Instant::now();
+        entries
+            .iter()
+            .filter(|(_, at, _)| now.duration_since(*at) < TOKEN_WINDOW)
+            .map(|(_, _, charged)| *charged)
+            .sum()
+    }
+}
+
+/// A held reservation. A settled reservation detaches: its charge stays in
+/// the window until it ages out, which is what makes the budget accumulate.
+/// An unsettled one is always removed on drop — a frame that ends without
+/// settling (a 502 before the upstream opened, a misconfigured limiter)
+/// refunds the full reserve, so a reservation can never leak.
+struct Reservation<'a> {
+    budget: &'a TokenBudget,
+    id: u64,
+    settled: Cell<bool>,
+}
+
+impl Reservation<'_> {
+    /// Settle: replace the estimate with the real charge and detach the
+    /// entry, so it ages out of the window one minute after the request was
+    /// admitted (the sliding-window reading of the budget) instead of being
+    /// refunded when the frame ends.
+    fn settle(&self, actual: u64) {
+        if let Ok(mut entries) = self.budget.entries.lock() {
+            if let Some(entry) = entries.iter_mut().find(|(id, _, _)| *id == self.id) {
+                entry.2 = actual;
+            }
+        }
+        self.settled.set(true);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.settled.get() {
+            return;
+        }
+        if let Ok(mut entries) = self.budget.entries.lock() {
+            entries.retain(|(id, _, _)| *id != self.id);
+        }
+    }
+}
+
+/// The token reservation one request frame holds, plus what it needs to
+/// settle it: the prompt estimate, charged back when the real completion
+/// is known.
+struct TokenAdmission<'a> {
+    reservation: Option<Reservation<'a>>,
+    prompt_estimate: u64,
+}
+
+impl<'a> TokenAdmission<'a> {
+    fn new(budget: Option<&'a TokenBudget>, body: Option<&[u8]>) -> Self {
+        let prompt_estimate = body.map(|body| heuristic_tokens(body.len() as u64)).unwrap_or(0);
+        let reservation = budget.and_then(|budget| budget.reserve(estimate_request_tokens(body)));
+        Self { reservation, prompt_estimate }
+    }
+
+    /// Settle with the real completion charge: the reservation becomes the
+    /// prompt estimate plus the completion tokens actually charged.
+    fn settle(&mut self, completion_tokens: u64) {
+        if let Some(reservation) = &self.reservation {
+            reservation.settle(self.prompt_estimate + completion_tokens);
+        }
+    }
+}
+
+/// The token estimate one forwarded request reserves: the request body at
+/// ~4 bytes per token (the documented chars/4 heuristic — approximate by
+/// design, like the tok/s estimate) plus the request's `max_tokens` when
+/// it carries one, else DEFAULT_COMPLETION_RESERVE. A bodyless request
+/// (GET /models) carries no reservation: there is nothing to estimate.
+fn estimate_request_tokens(body: Option<&[u8]>) -> u64 {
+    let Some(body) = body else { return 0 };
+    let completion = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("max_tokens").and_then(|max| max.as_u64()))
+        .unwrap_or(DEFAULT_COMPLETION_RESERVE);
+    heuristic_tokens(body.len() as u64) + completion
+}
+
+/// Decrements the in-flight counter when the request frame ends, on every
+/// path (success, 502, mid-stream failure).
+struct InUseGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InUseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Completion tokens per second for one forwarded request: the usage block
+/// when the upstream sent one, else the documented approximation of four
+/// bytes per token over the response body. The generation wall time is the
+/// first body byte to the last body byte; a single-chunk answer has no
+/// measurable rate, so the sample carries None.
+fn tok_s_of(
+    usage: Option<(u64, u64)>,
+    body_bytes: u64,
+    first_chunk: Option<Instant>,
+    last_chunk: Option<Instant>,
+) -> Option<f64> {
+    let tokens = match usage {
+        Some((_, completion)) => completion,
+        None => heuristic_tokens(body_bytes),
+    };
+    if tokens == 0 {
+        return None;
+    }
+    let (first, last) = first_chunk.zip(last_chunk)?;
+    let seconds = last.duration_since(first).as_secs_f64();
+    if seconds <= 0.0 {
+        return None;
+    }
+    Some(tokens as f64 / seconds)
+}
+
+/// Approximate tokens for a body without a usage block: ~4 bytes per token.
+/// Crude by design — it is a floor for live degradation watching, not a
+/// billing number; the upstream usage block always wins when present.
+fn heuristic_tokens(body_bytes: u64) -> u64 {
+    body_bytes / 4
+}
+
+/// The append-only JSONL request log: one line per forwarded request. Bodies,
+/// headers and credentials never enter it; an append failure warns once on
+/// stderr and never breaks serving.
+struct RequestLog {
+    file: Mutex<std::fs::File>,
+    warned: AtomicBool,
+}
+
+impl RequestLog {
+    fn open(path: &str) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(|err| format!("cannot open the request log {path}: {err}"))?;
+        Ok(Self {
+            file: Mutex::new(file),
+            warned: AtomicBool::new(false),
+        })
+    }
+
+    fn record(&self, line: &str) {
+        let result: std::io::Result<()> = match self.file.lock() {
+            Ok(mut file) => file.write_all(line.as_bytes()).and_then(|_| file.flush()),
+            Err(_) => Err(std::io::Error::other("request log lock poisoned")),
+        };
+        if let Err(err) = result {
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                eprintln!("omlx-client: request log append failed ({err}); continuing without it");
+            }
+        }
+    }
+}
+
+/// One request-log row: ts (UTC RFC3339), status, wait_time_ms always; model
+/// and the usage tokens only when they could be obtained cheaply.
+fn request_log_row(model: Option<&str>, status: u16, wait_time_ms: u64, usage: Option<(u64, u64)>) -> String {
+    let mut row = serde_json::Map::new();
+    row.insert("ts".to_string(), json!(utc_rfc3339(SystemTime::now())));
+    row.insert("status".to_string(), json!(status));
+    row.insert("wait_time_ms".to_string(), json!(wait_time_ms));
+    if let Some(model) = model {
+        row.insert("model".to_string(), json!(model));
+    }
+    if let Some((prompt, completion)) = usage {
+        row.insert("prompt_tokens".to_string(), json!(prompt));
+        row.insert("completion_tokens".to_string(), json!(completion));
+    }
+    format!("{}\n", serde_json::Value::Object(row))
+}
+
+/// The model id of a request body, for the log only — a read-only peek, the
+/// body itself is forwarded untouched. Unparseable or absent: no model key.
+fn model_of(body: Option<&[u8]>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body?).ok()?;
+    value.get("model")?.as_str().map(str::to_string)
+}
+
+/// Best-effort usage extraction from the tail of a response stream: finds a
+/// `"usage"` key and parses the object that follows it, without buffering the
+/// stream. The usage block rides the final chunk, so a tail is enough.
+fn usage_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
+    let text = String::from_utf8_lossy(tail);
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("\"usage\"") {
+        let key_at = search_from + rel;
+        if let Some(tokens) = usage_after_key(&text[key_at..]) {
+            return Some(tokens);
+        }
+        search_from = key_at + "\"usage\"".len();
+    }
+    None
+}
+
+/// Parse the JSON object that follows a `"usage"` key, scanning braces while
+/// respecting strings and escapes.
+fn usage_after_key(text: &str) -> Option<(u64, u64)> {
+    let open = text.find('{')?;
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (offset, byte) in bytes[open..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + offset + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let value: serde_json::Value = serde_json::from_str(&text[open..end]).ok()?;
+    let prompt = value.get("prompt_tokens")?.as_u64()?;
+    let completion = value.get("completion_tokens")?.as_u64()?;
+    Some((prompt, completion))
+}
+
+/// Current time as UTC RFC3339 (`2026-02-10T12:34:56Z`), computed from the
+/// epoch without spawning `date`.
+fn utc_rfc3339(now: SystemTime) -> String {
+    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (year, month, day) = civil_from_days((secs / 86400) as i64);
+    let rem = secs % 86400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since the Unix epoch to a civil (year, month, day) — Howard Hinnant's
+/// `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Acquire a rate-limit lease for forwarding one request. Blocks while the
+/// limiter is at capacity (backpressure). `Err` only for a misconfigured
+/// (zero-limit) setup, which the proxy answers with 503 instead of hanging.
+fn acquire_lease(
+    limiter: &RateLimiter,
+) -> Result<jai_inference_rate_limiter_adapter::Slot, String> {
+    limiter
+        .acquire()
+        .map_err(|err| format!("rate limiter rejected the request: {err}"))
+}
+
+/// A client-side failure the proxy can still answer with a status code.
+type ClientError = (u16, String);
+
+/// Read an inbound request body by `Content-Length`. Loopback clients (curl,
+/// SDKs) always send one; chunked uploads are refused rather than misparsed.
+fn read_request_body<R: BufRead>(reader: &mut R, head: &http::RequestHead) -> Result<Option<Vec<u8>>, ClientError> {
+    if let Some(encoding) = head.header("transfer-encoding") {
+        if encoding.to_ascii_lowercase().contains("chunked") {
+            let message = "chunked request bodies are not supported".to_string();
+            return Err((501, message));
+        }
+    }
+    let Some(raw) = head.header("content-length") else { return Ok(None) };
+    let length: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| (400u16, format!("invalid Content-Length {raw:?}")))?;
+    if length == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if length > MAX_BODY_BYTES {
+        return Err((413, format!("request body of {length} bytes exceeds the {MAX_BODY_BYTES}-byte limit")));
+    }
+    let mut buffer = vec![0u8; length];
+    reader
+        .read_exact(&mut buffer)
+        .map_err(|err| (400u16, format!("reading the request body: {err}")))?;
+    Ok(Some(buffer))
+}
+
+/// Backpressure hints carried on every response that reached the limiter:
+/// how long the request blocked in admission — the token budget, then the
+/// lease (the same wait_time_ms the request log records; 0 when it did not
+/// queue) and the limiter's occupancy. An agent reads them to tell "queued
+/// behind you" from "server slow" and adapt (back off, reorder) instead of
+/// timing out blindly.
+fn backpressure_headers(wait_time_ms: u64, stats: &ProxyStats) -> Vec<(&'static str, String)> {
+    vec![
+        ("X-Omlx-Queue-Wait-Ms", wait_time_ms.to_string()),
+        (
+            "X-Omlx-Limiter-In-Use",
+            format!("{}/{}", stats.in_use.load(Ordering::Relaxed), stats.max_concurrent),
+        ),
+    ]
+}
+
+/// Write a JSON body with the proxy's own framing: close-delimited.
+fn write_json(client: &mut TcpStream, status: u16, value: &serde_json::Value) -> Result<(), String> {
+    write_json_headers(client, status, value, &[])
+}
+
+/// Like `write_json`, with extra response headers (the backpressure hints).
+fn write_json_headers(
+    client: &mut TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+    extra_headers: &[(&str, String)],
+) -> Result<(), String> {
+    http::write_response_head(client, status, "application/json", extra_headers)
+        .map_err(|err| format!("writing the response head: {err}"))?;
+    let body = format!("{}\n", value);
+    client
+        .write_all(body.as_bytes())
+        .and_then(|_| client.flush())
+        .map_err(|err| format!("writing the response body: {err}"))
+}
+
+/// Flushes after every write: `Write::flush` on a `TcpStream` is a no-op, so
+/// this is what actually pushes each SSE event out immediately.
+struct FlushWriter<'a> {
+    stream: &'a mut TcpStream,
+}
+
+impl Write for FlushWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jai_inference_rate_limiter_adapter as adapter;
+    use std::time::Duration;
+
+    fn limiter(max_concurrent: usize) -> adapter::RateLimiter {
+        adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(max_concurrent)
+                .slot_ttl(std::time::Duration::from_secs(600))
+                .build(),
+        )
+    }
+
+    /// A misconfigured (zero-capacity) limiter must surface as an error the
+    /// proxy can answer with 503 — never a hang.
+    #[test]
+    fn zero_capacity_is_an_error_not_a_hang() {
+        assert!(acquire_lease(&limiter(0)).is_err());
+    }
+
+    /// With capacity, the lease is granted and held RAII.
+    #[test]
+    fn capacity_grants_the_lease() {
+        let _lease = acquire_lease(&limiter(1)).expect("capacity must admit");
+    }
+
+    /// A second lease beyond max_concurrent blocks while the first is held
+    /// (backpressure), and is admitted once it drops.
+    #[test]
+    fn a_second_lease_blocks_until_the_first_drops() {
+        let limiter = limiter(1);
+        let first = acquire_lease(&limiter).expect("first lease");
+        let limiter = Arc::new(limiter);
+        let cloned = Arc::clone(&limiter);
+        let started = std::time::Instant::now();
+        let second = std::thread::spawn(move || acquire_lease(&cloned));
+        // Give the second thread a moment to block, then release the slot.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(first);
+        let second = second.join().expect("the thread must not panic").expect("admitted after release");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        drop(second);
+    }
+
+    #[test]
+    fn formats_utc_rfc3339_from_the_epoch() {
+        assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let new_year = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00:00Z
+        assert_eq!(utc_rfc3339(new_year), "2025-01-01T00:00:00Z");
+        let leap_day = UNIX_EPOCH + Duration::from_secs(1_709_164_800); // 2024-02-29
+        assert_eq!(utc_rfc3339(leap_day), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn extracts_usage_from_the_stream_tail() {
+        // A streamed answer: the usage event rides the final chunk, before [DONE].
+        let tail = b"data: {\"choices\": []}\n\ndata: {\"choices\": [], \"usage\": {\"prompt_tokens\": 14, \"completion_tokens\": 8, \"prompt_tokens_details\": {\"cached_tokens\": 12}}}\n\ndata: [DONE]\n\n";
+        assert_eq!(usage_from_tail(tail), Some((14, 8)));
+        // Strings with braces and escapes must not fool the brace scanner.
+        let tricky = b"{\"usage\": {\"note\": \"} { \\\"\", \"prompt_tokens\": 3, \"completion_tokens\": 4}}";
+        assert_eq!(usage_from_tail(tricky), Some((3, 4)));
+        // No usage anywhere: nothing to report.
+        assert_eq!(usage_from_tail(b"data: {\"choices\": []}\n\n"), None);
+    }
+
+    #[test]
+    fn reads_the_model_from_the_request_body_only() {
+        assert_eq!(model_of(Some(br#"{"model":"fake-small"}"#)).as_deref(), Some("fake-small"));
+        assert_eq!(model_of(Some(b"not json")), None);
+        assert_eq!(model_of(None), None);
+    }
+
+    #[test]
+    fn the_log_row_carries_no_body_content() {
+        let line = request_log_row(Some("fake-small"), 200, 12, Some((14, 8)));
+        let row: serde_json::Value = serde_json::from_str(&line).expect("one valid JSON line");
+        assert_eq!(row["status"], 200);
+        assert_eq!(row["model"], "fake-small");
+        assert_eq!(row["wait_time_ms"], 12);
+        assert_eq!(row["prompt_tokens"], 14);
+        assert_eq!(row["completion_tokens"], 8);
+        assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+        // Without the cheap fields, the keys are simply absent.
+        let bare: serde_json::Value =
+            serde_json::from_str(&request_log_row(None, 502, 0, None)).expect("one valid JSON line");
+        assert!(bare.get("model").is_none() && bare.get("prompt_tokens").is_none());
+    }
+
+    #[test]
+    fn the_stats_window_is_bounded_and_averages_the_recent() {
+        let stats = ProxyStats::new(4, None);
+        for i in 0..100u64 {
+            stats.record(RequestSample { ttft_ms: i, tok_s: None });
+        }
+        let snap = stats.snapshot();
+        // Only the last 64 samples survive: ttft 36..=99.
+        assert_eq!(snap["window"]["count"], 64);
+        assert_eq!(snap["window"]["avg_ttft_ms"], json!(68)); // (36+99)/2 = 67.5, rounded
+        assert_eq!(snap["window"]["min_ttft_ms"], 36);
+        assert_eq!(snap["requests_served"], 0); // record() is window-only
+        assert_eq!(snap["limiter"]["in_use"], 0);
+        assert_eq!(snap["limiter"]["max_concurrent"], 4);
+    }
+
+    #[test]
+    fn the_stats_snapshot_is_null_before_any_request() {
+        let snap = ProxyStats::new(16, None).snapshot();
+        assert_eq!(snap["requests_served"], 0);
+        assert_eq!(snap["errors"], 0);
+        assert_eq!(snap["window"]["count"], 0);
+        assert!(snap["window"]["avg_ttft_ms"].is_null());
+        assert!(snap["window"]["min_ttft_ms"].is_null());
+        assert!(snap["window"]["avg_tok_s"].is_null());
+    }
+
+    #[test]
+    fn backpressure_headers_carry_the_wait_and_the_occupancy() {
+        let stats = ProxyStats::new(4, None);
+        stats.in_use.fetch_add(2, Ordering::Relaxed);
+        let headers = backpressure_headers(12, &stats);
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("X-Omlx-Queue-Wait-Ms"), Some("12"));
+        assert_eq!(header("X-Omlx-Limiter-In-Use"), Some("2/4"));
+        // A request that did not queue measures 0; the header is always present.
+        assert_eq!(backpressure_headers(0, &ProxyStats::new(16, None))[0], ("X-Omlx-Queue-Wait-Ms", "0".to_string()));
+    }
+
+    #[test]
+    fn tok_s_averages_only_measurable_samples() {
+        let stats = ProxyStats::new(1, None);
+        stats.record(RequestSample { ttft_ms: 1, tok_s: Some(10.0) });
+        stats.record(RequestSample { ttft_ms: 2, tok_s: Some(20.0) });
+        stats.record(RequestSample { ttft_ms: 3, tok_s: None });
+        let snap = stats.snapshot();
+        assert_eq!(snap["window"]["avg_tok_s"], json!(15.0));
+    }
+
+    #[test]
+    fn tok_s_prefers_usage_and_falls_back_to_the_heuristic() {
+        let first = Instant::now();
+        let last = first + Duration::from_millis(200);
+        // Usage block: completion tokens over the generation wall time.
+        let rate = tok_s_of(Some((14, 100)), 400, Some(first), Some(last)).expect("measurable");
+        assert!((rate - 500.0).abs() < 0.01, "rate was {rate}");
+        // No usage: ~4 bytes per token over the body, documented as approximate.
+        let rate = tok_s_of(None, 800, Some(first), Some(last)).expect("measurable");
+        assert!((rate - 1000.0).abs() < 0.01, "rate was {rate}");
+        // A single-chunk answer has no measurable generation time.
+        assert_eq!(tok_s_of(Some((1, 5)), 20, Some(first), Some(first)), None);
+        assert_eq!(tok_s_of(None, 20, None, None), None);
+    }
+
+    #[test]
+    fn token_admission_blocks_until_a_settle_frees_the_budget() {
+        let budget = Arc::new(TokenBudget::new(1000));
+        let first = budget.reserve(800).expect("first reserve fits");
+        let cloned = Arc::clone(&budget);
+        let started = Instant::now();
+        let second = std::thread::spawn(move || {
+            let reservation = cloned.reserve(400).expect("admitted after settle");
+            drop(reservation);
+        });
+        // Give the second thread a moment to block, then settle the first.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!second.is_finished(), "the second reserve must block while the budget is full");
+        first.settle(100);
+        second.join().expect("the thread must not panic");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn settle_refunds_the_unused_reserve() {
+        let budget = TokenBudget::new(1000);
+        let reservation = budget.reserve(900).expect("fits");
+        assert_eq!(budget.reserved(), 900);
+        reservation.settle(120);
+        assert_eq!(budget.reserved(), 120);
+        // The freed budget admits the next request immediately.
+        let next = budget.reserve(800).expect("admitted after refund");
+        assert_eq!(budget.reserved(), 920);
+        // A settled reservation detaches: its charge stays in the window
+        // until it ages out; an unsettled one is refunded on drop.
+        drop(reservation);
+        assert_eq!(budget.reserved(), 920);
+        drop(next);
+        assert_eq!(budget.reserved(), 120);
+    }
+
+    #[test]
+    fn dropping_a_reservation_never_leaks_it() {
+        let budget = TokenBudget::new(1000);
+        let reservation = budget.reserve(990).expect("fits");
+        drop(reservation);
+        assert_eq!(budget.reserved(), 0);
+        // A full budget admits again right after the drop.
+        let next = budget.reserve(990).expect("admitted after drop");
+        drop(next);
+    }
+
+    #[test]
+    fn an_estimate_beyond_the_whole_budget_is_admitted_unreserved() {
+        let budget = TokenBudget::new(100);
+        // An estimate that could never fit the window must not block forever.
+        assert!(budget.reserve(100).is_none());
+        assert!(budget.reserve(500).is_none());
+        // Nothing to reserve: no entry.
+        assert!(budget.reserve(0).is_none());
+        assert_eq!(budget.reserved(), 0);
+    }
+
+    #[test]
+    fn the_token_estimate_is_chars_over_four_plus_max_tokens() {
+        // Body at ~4 bytes per token plus the request's max_tokens.
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"aaaa"}],"max_tokens":64}"#;
+        assert_eq!(estimate_request_tokens(Some(body)), body.len() as u64 / 4 + 64);
+        // No max_tokens: the documented fallback.
+        let bare = br#"{"model":"m","messages":[{"role":"user","content":"aa"}]}"#;
+        assert_eq!(estimate_request_tokens(Some(bare)), bare.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE);
+        // Unparseable body: still the chars/4 heuristic plus the fallback.
+        let junk = b"not json";
+        assert_eq!(estimate_request_tokens(Some(junk)), junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE);
+        // A bodyless request (GET /models) carries no reservation.
+        assert_eq!(estimate_request_tokens(None), 0);
+    }
+
+    #[test]
+    fn the_stats_snapshot_reports_the_token_budget() {
+        let budget = Arc::new(TokenBudget::new(1600));
+        let stats = ProxyStats::new(16, Some(Arc::clone(&budget)));
+        let snap = stats.snapshot();
+        assert_eq!(snap["tokens"]["max_tokens_per_minute"], 1600);
+        assert_eq!(snap["tokens"]["reserved"], 0);
+        let reservation = budget.reserve(300).expect("fits");
+        assert_eq!(stats.snapshot()["tokens"]["reserved"], 300);
+        reservation.settle(42);
+        assert_eq!(stats.snapshot()["tokens"]["reserved"], 42);
+        drop(reservation);
+        // Without a budget the section reports disabled.
+        let snap = ProxyStats::new(16, None).snapshot();
+        assert!(snap["tokens"]["max_tokens_per_minute"].is_null());
+        assert_eq!(snap["tokens"]["reserved"], 0);
+    }
+}

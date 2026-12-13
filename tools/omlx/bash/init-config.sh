@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# init-config.sh — create the machine-local config, outside any git repository.
+#
+# Convention: every component keeps its machine-specific settings in
+#     ~/ai_suite/configs/<component>/env.json
+# so secrets and host details never enter a repository. Plain JSON on purpose:
+# jq, yq and python3 can all read it.
+#
+# Usage:
+#     bash/init-config.sh [--dry-run] [--force]
+#
+# Environment:
+#     OMLX_CONFIG_DIR   directory to write (default ~/ai_suite/configs/omlx)
+#     OMLX_SETTINGS_PATH  OMLX settings used to fill the defaults
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BIN="${OMLX_BIN:-$ROOT/target/release/omlx-client}"
+TARGET_DIR="${OMLX_CONFIG_DIR:-$HOME/ai_suite/configs/omlx}"
+TARGET="$TARGET_DIR/env.json"
+SETTINGS="${OMLX_SETTINGS_PATH:-$HOME/.omlx/settings.json}"
+DRY_RUN=0
+FORCE=0
+
+usage() {
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+for argument in "$@"; do
+    case "$argument" in
+        --dry-run) DRY_RUN=1 ;;
+        --force) FORCE=1 ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'init-config: unknown argument %s\n' "$argument" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -e "$TARGET" ] && [ "$FORCE" -ne 1 ]; then
+    printf 'init-config: %s already exists, left untouched (use --force to rewrite)\n' "$TARGET"
+    exit 0
+fi
+
+detect_model() {
+    [ -x "$BIN" ] || return 0
+    "$BIN" models --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for model in data:
+    if isinstance(model, dict) and model.get("id"):
+        print(model["id"])
+        break
+'
+}
+
+MODEL=$(detect_model)
+
+render() {
+    python3 - "$SETTINGS" "${MODEL:-}" <<'PY'
+import json
+import sys
+
+settings_path, model = sys.argv[1], sys.argv[2]
+base_url = "http://127.0.0.1:8000/v1"
+try:
+    with open(settings_path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    server = data.get("server") or {}
+    host = server.get("host") or "127.0.0.1"
+    port = server.get("port") or 8000
+    base_url = "http://%s:%s/v1" % (host, port)
+except (OSError, ValueError):
+    pass
+
+config = {
+    "base_url": base_url,
+    # The key is not copied here: it is read where it already lives.
+    "api_key_from": "~/.omlx/settings.json#/auth/api_key",
+}
+if model:
+    config["model"] = model
+print(json.dumps(config, indent=2, ensure_ascii=False))
+PY
+}
+
+RENDERED=$(render) || {
+    printf 'init-config: cannot build the configuration\n' >&2
+    exit 1
+}
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'init-config: would write %s (0600):\n%s\n' "$TARGET" "$RENDERED"
+    exit 0
+fi
+
+mkdir -p "$TARGET_DIR" || exit 1
+chmod 700 "$TARGET_DIR" 2>/dev/null
+
+umask 077
+printf '%s\n' "$RENDERED" >"$TARGET" || exit 1
+chmod 600 "$TARGET" 2>/dev/null
+
+printf 'init-config: wrote %s (0600)\n' "$TARGET"
+printf 'read it with: jq . %s\n' "$TARGET"

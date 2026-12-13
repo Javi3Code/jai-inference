@@ -1,0 +1,748 @@
+//! Configuration resolution for the OMLX client.
+//!
+//! Three layers, first match wins:
+//!
+//! 1. explicit environment (`OMLX_BASE_URL`, `OMLX_API_KEY`)
+//! 2. a machine-local config file, outside any git repository:
+//!    `$OMLX_CONFIG`, else `~/ai_suite/configs/omlx/env.json`
+//! 3. the OMLX server's own settings (`~/.omlx/settings.json`)
+//!
+//! The config file is plain JSON on purpose: `jq`, `yq` or `python3` can all read
+//! it, and it never needs to live inside a project. Secrets are not duplicated:
+//! `api_key_from` points at wherever the key already lives.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8000;
+
+/// Connection attempt timeout. Loopback is either instant or refused.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read timeout. Generous: a long generation keeps the socket open.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Full base URL as resolved, e.g. `http://127.0.0.1:8000/v1`.
+    pub base_url: String,
+    pub endpoint: Endpoint,
+    pub api_key: Option<String>,
+    /// Human-readable origin of each value; never contains the key itself.
+    pub base_url_source: String,
+    pub api_key_source: String,
+    pub config_file: Option<PathBuf>,
+    /// Default model for `chat`, when the config file names one.
+    pub model: Option<String>,
+    /// Endpoint names under the base URL.
+    pub paths: Paths,
+    /// Concurrency and rate limits for the proxy.
+    pub limits: Limits,
+    /// Settings for the `serve` subcommand.
+    pub serve: ServeConfig,
+}
+
+/// Concurrency and rate limits for the proxy, layered like the rest:
+/// environment (`OMLX_LIMITS_JSON`) > config file > defaults. The defaults
+/// protect a local OMLX server without throttling a single user: bounded
+/// concurrency, no RPM cap, and a slot TTL equal to the read timeout so a
+/// live generation is never reclaimed as a zombie.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limits {
+    /// Maximum requests forwarded upstream at the same time.
+    pub max_concurrent: usize,
+    /// Maximum requests per minute (sliding window). `None` = no rate cap.
+    pub max_requests_per_minute: Option<usize>,
+    /// Maximum estimated tokens per minute (sliding window), enforced by
+    /// the proxy's token-aware admission (reserve/settle). `None` = disabled.
+    pub max_tokens_per_minute: Option<usize>,
+    /// How long a lease may be held before reclamation.
+    pub slot_ttl: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 16,
+            max_requests_per_minute: None,
+            max_tokens_per_minute: None,
+            slot_ttl: READ_TIMEOUT,
+        }
+    }
+}
+
+impl Limits {
+    /// Build the adapter config from these limits.
+    pub fn adapter_config(&self) -> jai_inference_rate_limiter_adapter::Config {
+        let mut builder = jai_inference_rate_limiter_adapter::Config::builder()
+            .max_concurrent(self.max_concurrent)
+            .slot_ttl(self.slot_ttl);
+        if let Some(rpm) = self.max_requests_per_minute {
+            builder = builder.max_requests_per_minute(rpm);
+        }
+        builder.build()
+    }
+}
+
+/// Settings for `serve`, layered like the rest: a `"serve"` object in the
+/// config file (or `OMLX_SERVE_JSON` in the environment) over the defaults.
+/// CLI flags beat both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServeConfig {
+    /// Port the proxy listens on.
+    pub port: u16,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self { port: 8082 }
+    }
+}
+
+/// Resolve serve settings from an optional environment object and config
+/// file. Pure: no IO, testable. Environment wins per-field over the file.
+/// The env object carries the `serve` object itself; the nested
+/// `{"serve": {...}}` shape is accepted too.
+fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> ServeConfig {
+    let mut serve = ServeConfig::default();
+    if let Some(value) = file.and_then(|value| value.get("serve")) {
+        apply_serve(&mut serve, value);
+    }
+    if let Some(value) = env {
+        apply_serve(&mut serve, value.get("serve").unwrap_or(value));
+    }
+    serve
+}
+
+fn apply_serve(serve: &mut ServeConfig, value: &Value) {
+    if let Some(port) = value.get("port").and_then(Value::as_u64) {
+        if (1..=65535).contains(&port) {
+            serve.port = port as u16;
+        }
+    }
+}
+
+/// Resolve limits from an optional environment object and config file.
+/// Pure: no IO, testable. Environment wins per-field over the file.
+/// The env object carries the `limits` object itself; the nested
+/// `{"limits": {...}}` shape is accepted too.
+fn decide_limits(env: Option<&Value>, file: Option<&Value>) -> Limits {
+    let mut limits = Limits::default();
+    if let Some(value) = file.and_then(|value| value.get("limits")) {
+        apply_limits(&mut limits, value);
+    }
+    if let Some(value) = env {
+        apply_limits(&mut limits, value.get("limits").unwrap_or(value));
+    }
+    limits
+}
+
+fn apply_limits(limits: &mut Limits, value: &Value) {
+    if let Some(n) = value.get("max_concurrent").and_then(Value::as_u64) {
+        limits.max_concurrent = n as usize;
+    }
+    if let Some(rpm) = value.get("max_requests_per_minute").and_then(Value::as_u64) {
+        limits.max_requests_per_minute = Some(rpm as usize);
+    }
+    if let Some(tpm) = value.get("max_tokens_per_minute").and_then(Value::as_u64) {
+        limits.max_tokens_per_minute = Some(tpm as usize);
+    }
+    if let Some(secs) = value.get("slot_ttl_secs").and_then(Value::as_u64) {
+        limits.slot_ttl = Duration::from_secs(secs);
+    }
+}
+
+/// Endpoint names under the base URL. They are OpenAI's defaults, but a server
+/// that names them differently only needs a config file, never a code change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paths {
+    pub models: String,
+    pub chat: String,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            models: "/models".to_string(),
+            chat: "/chat/completions".to_string(),
+        }
+    }
+}
+
+impl Paths {
+    fn from_file(file: Option<&Value>) -> Self {
+        let defaults = Paths::default();
+        let pick = |key: &str, fallback: &str| {
+            let pointer = format!("/paths/{key}");
+            file.and_then(|value| value.pointer(pointer.as_str()))
+                .and_then(Value::as_str)
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        Paths {
+            models: pick("models", &defaults.models),
+            chat: pick("chat", &defaults.chat),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    /// Path prefix without trailing slash, e.g. `/v1`. May be empty.
+    pub path: String,
+}
+
+impl Endpoint {
+    pub fn joined(&self, suffix: &str) -> String {
+        format!("{}{}", self.path, suffix)
+    }
+
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn home() -> Option<PathBuf> {
+    env_nonempty("HOME").map(PathBuf::from)
+}
+
+/// Default location of the machine-local config, outside any repository.
+pub fn default_config_path() -> Option<PathBuf> {
+    home().map(|home| home.join("ai_suite").join("configs").join("omlx").join("env.json"))
+}
+
+/// The config file in effect, if any: explicit `OMLX_CONFIG`, else the default
+/// path when it exists.
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(explicit) = env_nonempty("OMLX_CONFIG") {
+        return Some(PathBuf::from(explicit));
+    }
+    let candidate = default_config_path()?;
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    match env_nonempty("OMLX_SETTINGS_PATH") {
+        Some(path) => PathBuf::from(path),
+        None => match home() {
+            Some(home) => home.join(".omlx").join("settings.json"),
+            None => PathBuf::from(".omlx/settings.json"),
+        },
+    }
+}
+
+fn read_json(path: &Path, what: &str) -> Result<Value, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|err| format!("cannot read {what} {}: {err}", path.display()))?;
+    if text.trim().is_empty() {
+        return Err(format!("{what} {} is empty", path.display()));
+    }
+    serde_json::from_str(&text)
+        .map_err(|err| format!("{what} {} is not valid JSON: {err}", path.display()))
+}
+
+fn load_settings() -> Result<Option<Value>, String> {
+    let path = settings_path();
+    if !path.is_file() {
+        return Ok(None);
+    }
+    read_json(&path, "settings file").map(Some)
+}
+
+fn no_config_error() -> String {
+    let location = default_config_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~/ai_suite/configs/omlx/env.json".to_string());
+    format!(
+        "no OMLX server configured: neither OMLX_BASE_URL nor {location} nor {} provides one\n  hint: run `bash/init-config.sh`, or export OMLX_BASE_URL=http://{DEFAULT_HOST}:{DEFAULT_PORT}/v1 (and OMLX_API_KEY=<key>)",
+        settings_path().display()
+    )
+}
+
+/// Where the key comes from, decided without touching the secret itself.
+#[derive(Clone, Debug, PartialEq)]
+enum KeyChoice {
+    Missing,
+    Literal(String, String),
+    FromFile(String, String),
+}
+
+fn text_of(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// Decide base URL and key origin from already-loaded inputs. Pure: no IO, so
+/// every precedence combination is testable.
+fn decide(
+    env_base_url: Option<&str>,
+    env_api_key: Option<&str>,
+    file: Option<&Value>,
+    settings: Option<&Value>,
+    config_path: Option<&Path>,
+    settings_path: &Path,
+) -> Result<(String, String, KeyChoice), String> {
+    let (base_url, base_url_source) = if let Some(url) = env_base_url {
+        (url.trim().to_string(), "OMLX_BASE_URL".to_string())
+    } else if let Some(url) = file.and_then(|value| text_of(value, "base_url")) {
+        let source = config_path
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "config file".to_string());
+        (url, source)
+    } else if let Some(value) = settings {
+        let host = value
+            .pointer("/server/host")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_HOST);
+        let port = value
+            .pointer("/server/port")
+            .and_then(Value::as_u64)
+            .map(|port| port as u16)
+            .unwrap_or(DEFAULT_PORT);
+        (
+            format!("http://{host}:{port}/v1"),
+            settings_path.display().to_string(),
+        )
+    } else {
+        return Err(no_config_error());
+    };
+
+    let file_source = config_path
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "config file".to_string());
+    let key = if let Some(key) = env_api_key {
+        KeyChoice::Literal(key.trim().to_string(), "OMLX_API_KEY".to_string())
+    } else if let Some(key) = file.and_then(|value| text_of(value, "api_key")) {
+        KeyChoice::Literal(key, file_source.clone())
+    } else if let Some(spec) = file.and_then(|value| text_of(value, "api_key_from")) {
+        KeyChoice::FromFile(spec, file_source)
+    } else if let Some(key) = settings
+        .and_then(|value| value.pointer("/auth/api_key"))
+        .and_then(Value::as_str)
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+    {
+        KeyChoice::Literal(key, settings_path.display().to_string())
+    } else {
+        KeyChoice::Missing
+    };
+
+    Ok((base_url, base_url_source, key))
+}
+
+/// Resolve `"<path>#<json-pointer>"`, or a plain file whose whole content is the
+/// secret. A leading `~/` is expanded so the spec stays readable.
+pub fn resolve_key_from(spec: &str) -> Result<String, String> {
+    let (raw_path, pointer) = match spec.split_once('#') {
+        Some((path, pointer)) => (path, Some(pointer)),
+        None => (spec, None),
+    };
+    let expanded = if let Some(rest) = raw_path.trim().strip_prefix("~/") {
+        match home() {
+            Some(home) => home.join(rest),
+            None => return Err(format!("cannot expand ~ in api_key_from {spec:?}: HOME is not set")),
+        }
+    } else {
+        PathBuf::from(raw_path.trim())
+    };
+    let text = fs::read_to_string(&expanded)
+        .map_err(|err| format!("api_key_from {spec:?}: cannot read {}: {err}", expanded.display()))?;
+    match pointer {
+        None => {
+            let key = text.trim().to_string();
+            if key.is_empty() {
+                return Err(format!("api_key_from {spec:?}: {} is empty", expanded.display()));
+            }
+            Ok(key)
+        }
+        Some(pointer) => {
+            let value: Value = serde_json::from_str(&text).map_err(|err| {
+                format!("api_key_from {spec:?}: {} is not valid JSON: {err}", expanded.display())
+            })?;
+            let pointer = if pointer.starts_with('/') { pointer.to_string() } else { format!("/{pointer}") };
+            value
+                .pointer(&pointer)
+                .and_then(Value::as_str)
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    format!("api_key_from {spec:?}: {} has no string at {pointer}", expanded.display())
+                })
+        }
+    }
+}
+
+pub fn resolve() -> Result<Config, String> {
+    let path = config_path();
+    let file = match &path {
+        Some(path) => Some(read_json(path, "config file")?),
+        None => None,
+    };
+    let settings = load_settings()?;
+    let env_base_url = env_nonempty("OMLX_BASE_URL");
+    let env_api_key = env_nonempty("OMLX_API_KEY");
+    let settings_path = settings_path();
+
+    let (base_url, base_url_source, key_choice) = decide(
+        env_base_url.as_deref(),
+        env_api_key.as_deref(),
+        file.as_ref(),
+        settings.as_ref(),
+        path.as_deref(),
+        &settings_path,
+    )?;
+
+    let (api_key, api_key_source) = match key_choice {
+        KeyChoice::Missing => (None, "missing".to_string()),
+        KeyChoice::Literal(key, source) => (Some(key), source),
+        KeyChoice::FromFile(spec, source) => (Some(resolve_key_from(&spec)?), format!("{source} ({spec})")),
+    };
+
+    let endpoint = parse_base_url(&base_url)?;
+    let model = file.as_ref().and_then(|value| text_of(value, "model"));
+    let paths = Paths::from_file(file.as_ref());
+
+    let limits_env = env_nonempty("OMLX_LIMITS_JSON")
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let limits = decide_limits(limits_env.as_ref(), file.as_ref());
+
+    let serve_env = env_nonempty("OMLX_SERVE_JSON")
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let serve = decide_serve(serve_env.as_ref(), file.as_ref());
+
+    Ok(Config {
+        base_url,
+        endpoint,
+        api_key,
+        base_url_source,
+        api_key_source,
+        config_file: path,
+        model,
+        paths,
+        limits,
+        serve,
+    })
+}
+
+/// Set `model` in an existing config file, atomically and keeping its mode.
+/// Used by `setup`; never creates a file with invented values.
+pub fn set_model_in_file(path: &Path, model: &str) -> Result<(), String> {
+    let mut value: Value = if path.is_file() {
+        read_json(path, "config file")?
+    } else {
+        return Err(format!("no config file at {}", path.display()));
+    };
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
+    object.insert("model".to_string(), Value::String(model.to_string()));
+    let rendered = serde_json::to_string_pretty(&value)
+        .map_err(|err| format!("cannot serialize the config: {err}"))?;
+
+    let mode = fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    });
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, format!("{rendered}\n"))
+        .map_err(|err| format!("cannot write {}: {err}", temporary.display()))?;
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(mode));
+    }
+    fs::rename(&temporary, path)
+        .map_err(|err| format!("cannot replace {}: {err}", path.display()))?;
+    Ok(())
+}
+
+pub fn parse_base_url(raw: &str) -> Result<Endpoint, String> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported base URL {raw:?}: only http:// is supported (OMLX runs locally)"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("invalid base URL {raw:?}: missing host"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("invalid base URL {raw:?}: bad port {port:?}"))?;
+            (host.to_string(), port)
+        }
+        None => (authority.to_string(), 80),
+    };
+    Ok(Endpoint { host, port, path: path.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settings() -> Value {
+        json!({"server": {"host": "192.0.2.10", "port": 9100}, "auth": {"api_key": "from-settings"}})
+    }
+
+    fn decide_with(
+        env_base: Option<&str>,
+        env_key: Option<&str>,
+        file: Option<&Value>,
+        settings: Option<&Value>,
+    ) -> (String, String, KeyChoice) {
+        decide(
+            env_base,
+            env_key,
+            file,
+            settings,
+            Some(Path::new("/tmp/env.json")),
+            Path::new("/tmp/settings.json"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn environment_beats_everything() {
+        let file = json!({"base_url": "http://file:1234/v1", "api_key": "from-file"});
+        let (url, url_source, key) =
+            decide_with(Some("http://env:1/v1"), Some("from-env"), Some(&file), Some(&settings()));
+        assert_eq!(url, "http://env:1/v1");
+        assert_eq!(url_source, "OMLX_BASE_URL");
+        assert_eq!(key, KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into()));
+    }
+
+    #[test]
+    fn config_file_beats_settings() {
+        let file = json!({"base_url": "http://file:1234/v1", "api_key": "from-file"});
+        let (url, url_source, key) = decide_with(None, None, Some(&file), Some(&settings()));
+        assert_eq!(url, "http://file:1234/v1");
+        assert_eq!(url_source, "/tmp/env.json");
+        assert_eq!(key, KeyChoice::Literal("from-file".into(), "/tmp/env.json".into()));
+    }
+
+    #[test]
+    fn settings_are_the_last_resort() {
+        let (url, url_source, key) = decide_with(None, None, None, Some(&settings()));
+        assert_eq!(url, "http://192.0.2.10:9100/v1");
+        assert_eq!(url_source, "/tmp/settings.json");
+        assert_eq!(key, KeyChoice::Literal("from-settings".into(), "/tmp/settings.json".into()));
+    }
+
+    #[test]
+    fn env_key_combines_with_file_base_url() {
+        let file = json!({"base_url": "http://file:1234/v1"});
+        let (url, _, key) = decide_with(None, Some("from-env"), Some(&file), Some(&settings()));
+        assert_eq!(url, "http://file:1234/v1");
+        assert_eq!(key, KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into()));
+    }
+
+    #[test]
+    fn api_key_from_is_deferred_to_the_file() {
+        let file = json!({"base_url": "http://file:1/v1", "api_key_from": "~/.omlx/settings.json#/auth/api_key"});
+        let (_, _, key) = decide_with(None, None, Some(&file), None);
+        assert_eq!(
+            key,
+            KeyChoice::FromFile("~/.omlx/settings.json#/auth/api_key".into(), "/tmp/env.json".into())
+        );
+    }
+
+    #[test]
+    fn missing_configuration_explains_itself() {
+        let err = decide(None, None, None, None, None, Path::new("/tmp/settings.json")).unwrap_err();
+        assert!(err.contains("OMLX_BASE_URL"), "{err}");
+        assert!(err.contains("env.json"), "{err}");
+        assert!(err.contains("init-config.sh"), "{err}");
+    }
+
+    #[test]
+    fn missing_key_is_reported_as_missing_not_as_empty() {
+        let file = json!({"base_url": "http://file:1/v1"});
+        let (_, _, key) = decide_with(None, None, Some(&file), None);
+        assert_eq!(key, KeyChoice::Missing);
+    }
+
+    #[test]
+    fn parses_url_with_path_and_port() {
+        let endpoint = parse_base_url("http://127.0.0.1:8000/v1").unwrap();
+        assert_eq!(endpoint, Endpoint { host: "127.0.0.1".into(), port: 8000, path: "/v1".into() });
+        assert_eq!(endpoint.joined("/models"), "/v1/models");
+        assert_eq!(endpoint.authority(), "127.0.0.1:8000");
+    }
+
+    #[test]
+    fn trims_trailing_slash() {
+        let endpoint = parse_base_url("http://localhost:9100/v1/").unwrap();
+        assert_eq!(endpoint.path, "/v1");
+        assert_eq!(endpoint.port, 9100);
+    }
+
+    #[test]
+    fn defaults_port_and_path() {
+        let endpoint = parse_base_url("http://omlx.local").unwrap();
+        assert_eq!(endpoint.port, 80);
+        assert_eq!(endpoint.path, "");
+        assert_eq!(endpoint.joined("/models"), "/models");
+    }
+
+    #[test]
+    fn rejects_https_with_explanation() {
+        let err = parse_base_url("https://127.0.0.1:8000/v1").unwrap_err();
+        assert!(err.contains("http://"), "{err}");
+    }
+
+    #[test]
+    fn rejects_bad_port() {
+        assert!(parse_base_url("http://127.0.0.1:notaport/v1").is_err());
+    }
+
+    #[test]
+    fn paths_default_to_the_openai_names() {
+        let paths = Paths::from_file(None);
+        assert_eq!(paths.models, "/models");
+        assert_eq!(paths.chat, "/chat/completions");
+    }
+
+    #[test]
+    fn paths_can_be_overridden_one_by_one() {
+        let file = json!({"paths": {"models": "/catalog", "chat": "/complete"}});
+        let paths = Paths::from_file(Some(&file));
+        assert_eq!(paths.models, "/catalog");
+        assert_eq!(paths.chat, "/complete");
+    }
+
+    #[test]
+    fn blank_path_names_fall_back_to_the_default() {
+        let file = json!({"paths": {"models": "   "}});
+        assert_eq!(Paths::from_file(Some(&file)).models, "/models");
+    }
+
+    #[test]
+    fn default_config_path_lives_outside_repositories() {
+        if let Some(path) = default_config_path() {
+            assert!(path.ends_with("ai_suite/configs/omlx/env.json"), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn limits_default_to_the_prior_wiring_contract() {
+        let limits = Limits::default();
+        assert_eq!(limits.max_concurrent, 16);
+        assert_eq!(limits.max_requests_per_minute, None);
+        // Token-aware admission is opt-in: no token budget by default.
+        assert_eq!(limits.max_tokens_per_minute, None);
+        // The slot TTL equals the read timeout: a live generation is never a zombie.
+        assert_eq!(limits.slot_ttl, READ_TIMEOUT);
+    }
+
+    #[test]
+    fn token_budget_layers_like_the_rest_of_the_limits() {
+        // Default: disabled.
+        assert_eq!(Limits::default().max_tokens_per_minute, None);
+        // Config file supplies it.
+        let file = json!({"limits": {"max_tokens_per_minute": 4000}});
+        assert_eq!(decide_limits(None, Some(&file)).max_tokens_per_minute, Some(4000));
+        // Environment wins per field; untouched fields survive from the file.
+        let env = json!({"max_tokens_per_minute": 2000});
+        let limits = decide_limits(Some(&env), Some(&file));
+        assert_eq!(limits.max_tokens_per_minute, Some(2000));
+        // Environment alone over the default.
+        assert_eq!(decide_limits(Some(&env), None).max_tokens_per_minute, Some(2000));
+    }
+
+    #[test]
+    fn limits_come_from_the_config_file() {
+        let file = json!({"limits": {"max_concurrent": 4, "max_requests_per_minute": 30, "slot_ttl_secs": 60}});
+        let limits = decide_limits(None, Some(&file));
+        assert_eq!(limits.max_concurrent, 4);
+        assert_eq!(limits.max_requests_per_minute, Some(30));
+        assert_eq!(limits.slot_ttl, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn limits_environment_beats_file_per_field() {
+        let file = json!({"limits": {"max_concurrent": 4, "max_requests_per_minute": 30}});
+        let env = json!({"limits": {"max_concurrent": 2}});
+        let limits = decide_limits(Some(&env), Some(&file));
+        assert_eq!(limits.max_concurrent, 2);
+        // Untouched fields survive from the file.
+        assert_eq!(limits.max_requests_per_minute, Some(30));
+    }
+
+    #[test]
+    fn limits_environment_accepts_the_bare_object_too() {
+        // OMLX_LIMITS_JSON carries the limits object itself.
+        let file = json!({"limits": {"max_concurrent": 4}});
+        let env = json!({"max_concurrent": 2, "max_requests_per_minute": 30});
+        let limits = decide_limits(Some(&env), Some(&file));
+        assert_eq!(limits.max_concurrent, 2);
+        assert_eq!(limits.max_requests_per_minute, Some(30));
+    }
+
+    #[test]
+    fn limits_environment_beats_defaults() {
+        let env = json!({"limits": {"max_concurrent": 0}});
+        let limits = decide_limits(Some(&env), None);
+        assert_eq!(limits.max_concurrent, 0);
+    }
+
+    #[test]
+    fn limits_file_beats_defaults() {
+        let file = json!({"limits": {"max_concurrent": 0}});
+        let limits = decide_limits(None, Some(&file));
+        assert_eq!(limits.max_concurrent, 0);
+    }
+
+    #[test]
+    fn serve_defaults_to_8082() {
+        let serve = decide_serve(None, None);
+        assert_eq!(serve, ServeConfig::default());
+        assert_eq!(serve.port, 8082);
+    }
+
+    #[test]
+    fn serve_port_comes_from_the_config_file() {
+        let file = json!({"serve": {"port": 9100}});
+        assert_eq!(decide_serve(None, Some(&file)).port, 9100);
+    }
+
+    #[test]
+    fn serve_environment_beats_file() {
+        let file = json!({"serve": {"port": 9100}});
+        let env = json!({"serve": {"port": 9200}});
+        assert_eq!(decide_serve(Some(&env), Some(&file)).port, 9200);
+        // The bare object shape works too.
+        let env = json!({"port": 9300});
+        assert_eq!(decide_serve(Some(&env), Some(&file)).port, 9300);
+    }
+
+    #[test]
+    fn serve_ignores_out_of_range_ports() {
+        let file = json!({"serve": {"port": 0}});
+        assert_eq!(decide_serve(None, Some(&file)).port, 8082);
+        let file = json!({"serve": {"port": 70000}});
+        assert_eq!(decide_serve(None, Some(&file)).port, 8082);
+    }
+}
