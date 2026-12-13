@@ -1,22 +1,37 @@
-# jai-inference-rate-limiter-adapter
+# jai-inference
+
+The inference monorepo: the core rate limiter, provider adapters, proxies and
+standalone tools of the local AI stack, organized by layer.
+
+## Layout
+
+```
+rate-limiter-adapter/       — the core rate limiter crate (Rust workspace root)
+providers/
+  └── nan/                  — nan (nan.builders) provider rate-limiter adapter
+tools/
+  ├── omlx/                 — omlx-client: augments the OMLX CLI (chat with
+  │                           reasoning control, model discovery, stats, Pi
+  │                           config sync); migrated from
+  │                           local_llm/scripts/omlx_provider (bf0ae12)
+  ├── nan-proxy/            — Go local relay that puts measured limits in front
+  │                           of the nan provider; moved in with full history
+  │                           via git subtree (e0c0c0a)
+  └── smart-retrieval/      — Python smart-retrieval package + Pi extension;
+                              moved in with full history via git subtree (e3a4b3f)
+.agents/skills/
+  └── omlx-provider-master/ — the provider-related omlx skill (moved in adb18e6)
+```
+
+`providers/` holds rate-limiter adapters; `tools/` holds standalone tools and
+proxies.
+
+## rate-limiter-adapter (core)
 
 Concurrency + requests-per-minute (RPM) adapter for AI inference providers,
 with TTL-based slot reclamation.
 
-## Architecture
-
-```
-rate-limiter-adapter (core)
-  ├── semaphore.rs      — bounded slot pool (Condvar) with lease TTL
-  └── window.rs         — exact sliding-window RPM limiter
-
-consumers/
-  ├── omlx-client       — the real OMLX CLI + proxy (separate repo, via path dep);
-  │                       its `serve` proxy enforces these limits via a path dependency
-  └── nan/              — Nan (nan.builders) provider plugin (HTTPS, RPM-aware), in-tree
-```
-
-## Core features
+### Core features
 
 - **Slot-based concurrency control** — bounded number of concurrent requests;
   the pool never grows beyond `max_concurrent`
@@ -28,7 +43,7 @@ consumers/
 - **Zero external dependencies** — pure `std::sync` + `std::time`
 - **Provider-agnostic** — any AI provider can plug in
 
-## Usage
+### Usage
 
 ```rust
 use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
@@ -46,14 +61,9 @@ let slot = rl.acquire().expect("rate limited");
 drop(slot); // returns the slot to the pool
 ```
 
-## OMLX consumer
+## providers/nan
 
-The OMLX side is `omlx-client` (in `local_llm/scripts/omlx_provider`): its
-`serve` proxy wires this adapter in front of the OMLX server — concurrency
-and RPM are enforced per forwarded request. Limits resolve from
-`OMLX_LIMITS_JSON`, the config file's `limits` object, or defaults.
-
-## Nan Provider Plugin
+The nan provider rate-limiter adapter, built on the core crate:
 
 ```rust
 use jai_inference_nan_provider::{NanConfig, NanProvider};
@@ -66,10 +76,6 @@ let config = NanConfig::builder()
 let provider = NanProvider::new(config);
 let response = provider.chat("model-id", "your prompt").expect("chat failed");
 ```
-
-## Future providers
-
-- `pi-extension` — native Gentle-Shell / Pi extension
 
 ## License
 

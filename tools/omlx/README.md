@@ -393,7 +393,7 @@ This project grew inside [Gentle Shell](https://github.com/Gentleman-Programming
 NaN is a community of builders who share GPUs to run open models at a flat rate
 instead of paying per token.
 
-| <a href="https://github.com/Gentleman-Programming/gentle-shell"><img src="https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell/main/assets/gentle-logo-only.png" width="110" alt="Gentle Shell"></a> | <a href="https://nan.builders/?ref=built-with-nan"><picture><source media="(prefers-color-scheme: light)" srcset="https://nan.builders/badge/built-with-nan-light.svg"><img width="266" src="https://nan.builders/badge/built-with-nan-dark.svg" alt="Built with NaN"></picture></a> | <a href="https://github.com/Javi3Code/omlx_provider"><img src="assets/badge.svg" width="248" height="28" alt="Built with omlx-client"></a> |
+| <a href="https://github.com/Gentleman-Programming/gentle-shell"><img src="https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell/main/assets/gentle-logo-only.png" width="110" alt="Gentle Shell"></a> | <a href="https://nan.builders/?ref=built-with-nan"><picture><source media="(prefers-color-scheme: light)" srcset="https://nan.builders/badge/built-with-nan-light.svg"><img width="266" src="https://nan.builders/badge/built-with-nan-dark.svg" alt="Built with NaN"></picture></a> | <img src="assets/badge.svg" width="248" height="28" alt="Built with omlx-client"> |
 |:---:|:---:|:---:|
 | **Gentle Shell** | **NaN** | **j.Ai · omlx-client** |
 | the shell this project grew inside | shared GPUs for open models at a flat rate | the client this repository ships |
