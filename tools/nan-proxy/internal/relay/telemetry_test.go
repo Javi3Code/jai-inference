@@ -1,0 +1,268 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Javi3Code/nan-proxy/internal/gates"
+	"github.com/Javi3Code/nan-proxy/internal/telemetry"
+)
+
+// readLog returns the records the proxy appended, or nil when nothing was
+// written because telemetry is off.
+func readLog(t *testing.T, path string) []telemetry.Record {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("usage log is unreadable: %v", err)
+	}
+	var records []telemetry.Record
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var record telemetry.Record
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("usage log line is not JSON: %v", err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+// TestForwardedRequestIsRecordedOnceWithItsModelAndUsage is the whole point of
+// the telemetry: one line per request, carrying what the bytes carried.
+func TestForwardedRequestIsRecordedOnceWithItsModelAndUsage(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":64}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	body := []byte(`{"model":"glm5.3","stream":true,"messages":[{"role":"user","content":"hola"}]}`)
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "[DONE]") {
+		t.Fatalf("the stream did not reach the caller: %q", response.Body.String())
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	record := records[0]
+	if record.Path != "/v1/chat/completions" || record.Status != http.StatusOK {
+		t.Fatalf("record lost its path or status: %+v", record)
+	}
+	if record.Model != "glm5.3" {
+		t.Fatalf("model = %q, want glm5.3", record.Model)
+	}
+	if record.PromptTokens == nil || *record.PromptTokens != 120 {
+		t.Fatalf("prompt tokens = %v, want 120", record.PromptTokens)
+	}
+	if record.CompletionTokens == nil || *record.CompletionTokens != 64 {
+		t.Fatalf("completion tokens = %v, want 64", record.CompletionTokens)
+	}
+	if !record.UsageSeen {
+		t.Fatal("usage chunk was not marked as seen")
+	}
+	if record.DurationMillis < 0 {
+		t.Fatalf("duration = %d, want a non-negative measurement", record.DurationMillis)
+	}
+}
+
+// TestUpstreamFailureIsRecordedAsAFailure keeps the failure rate honest: a 502
+// the relay synthesized is a failure, not a successful request.
+func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := upstream.URL
+	upstream.Close() // nothing listens here any more
+
+	target, err := url.Parse(deadURL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	server.ServeHTTP(httptest.NewRecorder(), request)
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	if !records[0].UpstreamError || records[0].Status != http.StatusBadGateway {
+		t.Fatalf("a dead upstream was not recorded as a failure: %+v", records[0])
+	}
+	if records[0].PromptTokens != nil || records[0].CompletionTokens != nil {
+		t.Fatalf("a failed request invented token counts: %+v", records[0])
+	}
+}
+
+// TestNoLoggerWritesNothing keeps the default behaviour byte for byte: with no
+// logger configured the relay records nothing at all.
+func TestNoLoggerWritesNothing(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	server := mustServer(t, upstream, enforcing(gates.Limits{}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	if server.usage != nil {
+		t.Fatal("a relay built without a logger must not hold one")
+	}
+}
+
+// TestRateLimitRefusalIsRecorded pins the gap a failure rate would otherwise
+// hide: a request the relay refuses never reaches the forward path, so it must
+// be logged by the refusal path itself.
+func TestRateLimitRefusalIsRecorded(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	one := 1
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	call := func() int {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		return recorder.Code
+	}
+	if code := call(); code != http.StatusOK {
+		t.Fatalf("the first request is inside the budget, got %d", code)
+	}
+	if code := call(); code != http.StatusTooManyRequests {
+		t.Fatalf("the second request must be refused, got %d", code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want the served request and the refusal", len(records))
+	}
+	refusal := records[1]
+	if refusal.Rejected != "rate_limit" || refusal.Status != http.StatusTooManyRequests {
+		t.Fatalf("the refusal was not recorded as a rate-limit refusal: %+v", refusal)
+	}
+	if refusal.PromptTokens != nil || refusal.CompletionTokens != nil {
+		t.Fatalf("a refused request invented token counts: %+v", refusal)
+	}
+}
+
+// TestConcurrencyRefusalIsRecorded is the same duty for the busy-slot branch.
+func TestConcurrencyRefusalIsRecorded(t *testing.T) {
+	blocked := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started.Done()
+		<-blocked
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	defer close(blocked)
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	oneSlot := 1
+	server, err := New(Config{Gate: enforcing(gates.Limits{MaxConcurrent: &oneSlot}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	go server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	started.Wait()
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second request must be refused while the slot is held, got %d", recorder.Code)
+	}
+
+	records := readLog(t, path)
+	var busy []telemetry.Record
+	for _, record := range records {
+		if record.Rejected == "concurrency" {
+			busy = append(busy, record)
+		}
+	}
+	if len(busy) != 1 {
+		t.Fatalf("got %d concurrency refusals recorded, want exactly 1 (all: %+v)", len(busy), records)
+	}
+	if busy[0].Status != http.StatusTooManyRequests {
+		t.Fatalf("the busy refusal carries status %d, want 429", busy[0].Status)
+	}
+}
