@@ -1,6 +1,7 @@
 package gates
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -142,3 +143,91 @@ func TestASelfProxyIsRejected(t *testing.T) {
 		t.Fatalf("forwarding to its own proxy must be rejected, got %v", err)
 	}
 }
+
+// TestLimitsOverrideMergesFieldByField pins the one thing the local override
+// must never do: drop a limit the gate declared. A stated field wins, an
+// omitted field keeps the gate's value, and an explicitly empty per-model map
+// is the only statement that clears it.
+func TestLimitsOverrideMergesFieldByField(t *testing.T) {
+	gate := Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{"glm5.3": 2}}
+
+	cases := []struct {
+		name     string
+		override Limits
+		want     Limits
+	}{
+		{
+			"nothing stated changes nothing",
+			Limits{},
+			gate,
+		},
+		{
+			"one stated field wins and the rest stay",
+			Limits{RequestsPerMinute: intPtr(10)},
+			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(10), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{"glm5.3": 2}},
+		},
+		{
+			"an explicit empty map clears the model pools",
+			Limits{MaxConcurrentPerModel: map[string]int{}},
+			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, err := gate.Override(tc.override, "/tmp/limits.json")
+			if err != nil {
+				t.Fatalf("a valid override must merge: %v", err)
+			}
+			if !reflect.DeepEqual(merged, tc.want) {
+				t.Fatalf("merged limits are %+v, want %+v", merged, tc.want)
+			}
+		})
+	}
+}
+
+// TestLimitsOverrideIsValidatedAgainstTheMergedNumbers: the override is judged
+// by a rendered gate's rules, and it is judged on the numbers that come out of
+// the merge — so shrinking maxConcurrent below a per-model sum the gate already
+// declared is refused, not silently preferred.
+func TestLimitsOverrideIsValidatedAgainstTheMergedNumbers(t *testing.T) {
+	gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentPerModel: map[string]int{"glm5.3": 4}}
+	for name, override := range map[string]Limits{
+		"a whole below the gates subdivision": {MaxConcurrent: intPtr(2)},
+		"a pool the whole cannot hold":        {MaxConcurrentPerModel: map[string]int{"glm5.3": 6}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := gate.Override(override, "/tmp/limits.json"); err == nil || !strings.Contains(err.Error(), "/tmp/limits.json") {
+				t.Fatalf("the merged numbers must be refused by name, got %v", err)
+			}
+		})
+	}
+}
+
+// TestParseLimitsRejectsWhatItCannotHonour: the file is typed by an operator,
+// so a misspelt field is refused instead of silently leaving a dimension
+// unmetered, and the file must hold exactly one limits object.
+func TestParseLimitsRejectsWhatItCannotHonour(t *testing.T) {
+	cases := map[string]struct{ raw, want string }{
+		"a misspelt limit":  {`{"maxConcurrency":7}`, `unknown field "maxConcurrency"`},
+		"a zero limit":      {`{"maxConcurrent":0}`, "must be >= 1"},
+		"a zero pool":       {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":0}}`, "must be >= 1"},
+		"trailing data":     {`{"maxConcurrent":5}{"maxConcurrent":5}`, "trailing data"},
+		"not an object":     {`null`, "must be a JSON object"},
+		"an empty file":     {"", "must be a JSON object"},
+		"not JSON at all":   {`maxConcurrent=5`, "must be a JSON object"},
+		"a list not object": {`[{"maxConcurrent":5}]`, "must be a JSON object"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseLimits([]byte(tc.raw), "/tmp/limits.json")
+			if err == nil {
+				t.Fatalf("%s must be rejected", name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("the refusal must mention %q, got %q", tc.want, err.Error())
+			}
+		})
+	}
+}
+
+func intPtr(value int) *int { return &value }

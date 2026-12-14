@@ -104,6 +104,102 @@ func TestForwardedRequestIsRecordedOnceWithItsModelAndUsage(t *testing.T) {
 	}
 }
 
+// serverWithLog builds a relay that records into a temporary log and returns
+// the log's path. It is never a real path: a test that wrote the operator's
+// usage log would be a bug.
+func serverWithLog(t *testing.T, upstream *httptest.Server) (*Server, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = logger.Close() })
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+	return server, path
+}
+
+// TestCacheReadIsRecordedFromTheFinalStreamChunk is the streaming case end to
+// end: the record carries the upstream's prompt-cache count, and the last usage
+// chunk is the authoritative one.
+func TestCacheReadIsRecordedFromTheFinalStreamChunk(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":64,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	server, path := serverWithLog(t, upstream)
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3","stream":true}`))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	record := records[0]
+	if record.CachedTokens == nil || *record.CachedTokens != 64 {
+		t.Fatalf("cached tokens = %v, want the final chunk's 64", record.CachedTokens)
+	}
+	if record.PromptTokens == nil || *record.PromptTokens != 120 {
+		t.Fatalf("prompt tokens = %v, want the unchanged 120", record.PromptTokens)
+	}
+	if record.CompletionTokens == nil || *record.CompletionTokens != 64 {
+		t.Fatalf("completion tokens = %v, want 64", record.CompletionTokens)
+	}
+}
+
+// TestCacheReadStaysAbsentWhenTheAnswerCarriesNoDetails keeps two different
+// numbers apart at the record boundary: an answer with no
+// prompt_tokens_details still reports its usage, and a bare top-level
+// cached_tokens is never attributed to this generation.
+func TestCacheReadStaysAbsentWhenTheAnswerCarriesNoDetails(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"c1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2},"cached_tokens":7}`)
+	}))
+	defer upstream.Close()
+
+	server, path := serverWithLog(t, upstream)
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	record := records[0]
+	if record.CachedTokens != nil {
+		t.Fatalf("a top-level cached_tokens became a generation cache read: %v", *record.CachedTokens)
+	}
+	if record.PromptTokens == nil || *record.PromptTokens != 10 {
+		t.Fatalf("prompt tokens = %v, want 10", record.PromptTokens)
+	}
+	if !record.UsageSeen {
+		t.Fatal("usage was present but not seen")
+	}
+}
+
 // TestUpstreamFailureIsRecordedAsAFailure keeps the failure rate honest: a 502
 // the relay synthesized is a failure, not a successful request.
 func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {

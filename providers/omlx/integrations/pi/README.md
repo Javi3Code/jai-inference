@@ -25,15 +25,47 @@ From a shell with `bash/omlx.bash` sourced, that is `omlx-sync`.
   their values and key order, and unknown fields inside the block are carried over
 - curated fields of a model that still exists (`name`, or anything hand-written)
   are kept, in their original position
+- `contextWindow` and `maxTokens` are copied from the server's own
+  `max_model_len` (`maxTokens` clamped to `32768`); the client's 300,000-token
+  qwen4 cap is enforced by `omlx-client` and the proxy, never written into this
+  catalog
 - a byte-identical result means no write at all, so repeated runs are no-ops
 - an empty discovery is refused rather than allowed to wipe the model list
   (`--allow-empty` overrides)
 - the previous file is copied to `models.json.bak.<timestamp>-<microseconds>`
   before a write, with a unique name per change; a failed backup aborts first
-- the write is atomic (`mkstemp` + `fsync` + `os.replace`), keeps the original
+- the write is atomic (`mkstemp` + `fsync` + `os.replace` in the target's own
+  directory, then the directory itself is flushed), keeps the original
   file mode, and follows a symlinked target instead of replacing the link
 - `apiKey` stays the dynamic lookup the file already had, so the key never lands
   in it in plain text
+
+### What it refuses instead of guessing
+
+Nothing is written on any of these paths, and the file stays byte-identical:
+
+- a `models.json` that cannot be merged safely: invalid JSON, a non-object
+  top-level document, a non-object `providers` key, or a `providers.omlx` value
+  that is not an object (a string, an array, a number). That value is the user's
+  data, not a stale cache, so it is reported and left alone; `null` still means
+  "no block yet" and gets one
+- a `models.json` that cannot be read at all (a directory, a permission problem):
+  the refusal is a `sync-models:` message, never a Python traceback
+- an unusable model list from the server: invalid JSON, a non-array, or a silent
+  run that printed nothing. The message names the server's list, not the scratch
+  file the sync wrote it to, and `--allow-empty` deliberately does not cover a
+  silent run: `omlx models --json` always prints an array, an empty one
+  included, so silence is a malfunction rather than an empty catalog
+- a model listing that fails (non-zero exit from `omlx models --json`)
+
+Whenever the merger refuses, the script says so plainly:
+
+```text
+sync-models: /Users/you/.gentle-shell/agent/models.json was not modified
+```
+
+The emitted `providers.omlx` block itself is unchanged by any of this: same
+keys, same `api`, same `apiKey` lookup, same model entry shape.
 
 ## Only chat-capable models are mirrored
 
@@ -138,11 +170,55 @@ uses: environment, then `~/ai_suite/configs/omlx/env.json`, then
 
 ## Tests
 
-`tests/run-bash.sh` covers this adapter: provider isolation, curated-name
+Two suites cover this adapter, and only one of them needs anything built.
+
+### The deterministic suite
+
+```bash
+bash tests/pi-sync.sh
+```
+
+This is the command to run after touching `sync-models.sh` or
+`merge_models.py`. It needs no `omlx` binary, no server and no network: the
+model list comes from a stub `$OMLX_BIN` that prints a fixture, which is the
+documented injection point of the script. The whole run lives in one
+`mktemp -d` scratch directory, and `HOME` and `OMLX_SETTINGS_PATH` point inside
+it, so no run can reach `~/.gentle-shell/agent/models.json` or
+`~/.omlx/settings.json`. It proves, test by test:
+
+- other providers and unknown top-level keys keep their value and key order,
+  and only `providers.omlx` moves
+- the block keeps curated model fields and their position, mirrors `llm`/`vlm`
+  served models, and invents no context window
+- a second run is a byte-identical no-op with no second backup
+- the backup holds the previous bytes and the file mode is kept
+- `--dry-run` writes nothing and creates no backup
+- an empty discovery is refused, and `--allow-empty` writes the empty list
+- an all-non-chat discovery is refused, and `--allow-empty` writes the empty list
+- a broken, silent or non-array model list is refused, the message names the
+  server's list, and no scratch path leaks into it
+- a failing model listing leaves the file intact
+- a malformed `models.json`, a non-object document and a non-object
+  `providers.omlx` are refused byte-identically, with no backup created
+- an unreadable target is refused without a Python traceback
+- `--help` prints the whole header (`Single-server invariant` included) and no
+  shell code
+- the write puts its temporary file beside the target and renames it into
+  place, and a failing flush or a failing rename leaves the original bytes and
+  no temporary file behind
+
+It imports `merge_models.py` in-process for the last three checks, because a
+failure between `fsync` and `os.replace` cannot be provoked through file
+permissions.
+
+### The integration suite
+
+`tests/run-bash.sh` drives the real binary against the fake upstream that
+`tests/run.sh` starts, so it needs both built or running. It covers this adapter
+end to end alongside the bash extension: provider isolation, curated-name
 preservation, no-op idempotence, unique backups, mode and symlink handling,
 refusal on empty discovery, skipping non-chat models, the `--allow-empty`
-override end to end, cleanup on failure and on interrupts, and a silent stderr on
-success. It runs with no server and no network.
+override, cleanup on failure and on interrupts, and a silent stderr on success.
 
 ## Adding another integration
 

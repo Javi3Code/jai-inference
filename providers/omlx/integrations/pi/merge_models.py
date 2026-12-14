@@ -101,10 +101,20 @@ def model_entry(model, previous):
 
 
 def load_target(path):
+    """Read the existing file, refusing anything that is not a usable document.
+
+    Every refusal here happens before anything is opened for writing, so the
+    file is never left in a state the user did not ask for. A read that fails
+    (a directory, a permission problem) is a refusal too: an uncaught traceback
+    is not a diagnostic.
+    """
     if not os.path.exists(path):
         return {}, None
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        fail("%s cannot be read: %s; nothing was written" % (path, exc))
     if not text.strip():
         return {}, text
     try:
@@ -116,7 +126,33 @@ def load_target(path):
     return data, text
 
 
+def sync_directory(directory):
+    """Make the rename durable, best effort.
+
+    ``os.replace`` is atomic, but the directory entry it creates is only on disk
+    after the directory itself is flushed. A failure here cannot corrupt the
+    file: the new content is already in place, so it is not worth an error.
+    """
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 def write_atomic(path, text, mode):
+    """Write ``text`` to ``path`` in one step, or not at all.
+
+    The new content is written and flushed to a temporary file in the target's
+    own directory -- the same filesystem, so the final rename cannot be a copy
+    -- and only then renamed over the target. A failure before the rename leaves
+    the previous file untouched; the temporary file is always removed.
+    """
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".models.", suffix=".json")
@@ -128,6 +164,7 @@ def write_atomic(path, text, mode):
         if mode is not None:
             os.chmod(temporary, mode)
         os.replace(temporary, path)
+        sync_directory(directory)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -149,13 +186,24 @@ def main():
     # Follow symlinks: the link is the user's arrangement, the file is the data.
     args.target = os.path.realpath(args.target)
 
-    with open(args.models, encoding="utf-8") as handle:
-        try:
-            discovered = json.load(handle)
-        except ValueError as exc:
-            fail("%s is not valid JSON: %s" % (args.models, exc))
+    # The path here is sync-models.sh's scratch file, already gone by the time
+    # anyone reads the message: name the source, not the temporary file.
+    try:
+        with open(args.models, encoding="utf-8") as handle:
+            discovered_text = handle.read()
+    except OSError as exc:
+        fail("cannot read the model list from the server: %s" % exc)
+    if not discovered_text.strip():
+        # `omlx models --json` always prints an array, an empty one included, so
+        # silence is a malfunction rather than an empty catalog: --allow-empty
+        # deliberately does not cover it.
+        fail("the model list from the server is empty; nothing was written")
+    try:
+        discovered = json.loads(discovered_text)
+    except ValueError as exc:
+        fail("the model list from the server is not valid JSON: %s" % exc)
     if not isinstance(discovered, list):
-        fail("%s must contain a JSON array of models" % args.models)
+        fail("the model list from the server is not a JSON array of models")
 
     usable = [model for model in discovered if isinstance(model, dict) and model.get("id")]
     skipped = [model for model in usable if not is_chat_capable(model)]
@@ -188,6 +236,11 @@ def main():
         fail("%s has a non-object providers key" % args.target)
 
     previous = providers.get("omlx")
+    # A block the user wrote by hand in another shape is data, not a stale
+    # cache: replacing it blindly would delete it without a trace. `null`
+    # carries no data, so it still means "no block yet".
+    if previous is not None and not isinstance(previous, dict):
+        fail("%s has a non-object providers.omlx entry; nothing was written" % args.target)
     if not isinstance(previous, dict):
         previous = {}
     previous_models = {}

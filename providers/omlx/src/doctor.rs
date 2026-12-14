@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::catalog;
 use crate::config::{self, Config};
 use crate::http::{self, Request};
+use crate::tools;
 
 /// What `ai_suite` documents for this host. `omlx serve --port/--model-dir` is
 /// not ephemeral: `save_cli_overrides()` writes both into `settings.json`, so a
@@ -57,13 +58,28 @@ struct Check {
 
 impl Check {
     fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
-        Check { name: name.into(), status: "ok", detail: detail.into(), next: None }
+        Check {
+            name: name.into(),
+            status: "ok",
+            detail: detail.into(),
+            next: None,
+        }
     }
     fn warn(name: impl Into<String>, detail: impl Into<String>, next: impl Into<String>) -> Self {
-        Check { name: name.into(), status: "warn", detail: detail.into(), next: Some(next.into()) }
+        Check {
+            name: name.into(),
+            status: "warn",
+            detail: detail.into(),
+            next: Some(next.into()),
+        }
     }
     fn failed(name: impl Into<String>, detail: impl Into<String>, next: impl Into<String>) -> Self {
-        Check { name: name.into(), status: "FAIL", detail: detail.into(), next: Some(next.into()) }
+        Check {
+            name: name.into(),
+            status: "FAIL",
+            detail: detail.into(),
+            next: Some(next.into()),
+        }
     }
 }
 
@@ -76,7 +92,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 print!("{USAGE}");
                 return Ok(());
             }
-            other => return Err(format!("unexpected argument {other:?} for `omlx-client doctor`\n{USAGE}")),
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `omlx-client doctor`\n{USAGE}"
+                ))
+            }
         }
     }
 
@@ -123,7 +143,10 @@ fn diagnose() -> Vec<Check> {
         Err(err) => {
             checks.push(Check::failed(
                 "config",
-                err.lines().next().unwrap_or("configuration did not resolve").to_string(),
+                err.lines()
+                    .next()
+                    .unwrap_or("configuration did not resolve")
+                    .to_string(),
                 "bash bash/init-config.sh   (or export OMLX_BASE_URL/OMLX_API_KEY)",
             ));
             return checks;
@@ -144,7 +167,10 @@ fn diagnose() -> Vec<Check> {
     ));
 
     match config.api_key.as_ref() {
-        Some(_) => checks.push(Check::ok("api key", format!("present [from {}]", config.api_key_source))),
+        Some(_) => checks.push(Check::ok(
+            "api key",
+            format!("present [from {}]", config.api_key_source),
+        )),
         None => checks.push(Check::failed(
             "api key",
             "none available".to_string(),
@@ -178,7 +204,12 @@ fn diagnose() -> Vec<Check> {
 
     let served: Vec<String> = models
         .iter()
-        .filter_map(|model| model.get("id").and_then(Value::as_str).map(|id| id.to_string()))
+        .filter_map(|model| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| id.to_string())
+        })
         .collect();
 
     match &config.model {
@@ -233,12 +264,16 @@ fn serve_check(config: &Config) -> Option<Check> {
     // Loopback refused connections fail in milliseconds; no short timeout is
     // needed for the dead case.
     Some(match http::open(&endpoint, &request) {
-        Ok(connection) if connection.head.status == 200 => {
-            Check::ok("serve", format!("proxy answers on 127.0.0.1:{port}/healthz"))
-        }
+        Ok(connection) if connection.head.status == 200 => Check::ok(
+            "serve",
+            format!("proxy answers on 127.0.0.1:{port}/healthz"),
+        ),
         Ok(connection) => Check::warn(
             "serve",
-            format!("proxy on 127.0.0.1:{port} answered HTTP {}", connection.head.status),
+            format!(
+                "proxy on 127.0.0.1:{port} answered HTTP {}",
+                connection.head.status
+            ),
             "check what else listens on that port",
         ),
         Err(_) => Check::warn(
@@ -296,7 +331,10 @@ fn endpoint_check(config: &Config, suffix: &str, label: &str) -> Check {
 
 fn pi_models_path() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".gentle-shell").join("agent").join("models.json");
+    let path = PathBuf::from(home)
+        .join(".gentle-shell")
+        .join("agent")
+        .join("models.json");
     if path.is_file() {
         Some(path)
     } else {
@@ -311,13 +349,21 @@ fn pi_check(served: &[String]) -> Check {
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) => {
-            return Check::warn("pi", format!("cannot read {}: {err}", path.display()), "check permissions")
+            return Check::warn(
+                "pi",
+                format!("cannot read {}: {err}", path.display()),
+                "check permissions",
+            )
         }
     };
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(err) => {
-            return Check::warn("pi", format!("{} is not valid JSON: {err}", path.display()), "fix or restore the file")
+            return Check::warn(
+                "pi",
+                format!("{} is not valid JSON: {err}", path.display()),
+                "fix or restore the file",
+            )
         }
     };
 
@@ -327,7 +373,12 @@ fn pi_check(served: &[String]) -> Check {
         .map(|models| {
             models
                 .iter()
-                .filter_map(|model| model.get("id").and_then(Value::as_str).map(|id| id.to_string()))
+                .filter_map(|model| {
+                    model
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| id.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -340,7 +391,10 @@ fn pi_check(served: &[String]) -> Check {
         );
     }
 
-    let stale: Vec<&String> = configured.iter().filter(|id| !served.contains(id)).collect();
+    let stale: Vec<&String> = configured
+        .iter()
+        .filter(|id| !served.contains(id))
+        .collect();
     if stale.is_empty() {
         Check::ok("pi", format!("{} model(s) in sync", configured.len()))
     } else {
@@ -349,7 +403,11 @@ fn pi_check(served: &[String]) -> Check {
             format!(
                 "{} model(s) listed but not served: {}",
                 stale.len(),
-                stale.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+                stale
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             "omlx-sync",
         )
@@ -363,9 +421,14 @@ fn pi_check(served: &[String]) -> Check {
 // the keys under check are ever rendered, so no secret reaches the output.
 
 /// Every `omlx-server` process on the host, one pid per non-empty pgrep line.
-/// pgrep exits 1 with no match, which is an empty list, not an error.
-fn server_pids() -> Vec<String> {
-    Command::new("/usr/bin/pgrep")
+/// pgrep exits 1 with no match, which is an empty list, not an error. The
+/// tool resolves through `PATH` first, then `/usr/bin/pgrep`; when neither
+/// exists the error names what to fix instead of returning an empty list
+/// that would read as "no server".
+fn server_pids() -> Result<Vec<String>, String> {
+    let pgrep = tools::resolve("pgrep", "/usr/bin/pgrep")
+        .ok_or_else(|| "pgrep not found on PATH nor at /usr/bin/pgrep".to_string())?;
+    Command::new(pgrep)
         .args(["-f", "omlx-server"])
         .output()
         .map(|output| {
@@ -376,11 +439,18 @@ fn server_pids() -> Vec<String> {
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+        .map_err(|err| format!("cannot run pgrep: {err}"))
 }
 
 fn process_check() -> Check {
-    process_check_of(&server_pids())
+    match server_pids() {
+        Ok(pids) => process_check_of(&pids),
+        Err(what) => Check::failed(
+            "processes",
+            format!("{what}: the process table cannot be listed"),
+            "restore pgrep on PATH (macOS ships it at /usr/bin/pgrep) or add its directory to PATH",
+        ),
+    }
 }
 
 fn process_check_of(pids: &[String]) -> Check {
@@ -429,7 +499,11 @@ fn settings_checks() -> Vec<Check> {
             )]
         }
     };
-    vec![port_check(&settings), model_dirs_check(&settings), guard_tier_check(&settings)]
+    vec![
+        port_check(&settings),
+        model_dirs_check(&settings),
+        guard_tier_check(&settings),
+    ]
 }
 
 fn port_check(settings: &Value) -> Check {
@@ -514,8 +588,15 @@ fn model_dirs_check(settings: &Value) -> Check {
 
 fn guard_tier_check(settings: &Value) -> Check {
     let nested = settings.pointer("/memory/memory_guard_tier");
-    let key = if nested.is_some() { "memory.memory_guard_tier" } else { "memory_guard_tier" };
-    match nested.or_else(|| settings.pointer("/memory_guard_tier")).and_then(Value::as_str) {
+    let key = if nested.is_some() {
+        "memory.memory_guard_tier"
+    } else {
+        "memory_guard_tier"
+    };
+    match nested
+        .or_else(|| settings.pointer("/memory_guard_tier"))
+        .and_then(Value::as_str)
+    {
         Some(tier) if tier == DOCUMENTED_GUARD_TIER => {
             Check::ok("guard tier", format!("{key}: {tier}"))
         }
@@ -547,7 +628,11 @@ fn allowed_model_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(home) = home {
         roots.push(home.join(".omlx").join("models"));
     }
-    for name in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE"] {
+    for name in [
+        "HF_HUB_CACHE",
+        "HUGGINGFACE_HUB_CACHE",
+        "TRANSFORMERS_CACHE",
+    ] {
         if let Some(path) = env_path(name) {
             roots.push(path);
         }
@@ -652,20 +737,45 @@ mod tests {
     fn model_dirs_must_resolve_under_the_server_dir_or_an_hf_cache() {
         let home = Path::new("/fixtures/home");
         let roots = allowed_model_dirs(Some(home));
-        assert!(model_dir_allowed("/fixtures/home/.omlx/models", &roots, Some(home)));
+        assert!(model_dir_allowed(
+            "/fixtures/home/.omlx/models",
+            &roots,
+            Some(home)
+        ));
         assert!(model_dir_allowed("~/.omlx/models/qwen", &roots, Some(home)));
-        assert!(model_dir_allowed("/fixtures/home/.cache/huggingface/hub/models--x", &roots, Some(home)));
-        assert!(!model_dir_allowed("/private/tmp/voxagent-models", &roots, Some(home)));
-        assert!(!model_dir_allowed("/private/tmp/voxagent-models2", &roots, Some(home)));
+        assert!(model_dir_allowed(
+            "/fixtures/home/.cache/huggingface/hub/models--x",
+            &roots,
+            Some(home)
+        ));
+        assert!(!model_dir_allowed(
+            "/private/tmp/voxagent-models",
+            &roots,
+            Some(home)
+        ));
+        assert!(!model_dir_allowed(
+            "/private/tmp/voxagent-models2",
+            &roots,
+            Some(home)
+        ));
         // The deprecated single key is read when the list is empty.
         assert_eq!(
             configured_model_dirs(&json!({"model": {"model_dir": "~/.omlx/models"}})),
             vec!["~/.omlx/models".to_string()]
         );
-        let drift = model_dirs_check(&json!({"model": {"model_dirs": ["/private/tmp/voxagent-models"]}}));
+        let drift =
+            model_dirs_check(&json!({"model": {"model_dirs": ["/private/tmp/voxagent-models"]}}));
         assert_eq!(drift.status, "FAIL");
-        assert!(drift.detail.contains("model.model_dirs"), "{}", drift.detail);
-        assert!(drift.detail.contains("/private/tmp/voxagent-models"), "{}", drift.detail);
+        assert!(
+            drift.detail.contains("model.model_dirs"),
+            "{}",
+            drift.detail
+        );
+        assert!(
+            drift.detail.contains("/private/tmp/voxagent-models"),
+            "{}",
+            drift.detail
+        );
         assert!(drift.detail.contains("~/.omlx/models"), "{}", drift.detail);
         assert!(drift.next.is_some());
     }
@@ -673,16 +783,25 @@ mod tests {
     #[test]
     fn the_guard_tier_is_checked_against_the_documented_value() {
         let ok = guard_tier_check(&json!({"memory": {"memory_guard_tier": "balanced"}}));
-        assert_eq!((ok.status, ok.detail.as_str()), ("ok", "memory.memory_guard_tier: balanced"));
+        assert_eq!(
+            (ok.status, ok.detail.as_str()),
+            ("ok", "memory.memory_guard_tier: balanced")
+        );
         let drift = guard_tier_check(&json!({"memory": {"memory_guard_tier": "aggressive"}}));
         assert_eq!(drift.status, "FAIL");
-        assert_eq!(drift.detail, "memory.memory_guard_tier: aggressive (documented: balanced)");
+        assert_eq!(
+            drift.detail,
+            "memory.memory_guard_tier: aggressive (documented: balanced)"
+        );
         assert!(drift.next.is_some());
     }
 
     #[test]
     fn the_process_count_names_every_pid() {
-        assert_eq!(process_check_of(&["4242".to_string()]).detail, "one omlx-server process: pid 4242");
+        assert_eq!(
+            process_check_of(&["4242".to_string()]).detail,
+            "one omlx-server process: pid 4242"
+        );
         assert_eq!(process_check_of(&[]).status, "warn");
         let check = process_check_of(&["4242".to_string(), "4243".to_string()]);
         assert_eq!(check.status, "FAIL");
@@ -699,11 +818,15 @@ mod tests {
             "auth": {"api_key": "test-not-a-real-key", "secret_key": "test-not-a-real-key"},
             "huggingface": {"token": "test-not-a-real-key"},
         });
-        let rendered = [port_check(&value), model_dirs_check(&value), guard_tier_check(&value)]
-            .iter()
-            .map(|check| format!("{} {}", check.name, check.detail))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered = [
+            port_check(&value),
+            model_dirs_check(&value),
+            guard_tier_check(&value),
+        ]
+        .iter()
+        .map(|check| format!("{} {}", check.name, check.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
         assert!(!rendered.contains("test-not-a-real-key"), "{rendered}");
     }
 
@@ -711,10 +834,40 @@ mod tests {
     fn paths_normalise_before_they_are_compared() {
         assert_eq!(lexical(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         let home = Path::new("/fixtures/home");
-        assert_eq!(expand_home("~/.omlx/models", Some(home)), Some(home.join(".omlx/models")));
+        assert_eq!(
+            expand_home("~/.omlx/models", Some(home)),
+            Some(home.join(".omlx/models"))
+        );
         assert_eq!(expand_home("~", Some(home)), Some(home.to_path_buf()));
         assert_eq!(expand_home("   ", Some(home)), None);
         // Without a home there is nothing to expand, so the entry is a finding.
         assert_eq!(expand_home("~/.omlx/models", None), None);
+    }
+
+    /// Rewrite of the preslice-side tool-resolution test to the surviving
+    /// contract: `tools::resolve` scans `PATH` first, then falls back to the
+    /// documented conventional path, and answers `None` when neither holds.
+    #[test]
+    fn a_tool_resolves_through_path_with_the_documented_fallback() {
+        // `sh` is on PATH everywhere; the fallback names a path that does
+        // not exist, so only the PATH lookup can succeed.
+        let resolved = tools::resolve("sh", "/no/such/dir/sh").expect("sh is on PATH");
+        assert!(resolved.is_file());
+        assert_ne!(resolved, PathBuf::from("/no/such/dir/sh"));
+        // A tool no PATH can provide: the documented fallback wins when the
+        // file exists.
+        let resolved = tools::resolve("omlx-client-no-such-tool", "/bin/sh")
+            .expect("the fallback file exists");
+        assert_eq!(resolved, PathBuf::from("/bin/sh"));
+    }
+
+    /// Rewrite of the preslice-side missing-tool note test: the note and the
+    /// warn degradation were replaced by an explicit, actionable failure. The
+    /// surviving contract is that an unresolvable tool resolves to `None`,
+    /// which `server_pids` turns into a named error instead of an empty list
+    /// that would read as "no server".
+    #[test]
+    fn a_missing_tool_resolves_to_none_rather_than_an_empty_result() {
+        assert!(tools::resolve("omlx-client-no-such-tool", "/no/such/dir/tool").is_none());
     }
 }

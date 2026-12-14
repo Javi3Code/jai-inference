@@ -8,12 +8,21 @@
 // yet; treating it as enforcing would apply numbers nobody is honouring, and
 // ignoring it silently would hide the gap. Callers must ask for an enforcing
 // gate explicitly, and the service refuses to start otherwise.
+//
+// The artifact is the only source of numbers a gate states. A relay that needs
+// different numbers than the platform currently renders may additionally load
+// one local limits file (LoadLimits) in the same shape as a gate's "limits"
+// object and merge it in (Limits.Override). That is an explicit, validated,
+// operator-stated override of what the gate declared, never a default
+// substituted for a limit the artifact left empty.
 package gates
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -26,6 +35,13 @@ type Limits struct {
 	MaxConcurrent     *int `json:"maxConcurrent,omitempty"`
 	RequestsPerMinute *int `json:"requestsPerMinute,omitempty"`
 	SlotTTLSecs       *int `json:"slotTtlSecs,omitempty"`
+	// MaxConcurrentPerModel optionally subdivides MaxConcurrent per model: a
+	// request naming a model in the map takes a slot from that model's own
+	// pool instead of the global one, because upstream meters concurrency per
+	// model. The map may only subdivide what the gate declares: every value
+	// must be >= 1, MaxConcurrent must be stated, and the values must not sum
+	// above it. An absent map means today's single global pool.
+	MaxConcurrentPerModel map[string]int `json:"maxConcurrentPerModel,omitempty"`
 }
 
 // Gate meters one upstream through one local proxy.
@@ -104,11 +120,81 @@ func Parse(raw []byte) (*Document, error) {
 			return nil, fmt.Errorf("gates %s and %s both meter upstream %s", other, gate.ID, gate.Upstream)
 		}
 		seen[gate.Upstream] = gate.ID
-		if err := gate.Limits.validate(gate.ID); err != nil {
+		if err := gate.Limits.validate("gate " + gate.ID); err != nil {
 			return nil, err
 		}
 	}
 	return &doc, nil
+}
+
+// LoadLimits reads and validates a standalone limits object from path. The
+// file carries exactly the object a gate's "limits" field carries, so the
+// numbers documented for the manifest can be copied into it without
+// translation.
+func LoadLimits(path string) (Limits, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Limits{}, fmt.Errorf("read limits override: %w", err)
+	}
+	return ParseLimits(raw, path)
+}
+
+// ParseLimits validates one standalone limits object with the same rules a
+// rendered gate's limits must satisfy, and names source in every error.
+//
+// Unknown fields are rejected here, unlike in the artifact: the artifact is
+// generated from a manifest by one renderer, while this object is typed by an
+// operator, so a misspelt limit must be refused instead of silently leaving
+// the dimension unmetered — the exact failure the override exists to remove.
+func ParseLimits(raw []byte, source string) (Limits, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Limits{}, fmt.Errorf("limits override %s must be a JSON object, the same shape a gate's limits field carries", source)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	var limits Limits
+	if err := decoder.Decode(&limits); err != nil {
+		return Limits{}, fmt.Errorf("parse limits override %s: %w", source, err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return Limits{}, fmt.Errorf("parse limits override %s: trailing data after the limits object", source)
+	}
+	if err := limits.validateNumbers("limits override " + source); err != nil {
+		return Limits{}, err
+	}
+	return limits, nil
+}
+
+// Override merges an operator-supplied override into these limits and returns
+// the numbers in force. A field the override states wins; a field it leaves out
+// keeps what the gate declared, so a local override never silently drops a
+// limit the manifest stated. An explicit empty maxConcurrentPerModel is a
+// stated replacement and clears the gate's map: absent and empty are different
+// statements.
+//
+// The merged result is validated with the same rules a rendered gate gets, on
+// the merged numbers: an override that shrinks maxConcurrent below the gate's
+// per-model sum is refused instead of silently winning. source names the
+// override file in every error.
+func (l Limits) Override(override Limits, source string) (Limits, error) {
+	merged := l
+	if override.MaxConcurrent != nil {
+		merged.MaxConcurrent = override.MaxConcurrent
+	}
+	if override.RequestsPerMinute != nil {
+		merged.RequestsPerMinute = override.RequestsPerMinute
+	}
+	if override.SlotTTLSecs != nil {
+		merged.SlotTTLSecs = override.SlotTTLSecs
+	}
+	if override.MaxConcurrentPerModel != nil {
+		merged.MaxConcurrentPerModel = override.MaxConcurrentPerModel
+	}
+	if err := merged.validate("limits override " + source); err != nil {
+		return Limits{}, err
+	}
+	return merged, nil
 }
 
 // For returns the gate metering upstream, whether or not it is enforcing.
@@ -134,14 +220,46 @@ func (d *Document) Enforcing(upstream string) (Gate, error) {
 	return gate, nil
 }
 
-func (l Limits) validate(gateID string) error {
+// validate applies every rule a complete limits object must satisfy: the
+// numbers themselves, and the subdivision rule, which needs the whole the
+// per-model map subdivides. It is what a rendered gate's limits go through.
+func (l Limits) validate(scope string) error {
+	if err := l.validateNumbers(scope); err != nil {
+		return err
+	}
+	if len(l.MaxConcurrentPerModel) > 0 {
+		if l.MaxConcurrent == nil {
+			return fmt.Errorf("%s states maxConcurrentPerModel without maxConcurrent: a subdivision needs the whole it subdivides", scope)
+		}
+		total := 0
+		for _, value := range l.MaxConcurrentPerModel {
+			total += value
+		}
+		if total > *l.MaxConcurrent {
+			return fmt.Errorf("%s per-model concurrency sums to %d, above maxConcurrent %d", scope, total, *l.MaxConcurrent)
+		}
+	}
+	return nil
+}
+
+// validateNumbers applies the rules a limits object can be judged on alone:
+// every stated number is at least 1, including each per-model pool. A partial
+// override states only some of the object, so the subdivision rule cannot run
+// on it — the whole may come from the gate — and Override applies it to the
+// merged numbers instead.
+func (l Limits) validateNumbers(scope string) error {
 	for name, value := range map[string]*int{
 		"maxConcurrent":     l.MaxConcurrent,
 		"requestsPerMinute": l.RequestsPerMinute,
 		"slotTtlSecs":       l.SlotTTLSecs,
 	} {
 		if value != nil && *value < 1 {
-			return fmt.Errorf("gate %s limit %s must be >= 1, got %d", gateID, name, *value)
+			return fmt.Errorf("%s limit %s must be >= 1, got %d", scope, name, *value)
+		}
+	}
+	for model, value := range l.MaxConcurrentPerModel {
+		if value < 1 {
+			return fmt.Errorf("%s per-model concurrency for %s must be >= 1, got %d", scope, model, value)
 		}
 	}
 	return nil

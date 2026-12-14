@@ -9,14 +9,17 @@ mod catalog;
 mod chat;
 mod config;
 mod config_cmd;
+mod context_cap;
 mod doctor;
 mod e2e;
+mod errors;
 mod http;
 mod models;
 mod serve;
 mod setup;
-mod stats;
 mod sse;
+mod stats;
+mod tools;
 
 use std::process::ExitCode;
 
@@ -42,7 +45,12 @@ configuration (first match wins):
     OMLX_CONFIG                   config file (default ~/ai_suite/configs/omlx/env.json)
     OMLX_SETTINGS_PATH            OMLX settings (default ~/.omlx/settings.json)
     OMLX_LIMITS_JSON              proxy limits (max_concurrent, max_requests_per_minute, slot_ttl_secs)
-    OMLX_SERVE_JSON               proxy settings (port)
+    OMLX_SERVE_JSON               proxy settings (port, max_connections)
+
+context caps:
+    qwen4 models are capped at 300000 context tokens on every surface: the
+    models listing reports the cap, and chat/serve refuse an over-cap prompt
+    (chars/4 estimate) with a clear error instead of forwarding it
 ";
 
 fn main() -> ExitCode {

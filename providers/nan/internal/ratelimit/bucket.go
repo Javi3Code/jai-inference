@@ -78,6 +78,29 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
+// Refund returns one token to the bucket for key, capped at the burst. It
+// exists for the refusal paths: a request the relay turns away after
+// consuming a token must not have spent the caller's rate budget on a request
+// that never reached the upstream. An unknown key is a no-op: there is
+// nothing to refund, and inventing a bucket would resurrect a swept caller.
+func (l *Limiter) Refund(key string) {
+	if !l.Enabled() {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[key]
+	if !ok {
+		return
+	}
+	l.refill(b, l.clock())
+	if b.tokens < l.burst {
+		b.tokens++
+	}
+}
+
 // RetryAfter reports how long the caller must wait for key to have a token.
 // It is zero when the caller could proceed now, so a 429 can carry an honest
 // Retry-After instead of a guess.

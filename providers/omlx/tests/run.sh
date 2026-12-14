@@ -5,7 +5,27 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN="${OMLX_TEST_BIN:-$ROOT/target/release/omlx-client}"
+# The release binary lives either beside the crate (a standalone checkout) or in
+# the repository target directory (the usual workspace build). OMLX_TEST_BIN
+# names one directly and always wins.
+CRATE_BIN="$ROOT/target/release/omlx-client"
+WORKSPACE_BIN="$ROOT/../../target/release/omlx-client"
+resolve_bin() {
+    local candidate
+    if [ -n "${OMLX_TEST_BIN:-}" ]; then
+        printf '%s\n' "$OMLX_TEST_BIN"
+        return 0
+    fi
+    for candidate in "$CRATE_BIN" "$WORKSPACE_BIN"; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    # Nothing found: name the crate path, the failure message lists both tried.
+    printf '%s\n' "$CRATE_BIN"
+}
+BIN="$(resolve_bin)"
 FAKE="$ROOT/tests/fake_omlx.py"
 
 # Scratch lives outside the repository so it can never enter the diff.
@@ -103,7 +123,8 @@ test_binary_exists() {
     if [ -x "$BIN" ]; then
         pass "binary exists at $BIN"
     else
-        fail "binary exists at $BIN" "missing; run: cargo build --release"
+        fail "binary exists at $BIN" \
+            "missing; tried $CRATE_BIN and $WORKSPACE_BIN (or set OMLX_TEST_BIN); run: cargo build --release"
     fi
 }
 
@@ -1270,8 +1291,8 @@ PY2
     fi
 }
 
-test_serve_503_only_for_degenerate_config() {
-    local fixture="$TMP/env-proxy-zero.json" body code
+test_serve_refuses_degenerate_config_at_startup() {
+    local fixture="$TMP/env-proxy-zero.json" err code exited
     write_config_fixture "$fixture" "base_url=$BASE_URL" api_key=testkey
     python3 - "$fixture" <<'PY2'
 import json, sys
@@ -1280,19 +1301,50 @@ data = json.load(open(path, encoding="utf-8"))
 data["limits"] = {"max_concurrent": 0}
 json.dump(data, open(path, "w", encoding="utf-8"), indent=2)
 PY2
-    if ! start_proxy "$fixture"; then
-        fail "serve: 503 only for degenerate config (max_concurrent 0)" "could not start the proxy: $(cat "$TMP/proxy.err")"
+    # max_concurrent 0 is a degenerate limit: the limits layer refuses it at
+    # construction and `serve` exits non-zero naming the offending key and its
+    # accepted range, instead of starting a proxy that can never admit a
+    # request (or hanging on the first one).
+    PROXY_PORT=$(free_port)
+    env -u OMLX_BASE_URL -u OMLX_API_KEY OMLX_CONFIG="$fixture" OMLX_SETTINGS_PATH="$TMP/none.json" \
+        "$BIN" serve --port "$PROXY_PORT" >"$TMP/zero.out" 2>"$TMP/zero.err" &
+    PROXY_PID=$!
+    # Bound the wait: a serve that hangs must fail this test after 10s instead of
+    # parking the whole suite, and the pid is killed either way.
+    exited=0
+    local i=0
+    while [ "$i" -lt 100 ]; do
+        kill -0 "$PROXY_PID" 2>/dev/null || { exited=1; break; }
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ "$exited" -ne 1 ]; then
+        kill "$PROXY_PID" 2>/dev/null
+        sleep 0.2
+        kill -9 "$PROXY_PID" 2>/dev/null
+        wait "$PROXY_PID" 2>/dev/null
+        PROXY_PID=""
+        fail "serve: refuses a degenerate config (max_concurrent 0) at startup" \
+            "still running after 10s; killed instead of refusing the config"
         return
     fi
-    body=$(proxy_chat_post "$PROXY_PORT" "$TMP/zero.out")
+    wait "$PROXY_PID"
     code=$?
-    local healthz
-    healthz=$(curl -s -m 2 "http://127.0.0.1:$PROXY_PORT/healthz")
-    stop_proxy
-    if [ "$code" -eq 0 ] && [ "$body" = "503" ] && printf '%s' "$healthz" | grep -q '"ok"'; then
-        pass "serve: 503 only for degenerate config (max_concurrent 0)"
+    PROXY_PID=""
+    err=$(cat "$TMP/zero.err")
+    local missing=0
+    case "$err" in *max_concurrent*) ;; *) missing=1 ;; esac
+    case "$err" in *"at least 1"*) ;; *) missing=1 ;; esac
+    if [ "$code" -eq 0 ]; then
+        fail "serve: refuses a degenerate config (max_concurrent 0) at startup" "exited 0"
+    elif [ "$missing" -ne 0 ]; then
+        fail "serve: refuses a degenerate config (max_concurrent 0) at startup" \
+            "exit $code: $err"
+    elif curl -s -o /dev/null -m 1 "http://127.0.0.1:$PROXY_PORT/healthz"; then
+        fail "serve: refuses a degenerate config (max_concurrent 0) at startup" \
+            "a proxy is still answering on port $PROXY_PORT"
     else
-        fail "serve: 503 only for degenerate config (max_concurrent 0)" "status=$body healthz=$healthz"
+        pass "serve: refuses a degenerate config (max_concurrent 0) at startup"
     fi
 }
 
@@ -1813,6 +1865,79 @@ test_publish_check_detects_deny_terms() {
         pass "publish-check: no inventa blockers cuando el arbol esta limpio"
     else
         fail "publish-check: no inventa blockers cuando el arbol esta limpio" "$(cat "$TMP/pub-absent.txt")"
+    fi
+}
+
+# publish-check must keep flagging a short credential and any value that merely
+# starts with '!', while the Pi shell-lookup placeholder (`!echo ...`) and the
+# short fixture values stay quiet. Each case runs against a throwaway git
+# repository: publish-check resolves its root from its own location, so the
+# copy checks only that scratch tree and the real repository never carries a
+# secret-looking fixture.
+publish_check_probe() {
+    # $1 = scratch dir, $2 = apiKey value to commit, $3 = output file.
+    local dir="$1" value="$2" out="$3"
+    mkdir -p "$dir/tests"
+    cp "$ROOT/tests/publish-check.sh" "$dir/tests/publish-check.sh"
+    printf 'MIT\n' >"$dir/LICENSE"
+    printf '# fixture\n' >"$dir/README.md"
+    printf 'target/\n' >"$dir/.gitignore"
+    python3 - "$dir/models.json" "$value" <<'PY2'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump({"providers": {"nan": {"apiKey": sys.argv[2]}}}, fh)
+PY2
+    git -C "$dir" init -q >/dev/null 2>&1
+    git -C "$dir" add -A >/dev/null 2>&1
+    git -C "$dir" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture@example.com \
+        commit -qm fixture >/dev/null 2>&1
+    env OMLX_DENY_TERMS="$TMP/deny-none.txt" bash "$dir/tests/publish-check.sh" \
+        >"$out" 2>&1
+}
+
+test_publish_check_flags_short_and_bang_secrets() {
+    local out code
+    # A 7-character credential is a real secret: the floor must stay low.
+    out="$TMP/pub-short.txt"
+    publish_check_probe "$TMP/pub-short" "s3cr3t7" "$out"
+    code=$?
+    if [ "$code" -ne 0 ] && grep -q 'BLOCKER  a literal secret' "$out"; then
+        pass "publish-check: flag a short credential"
+    else
+        fail "publish-check: flag a short credential" "exit $code: $(cat "$out")"
+    fi
+
+    # Starting with '!' is not enough to be a shell lookup.
+    out="$TMP/pub-bang.txt"
+    publish_check_probe "$TMP/pub-bang" "!K3yLookupSecret" "$out"
+    code=$?
+    if [ "$code" -ne 0 ] && grep -q 'BLOCKER  a literal secret' "$out"; then
+        pass "publish-check: flag a value starting with ! that is not a shell lookup"
+    else
+        fail "publish-check: flag a value starting with ! that is not a shell lookup" \
+            "exit $code: $(cat "$out")"
+    fi
+
+    # The shell-lookup placeholder and short fixture values stay quiet.
+    out="$TMP/pub-shell.txt"
+    publish_check_probe "$TMP/pub-shell" "!echo never-send-me" "$out"
+    code=$?
+    if [ "$code" -eq 0 ] && grep -q 'no literal secrets in the tracked tree' "$out" &&
+        grep -q 'no literal secrets anywhere in the history' "$out"; then
+        pass "publish-check: keep the shell-lookup placeholder quiet"
+    else
+        fail "publish-check: keep the shell-lookup placeholder quiet" \
+            "exit $code: $(cat "$out")"
+    fi
+
+    out="$TMP/pub-fixture.txt"
+    publish_check_probe "$TMP/pub-fixture" "local-key" "$out"
+    code=$?
+    if [ "$code" -eq 0 ] && grep -q 'no literal secrets in the tracked tree' "$out" &&
+        grep -q 'no literal secrets anywhere in the history' "$out"; then
+        pass "publish-check: keep the short fixture value quiet"
+    else
+        fail "publish-check: keep the short fixture value quiet" "exit $code: $(cat "$out")"
     fi
 }
 
@@ -2643,7 +2768,8 @@ test_binary_exists
 
 if [ ! -x "$BIN" ]; then
     printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
-    printf 'aborting: build the binary first (cargo build --release)\n'
+    printf 'aborting: build the binary first (cargo build --release); tried %s and %s\n' \
+        "$CRATE_BIN" "$WORKSPACE_BIN"
     exit 1
 fi
 
@@ -2669,6 +2795,7 @@ test_init_config_creates_private_file
 test_init_config_is_idempotent
 test_init_config_dry_run_writes_nothing
 test_publish_check_detects_deny_terms
+test_publish_check_flags_short_and_bang_secrets
 test_setup_writes_the_chosen_model
 test_setup_dry_run_writes_nothing
 test_setup_rejects_unknown_model
@@ -2711,7 +2838,7 @@ test_serve_backpressure_blocks_instead_of_failing
 test_serve_backpressure_headers_report_queue_wait
 test_serve_token_admission_blocks_and_refunds
 test_serve_healthz_unthrottled_while_saturated
-test_serve_503_only_for_degenerate_config
+test_serve_refuses_degenerate_config_at_startup
 test_serve_limits_env_beats_config_file
 test_serve_request_log_appends_one_line_per_request
 test_serve_forwards_request_body_byte_for_byte
@@ -2745,6 +2872,30 @@ if [ -f "$ROOT/tests/run-bash.sh" ]; then
     else
         FAIL=$((FAIL + 1))
         FAILED="$FAILED bash-extension-suite"
+    fi
+fi
+
+# The Pi models.json suite needs neither the binary nor the fake upstream: it
+# stubs the model list and runs in its own scratch directory, so it also runs on
+# its own with `bash tests/pi-sync.sh`.
+if [ -f "$ROOT/tests/pi-sync.sh" ]; then
+    if bash "$ROOT/tests/pi-sync.sh"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        FAILED="$FAILED pi-sync-suite"
+    fi
+fi
+
+# The canary upgrade suite needs neither the binary nor a server: install.sh runs
+# against stub tools in its own scratch directory, so it also runs on its own
+# with `bash tests/install-canary.sh`.
+if [ -f "$ROOT/tests/install-canary.sh" ]; then
+    if bash "$ROOT/tests/install-canary.sh"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        FAILED="$FAILED install-canary-suite"
     fi
 fi
 

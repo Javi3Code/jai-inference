@@ -1,0 +1,1027 @@
+#!/usr/bin/env bash
+# install-gentle-shell.sh — install nan-proxy as a launchd service so Gentle Shell
+# (Pi-based) can point its nan provider at a running, metered relay, and point
+# that provider at the relay with --wire-pi.
+#
+# Idempotent: running it twice replaces the job and the binary, never duplicates
+# them, and a second --wire-pi is a no-op. It never prints or copies a
+# credential: the caller's Authorization header stays with the caller, the gates
+# artifact carries no secret, and models.json is never echoed.
+#
+# The launchd job it writes is only written while that job runs the binary this
+# installer installs: the label is fixed, so a plist at that path running another
+# binary is somebody else's job. It is refused and left byte-identical, the same
+# ownership rule the omlx installer follows, and --uninstall leaves it alone too.
+#
+# Usage:
+#     bash scripts/install-gentle-shell.sh <gates.json> [--limits FILE] [--wire-pi] [options]
+#     bash scripts/install-gentle-shell.sh --uninstall [--unwire-pi]
+#     bash scripts/install-gentle-shell.sh --pi-only --wire-pi|--unwire-pi
+#
+# Options:
+#     --gates FILE   rendered gates artifact (same as the positional argument)
+#     --limits FILE  local limits override to run the job with. The file is
+#                    validated before anything is copied or written: it must be
+#                    a JSON object whose stated numbers are whole numbers >= 1,
+#                    with a per-model map that never sums above maxConcurrent.
+#                    An incoherent file is refused with the offending value
+#                    named, and nothing is installed, copied or launched. A
+#                    valid file is copied beside the gates artifact and named in
+#                    the job's ProgramArguments as --limits <copy>, so a
+#                    launchd-hosted relay meters with it instead of with the
+#                    gate alone. The relay merges it field by field over the
+#                    gate's numbers. Without this flag no --limits argument is
+#                    written at all: the job stays byte-identical to the one
+#                    this installer has always produced. --uninstall removes the
+#                    copy the job names.
+#     --listen ADDR  listen address (default 127.0.0.1:8083)
+#     --wire-pi      point providers.nan.baseUrl in Pi's models.json at
+#                    http://<listen>/v1, after the relay answers /healthz,
+#                    install the model-list refresh described below, and run
+#                    that installed refresh once so the catalog is right at
+#                    install time.
+#                    Only that value is written: every other provider, every
+#                    other field of the nan block and the file's key order are
+#                    preserved, the previous file is copied once to
+#                    <models>.nan-wire.bak, the write is atomic and the mode is
+#                    kept. Without this flag models.json is not touched and no
+#                    refresh agent is installed.
+#     --unwire-pi    restore the base URL that the pre-wire backup recorded,
+#                    only while providers.nan.baseUrl still points at this
+#                    relay; a value edited since is never overwritten. Pass the
+#                    same --listen the wiring used, or the restore can see a
+#                    different relay URL and leave the file alone. With
+#                    --uninstall it also removes the daily refresh agent.
+#     --pi-only      do only the Pi step --wire-pi/--unwire-pi names: no build,
+#                    no binary, no gates artifact, no launchd job
+#     --dry-run      print what it would write; change nothing
+#     --no-build     reuse the existing bin/nan-proxy
+#     --uninstall    stop the job, remove the plist and the installed binary
+#     -h, --help     this help
+#
+# Environment:
+#     NAN_INSTALL_PREFIX   binary directory (default ~/.local/bin, the same
+#                          stable path the omlx installer uses)
+#     NAN_GATES_PATH       where the gates copy goes (default
+#                          ~/ai_suite/configs/nan/gates.json)
+#     NAN_LIMITS_PATH      where the --limits copy goes (default
+#                          ~/ai_suite/configs/nan/limits.json, beside the gates
+#                          copy)
+#     NAN_GENTLE_DIR       Gentle Shell install (default ~/.gentle-shell)
+#     NAN_PI_MODELS_PATH   the models.json to wire (default
+#                          $NAN_GENTLE_DIR/agent/models.json)
+#     NAN_SYNC_DIR         where the daily refresh script and its helper are
+#                          installed (default $NAN_INSTALL_PREFIX/nan-model-sync)
+#     NAN_SYNC_INSTALL_TIMEOUT
+#                          seconds the one refresh after wiring may take
+#                          (default 20); on expiry the refresh is stopped, the
+#                          wiring stays and the install still succeeds
+#     NAN_PROXY_RETRIES, NAN_PROXY_RESPONSE_HEADER_TIMEOUT,
+#     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_BUDGET_STATE,
+#     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; the proxy's own
+#                          defaults apply when unset
+#
+# Pi wiring: the relay is only used once Pi talks to it, and a plain install
+# leaves models.json pointing at the metered upstream. --wire-pi rewrites
+# providers.nan.baseUrl and nothing else, and it refuses rather than rewrites: a
+# models.json that is not a JSON object, a non-object providers or
+# providers.nan, a non-string baseUrl and a file it cannot read all leave the
+# file byte-identical. --unwire-pi puts the recorded value back only while the
+# current one is still this relay's, so a newer edit survives. The backup is
+# written once and never deleted: it holds the URL from before the first wire.
+#
+# The refresh at install: once the base URL is wired and the installed copy
+# exists, this installer runs that copy once, before the agent is started, so
+# the catalog is correct the moment the provider points at the relay. The run is
+# bounded by NAN_SYNC_INSTALL_TIMEOUT seconds and it is never fatal: when the key
+# cannot be resolved or the endpoint is unavailable, the installer says which
+# command to run and leaves the baseUrl wiring in place, and the agent's next
+# run picks the refresh up. Refreshing before the agent is loaded keeps one
+# writer on models.json at a time.
+#
+# The daily refresh: --wire-pi also installs scripts/sync-models.sh and its
+# helper under NAN_SYNC_DIR and writes the launchd agent
+# com.javitxy.nan-model-sync, which runs the installed copy once at every launchd
+# load (RunAtLoad) and once a day at 04:17 local time (StartCalendarInterval). It
+# is the same manual command on a schedule: it reads the known NaN models
+# endpoint (https://api.nan.builders/v1/models) directly, not the
+# relay, and rewrites only providers.nan.models -- the relay's own /v1/models
+# hop reproducibly answers HTTP 400 from the vendor while a direct call with the
+# same key answers 200. The plist carries no --url, so the launcher's own
+# default applies. No credential is on that command line, in the plist or in a
+# file this sync writes: at run time the helper reads NAN_API_KEY when that is
+# set, and otherwise the keychain item NAN_KEY
+# (security find-generic-password -s NAN_KEY -w), which is the same item this
+# workspace's task -g nan:key / nan:check / nan:bruno use. A plist at that path
+# running another program is refused and left byte-identical, and a plist this
+# installer already owns is never overwritten; remove it to change the schedule.
+# A plain install writes no agent, and only --uninstall --unwire-pi removes the
+# job and its installed copy.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LABEL="com.javitxy.nan-proxy"
+PREFIX="${NAN_INSTALL_PREFIX:-$HOME/.local/bin}"
+BIN="$PREFIX/nan-proxy"
+PLIST_DIR="$HOME/Library/LaunchAgents"
+PLIST="$PLIST_DIR/$LABEL.plist"
+LABEL_SYNC="com.javitxy.nan-model-sync"
+PLIST_SYNC="$PLIST_DIR/$LABEL_SYNC.plist"
+SYNC_DIR="${NAN_SYNC_DIR:-$PREFIX/nan-model-sync}"
+SYNC_SCRIPT="$SYNC_DIR/sync-models.sh"
+SYNC_HELPER="$SYNC_DIR/sync_models.py"
+LOG_SYNC="$HOME/Library/Logs/nan-model-sync.log"
+# The daily refresh hour, in the machine's local time zone.
+SYNC_HOUR=4
+SYNC_MINUTE=17
+# The wall-clock bound on the one refresh this install runs after wiring. It
+# bounds the installed launcher, never the whole install.
+SYNC_INSTALL_TIMEOUT="${NAN_SYNC_INSTALL_TIMEOUT:-20}"
+GATES_TARGET="${NAN_GATES_PATH:-$HOME/ai_suite/configs/nan/gates.json}"
+LIMITS_TARGET="${NAN_LIMITS_PATH:-$(dirname "$GATES_TARGET")/limits.json}"
+LOG="$HOME/Library/Logs/nan-proxy.log"
+GENTLE_DIR="${NAN_GENTLE_DIR:-$HOME/.gentle-shell}"
+MODELS="${NAN_PI_MODELS_PATH:-$GENTLE_DIR/agent/models.json}"
+LISTEN="127.0.0.1:8083"
+GATES=""
+LIMITS=""
+DRY_RUN=0
+DO_BUILD=1
+UNINSTALL=0
+WIRE_PI=0
+UNWIRE_PI=0
+PI_ONLY=0
+
+# Resilience knobs forwarded to the job when set in the environment.
+PASS_THROUGH="NAN_PROXY_RETRIES NAN_PROXY_RESPONSE_HEADER_TIMEOUT NAN_PROXY_REQUEST_TIMEOUT NAN_PROXY_BUDGET_STATE NAN_PROXY_USAGE_LOG"
+
+# Prints the header comment only: stop at the first non-comment line, so the
+# help can never leak source code the way a fixed line range did.
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
+say() { printf '%s\n' "$1"; }
+did() { printf 'install: %s\n' "$1"; }
+would() { printf 'install: would %s\n' "$1"; }
+
+gates_hint() {
+    printf 'install: no gates artifact given. Render one in the platform repository:\n' >&2
+    printf '  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>\n' >&2
+    printf 'then pass it here as a positional argument or with --gates.\n' >&2
+    printf 'This installer never invents limits.\n' >&2
+}
+
+# The rules the relay applies to a limits object when it loads it (the gate
+# schema in internal/gates): a JSON object whose stated numbers are whole
+# numbers >= 1, and a per-model map of whole numbers >= 1 that subdivides
+# maxConcurrent instead of exceeding it. Prints one reason and returns 1 when the
+# relay would refuse the file, prints nothing and returns 0 when it would accept
+# it. Run before anything is copied or written: an incoherent override installed
+# into the job would leave the relay failing at launchd startup instead, where
+# the operator sees the port closed and no explanation.
+#
+# A partial override states only some of the object and the relay merges it over
+# the gate, so the subdivision rule runs only when this file states maxConcurrent
+# itself: without it the whole the map must fit under is the gate's, unknown here.
+limits_problem() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'cannot be validated: python3 is not on PATH\n'
+        return 1
+    fi
+    python3 -c '
+import json
+import sys
+
+path = sys.argv[1]
+
+
+def refuse(message):
+    print(message)
+    raise SystemExit(1)
+
+
+try:
+    with open(path, encoding="utf-8") as handle:
+        raw = handle.read()
+except OSError as exc:
+    refuse("cannot be read: %s" % exc)
+try:
+    data = json.loads(raw)
+except ValueError as exc:
+    refuse("is not valid JSON: %s" % exc)
+if not isinstance(data, dict):
+    refuse(
+        "must be a JSON object, the same shape a gate limits field carries, not %s"
+        % type(data).__name__
+    )
+
+
+def positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+for name in ("maxConcurrent", "requestsPerMinute", "slotTtlSecs"):
+    if name in data and not positive_int(data[name]):
+        refuse("%s must be a whole number >= 1, got %s" % (name, json.dumps(data[name])))
+
+if "maxConcurrentPerModel" in data:
+    per_model = data["maxConcurrentPerModel"]
+    if not isinstance(per_model, dict):
+        refuse(
+            "maxConcurrentPerModel must be a JSON object of model -> whole number >= 1, got %s"
+            % json.dumps(per_model)
+        )
+    for model, value in per_model.items():
+        if not positive_int(value):
+            refuse(
+                "maxConcurrentPerModel[%s] must be a whole number >= 1, got %s"
+                % (json.dumps(model), json.dumps(value))
+            )
+    whole = data.get("maxConcurrent")
+    if positive_int(whole):
+        for model, value in per_model.items():
+            if value > whole:
+                refuse(
+                    "maxConcurrentPerModel[%s] is %d, above maxConcurrent %d"
+                    % (json.dumps(model), value, whole)
+                )
+        total = sum(per_model.values())
+        if total > whole:
+            refuse("per-model concurrency sums to %d, above maxConcurrent %d" % (total, whole))
+' "$1"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --gates)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || { printf 'install: --gates needs a file\n' >&2; exit 2; }
+            if [ -n "$GATES" ]; then printf 'install: gates given twice: %s and %s\n' "$GATES" "$2" >&2; exit 2; fi
+            GATES="$2"; shift 2 ;;
+        --gates=*)
+            [ -n "${1#--gates=}" ] || { printf 'install: --gates needs a file\n' >&2; exit 2; }
+            if [ -n "$GATES" ]; then printf 'install: gates given twice: %s and %s\n' "$GATES" "${1#--gates=}" >&2; exit 2; fi
+            GATES="${1#--gates=}"; shift ;;
+        --limits)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || { printf 'install: --limits needs a file\n' >&2; exit 2; }
+            if [ -n "$LIMITS" ]; then printf 'install: limits given twice: %s and %s\n' "$LIMITS" "$2" >&2; exit 2; fi
+            LIMITS="$2"; shift 2 ;;
+        --limits=*)
+            [ -n "${1#--limits=}" ] || { printf 'install: --limits needs a file\n' >&2; exit 2; }
+            if [ -n "$LIMITS" ]; then printf 'install: limits given twice: %s and %s\n' "$LIMITS" "${1#--limits=}" >&2; exit 2; fi
+            LIMITS="${1#--limits=}"; shift ;;
+        --listen)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || { printf 'install: --listen needs an address\n' >&2; exit 2; }
+            LISTEN="$2"; shift 2 ;;
+        --listen=*) LISTEN="${1#--listen=}"; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --no-build) DO_BUILD=0; shift ;;
+        --uninstall) UNINSTALL=1; shift ;;
+        --wire-pi) WIRE_PI=1; shift ;;
+        --unwire-pi) UNWIRE_PI=1; shift ;;
+        --pi-only) PI_ONLY=1; shift ;;
+        -h | --help) usage; exit 0 ;;
+        -*) printf 'install: unknown argument %s\n' "$1" >&2; exit 2 ;;
+        *)
+            if [ -n "$GATES" ]; then printf 'install: gates given twice: %s and %s\n' "$GATES" "$1" >&2; exit 2; fi
+            GATES="$1"; shift ;;
+    esac
+done
+
+RELAY_URL="http://$LISTEN/v1"
+
+if [ "$WIRE_PI" -eq 1 ] && [ "$UNWIRE_PI" -eq 1 ]; then
+    printf 'install: --wire-pi and --unwire-pi are mutually exclusive: the second undoes the first\n' >&2
+    exit 2
+fi
+if [ "$PI_ONLY" -eq 1 ] && [ "$WIRE_PI" -eq 0 ] && [ "$UNWIRE_PI" -eq 0 ]; then
+    printf 'install: --pi-only needs --wire-pi or --unwire-pi; it only narrows what they do\n' >&2
+    exit 2
+fi
+if [ "$UNINSTALL" -eq 1 ] && [ "$WIRE_PI" -eq 1 ]; then
+    printf 'install: --uninstall cannot also wire the provider; use --unwire-pi to undo a wiring\n' >&2
+    exit 2
+fi
+if [ "$UNINSTALL" -eq 1 ] && [ "$PI_ONLY" -eq 1 ]; then
+    printf 'install: --pi-only does not combine with --uninstall; --uninstall --unwire-pi does both\n' >&2
+    exit 2
+fi
+
+# A bound that cannot be compared would leave the post-wire refresh unbounded.
+case "$SYNC_INSTALL_TIMEOUT" in
+    '' | *[!0-9]* | 0)
+        printf 'install: NAN_SYNC_INSTALL_TIMEOUT must be a whole number of seconds above zero; using 20\n' >&2
+        SYNC_INSTALL_TIMEOUT=20
+        ;;
+esac
+
+# ------------------------------------------------------------- Pi wiring ---
+
+# The only writer of models.json. One implementation for both directions: the
+# helper validates the whole document before it opens anything for writing, so
+# every refusal leaves the file byte-identical, and nothing it prints can be the
+# content of the file -- only the provider, the URL and the path.
+pi_step() {
+    local direction="$1" apply="$2"
+    python3 - "$MODELS" "$direction" "$apply" "$RELAY_URL" <<'PY'
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+path, direction, apply, relay = (
+    os.path.realpath(sys.argv[1]),
+    sys.argv[2],
+    sys.argv[3] == "1",
+    sys.argv[4],
+)
+
+
+def fail(message):
+    sys.stderr.write("install: %s\n" % message)
+    raise SystemExit(1)
+
+
+def shown(value):
+    """A URL with any userinfo removed: a base URL may carry a credential."""
+    if value is None:
+        return "unset"
+    if not isinstance(value, str):
+        return "a non-string value"
+    return re.sub(r"//[^/@]*@", "//", value)
+
+
+def backup_of(path):
+    return path + ".nan-wire.bak"
+
+
+def sync_directory(directory):
+    """Make the rename durable, best effort: a failure here cannot corrupt."""
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def write_atomic(path, text, mode):
+    """Write ``text`` beside ``path`` and rename it into place, or not at all."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".models.", suffix=".json")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+        sync_directory(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load(path):
+    """Read and validate the document; every refusal happens before any write."""
+    if not os.path.exists(path):
+        fail("no models.json at %s; nothing was written" % path)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        fail("%s cannot be read: %s; nothing was written" % (path, exc))
+    if not text.strip():
+        fail("%s is empty; nothing was written" % path)
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        fail("%s is not valid JSON: %s; nothing was written" % (path, exc))
+    if not isinstance(data, dict):
+        fail("%s must contain a JSON object at the top level; nothing was written" % path)
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        fail("%s has a non-object providers key; nothing was written" % path)
+    block = providers.get("nan")
+    if block is None:
+        fail("no providers.nan block in %s to point at the relay; nothing was written" % path)
+    if not isinstance(block, dict):
+        fail("%s has a non-object providers.nan entry; nothing was written" % path)
+    base = block.get("baseUrl")
+    if base is not None and not isinstance(base, str):
+        fail("%s has a non-string providers.nan.baseUrl; nothing was written" % path)
+    return data, block, base, text
+
+
+def write_block(data, block, text, path, replace, removed):
+    """Replace (or delete) one key of the block and commit the file atomically."""
+    if removed:
+        block.pop("baseUrl", None)
+    else:
+        block["baseUrl"] = replace
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if rendered == text:
+        print("install: providers.nan.baseUrl already holds the requested value; %s is unchanged" % path)
+        return
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError as exc:
+        fail("cannot stat %s: %s; nothing was written" % (path, exc))
+    write_atomic(path, rendered, mode)
+
+
+data, block, base, text = load(path)
+
+if direction == "wire":
+    if base == relay:
+        print("install: providers.nan already points at %s" % relay)
+        raise SystemExit(0)
+    if not apply:
+        print("install: would point providers.nan.baseUrl at %s (was %s)" % (relay, shown(base)))
+        if not os.path.exists(backup_of(path)):
+            print("install: would back the current file up to %s" % backup_of(path))
+        print("install: would rewrite only that value in %s" % path)
+        raise SystemExit(0)
+    backup = backup_of(path)
+    if not os.path.exists(backup):
+        try:
+            shutil.copy2(path, backup)
+        except OSError as exc:
+            fail("cannot copy %s to %s, nothing was written: %s" % (path, backup, exc))
+        print("install: backed up the pre-wire file to %s" % backup)
+    else:
+        print("install: kept the pre-wire backup %s (it records the first wire)" % backup)
+    write_block(data, block, text, path, relay, False)
+    print("install: pointed providers.nan.baseUrl at %s in %s" % (relay, path))
+    raise SystemExit(0)
+
+if direction != "unwire":
+    fail("unknown Pi step %s" % direction)
+
+if base != relay:
+    print(
+        "install: left providers.nan.baseUrl alone at %s; only %s is restored"
+        % (shown(base), relay)
+    )
+    raise SystemExit(0)
+
+backup = backup_of(path)
+if not os.path.exists(backup):
+    if apply:
+        fail("no pre-wire backup at %s; set providers.nan.baseUrl back by hand" % backup)
+    print("install: would refuse: no pre-wire backup at %s; %s would be left alone" % (backup, path))
+    raise SystemExit(0)
+
+try:
+    with open(backup_of(path), encoding="utf-8") as handle:
+        previous_text = handle.read()
+except OSError as exc:
+    fail("cannot read the pre-wire backup %s: %s" % (backup, exc))
+try:
+    previous = json.loads(previous_text)
+except ValueError as exc:
+    fail("the pre-wire backup %s is not valid JSON: %s" % (backup, exc))
+previous_providers = previous.get("providers") if isinstance(previous, dict) else None
+previous_block = (
+    previous_providers.get("nan") if isinstance(previous_providers, dict) else None
+)
+if not isinstance(previous_block, dict):
+    fail("the pre-wire backup %s records no providers.nan block; set it back by hand" % backup)
+
+if "baseUrl" not in previous_block:
+    if not apply:
+        print("install: would remove providers.nan.baseUrl; the pre-wire block had none")
+        raise SystemExit(0)
+    write_block(data, block, text, path, None, True)
+    print("install: removed providers.nan.baseUrl in %s; the pre-wire block had none" % path)
+    raise SystemExit(0)
+
+restore = previous_block["baseUrl"]
+if not isinstance(restore, str) or not restore.strip():
+    fail("the pre-wire backup %s records an unusable baseUrl; set it back by hand" % backup)
+if restore == relay:
+    print("install: the pre-wire backup already records %s; %s is unchanged" % (relay, path))
+    raise SystemExit(0)
+if not apply:
+    print("install: would restore providers.nan.baseUrl to %s in %s" % (shown(restore), path))
+    raise SystemExit(0)
+write_block(data, block, text, path, restore, False)
+print("install: restored providers.nan.baseUrl to %s in %s" % (shown(restore), path))
+PY
+}
+
+# One call site for both modes: a dry run plans, a real run writes, and a
+# refusal from the helper says that the file was not modified.
+run_pi_step() {
+    local direction="$1"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if ! pi_step "$direction" 0; then
+            printf 'install: %s was not modified\n' "$MODELS" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if ! pi_step "$direction" 1; then
+        printf 'install: %s was not modified\n' "$MODELS" >&2
+        return 1
+    fi
+}
+
+# --pi-only and a lone --unwire-pi do the wiring and nothing else. This step is
+# not macOS-specific and needs no relay: it only edits models.json, which is why
+# the tests can exercise the real write without a launchd job.
+if [ "$PI_ONLY" -eq 1 ] || { [ "$UNWIRE_PI" -eq 1 ] && [ "$UNINSTALL" -eq 0 ]; }; then
+    if [ "$UNWIRE_PI" -eq 1 ]; then
+        run_pi_step unwire || exit 1
+    else
+        run_pi_step wire || exit 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "install: dry run; nothing was written"
+    fi
+    exit 0
+fi
+
+# macOS-first: the job is a launchd agent, so anything else would half-work.
+if [ "$(uname -s)" != "Darwin" ]; then
+    printf 'install: this installer is macOS-only (launchd); on other platforms run the relay via scripts/start.sh under your own supervisor\n' >&2
+    exit 2
+fi
+
+# ------------------------------------------------------- launchd ownership ---
+
+# The executable an existing job runs; nothing when it cannot be read. Only
+# ProgramArguments[0] is printed, never another field, so a log path or a HOME
+# value stays put.
+program_of() {
+    [ -f "$1" ] || return 0
+    command -v plutil >/dev/null 2>&1 || return 0
+    plutil -extract ProgramArguments.0 raw -o - "$1" 2>/dev/null || true
+}
+
+plist_owner() { program_of "$PLIST"; }
+
+# The --limits file an existing job names, or nothing. The scan is bounded: an
+# array longer than this was not written here, and it is left alone anyway.
+plist_limits() {
+    local i=0 prev="" value
+    [ -f "$PLIST" ] || return 0
+    command -v plutil >/dev/null 2>&1 || return 0
+    while [ "$i" -lt 32 ]; do
+        value="$(plutil -extract "ProgramArguments.$i" raw -o - "$PLIST" 2>/dev/null || true)"
+        [ -n "$value" ] || return 0
+        if [ "$prev" = "--limits" ]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+        prev="$value"
+        i=$((i + 1))
+    done
+}
+
+# One reading of "is this plist ours": it is, when it is absent or when it runs
+# the binary this installer installs. Anything else keeps its bytes and its job.
+PLIST_OURS=1
+PLIST_OWNER="$(plist_owner)"
+if [ -f "$PLIST" ] && [ "$PLIST_OWNER" != "$BIN" ]; then
+    PLIST_OURS=0
+fi
+
+# The same reading for the daily refresh agent, which is only ever written with
+# --wire-pi and removed with --uninstall --unwire-pi.
+SYNC_OWNER="$(program_of "$PLIST_SYNC")"
+PLIST_SYNC_OURS=1
+if [ -f "$PLIST_SYNC" ] && [ "$SYNC_OWNER" != "$SYNC_SCRIPT" ]; then
+    PLIST_SYNC_OURS=0
+fi
+
+# --------------------------------------------------------------- uninstall ---
+
+if [ "$UNINSTALL" -eq 1 ]; then
+    # Read before the plist is removed: the copy it names is this installer's
+    # artifact and goes with the job that used it. A copy no job names is left
+    # where it is -- deleting a limits file a hand-written job still starts with
+    # would be the destructive reading of this flag.
+    LIMITS_REF=""
+    if [ "$PLIST_OURS" -eq 1 ]; then
+        LIMITS_REF="$(plist_limits)"
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "$PLIST_OURS" -eq 1 ]; then
+            would "stop the launchd job $LABEL"
+            would "remove $PLIST"
+        else
+            say "install: $PLIST runs ${PLIST_OWNER:-an unreadable path}; it would be left alone"
+        fi
+        if [ -n "$LIMITS_REF" ]; then
+            would "remove the limits override at $LIMITS_REF"
+        fi
+        would "remove $BIN"
+        if [ "$UNWIRE_PI" -eq 1 ]; then
+            if [ "$PLIST_SYNC_OURS" -eq 1 ] && [ -f "$PLIST_SYNC" ]; then
+                would "stop the launchd job $LABEL_SYNC"
+                would "remove $PLIST_SYNC"
+                would "remove the daily model refresh at $SYNC_SCRIPT"
+            elif [ -f "$PLIST_SYNC" ]; then
+                say "install: $PLIST_SYNC runs ${SYNC_OWNER:-an unreadable path}; it would be left alone"
+            fi
+            run_pi_step unwire || exit 1
+        fi
+        say "install: the gates copy at $GATES_TARGET and the budget state file are left alone"
+        exit 0
+    fi
+    if [ "$PLIST_OURS" -eq 1 ]; then
+        launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+        did "stopped the launchd job $LABEL (if it was loaded)"
+        if [ -f "$PLIST" ]; then rm -f "$PLIST" && did "removed $PLIST"; fi
+    else
+        say "install: left $PLIST alone (it runs ${PLIST_OWNER:-an unreadable path}, not $BIN)"
+    fi
+    if [ -f "$LIMITS_REF" ]; then rm -f "$LIMITS_REF" && did "removed the limits override at $LIMITS_REF"; fi
+    if [ -f "$BIN" ]; then rm -f "$BIN" && did "removed $BIN"; fi
+    if [ "$UNWIRE_PI" -eq 1 ]; then
+        if [ "$PLIST_SYNC_OURS" -eq 1 ] && [ -f "$PLIST_SYNC" ]; then
+            launchctl bootout "gui/$(id -u)/$LABEL_SYNC" 2>/dev/null || true
+            did "stopped the launchd job $LABEL_SYNC (if it was loaded)"
+            if [ -f "$PLIST_SYNC" ]; then rm -f "$PLIST_SYNC" && did "removed $PLIST_SYNC"; fi
+            rm -f "$SYNC_SCRIPT" "$SYNC_HELPER"
+            did "removed the daily model refresh at $SYNC_SCRIPT"
+        elif [ -f "$PLIST_SYNC" ]; then
+            say "install: left $PLIST_SYNC alone (it runs ${SYNC_OWNER:-an unreadable path}, not $SYNC_SCRIPT)"
+        fi
+        run_pi_step unwire || exit 1
+    else
+        say "install: models.json was not touched; re-run with --unwire-pi to put providers.nan.baseUrl back"
+    fi
+    say "install: the gates copy at $GATES_TARGET and the budget state file are left alone"
+    exit 0
+fi
+
+# ------------------------------------------------------------------- gates ---
+
+if [ -z "$GATES" ]; then
+    gates_hint
+    exit 2
+fi
+
+if [ ! -f "$GATES" ]; then
+    printf 'install: no gates artifact at %s\n' "$GATES" >&2
+    gates_hint
+    exit 2
+fi
+
+if [ -n "$LIMITS" ] && [ ! -f "$LIMITS" ]; then
+    printf 'install: no limits override at %s\n' "$LIMITS" >&2
+    printf 'install: write the limits object first, or drop --limits to run the job against the gate as rendered\n' >&2
+    printf 'install: the object has the shape of a gate limits field; docs/gates-settings.md carries one ready to copy\n' >&2
+    exit 2
+fi
+
+# The same judgement the relay would make at startup, made here before anything
+# is copied or a plist is written: an incoherent override must never become the
+# job's --limits argument, where launchd would retry the relay's refusal behind
+# a closed port. Refused here, nothing is installed and nothing is restarted.
+if [ -n "$LIMITS" ]; then
+    if ! problem="$(limits_problem "$LIMITS")"; then
+        printf 'install: invalid limits override at %s: %s\n' "$LIMITS" "$problem" >&2
+        printf 'install: fix the limits object first; the relay refuses the same file at startup\n' >&2
+        printf 'install: nothing was built, copied or started\n' >&2
+        exit 2
+    fi
+fi
+
+# A job this installer did not write is not replaced, whatever the flags asked
+# for: the label is fixed, so a foreign binary at that path owns the slot. This
+# is checked before the build, so a refusal leaves no half-installed state.
+if [ "$PLIST_OURS" -eq 0 ]; then
+    printf "install: %s runs %s, not %s; it is not this installer's to replace\n" \
+        "$PLIST" "${PLIST_OWNER:-an unreadable path}" "$BIN" >&2
+    printf 'install: nothing was built, copied or started\n' >&2
+    printf 'install: to let this installer own that path: launchctl bootout gui/%s/%s, remove %s, then re-run\n' \
+        "$(id -u)" "$LABEL" "$PLIST" >&2
+    exit 2
+fi
+
+# The same rule for the daily refresh agent, and only when this run asked for
+# it: a plain install never looks at that path.
+if [ "$WIRE_PI" -eq 1 ] && [ "$PLIST_SYNC_OURS" -eq 0 ]; then
+    printf "install: %s runs %s, not %s; it is not this installer's to replace\n" \
+        "$PLIST_SYNC" "${SYNC_OWNER:-an unreadable path}" "$SYNC_SCRIPT" >&2
+    printf 'install: nothing was built, copied or started\n' >&2
+    printf 'install: to let this installer own that path: launchctl bootout gui/%s/%s, remove %s, then re-run\n' \
+        "$(id -u)" "$LABEL_SYNC" "$PLIST_SYNC" >&2
+    exit 2
+fi
+
+# ------------------------------------------------------------------- build ---
+
+BUILT="$ROOT/bin/nan-proxy"
+if [ "$DO_BUILD" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        would "build with go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy"
+    else
+        say "install: building (go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy)"
+        mkdir -p "$ROOT/bin"
+        if ! (cd "$ROOT" && go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy); then
+            printf 'install: the build failed; run it directly to see why\n' >&2
+            exit 1
+        fi
+        did "built $BUILT"
+    fi
+elif [ ! -x "$BUILT" ]; then
+    printf 'install: --no-build but no binary at %s; build it first: cd %s && go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy\n' "$BUILT" "$ROOT" >&2
+    exit 2
+fi
+
+# ------------------------------------------------------- resilience knobs ---
+
+ENV_XML=""
+FORWARDED=""
+for name in $PASS_THROUGH; do
+    value="${!name:-}"
+    if [ -n "$value" ]; then
+        escaped="$(printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+        ENV_XML="$ENV_XML    <key>$name</key>
+    <string>$escaped</string>
+"
+        FORWARDED="$FORWARDED $name"
+    fi
+done
+
+if [ -z "$FORWARDED" ]; then
+    say "install: no resilience knobs set in the environment; the proxy's own defaults apply"
+else
+    say "install: forwarding into the job:$FORWARDED"
+fi
+
+# ------------------------------------------------------------------ plist ---
+
+# The two extra ProgramArguments entries, or nothing at all. Written inline so
+# the plist without --limits stays byte-identical to the one this installer has
+# always produced: a substitution that expanded to an empty line would not.
+limits_arguments() {
+    [ -n "$LIMITS" ] || return 0
+    printf '\n        <string>--limits</string>\n        <string>%s</string>' "$LIMITS_TARGET"
+}
+
+plist_text() {
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$BIN</string>
+        <string>--gates</string>
+        <string>$GATES_TARGET</string>$(limits_arguments)
+        <string>--listen</string>
+        <string>$LISTEN</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+$ENV_XML    </dict>
+    <key>StandardOutPath</key>
+    <string>$LOG</string>
+    <key>StandardErrorPath</key>
+    <string>$LOG</string>
+</dict>
+</plist>
+PLIST
+}
+
+# ------------------------------------------------------- daily refresh ---
+
+sync_plist_text() {
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL_SYNC</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$SYNC_SCRIPT</string>
+        <string>--models</string>
+        <string>$MODELS</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>$SYNC_HOUR</integer>
+        <key>Minute</key>
+        <integer>$SYNC_MINUTE</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>$LOG_SYNC</string>
+    <key>StandardErrorPath</key>
+    <string>$LOG_SYNC</string>
+</dict>
+</plist>
+PLIST
+}
+
+# Installed only from --wire-pi: the refresh is part of opting into Pi. The
+# script copy is replaced with install(1) -- a new vnode, so a job that is still
+# running the previous one cannot be left with a rewritten executable -- while a
+# plist this installer already owns keeps its bytes.
+install_model_sync_files() {
+    mkdir -p "$SYNC_DIR" || return 1
+    install -m 755 "$ROOT/scripts/sync-models.sh" "$SYNC_SCRIPT" || return 1
+    install -m 644 "$ROOT/scripts/sync_models.py" "$SYNC_HELPER" || return 1
+    did "installed the daily model refresh at $SYNC_SCRIPT (helper beside it)"
+    if [ -f "$PLIST_SYNC" ]; then
+        did "kept the existing agent at $PLIST_SYNC; remove it to change its schedule"
+    else
+        mkdir -p "$PLIST_DIR" || return 1
+        sync_plist_text >"$PLIST_SYNC" || return 1
+        did "wrote $PLIST_SYNC (label $LABEL_SYNC, daily at $(printf '%02d:%02d' "$SYNC_HOUR" "$SYNC_MINUTE") local, and at every launchd load)"
+    fi
+}
+
+# Loading the agent runs it: RunAtLoad. That is the whole point of the key, so it
+# is loaded only after this install's own refresh finished, keeping one writer on
+# models.json at a time.
+bootstrap_model_sync_job() {
+    launchctl bootout "gui/$(id -u)/$LABEL_SYNC" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST_SYNC" || {
+        printf 'install: launchctl bootstrap failed for %s; check %s\n' "$LABEL_SYNC" "$PLIST_SYNC" >&2
+        return 1
+    }
+    did "started the launchd job $LABEL_SYNC"
+}
+
+# The one message every post-wire failure prints: what was kept, what to run, why
+# it may have failed and when it is retried. Never a credential, never a key.
+after_wire_hint() {
+    printf 'install: providers.nan.baseUrl stays at %s in %s\n' "$RELAY_URL" "$MODELS" >&2
+    printf 'install: the model list is unchanged until a refresh succeeds; run it by hand:\n' >&2
+    printf '  bash %s --dry-run\n' "$SYNC_SCRIPT" >&2
+    printf 'install: if it reports no credential, the keychain item is missing: task -g nan:check\n' >&2
+    printf 'install: %s retries at %02d:%02d local and at its next launchd load\n' \
+        "$LABEL_SYNC" "$SYNC_HOUR" "$SYNC_MINUTE" >&2
+}
+
+# The refresh this install runs itself, so the catalog is correct at install
+# time. Bounded and never fatal: an unresolvable key or an unreachable endpoint
+# leaves the wiring in place and is retried by the agent. The bound stops the
+# installed launcher; a helper already inside its single request finishes at its
+# own NAN_MODEL_SYNC_TIMEOUT and writes atomically, so nothing is half written.
+run_after_wire() {
+    local pid elapsed=0 status=0
+    bash "$SYNC_SCRIPT" --models "$MODELS" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$elapsed" -ge "$SYNC_INSTALL_TIMEOUT" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 1
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+            wait "$pid" 2>/dev/null || true
+            printf 'install: the model refresh did not finish within %ss and was stopped\n' \
+                "$SYNC_INSTALL_TIMEOUT" >&2
+            after_wire_hint
+            return 0
+        fi
+        elapsed=$((elapsed + 1))
+        sleep 1
+    done
+    wait "$pid" || status=$?
+    if [ "$status" -eq 0 ]; then
+        did "refreshed providers.nan.models once from the vendor list ($SYNC_SCRIPT)"
+    else
+        printf 'install: the model refresh exited %s; the model list is unchanged\n' "$status" >&2
+        after_wire_hint
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------- install ---
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    would "copy the binary to $BIN"
+    would "copy the gates artifact to $GATES_TARGET"
+    if [ -n "$LIMITS" ]; then
+        would "copy the limits override to $LIMITS_TARGET"
+        would "write the launchd job $PLIST (label $LABEL, listen $LISTEN, limits $LIMITS_TARGET)"
+    else
+        would "write the launchd job $PLIST (label $LABEL, listen $LISTEN)"
+    fi
+    would "restart the job with launchctl"
+    would "wait for http://$LISTEN/healthz"
+    if [ "$WIRE_PI" -eq 1 ]; then
+        would "install the daily model refresh at $SYNC_SCRIPT (helper beside it)"
+        if [ -f "$PLIST_SYNC" ]; then
+            would "keep the existing agent at $PLIST_SYNC"
+        else
+            would "write the launchd job $PLIST_SYNC (label $LABEL_SYNC, daily at $(printf '%02d:%02d' "$SYNC_HOUR" "$SYNC_MINUTE") local, and at every launchd load)"
+        fi
+        run_pi_step wire || exit 1
+        would "run the installed model refresh once after wiring (bash $SYNC_SCRIPT --models $MODELS, bounded to ${SYNC_INSTALL_TIMEOUT}s; a failure leaves the wiring in place)"
+    fi
+    say "install: dry run; nothing was written"
+    exit 0
+fi
+
+mkdir -p "$PREFIX" || exit 1
+install -m 755 "$BUILT" "$BIN" || exit 1
+did "installed $BIN"
+
+mkdir -p "$(dirname "$GATES_TARGET")" || exit 1
+install -m 644 "$GATES" "$GATES_TARGET" || exit 1
+did "installed the gates artifact at $GATES_TARGET"
+
+# Copied, never referenced: the job must not depend on a file the operator may
+# move or edit after the install, and the copy is what --uninstall removes.
+if [ -n "$LIMITS" ]; then
+    mkdir -p "$(dirname "$LIMITS_TARGET")" || exit 1
+    install -m 644 "$LIMITS" "$LIMITS_TARGET" || exit 1
+    did "installed the limits override at $LIMITS_TARGET"
+fi
+
+mkdir -p "$PLIST_DIR" || exit 1
+plist_text >"$PLIST" || exit 1
+did "wrote $PLIST (label $LABEL, listen $LISTEN)"
+
+# Replace any previous job before bootstrapping: one plist, one instance.
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST" || {
+    printf 'install: launchctl bootstrap failed; check %s\n' "$PLIST" >&2
+    exit 1
+}
+did "started the launchd job $LABEL"
+
+# ------------------------------------------------------------- health wait ---
+
+healthy=0
+for _ in $(seq 1 15); do
+    if curl -fsS -o /dev/null "http://$LISTEN/healthz"; then
+        healthy=1
+        break
+    fi
+    sleep 1
+done
+
+if [ "$healthy" -ne 1 ]; then
+    printf 'install: the relay did not answer /healthz within 15s; check the log:\n' >&2
+    printf '  tail -n 50 %s\n' "$LOG" >&2
+    # shellcheck disable=SC2016  # the literal $(id -u) is what the operator types
+    printf '  launchctl print gui/$(id -u)/%s\n' "$LABEL" >&2
+    exit 1
+fi
+did "the relay answers /healthz on http://$LISTEN"
+
+# Only after the relay answers: wiring is a promise that the endpoint works.
+if [ "$WIRE_PI" -eq 1 ]; then
+    run_pi_step wire || exit 1
+    install_model_sync_files || exit 1
+    # The catalog is correct at install time, not at the next scheduled run.
+    run_after_wire
+    bootstrap_model_sync_job || exit 1
+fi
+
+say ""
+say "install: verify"
+say "  curl -s http://$LISTEN/healthz"
+say "  curl -s http://$LISTEN/metrics"
+say ""
+say "install: wire Gentle Shell / Pi"
+say "  provider base URL: $RELAY_URL"
+if [ "$WIRE_PI" -eq 1 ]; then
+    say "  written to:        $MODELS (undo with --unwire-pi)"
+    say "  pre-wire backup:   $MODELS.nan-wire.bak"
+    say "  model refresh:     ran once at install, again at every launchd load, and daily at $(printf '%02d:%02d' "$SYNC_HOUR" "$SYNC_MINUTE") local under $LABEL_SYNC"
+    say "                     installed copy: $SYNC_SCRIPT"
+    say "                     run it by hand: bash $SYNC_SCRIPT --dry-run"
+else
+    say "  not written:       models.json was not touched; add --wire-pi to point providers.nan at the relay"
+fi
+say "  credential:        your own Authorization header; the relay never stores a key"
+if [ -n "$LIMITS" ]; then
+    say "  limits:            $GATES_TARGET, with $LIMITS_TARGET merged over it field by field"
+    say "                     re-run with --limits after editing that file to refresh the copy"
+else
+    say "  limits:            only from $GATES_TARGET"
+fi
+say ""
+say "install: to rotate the limits, re-render the artifact in jai_full_agent"
+say "  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>"
+say "then run this installer again with the new file, or to remove everything:"
+say "  bash $0 --uninstall"

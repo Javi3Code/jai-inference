@@ -1,5 +1,7 @@
 //! Tests para el rate limiter core.
 
+mod common;
+
 use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -27,14 +29,14 @@ fn concurrent_acquires() {
         .slot_ttl(Duration::from_secs(30))
         .build();
     let rl = Arc::new(RateLimiter::new(config));
-    
+
     let barrier = Arc::new(Barrier::new(5));
     let mut handles = Vec::new();
 
     for i in 0..5 {
         let rl = Arc::clone(&rl);
         let barrier = Arc::clone(&barrier);
-        let handle = std::thread::spawn(move || {
+        let handle = common::spawn_bounded(move || {
             barrier.wait();
             let slot = rl.acquire().expect("should acquire");
             if i % 2 == 0 {
@@ -66,7 +68,10 @@ fn reclaim_and_reuse() {
 
     let _ = rl.reclaim();
 
-    assert!(rl.try_acquire().is_some(), "should have free slots after TTL");
+    assert!(
+        rl.try_acquire().is_some(),
+        "should have free slots after TTL"
+    );
     drop(rl);
 }
 
@@ -77,14 +82,14 @@ fn concurrent_threads_wait_for_slot() {
         .slot_ttl(Duration::from_secs(30))
         .build();
     let rl = Arc::new(RateLimiter::new(config));
-    
+
     let barrier = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();
 
     for _ in 0..3 {
         let rl = Arc::clone(&rl);
         let barrier = Arc::clone(&barrier);
-        let handle = std::thread::spawn(move || {
+        let handle = common::spawn_bounded(move || {
             barrier.wait();
             let slot = rl.acquire().expect("should acquire");
             drop(slot);
@@ -107,13 +112,20 @@ fn free_slot_expiry_does_not_grow_pool() {
 
     // Idle pool: free slots are never zombies, nothing to reclaim
     std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(rl.reclaim(), 0, "free slots must not be reclaimed as zombies");
+    assert_eq!(
+        rl.reclaim(),
+        0,
+        "free slots must not be reclaimed as zombies"
+    );
 
     // The pool must still offer exactly max_concurrent slots
     let _a = rl.acquire().expect("slot 1");
     let _b = rl.acquire().expect("slot 2");
     let _c = rl.acquire().expect("slot 3");
-    assert!(rl.try_acquire().is_none(), "pool must never exceed max_concurrent");
+    assert!(
+        rl.try_acquire().is_none(),
+        "pool must never exceed max_concurrent"
+    );
 }
 
 #[test]
@@ -135,12 +147,18 @@ fn reclaim_bounded_and_late_drop_safe() {
     // Capacity is available again, but still bounded to max_concurrent
     let s3 = rl.try_acquire().expect("reclaimed capacity");
     let s4 = rl.try_acquire().expect("second reclaimed capacity");
-    assert!(rl.try_acquire().is_none(), "pool must never exceed max_concurrent");
+    assert!(
+        rl.try_acquire().is_none(),
+        "pool must never exceed max_concurrent"
+    );
 
     // A late drop of an already-reclaimed zombie must not resurrect capacity
     drop(zombie1);
     drop(zombie2);
-    assert!(rl.try_acquire().is_none(), "late zombie drop must not add capacity");
+    assert!(
+        rl.try_acquire().is_none(),
+        "late zombie drop must not add capacity"
+    );
 
     drop(s4);
     assert!(rl.try_acquire().is_some(), "live slot drop frees capacity");
@@ -152,11 +170,14 @@ fn shared_pool_across_clones() {
     let config = Config::builder().max_concurrent(3).build();
     let rl1 = RateLimiter::new(config);
     let rl2 = rl1.clone();
-    
+
     let _s1 = rl1.acquire().expect("rl1 slot");
     let _s2 = rl2.acquire().expect("rl2 slot");
-    
+
     // Total pool is shared — 3 slots, 2 taken → 1 free
     let _third = rl1.try_acquire().expect("1 slot still free");
-    assert!(rl1.try_acquire().is_none(), "pool exhausted after 3 acquires");
+    assert!(
+        rl1.try_acquire().is_none(),
+        "pool exhausted after 3 acquires"
+    );
 }

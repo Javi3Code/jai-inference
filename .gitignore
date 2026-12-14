@@ -1,3 +1,9 @@
 /target/
 .atl/
 .DS_Store
+# local-only working records
+/docs/
+# local-only working records
+/odd/
+# local-only working records
+/.agents/

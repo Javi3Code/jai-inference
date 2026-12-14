@@ -1,26 +1,135 @@
-//! Core semaphore: bounded slot pool with TTL zombie reclamation.
+//! Core semaphore: bounded slot pool with TTL zombie reclamation and
+//! strict FIFO admission.
 //!
 //! A single `Mutex<PoolState>` guards everything. Capacity is the invariant:
 //! at any instant, active leases never exceed `max_concurrent`.
 //!
 //! - A lease's TTL deadline starts when it is **acquired**, so a lease held
 //!   longer than `slot_ttl` is a zombie and reclaim frees its capacity.
-//! - Every lease carries a generation number; a `Slot` dropped after its
-//!   lease was already reclaimed is a no-op, so zombie drops can never
-//!   resurrect capacity.
+//! - A long-running request can renew its lease with [`Slot::extend`] before
+//!   the deadline passes, keeping its capacity instead of being reclaimed.
+//! - Every lease carries a generation number; a `Slot` dropped or extended
+//!   after its lease was already reclaimed is a no-op, so zombie drops can
+//!   never resurrect capacity.
 //! - Reclaim runs lazily inside acquire paths and manually via
 //!   [`crate::RateLimiter::reclaim`]; no background thread is needed.
+//!
+//! # Fairness: strict FIFO ticket queue
+//!
+//! Every blocking waiter ([`Pool::acquire_blocking`] /
+//! [`Pool::acquire_for`]) takes a monotonically increasing ticket when it
+//! starts waiting. A waiter may take capacity only while it holds the lowest
+//! outstanding ticket (the head of the queue) **and** both capacity and the
+//! rate budget allow. [`Pool::try_acquire`] refuses while any waiter is
+//! parked, so it can never barge ahead of the queue. On release, reclaim,
+//! admission or retirement, exactly the waiters that could now proceed are
+//! signalled — each through its own signal, never a storm and never a wake
+//! aimed at the wrong waiter.
+//!
+//! A head waiter blocked *only* by the rate budget holds the head position
+//! (head-of-line): a capacity-ready waiter behind it waits its turn. This
+//! cannot deadlock: the sliding window always frees a grant at a finite,
+//! known instant (`next_free_at`), and every parked waiter computes that
+//! same wake deadline from the same locked state, so the head always wakes
+//! and admits when the budget returns.
+//!
+//! # Targeted wakeups: no wake is lost
+//!
+//! std's `Condvar` cannot signal one chosen waiter out of many sharing one,
+//! so an earlier design parked every waiter on one shared condvar and let a
+//! woken non-head forward the wake (`notify_one` again) until it reached the
+//! head — delivery cost expected O(queue) hops per admission, O(queue²) for
+//! a deep queue drained in order.
+//!
+//! Each parked waiter now registers its own signal (`Arc<Condvar>`) in the
+//! ticket queue while it waits, and the entry — signal included — leaves the
+//! queue when the waiter admits, times out or is refused. On release, reclaim,
+//! admission or retirement, the pool signals exactly the waiters that can
+//! proceed — the first `min(queue length, free capacity, remaining rate
+//! budget)` entries — each through its own signal. Delivery is O(1) per
+//! admission and aimed at the right waiter; no forwarding exists.
+//!
+//! The liveness property: **no wake can be lost.** Signalling always happens
+//! under the state lock, and a waiter rechecks the state under that same lock
+//! immediately before parking on its own signal, so a signal sent before the
+//! recheck cannot race the park; a signal sent after it finds the waiter
+//! parked on its own condvar. Every park additionally carries a bounded
+//! timeout — the pool's earliest wake source (a lease deadline or the rate
+//! window's slide edge) or the caller's deadline — so even a wake with no
+//! event behind it expires on its own. Consequently every state change that
+//! could admit someone is delivered (targeted signal or bounded park expiry),
+//! and no waiter can remain parked after the queue drains.
+//!
+//! # Reclamation is not cancellation
+//!
+//! A reclaimed lease is **not** proof that the underlying request stopped.
+//! Reclaim frees *logical* capacity only: the HTTP request behind a zombie
+//! lease may still be in flight. Enforcing a real timeout on the request is
+//! the caller's responsibility (see the crate docs).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A lease on the pool. Dropping it releases the capacity — unless the lease
 /// was already reclaimed, in which case the drop is a no-op.
+///
+/// Thread safety: [`Slot`] is `Send` (it can be moved across threads; the
+/// drop that releases the lease runs on whichever thread drops it) and also
+/// `Sync` (its `&self` methods — [`Slot::extend`] and `Debug` — take the
+/// pool lock briefly and are safe to call from several threads at once).
+/// The compile-time assertions in the crate root verify both bounds.
 pub struct Slot {
     id: usize,
     generation: u64,
     pool: Arc<Pool>,
+}
+
+impl Slot {
+    /// Push this slot's TTL deadline forward by `extra`, renewing the lease
+    /// while the underlying request is still legitimately running (S5).
+    ///
+    /// The renewal applies under the same lock and the same generation. On an
+    /// already-dropped or already-reclaimed lease (generation mismatch) it is
+    /// a no-op and never resurrects capacity. A deadline overflow (pathological
+    /// `Duration` arithmetic near `Instant`'s limit) is also a no-op; it never
+    /// panics.
+    ///
+    /// Note: renewing the lease does not cancel anything. If the request is
+    /// actually dead, the renewed lease simply holds capacity until its new
+    /// deadline passes.
+    pub fn extend(&self, extra: Duration) {
+        let mut state = Pool::lock_state(&self.pool.state);
+        if let Some(Some(lease)) = state.active.get_mut(self.id) {
+            if lease.generation == self.generation {
+                if let Some(deadline) = lease.deadline.checked_add(extra) {
+                    lease.deadline = deadline;
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Slot {
+    /// Renders the lease key and whether the lease is still live in the
+    /// pool (generation match). Takes the pool lock briefly; the lock is
+    /// poison-tolerant, so formatting never panics on a poisoned mutex.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let in_use = {
+            let state = Pool::lock_state(&self.pool.state);
+            state
+                .active
+                .get(self.id)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|lease| lease.generation == self.generation)
+        };
+        f.debug_struct("Slot")
+            .field("id", &self.id)
+            .field("generation", &self.generation)
+            .field("in_use", &in_use)
+            .finish()
+    }
 }
 
 impl Drop for Slot {
@@ -35,6 +144,15 @@ struct Lease {
     generation: u64,
 }
 
+/// A parked waiter: its ticket plus its own signal. The entry lives in the
+/// ticket queue from registration until the waiter admits, times out or is
+/// refused; while it waits, the pool can signal exactly this waiter through
+/// its own condvar — targeted wakeups, no forwarding (see the module docs).
+struct Waiter {
+    ticket: u64,
+    cvar: Arc<Condvar>,
+}
+
 /// State protected by one mutex.
 struct PoolState {
     /// Free slot ids available for reuse.
@@ -45,46 +163,134 @@ struct PoolState {
     in_use: usize,
     /// Monotonic lease generation; invalidates stale `Slot` keys.
     next_generation: u64,
+    /// Parked waiters (ticket + own signal) in arrival order. Tickets are
+    /// handed out monotonically under this same lock, so the queue is always
+    /// sorted by ticket and its front is the head waiter — the only waiter
+    /// that may admit (strict FIFO). An entry leaves the queue when its
+    /// waiter admits, times out or is refused, signal included.
+    queue: VecDeque<Waiter>,
+    /// Monotonic ticket counter; the next ticket handed to a waiter.
+    next_ticket: u64,
+}
+
+/// `now + ttl` without panicking on a pathological TTL (near `Duration::MAX`
+/// or an `Instant` close to its representable limit): clamp to a horizon no
+/// real lease outlives instead.
+fn deadline_after(now: Instant, ttl: Duration) -> Instant {
+    now.checked_add(ttl).unwrap_or_else(|| {
+        now.checked_add(Duration::from_secs(86_400 * 365))
+            .unwrap_or(now)
+    })
 }
 
 /// Internal state shared between the semaphore and all slots.
+///
+/// The pool holds no self-reference: the `Arc<Pool>` owned by the
+/// [`Semaphore`] (and by every `Slot`) is the single ownership path, so
+/// an uninitialised pool is unrepresentable and no bootstrap `expect`
+/// exists.
 struct Pool {
     state: Mutex<PoolState>,
-    cvar: Condvar,
     max_concurrent: usize,
     slot_ttl: Duration,
     rpm: Option<crate::window::SlidingWindow>,
-    self_ref: OnceLock<Arc<Pool>>,
+    /// Cumulative count of reclaimed (zombie) leases.
+    expired_total: AtomicUsize,
+    /// Callers currently blocked inside a blocking acquire.
+    waiting: AtomicUsize,
 }
 
 impl Pool {
-    fn new(max_concurrent: usize, slot_ttl: Duration, rpm: Option<crate::window::SlidingWindow>) -> Self {
+    fn new(
+        max_concurrent: usize,
+        slot_ttl: Duration,
+        rpm: Option<crate::window::SlidingWindow>,
+    ) -> Self {
         Self {
             state: Mutex::new(PoolState {
                 free: VecDeque::new(),
                 active: Vec::new(),
                 in_use: 0,
                 next_generation: 0,
+                queue: VecDeque::new(),
+                next_ticket: 0,
             }),
-            cvar: Condvar::new(),
             max_concurrent,
             slot_ttl,
             rpm,
-            self_ref: OnceLock::new(),
+            expired_total: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
         }
     }
 
-    fn init_self_ref(&self, this: Arc<Pool>) {
-        let _ = self.self_ref.set(this);
+    /// Acquire the pool lock, recovering the guard even if the mutex was
+    /// poisoned: one panic while locked must not brick every later call.
+    fn lock_state(state: &Mutex<PoolState>) -> MutexGuard<'_, PoolState> {
+        state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn self_arc(&self) -> Arc<Pool> {
-        self.self_ref.get().expect("pool not initialized").clone()
+    /// Register this caller at the tail of the ticket queue; returns its
+    /// ticket and its own signal. Caller holds the lock. Tickets are
+    /// monotonic and handed out under this lock, so queue order is always
+    /// ticket order. The queue entry holds one [`Arc`] to the returned
+    /// [`Condvar`]; the caller parks on it until signalled, and the entry
+    /// (signal included) leaves the queue when the caller admits, times out
+    /// or is refused.
+    fn register_waiter_locked(state: &mut PoolState) -> (u64, Arc<Condvar>) {
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        let cvar = Arc::new(Condvar::new());
+        state.queue.push_back(Waiter {
+            ticket,
+            cvar: Arc::clone(&cvar),
+        });
+        (ticket, cvar)
+    }
+
+    /// Remove a waiter's entry — ticket and its own signal — from the queue
+    /// (admission, timeout or exhaustion exit). Caller holds the lock. A
+    /// retired entry never leaks: the queue shrinks by exactly one and stays
+    /// in ticket order, so the queue can neither leak a stale ticket nor
+    /// stall behind one.
+    fn retire_ticket_locked(state: &mut PoolState, ticket: u64) {
+        if let Some(pos) = state.queue.iter().position(|w| w.ticket == ticket) {
+            state.queue.remove(pos);
+            state.queue.make_contiguous();
+        }
+    }
+
+    /// Signal exactly the parked waiters that could now proceed — never a
+    /// wakeup storm, and never a wake aimed at the wrong waiter. Only the
+    /// head of the queue can ever admit, and admission consumes capacity
+    /// and rate budget in ticket order, so the waiters that could proceed
+    /// are exactly the first `min(queue length, free capacity, remaining
+    /// budget)` entries — each signalled through its own condvar (O(1) per
+    /// waiter, no forwarding). Callers: release, reclaim, admission,
+    /// retirement, and a lazy reclaim inside an acquire loop (which may free
+    /// capacity for the head even when this caller is not the head). Caller
+    /// holds the lock.
+    fn wake_admissible(&self, state: &PoolState, now: Instant) {
+        if state.queue.is_empty() {
+            return;
+        }
+        let free_capacity = self.max_concurrent.saturating_sub(state.in_use);
+        let budget = match &self.rpm {
+            Some(window) => window.remaining(now),
+            None => usize::MAX,
+        };
+        let wakes = state.queue.len().min(free_capacity).min(budget);
+        for waiter in state.queue.iter().take(wakes) {
+            waiter.cvar.notify_one();
+        }
     }
 
     /// Reclaim zombie leases (held past their deadline), returning their ids
     /// to the free list so the pool stays bounded. Returns the count.
     /// Caller must hold the lock.
+    ///
+    /// A reclaimed lease is **not** proof the underlying request stopped:
+    /// reclaim frees *logical* capacity only. The caller owns the real
+    /// timeout of its HTTP request (S5).
     fn reclaim_expired_locked(state: &mut PoolState, now: Instant) -> usize {
         let mut reclaimed = 0;
         for (id, slot) in state.active.iter_mut().enumerate() {
@@ -107,7 +313,7 @@ impl Pool {
         state.next_generation += 1;
         state.in_use += 1;
         let lease = Lease {
-            deadline: now + ttl,
+            deadline: deadline_after(now, ttl),
             generation,
         };
         match state.free.pop_front() {
@@ -125,23 +331,34 @@ impl Pool {
 
     /// Release a lease. Stale keys (already reclaimed) are no-ops.
     fn release(&self, id: usize, generation: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = Self::lock_state(&self.state);
         if let Some(lease) = &state.active[id] {
             if lease.generation == generation {
                 state.active[id] = None;
                 state.in_use -= 1;
                 state.free.push_back(id);
-                drop(state);
-                self.cvar.notify_one();
+                // Signal exactly the waiters that could now proceed — each
+                // through its own signal — instead of notifying an
+                // arbitrary one on a shared condvar.
+                Self::wake_admissible(self, &state, Instant::now());
             }
         }
     }
 
-    /// Try to acquire without blocking.
-    fn try_acquire(&self) -> Option<Slot> {
-        let mut state = self.state.lock().unwrap();
+    /// Try to acquire without blocking. Refuses while any waiter is parked:
+    /// this path may never barge ahead of the ticket queue (S4 fairness),
+    /// so it returns `None` ("would block") instead of taking capacity from
+    /// under a parked waiter.
+    fn try_acquire(&self) -> Option<(usize, u64)> {
+        let mut state = Self::lock_state(&self.state);
         let now = Instant::now();
-        Self::reclaim_expired_locked(&mut state, now);
+        let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+        self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if !state.queue.is_empty() {
+            // A parked waiter holds claim to the next capacity; taking it
+            // here would starve the queue.
+            return None;
+        }
         if state.in_use >= self.max_concurrent {
             return None;
         }
@@ -150,79 +367,220 @@ impl Pool {
                 return None;
             }
         }
-        let (id, generation) = Self::start_lease_locked(&mut state, self.slot_ttl, now);
-        Some(Slot {
-            id,
-            generation,
-            pool: self.self_arc(),
-        })
+        Some(Self::start_lease_locked(&mut state, self.slot_ttl, now))
     }
 
-    /// Acquire, blocking until a lease is available. The condvar wait is
-    /// deadline-aware: even without any notification, a lease expiring on its
-    /// own wakes us up within `slot_ttl` (at worst), so there is no busy
+    /// Acquire, blocking until a lease is available, in strict ticket order
+    /// (FIFO). The condvar wait is deadline-aware: even without any
+    /// notification, a lease expiring on its own — or the rate window
+    /// sliding — wakes us within a known bound, so there is no busy
     /// polling and no starvation. Returns `Err` only for permanently
     /// exhausted configurations (zero concurrency or zero RPM limit).
-    fn acquire_blocking(&self) -> Result<Slot, crate::ExhaustedError> {
-        let mut state = self.state.lock().unwrap();
+    fn acquire_blocking(&self) -> Result<(usize, u64), crate::ExhaustedError> {
+        let mut state = Self::lock_state(&self.state);
+        // Register the ticket and the waiter's own signal, and bump the
+        // waiting counter, in one critical section: an observer that sees
+        // `waiting == k` through `stats()` (same lock) is guaranteed to see
+        // `k` tickets queued in order.
+        let (ticket, cvar) = Self::register_waiter_locked(&mut state);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         loop {
             let now = Instant::now();
-            Self::reclaim_expired_locked(&mut state, now);
-            if state.in_use < self.max_concurrent {
+            let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+            self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+            if reclaimed > 0 {
+                // This reclaim may have freed capacity for the head waiter
+                // even when this caller is not the head.
+                Self::wake_admissible(self, &state, now);
+            }
+            // Strict FIFO: only the head ticket may admit. A caller that is
+            // not the head waits its turn even when capacity is free.
+            let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
+            if is_head && state.in_use < self.max_concurrent {
                 let admissible = match &self.rpm {
                     Some(window) => window.try_record(now),
                     None => true,
                 };
                 if admissible {
-                    let (id, generation) = Self::start_lease_locked(&mut state, self.slot_ttl, now);
-                    return Ok(Slot {
-                        id,
-                        generation,
-                        pool: self.self_arc(),
-                    });
+                    // Admitted as the head: retire this waiter's own entry
+                    // (its signal leaves the queue with it).
+                    Self::retire_ticket_locked(&mut state, ticket);
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    // Capacity may still be free after this admission (a
+                    // burst of releases can free several slots at once):
+                    // signal exactly as many further waiters as could
+                    // proceed, each through its own signal.
+                    Self::wake_admissible(self, &state, now);
+                    return Ok(lease);
                 }
+                // Head blocked only by the rate budget: it holds the head
+                // position (head-of-line). The window always slides (S4: no
+                // deadlock) — see the fairness rule in the module docs.
             }
             // Wait until a slot is returned, a lease expires, or the RPM
-            // window slides — whichever comes first.
-            let lease_wait = state
-                .active
-                .iter()
-                .flatten()
-                .map(|lease| lease.deadline)
-                .min();
-            let rpm_wait = self.rpm.as_ref().and_then(|window| window.next_free_at(now));
-            let wait_until = [lease_wait, rpm_wait].into_iter().flatten().min();
+            // window slides — whichever comes first. Every state change that
+            // could admit someone is paired with a targeted signal
+            // (release/reclaim/admit/retirement) or with this bounded park
+            // timeout.
+            let wait_until = Self::next_wake(&state, &self.rpm, now);
             let timeout = match wait_until {
                 Some(deadline) => deadline.saturating_duration_since(now),
-                // No wake source exists only when the configuration can
-                // never admit a request (zero limits): surface exhaustion
-                // instead of parking forever.
-                None => return Err(crate::ExhaustedError),
+                // No wake source exists. When this caller is the head, the
+                // configuration can never admit a request (zero limits):
+                // retire the ticket and surface exhaustion instead of
+                // parking forever. When it is not the head the state is
+                // transient — capacity is free (no lease deadlines exist)
+                // and the head, already woken by the release that freed
+                // this capacity, is about to admit; park a short beat and
+                // recheck.
+                None if is_head => {
+                    Self::retire_ticket_locked(&mut state, ticket);
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    Self::wake_admissible(self, &state, now);
+                    return Err(crate::ExhaustedError);
+                }
+                None => Duration::from_millis(1),
             };
-            let (guard, _) = self
-                .cvar
-                .wait_timeout(
-                    state,
-                    if timeout.is_zero() {
-                        Duration::from_millis(1)
-                    } else {
-                        timeout
-                    },
-                )
-                .unwrap();
-            state = guard;
+            // Park on this waiter's own signal. Delivery is targeted: a wake
+            // is never aimed at the wrong waiter and never needs forwarding.
+            // No wake can be lost: signalling always happens under the state
+            // lock, and this waiter rechecked the state under that same lock
+            // just before parking, so a signal sent before the recheck is
+            // impossible; a signal sent after it finds this waiter parked on
+            // its own condvar. The park additionally carries the bounded
+            // timeout computed above, so even a wake with no event behind it
+            // expires on its own.
+            state = self.wait(&cvar, state, timeout);
         }
+    }
+
+    /// Acquire, blocking at most `timeout`, in strict ticket order. The
+    /// deadline covers waiting for BOTH capacity and the RPM budget. Giving
+    /// up never consumes a rate token: a token is recorded only on the admit
+    /// path. The giving-up waiter retires its ticket without leaking or
+    /// stalling the queue.
+    ///
+    /// A `timeout` so large that `now + timeout` cannot be represented waits
+    /// on the pool's own wake sources only (effectively unbounded).
+    fn acquire_for(&self, timeout: Duration) -> Result<(usize, u64), crate::AcquireTimeout> {
+        let mut state = Self::lock_state(&self.state);
+        let (ticket, cvar) = Self::register_waiter_locked(&mut state);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let caller_deadline = Instant::now().checked_add(timeout);
+        loop {
+            let now = Instant::now();
+            let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+            self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+            if reclaimed > 0 {
+                Self::wake_admissible(self, &state, now);
+            }
+            let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
+            if is_head && state.in_use < self.max_concurrent {
+                let admissible = match &self.rpm {
+                    Some(window) => window.try_record(now),
+                    None => true,
+                };
+                if admissible {
+                    // Admitted as the head: retire this waiter's own entry
+                    // (its signal leaves the queue with it).
+                    Self::retire_ticket_locked(&mut state, ticket);
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    // Capacity may still be free after this admission: signal
+                    // exactly as many further waiters as could proceed, each
+                    // through its own signal.
+                    Self::wake_admissible(self, &state, now);
+                    return Ok(lease);
+                }
+            }
+            if let Some(caller_deadline) = caller_deadline {
+                if now >= caller_deadline {
+                    // Give up: retire the ticket and its signal so it neither
+                    // leaks nor stalls the queue behind it.
+                    Self::retire_ticket_locked(&mut state, ticket);
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    Self::wake_admissible(self, &state, now);
+                    return Err(crate::AcquireTimeout);
+                }
+            }
+            let wait_until = Self::next_wake(&state, &self.rpm, now);
+            let wake = match (wait_until, caller_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (pool_wake, caller) => pool_wake.or(caller),
+            };
+            // A zero-length wake would busy-spin; park a short beat instead.
+            let dur = match wake {
+                Some(deadline) => deadline.saturating_duration_since(now),
+                None => Duration::from_millis(1),
+            };
+            // Park on this waiter's own signal — targeted delivery, no
+            // forwarding, and the bounded wake above guarantees the park
+            // expires on its own (see the no-lost-wake rule in
+            // `acquire_blocking`).
+            state = self.wait(
+                &cvar,
+                state,
+                if dur.is_zero() {
+                    Duration::from_millis(1)
+                } else {
+                    dur
+                },
+            );
+        }
+    }
+
+    /// Earliest instant at which this pool could admit a request: the next
+    /// lease deadline, the RPM window edge, or `None` when no wake source
+    /// exists (permanently exhausted configuration).
+    fn next_wake(
+        state: &PoolState,
+        rpm: &Option<crate::window::SlidingWindow>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let lease_wait = state
+            .active
+            .iter()
+            .flatten()
+            .map(|lease| lease.deadline)
+            .min();
+        let rpm_wait = rpm.as_ref().and_then(|window| window.next_free_at(now));
+        [lease_wait, rpm_wait].into_iter().flatten().min()
+    }
+
+    /// Park on one waiter's own signal for up to `timeout`, tolerating
+    /// poisoning. Each parked waiter has its own condvar, so a signal can
+    /// never land on the wrong waiter, and every park carries a bounded
+    /// timeout, so no wake can be lost (see the module docs).
+    fn wait<'a>(
+        &self,
+        cvar: &Condvar,
+        state: MutexGuard<'a, PoolState>,
+        timeout: Duration,
+    ) -> MutexGuard<'a, PoolState> {
+        let (guard, _) = match cvar.wait_timeout(state, timeout) {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
     }
 
     /// Reclaim zombie leases. Returns the count reclaimed.
     fn reclaim_expired(&self) -> usize {
-        let mut state = self.state.lock().unwrap();
-        Self::reclaim_expired_locked(&mut state, Instant::now())
+        let mut state = Self::lock_state(&self.state);
+        let now = Instant::now();
+        let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+        self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if reclaimed > 0 {
+            // Freed capacity belongs to the head of the ticket queue.
+            Self::wake_admissible(self, &state, now);
+        }
+        reclaimed
     }
 
     /// Count zombie leases without reclaiming them.
     fn count_expired(&self) -> usize {
-        let state = self.state.lock().unwrap();
+        let state = Self::lock_state(&self.state);
         let now = Instant::now();
         state
             .active
@@ -231,9 +589,52 @@ impl Pool {
             .filter(|lease| lease.deadline <= now)
             .count()
     }
+
+    /// Point-in-time snapshot of the pool counters. Fields are read one at a
+    /// time (pool lock for capacity, window lock under it for RPM), so this
+    /// is a snapshot, not a consistent view. Lock order stays state→window.
+    fn stats(&self) -> crate::Stats {
+        let now = Instant::now();
+        let state = Self::lock_state(&self.state);
+        let active = state.in_use;
+        let (rpm_used, rpm_limit) = match &self.rpm {
+            Some(window) => (Some(window.used(now)), Some(window.limit())),
+            None => (None, None),
+        };
+        drop(state);
+        crate::Stats {
+            active,
+            available: self.max_concurrent.saturating_sub(active),
+            waiting: self.waiting.load(Ordering::Relaxed),
+            expired_total: self.expired_total.load(Ordering::Relaxed),
+            rpm_used,
+            rpm_limit,
+        }
+    }
+}
+
+impl std::fmt::Debug for Pool {
+    /// Renders the pool configuration and a live snapshot of its counters
+    /// (in use, queued waiters, expired total). Takes the pool lock briefly;
+    /// poison-tolerant, so formatting never panics on a poisoned mutex.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = Self::lock_state(&self.state);
+        f.debug_struct("Pool")
+            .field("max_concurrent", &self.max_concurrent)
+            .field("slot_ttl", &self.slot_ttl)
+            .field("in_use", &state.in_use)
+            .field("queued_waiters", &state.queue.len())
+            .field("waiting", &self.waiting.load(Ordering::Relaxed))
+            .field("expired_total", &self.expired_total.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 /// Thread-safe semaphore that manages the bounded slot pool.
+///
+/// The owning `Arc<Pool>` lives here (and in every [`Slot`]); the pool
+/// stores no self-reference, so the constructor cannot produce an
+/// uninitialised pool and no bootstrap panic path exists.
 #[derive(Clone)]
 pub struct Semaphore {
     pool: Arc<Pool>,
@@ -246,20 +647,41 @@ impl Semaphore {
         rpm: Option<crate::window::SlidingWindow>,
     ) -> Self {
         let pool = Arc::new(Pool::new(max_concurrent, slot_ttl, rpm));
-        pool.init_self_ref(Arc::clone(&pool));
         Self { pool }
     }
 
-    /// Acquire a lease. Blocks until one is available. Returns `Err` only
-    /// for permanently exhausted configurations (zero concurrency or zero
-    /// RPM limit).
+    /// Acquire a lease. Blocks until one is available, in strict ticket
+    /// order. Returns `Err` only for permanently exhausted configurations
+    /// (zero concurrency or zero RPM limit).
     pub fn acquire(&self) -> Result<Slot, crate::ExhaustedError> {
-        self.pool.acquire_blocking()
+        let (id, generation) = self.pool.acquire_blocking()?;
+        Ok(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
     }
 
-    /// Try to acquire a lease without blocking.
+    /// Acquire a lease, blocking at most `timeout`. Returns `Err` when the
+    /// budget (capacity and RPM) does not become available in time.
+    pub fn acquire_for(&self, timeout: Duration) -> Result<Slot, crate::AcquireTimeout> {
+        let (id, generation) = self.pool.acquire_for(timeout)?;
+        Ok(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// Try to acquire a lease without blocking. Refuses while any waiter is
+    /// parked (never barges ahead of the ticket queue).
     pub fn try_acquire(&self) -> Option<Slot> {
-        self.pool.try_acquire()
+        let (id, generation) = self.pool.try_acquire()?;
+        Some(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
     }
 
     /// Reclaim expired leases. Returns the count reclaimed.
@@ -270,6 +692,11 @@ impl Semaphore {
     /// Count expired leases without reclaiming.
     pub fn count_expired(&self) -> usize {
         self.pool.count_expired()
+    }
+
+    /// Snapshot of the pool counters (see [`crate::Stats`]).
+    pub fn stats(&self) -> crate::Stats {
+        self.pool.stats()
     }
 }
 

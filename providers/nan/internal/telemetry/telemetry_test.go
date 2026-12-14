@@ -86,6 +86,283 @@ func TestAbsentUsageStaysNil(t *testing.T) {
 	}
 }
 
+// TestCacheReadComesFromThePromptTokenDetails is the non-streamed shape: the
+// answer repeats the prompt count and says how much of it the upstream served
+// from its own prompt cache. The cache read is part of the prompt count, so it
+// is recorded beside it, not added to it.
+func TestCacheReadComesFromThePromptTokenDetails(t *testing.T) {
+	bodies := map[string]string{
+		"compact": `{"id":"c1","choices":[{"message":{"role":"assistant","content":"hola"}}],` +
+			`"usage":{"prompt_tokens":120,"completion_tokens":64,"total_tokens":184,` +
+			`"prompt_tokens_details":{"cached_tokens":64,"audio_tokens":0}}}`,
+		"spaced": `{"usage": {"prompt_tokens": 120, "completion_tokens": 64, ` +
+			`"prompt_tokens_details": {"cached_tokens": 32}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen {
+				t.Fatal("usage was present but not seen")
+			}
+			if prompt == nil || *prompt != 120 {
+				t.Fatalf("prompt tokens = %v, want 120", prompt)
+			}
+			if completion == nil || *completion != 64 {
+				t.Fatalf("completion tokens = %v, want 64", completion)
+			}
+			want := 64
+			if name == "spaced" {
+				want = 32
+			}
+			cached := capture.CachedTokens()
+			if cached == nil || *cached != want {
+				t.Fatalf("cached tokens = %v, want %d (a subset of the 120 prompt tokens)", cached, want)
+			}
+		})
+	}
+}
+
+// TestCacheReadTakesTheFinalStreamChunk is the streaming mirror of the same
+// rule lastInt follows: a stream repeats its usage in the final chunk, and the
+// final chunk is the authoritative one.
+func TestCacheReadTakesTheFinalStreamChunk(t *testing.T) {
+	capture := NewCapture(0)
+	stream := strings.Join([]string{
+		`data: {"usage":{"prompt_tokens":10,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}`,
+		`data: {"usage":{"prompt_tokens":11,"completion_tokens":2048,"prompt_tokens_details":{"cached_tokens":2048}}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	reader := capture.ResponseBody(strings.NewReader(stream))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	prompt, completion, seen := capture.Usage()
+	if !seen || prompt == nil || *prompt != 11 || completion == nil || *completion != 2048 {
+		t.Fatalf("final usage lost: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+	}
+	cached := capture.CachedTokens()
+	if cached == nil || *cached != 2048 {
+		t.Fatalf("cached tokens = %v, want the final chunk's 2048", cached)
+	}
+}
+
+// TestCacheReadIsAbsentWhenTheFinalUsageChunkOmitsIt pins the boundary that a
+// cached count belongs to the usage object that stated it. A stream may repeat
+// its usage with the details only on an earlier chunk; the final chunk is the
+// authoritative one, so a cached count that chunk never stated must stay absent
+// rather than being borrowed from a chunk its counts superseded. Borrowing it
+// would let one record claim more cached tokens (9999) than prompt tokens (20),
+// contradicting the subset relation the same record documents.
+func TestCacheReadIsAbsentWhenTheFinalUsageChunkOmitsIt(t *testing.T) {
+	capture := NewCapture(0)
+	stream := strings.Join([]string{
+		`data: {"usage":{"prompt_tokens":10,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":9999}}}`,
+		`data: {"usage":{"prompt_tokens":20,"completion_tokens":5}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	reader := capture.ResponseBody(strings.NewReader(stream))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	prompt, completion, seen := capture.Usage()
+	if !seen || prompt == nil || *prompt != 20 || completion == nil || *completion != 5 {
+		t.Fatalf("final usage lost: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+	}
+	if cached := capture.CachedTokens(); cached != nil {
+		t.Fatalf("cached tokens = %d came from the superseded chunk, want absent", *cached)
+	}
+}
+
+// TestEveryCountComesFromTheSameUsageChunk pins the rule from the recording
+// side: whatever the final chunk states is what the record states, and nothing
+// it omits is borrowed from a chunk its own counts superseded.
+func TestEveryCountComesFromTheSameUsageChunk(t *testing.T) {
+	cases := []struct {
+		name           string
+		finalChunk     string
+		wantPrompt     int
+		wantCompletion *int
+		wantCached     *int
+	}{
+		{
+			name:           "final chunk states all three",
+			finalChunk:     `data: {"usage":{"prompt_tokens":20,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":7}}}`,
+			wantPrompt:     20,
+			wantCompletion: intPtr(5),
+			wantCached:     intPtr(7),
+		},
+		{
+			name:       "final chunk states only the prompt count",
+			finalChunk: `data: {"usage":{"prompt_tokens":20}}`,
+			wantPrompt: 20,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			capture := NewCapture(0)
+			stream := strings.Join([]string{
+				`data: {"usage":{"prompt_tokens":10,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":9999}}}`,
+				testCase.finalChunk,
+				`data: [DONE]`,
+			}, "\n\n")
+			reader := capture.ResponseBody(strings.NewReader(stream))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen || prompt == nil || *prompt != testCase.wantPrompt {
+				t.Fatalf("prompt tokens = %v (seen=%v), want the final chunk's %d", prompt, seen, testCase.wantPrompt)
+			}
+			if !sameCount(completion, testCase.wantCompletion) {
+				t.Fatalf("completion tokens = %v, want %v from the same chunk", completion, testCase.wantCompletion)
+			}
+			cached := capture.CachedTokens()
+			if !sameCount(cached, testCase.wantCached) {
+				t.Fatalf("cached tokens = %v, want %v from the same chunk", cached, testCase.wantCached)
+			}
+			if cached != nil && *cached > *prompt {
+				t.Fatalf("cached %d exceeds prompt %d, breaking the documented subset relation", *cached, *prompt)
+			}
+		})
+	}
+}
+
+// TestNestedDetailsObjectLeavesCacheReadAbsent pins the brace boundary the
+// prompt_tokens_details pattern documents: its span may not cross a brace, so a
+// details object that nests another object before the count records the count
+// as absent. Without a test feeding that shape, a future loosening of the
+// pattern would start reading a sibling or nested number unnoticed.
+func TestNestedDetailsObjectLeavesCacheReadAbsent(t *testing.T) {
+	bodies := map[string]string{
+		"nested object carrying its own cached count": `{"usage":{"prompt_tokens":30,"completion_tokens":6,` +
+			`"prompt_tokens_details":{"audio_tokens_detail":{"cached_tokens":99},"cached_tokens":7}}}`,
+		"nested object without one": `{"usage":{"prompt_tokens":30,"completion_tokens":6,` +
+			`"prompt_tokens_details":{"audio_tokens_detail":{"total":1},"cached_tokens":7}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen || prompt == nil || *prompt != 30 || completion == nil || *completion != 6 {
+				t.Fatalf("usage lost: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+			}
+			if cached := capture.CachedTokens(); cached != nil {
+				t.Fatalf("cached tokens = %v crossed the brace boundary, want absent", *cached)
+			}
+		})
+	}
+}
+
+// TestCompactAndSpacedUsageChunksAgree keeps whitespace from changing what the
+// record states: the same final usage chunk, compact and spaced, must yield the
+// same three counts.
+func TestCompactAndSpacedUsageChunksAgree(t *testing.T) {
+	bodies := map[string]string{
+		"compact": `{"usage":{"prompt_tokens":20,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":7}}}`,
+		"spaced":  `{"usage": {"prompt_tokens": 20, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 7}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen || prompt == nil || *prompt != 20 {
+				t.Fatalf("prompt tokens = %v (seen=%v), want 20", prompt, seen)
+			}
+			if completion == nil || *completion != 5 {
+				t.Fatalf("completion tokens = %v, want 5", completion)
+			}
+			cached := capture.CachedTokens()
+			if cached == nil || *cached != 7 {
+				t.Fatalf("cached tokens = %v, want 7", cached)
+			}
+		})
+	}
+}
+
+// TestAMeteringDocumentRecordsNoGenerationCounts pins the consequence of
+// reading every count from the usage object: a /v1/usage row carries its own
+// prompt_tokens for a past debit and no usage object, so there is nothing this
+// generation stated. The record stays seen=false with no counts instead of
+// half-populating itself from a document that describes another request.
+func TestAMeteringDocumentRecordsNoGenerationCounts(t *testing.T) {
+	capture := NewCapture(0)
+	body := `{"object":"usage","data":[{"date":"2026-01-01","model":"glm5.3",` +
+		`"prompt_tokens":12,"completion_tokens":3,"cached_tokens":9}]}`
+	reader := capture.ResponseBody(strings.NewReader(body))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	prompt, completion, seen := capture.Usage()
+	if seen || prompt != nil || completion != nil {
+		t.Fatalf("a metering row became this generation's usage: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+	}
+	if cached := capture.CachedTokens(); cached != nil {
+		t.Fatalf("cached tokens = %v, want absent", *cached)
+	}
+}
+
+// TestUsageWithoutDetailsLeavesCacheReadAbsent keeps a usage object that never
+// mentioned the cache from being reported as a cache miss: absent is not zero,
+// and a zero here would claim the upstream cache was consulted and missed.
+func TestUsageWithoutDetailsLeavesCacheReadAbsent(t *testing.T) {
+	capture := NewCapture(0)
+	reader := capture.ResponseBody(strings.NewReader(`{"usage":{"prompt_tokens":12,"completion_tokens":3}}`))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	prompt, _, seen := capture.Usage()
+	if !seen || prompt == nil || *prompt != 12 {
+		t.Fatalf("usage lost: seen=%v prompt=%v", seen, prompt)
+	}
+	if cached := capture.CachedTokens(); cached != nil {
+		t.Fatalf("cached tokens = %v, want absent", *cached)
+	}
+}
+
+// TestTopLevelCachedTokensAreNotAGenerationCacheRead is the boundary that keeps
+// two different numbers apart. A /v1/usage document and an OpenAI-style answer
+// can both carry a bare "cached_tokens", but neither describes this generation
+// unless it sits inside "prompt_tokens_details".
+func TestTopLevelCachedTokensAreNotAGenerationCacheRead(t *testing.T) {
+	bodies := map[string]string{
+		"top-level beside usage": `{"usage":{"prompt_tokens":12,"completion_tokens":3},"cached_tokens":9}`,
+		"usage document row":     `{"object":"usage","data":[{"date":"2026-01-01","model":"glm5.3","prompt_tokens":12,"cached_tokens":9}]}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if cached := capture.CachedTokens(); cached != nil {
+				t.Fatalf("a top-level cached_tokens became a generation cache read: %v", *cached)
+			}
+		})
+	}
+}
+
 // TestTailStaysBoundedAndStillFindsTheFinalUsage proves the memory bound is
 // real while the last chunk is still observed.
 func TestTailStaysBoundedAndStillFindsTheFinalUsage(t *testing.T) {
@@ -103,6 +380,18 @@ func TestTailStaysBoundedAndStillFindsTheFinalUsage(t *testing.T) {
 	if !seen || completion == nil || *completion != 9 {
 		t.Fatalf("final usage lost from the bounded tail: seen=%v completion=%v", seen, completion)
 	}
+}
+
+// intPtr is a local helper for table-driven expectations that need a *int.
+func intPtr(value int) *int { return &value }
+
+// sameCount reports whether a count matches its expectation, with nil meaning
+// absent on both sides.
+func sameCount(got, want *int) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	return *got == *want
 }
 
 // TestLoggerAppendsOneJSONLinePerRecord covers the machine-readable surface.
@@ -149,6 +438,57 @@ func TestLoggerAppendsOneJSONLinePerRecord(t *testing.T) {
 	}
 	if second.PromptTokens != nil || second.CompletionTokens != nil {
 		t.Fatalf("absent counts became a number: %+v", second)
+	}
+}
+
+// TestCacheReadIsLoggedUnderItsOwnName pins the wire name a consumer reads and
+// the absence shape: a record that carried no cache read must not grow the key.
+func TestCacheReadIsLoggedUnderItsOwnName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	prompt, cached := 120, 64
+	records := []Record{
+		{Path: "/v1/chat/completions", Status: 200, PromptTokens: &prompt, CachedTokens: &cached, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: 200, PromptTokens: &prompt, UsageSeen: true},
+	}
+	for _, record := range records {
+		if err := logger.Write(record); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2", len(lines))
+	}
+
+	var withCache map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &withCache); err != nil {
+		t.Fatalf("first line is not JSON: %v", err)
+	}
+	if got, ok := withCache["cached_tokens"]; !ok || got != float64(64) {
+		t.Fatalf("cached_tokens = %v (present=%v), want 64", got, ok)
+	}
+	if got := withCache["prompt_tokens"]; got != float64(120) {
+		t.Fatalf("prompt_tokens = %v, want the unchanged 120", got)
+	}
+
+	var withoutCache map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &withoutCache); err != nil {
+		t.Fatalf("second line is not JSON: %v", err)
+	}
+	if got, ok := withoutCache["cached_tokens"]; ok {
+		t.Fatalf("an absent cache read was logged as %v, want no key at all", got)
 	}
 }
 

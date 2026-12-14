@@ -29,12 +29,26 @@ type Record struct {
 	Model            string    `json:"model,omitempty"`
 	PromptTokens     *int      `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int      `json:"completion_tokens,omitempty"`
+	// CachedTokens is how many of PromptTokens the upstream reported as served
+	// from its own prompt cache (OpenAI's prompt_tokens_details.cached_tokens,
+	// which pi-ai exposes as cacheRead). It is a subset of PromptTokens, never
+	// an extra count on top: 64 cached of 120 prompt tokens still accounts 120
+	// prompt tokens, so a hit rate is cached/prompt and a sum would double-count.
+	// Absent when the response did not say, never zero-invented.
+	CachedTokens *int `json:"cached_tokens,omitempty"`
 	// Images is how many images an images response declared. Absent when the
 	// response carried none, never zero-invented.
 	Images        int    `json:"images,omitempty"`
 	Rejected      string `json:"rejected,omitempty"`
 	UsageSeen     bool   `json:"usage_seen"`
 	UpstreamError bool   `json:"upstream_error,omitempty"`
+	// Caller is the metering key the request was charged to: a short
+	// non-reversible fingerprint of the caller's credential, or the caller's
+	// address when no credential travelled. It is never the credential itself.
+	Caller string `json:"caller,omitempty"`
+	// StreamInterrupted marks a response whose upstream read failed after the
+	// status headers were already sent: the caller received a truncated stream.
+	StreamInterrupted bool `json:"stream_interrupted,omitempty"`
 }
 
 // Logger appends records as JSON lines. A nil *Logger records nothing, which
@@ -129,6 +143,16 @@ var (
 	promptPattern         = regexp.MustCompile(`"prompt_tokens"\s*:\s*(\d{1,18})`)
 	completionPattern     = regexp.MustCompile(`"completion_tokens"\s*:\s*(\d{1,18})`)
 	usagePattern          = regexp.MustCompile(`"usage"\s*:`)
+	// cachedTokensPattern is the only shape counted as a cache read:
+	// "prompt_tokens_details":{"cached_tokens":N}. It is anchored on the parent
+	// key and its span may not cross a brace, so it is narrow in two directions
+	// that matter here: a bare "cached_tokens" is refused, because a /v1/usage
+	// document carries it at the top level of a row and that number describes a
+	// past debit rather than this generation; and a cached count belonging to a
+	// sibling object is never borrowed. The {0,256} bound keeps the span to a
+	// details object's own members; a provider that nests another object there
+	// before the count records the count as absent, which is the honest reading.
+	cachedTokensPattern = regexp.MustCompile(`"prompt_tokens_details"\s*:\s*\{[^{}]{0,256}"cached_tokens"\s*:\s*(\d{1,18})`)
 )
 
 // Capture observes one request: a bounded prefix of the request body and a
@@ -177,10 +201,17 @@ func (c *Capture) ResponseBody(body io.Reader) io.Reader {
 // Model reports the model the request named, or "" when it named none. A JSON
 // request names it as a field; an image edit names it as a form field.
 func (c *Capture) Model() string {
-	if match := modelPattern.FindSubmatch(c.prefix); match != nil {
+	return ModelFromPrefix(c.prefix)
+}
+
+// ModelFromPrefix extracts the model name a request body prefix declares. It
+// is the one place the model field is read, so the relay's per-model slot
+// selection and the usage record always agree on what the request named.
+func ModelFromPrefix(prefix []byte) string {
+	if match := modelPattern.FindSubmatch(prefix); match != nil {
 		return string(match[1])
 	}
-	if match := multipartModelPattern.FindSubmatch(c.prefix); match != nil {
+	if match := multipartModelPattern.FindSubmatch(prefix); match != nil {
 		return string(match[1])
 	}
 	return ""
@@ -189,15 +220,53 @@ func (c *Capture) Model() string {
 // Usage reports the token counts the response carried. Both are nil when the
 // bytes did not carry them, and Seen reports whether a usage object appeared
 // at all — a caller that streamed without one is distinguishable from a caller
-// whose counts were lost.
+// whose counts were lost. Both counts are read from the authoritative usage
+// object (see authoritativeUsage), never from different chunks of the stream.
 func (c *Capture) Usage() (prompt, completion *int, seen bool) {
-	return lastInt(promptPattern, c.tail), lastInt(completionPattern, c.tail), usagePattern.Match(c.tail)
+	usage := c.authoritativeUsage()
+	if usage == nil {
+		return nil, nil, false
+	}
+	return lastInt(promptPattern, usage), lastInt(completionPattern, usage), true
 }
 
-// lastInt returns the last match in the buffer: a streamed answer repeats its
-// usage in the final chunk, and the final chunk is the authoritative one.
-func lastInt(pattern *regexp.Regexp, haystack []byte) *int {
-	matches := pattern.FindAllSubmatch(haystack, -1)
+// CachedTokens reports how many of the prompt tokens the upstream said it
+// served from its own prompt cache. It is nil when the bytes did not carry the
+// nested prompt_tokens_details.cached_tokens count, and it is a separate method
+// rather than a fourth return value so every caller of Usage keeps its shape.
+// It reads the same authoritative usage object as Usage, so a cached count can
+// never be borrowed from a chunk whose prompt count was superseded: a final
+// chunk that omits the details records the cache read as absent, so the
+// documented subset relation holds of every single record: the cache read is
+// part of the prompt count, never more than it.
+func (c *Capture) CachedTokens() *int {
+	usage := c.authoritativeUsage()
+	if usage == nil {
+		return nil
+	}
+	return lastInt(cachedTokensPattern, usage)
+}
+
+// authoritativeUsage returns the region of the tail that starts at the last
+// usage object, or nil when the bytes carried no usage object. A streamed
+// answer repeats its usage in the final chunk, so that chunk is authoritative
+// and every count the record states is read from this one region. Scanning the
+// whole tail once per count would let a record combine the final chunk's prompt
+// count with a superseded chunk's cached count, contradicting the subset
+// relation the same record documents.
+func (c *Capture) authoritativeUsage() []byte {
+	matches := usagePattern.FindAllIndex(c.tail, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	return c.tail[matches[len(matches)-1][0]:]
+}
+
+// lastInt returns the last match in the given region: a streamed answer may
+// repeat a count inside the usage object it is read from, and the last one is
+// the authoritative one.
+func lastInt(pattern *regexp.Regexp, region []byte) *int {
+	matches := pattern.FindAllSubmatch(region, -1)
 	if len(matches) == 0 {
 		return nil
 	}

@@ -26,7 +26,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Read timeout. Generous: a long generation keeps the socket open.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Full base URL as resolved, e.g. `http://127.0.0.1:8000/v1`.
     pub base_url: String,
@@ -44,6 +44,31 @@ pub struct Config {
     pub limits: Limits,
     /// Settings for the `serve` subcommand.
     pub serve: ServeConfig,
+}
+
+/// Hand-written so the derived form never renders `api_key` in the clear:
+/// the key shows up as a presence flag plus its length only.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("base_url", &self.base_url)
+            .field("endpoint", &self.endpoint)
+            .field(
+                "api_key",
+                &self
+                    .api_key
+                    .as_ref()
+                    .map(|key| format!("<redacted, {} chars>", key.chars().count())),
+            )
+            .field("base_url_source", &self.base_url_source)
+            .field("api_key_source", &self.api_key_source)
+            .field("config_file", &self.config_file)
+            .field("model", &self.model)
+            .field("paths", &self.paths)
+            .field("limits", &self.limits)
+            .field("serve", &self.serve)
+            .finish()
+    }
 }
 
 /// Concurrency and rate limits for the proxy, layered like the rest:
@@ -76,15 +101,22 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Build the adapter config from these limits.
-    pub fn adapter_config(&self) -> jai_inference_rate_limiter_adapter::Config {
+    /// Build the adapter config from these limits, validating it.
+    ///
+    /// A degenerate limit — `max_concurrent` of 0, a zero `slot_ttl` — is
+    /// an error naming the key and its accepted range, so `serve` surfaces
+    /// it as a startup failure instead of panicking or building a pool
+    /// that admits nothing forever.
+    pub fn try_adapter_config(&self) -> Result<jai_inference_rate_limiter_adapter::Config, String> {
         let mut builder = jai_inference_rate_limiter_adapter::Config::builder()
             .max_concurrent(self.max_concurrent)
             .slot_ttl(self.slot_ttl);
         if let Some(rpm) = self.max_requests_per_minute {
             builder = builder.max_requests_per_minute(rpm);
         }
-        builder.build()
+        builder
+            .try_build()
+            .map_err(|err| format!("invalid limits configuration: {err}"))
     }
 }
 
@@ -95,11 +127,26 @@ impl Limits {
 pub struct ServeConfig {
     /// Port the proxy listens on.
     pub port: u16,
+    /// Maximum concurrent connections the proxy accepts at once. `None`
+    /// (the default) keeps the unbounded one-thread-per-connection
+    /// behaviour; a limit answers 503 in the proxy's overload shape beyond
+    /// it instead of spawning unbounded threads.
+    pub max_connections: Option<usize>,
+    /// Inbound read timeout for `serve`: how long a client may take to send
+    /// its request head and body before the connection is dropped. `None`
+    /// (the default) preserves the historical behaviour: the read waits
+    /// indefinitely. A slow client holding a thread forever is the failure
+    /// this bounds.
+    pub read_timeout: Option<Duration>,
 }
 
 impl Default for ServeConfig {
     fn default() -> Self {
-        Self { port: 8082 }
+        Self {
+            port: 8082,
+            max_connections: None,
+            read_timeout: None,
+        }
     }
 }
 
@@ -123,6 +170,21 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) {
         if (1..=65535).contains(&port) {
             serve.port = port as u16;
         }
+    }
+    if let Some(max) = value.get("max_connections").and_then(Value::as_u64) {
+        // A zero limit would refuse every connection: ignored, default kept.
+        if max > 0 {
+            serve.max_connections = Some(max as usize);
+        }
+    }
+    // Zero disables the bound again: `None` means "wait indefinitely", the
+    // historical behaviour.
+    if let Some(secs) = value.get("read_timeout_secs").and_then(Value::as_u64) {
+        serve.read_timeout = if secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(secs))
+        };
     }
 }
 
@@ -210,7 +272,10 @@ impl Endpoint {
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
-    env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn home() -> Option<PathBuf> {
@@ -219,7 +284,12 @@ fn home() -> Option<PathBuf> {
 
 /// Default location of the machine-local config, outside any repository.
 pub fn default_config_path() -> Option<PathBuf> {
-    home().map(|home| home.join("ai_suite").join("configs").join("omlx").join("env.json"))
+    home().map(|home| {
+        home.join("ai_suite")
+            .join("configs")
+            .join("omlx")
+            .join("env.json")
+    })
 }
 
 /// The config file in effect, if any: explicit `OMLX_CONFIG`, else the default
@@ -358,33 +428,54 @@ pub fn resolve_key_from(spec: &str) -> Result<String, String> {
     let expanded = if let Some(rest) = raw_path.trim().strip_prefix("~/") {
         match home() {
             Some(home) => home.join(rest),
-            None => return Err(format!("cannot expand ~ in api_key_from {spec:?}: HOME is not set")),
+            None => {
+                return Err(format!(
+                    "cannot expand ~ in api_key_from {spec:?}: HOME is not set"
+                ))
+            }
         }
     } else {
         PathBuf::from(raw_path.trim())
     };
-    let text = fs::read_to_string(&expanded)
-        .map_err(|err| format!("api_key_from {spec:?}: cannot read {}: {err}", expanded.display()))?;
+    let text = fs::read_to_string(&expanded).map_err(|err| {
+        format!(
+            "api_key_from {spec:?}: cannot read {}: {err}",
+            expanded.display()
+        )
+    })?;
     match pointer {
         None => {
             let key = text.trim().to_string();
             if key.is_empty() {
-                return Err(format!("api_key_from {spec:?}: {} is empty", expanded.display()));
+                return Err(format!(
+                    "api_key_from {spec:?}: {} is empty",
+                    expanded.display()
+                ));
             }
             Ok(key)
         }
         Some(pointer) => {
             let value: Value = serde_json::from_str(&text).map_err(|err| {
-                format!("api_key_from {spec:?}: {} is not valid JSON: {err}", expanded.display())
+                format!(
+                    "api_key_from {spec:?}: {} is not valid JSON: {err}",
+                    expanded.display()
+                )
             })?;
-            let pointer = if pointer.starts_with('/') { pointer.to_string() } else { format!("/{pointer}") };
+            let pointer = if pointer.starts_with('/') {
+                pointer.to_string()
+            } else {
+                format!("/{pointer}")
+            };
             value
                 .pointer(&pointer)
                 .and_then(Value::as_str)
                 .map(|key| key.trim().to_string())
                 .filter(|key| !key.is_empty())
                 .ok_or_else(|| {
-                    format!("api_key_from {spec:?}: {} has no string at {pointer}", expanded.display())
+                    format!(
+                        "api_key_from {spec:?}: {} has no string at {pointer}",
+                        expanded.display()
+                    )
                 })
         }
     }
@@ -413,19 +504,25 @@ pub fn resolve() -> Result<Config, String> {
     let (api_key, api_key_source) = match key_choice {
         KeyChoice::Missing => (None, "missing".to_string()),
         KeyChoice::Literal(key, source) => (Some(key), source),
-        KeyChoice::FromFile(spec, source) => (Some(resolve_key_from(&spec)?), format!("{source} ({spec})")),
+        KeyChoice::FromFile(spec, source) => {
+            (Some(resolve_key_from(&spec)?), format!("{source} ({spec})"))
+        }
     };
 
-    let endpoint = parse_base_url(&base_url)?;
+    // A literal key in the config file deserves a mode check: warn, never
+    // fail — the file is machine-local and the operator may have a reason.
+    warn_insecure_config_file(path.as_deref(), file.as_ref());
+
+    let endpoint = parse_base_url_checked(&base_url, allow_insecure_base_url()?)?;
     let model = file.as_ref().and_then(|value| text_of(value, "model"));
     let paths = Paths::from_file(file.as_ref());
 
-    let limits_env = env_nonempty("OMLX_LIMITS_JSON")
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let limits_env =
+        env_nonempty("OMLX_LIMITS_JSON").and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let limits = decide_limits(limits_env.as_ref(), file.as_ref());
 
-    let serve_env = env_nonempty("OMLX_SERVE_JSON")
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let serve_env =
+        env_nonempty("OMLX_SERVE_JSON").and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let serve = decide_serve(serve_env.as_ref(), file.as_ref());
 
     Ok(Config {
@@ -473,12 +570,78 @@ pub fn set_model_in_file(path: &Path, model: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Environment opt-in for cleartext upstream URLs. Off by default: an API
+/// key must never travel in cleartext off this machine.
+///
+/// Only an explicit affirmative value counts (`1`, `true`, `yes`, `on`;
+/// case-insensitive, surrounding whitespace ignored); `0`, `false`, `no` and
+/// `off` explicitly turn it back off. Any other non-empty value is a typo or
+/// a placeholder and is refused (see `validate_insecure_opt_in`), never
+/// silently honoured.
+fn is_insecure_opt_in(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Refuse a non-empty environment value that is neither an accepted
+/// affirmative value nor an explicit negative, with a message naming both.
+fn validate_insecure_opt_in(value: &str) -> Result<(), String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(trimmed.as_str(), "0" | "false" | "no" | "off")
+        || is_insecure_opt_in(value)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{ALLOW_INSECURE_ENV}={value:?} is not an accepted opt-in value: the accepted affirmative values are 1, true, yes and on (case-insensitive, surrounding whitespace ignored); 0, false, no and off explicitly turn it off. Any other value is refused instead of silently enabling cleartext"
+    ))
+}
+
+/// True when the environment explicitly opted into cleartext `http://`
+/// (`OMLX_ALLOW_INSECURE_BASE_URL`). An absent or empty variable means no
+/// override; a non-empty value that is neither an accepted affirmative value
+/// nor an explicit negative is an error, not a silent enable.
+pub fn allow_insecure_base_url() -> Result<bool, String> {
+    match env_nonempty(ALLOW_INSECURE_ENV) {
+        Some(value) => validate_insecure_opt_in(&value).map(|()| is_insecure_opt_in(&value)),
+        None => Ok(false),
+    }
+}
+
+/// Environment variable that permits cleartext `http://` base URLs to
+/// non-loopback hosts. Named in the crate's `OMLX_*` style, documented in
+/// the README next to `OMLX_BASE_URL`.
+pub const ALLOW_INSECURE_ENV: &str = "OMLX_ALLOW_INSECURE_BASE_URL";
+
+/// Validate a base URL under the default policy: plain `http://` is accepted
+/// only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`). Any other
+/// plain-http host is refused with the override named, because the request
+/// line would otherwise carry `Authorization: Bearer <key>` in cleartext.
+///
+/// `https://` stays refused: this client has no TLS stack and speaks plain
+/// TCP only, so accepting an https URL would either fail to connect or —
+/// worse — send the API key in cleartext to a port that expects TLS.
+/// What follows from that: a remote non-loopback host is reachable only
+/// over plain `http://` with the explicit opt-in, cleartext key included.
 pub fn parse_base_url(raw: &str) -> Result<Endpoint, String> {
+    parse_base_url_checked(raw, false)
+}
+
+/// The policy-carrying parse. `allow_insecure` admits plain `http://` to any
+/// host; without it, only loopback hosts are admitted.
+pub fn parse_base_url_checked(raw: &str, allow_insecure: bool) -> Result<Endpoint, String> {
     let trimmed = raw.trim();
     let trimmed = trimmed.trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported base URL {raw:?}: only http:// is supported (OMLX runs locally)"))?;
+        .ok_or_else(|| {
+            format!(
+                "unsupported base URL {raw:?}: https:// is not supported — this client has no TLS stack and speaks plain TCP only, so it cannot reach a TLS port. A remote non-loopback host is reachable only over plain http:// with {ALLOW_INSECURE_ENV}=1, which sends the API key in cleartext; loopback hosts need no opt-in"
+            )
+        })?;
     let (authority, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
@@ -486,8 +649,54 @@ pub fn parse_base_url(raw: &str) -> Result<Endpoint, String> {
     if authority.is_empty() {
         return Err(format!("invalid base URL {raw:?}: missing host"));
     }
+    if authority.contains('@') {
+        return Err(format!(
+            "invalid base URL {raw:?}: userinfo (user:pass@host) is not accepted — credentials belong in OMLX_API_KEY or the config file's api_key/api_key_from"
+        ));
+    }
+    let (host, port) = split_host_port(authority, raw)?;
+    if !allow_insecure && !is_loopback_host(&host) {
+        return Err(format!(
+            "refusing base URL {raw:?}: plain http:// to non-loopback host {host:?} would send the API key in cleartext; override with {ALLOW_INSECURE_ENV}=1 or point at a loopback host"
+        ));
+    }
+    Ok(Endpoint {
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
+/// Split an authority into host and port. An IPv6 literal keeps its brackets
+/// (`[::1]:8000`): they are what makes the `Host` header unambiguous, and
+/// the resolver strips them at connect time.
+fn split_host_port(authority: &str, raw: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or_else(|| {
+            format!("invalid base URL {raw:?}: unterminated IPv6 literal {authority:?}")
+        })?;
+        if host.is_empty() {
+            return Err(format!("invalid base URL {raw:?}: empty IPv6 literal"));
+        }
+        let port = match tail {
+            "" => 80,
+            tail => {
+                let port = tail.strip_prefix(':').ok_or_else(|| {
+                    format!("invalid base URL {raw:?}: garbage after IPv6 literal {authority:?}")
+                })?;
+                port.parse::<u16>()
+                    .map_err(|_| format!("invalid base URL {raw:?}: bad port {port:?}"))?
+            }
+        };
+        return Ok((format!("[{host}]"), port));
+    }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => {
+            if host.contains(':') {
+                return Err(format!(
+                    "invalid base URL {raw:?}: bare IPv6 addresses must be bracketed, like http://[::1]:8000/v1"
+                ));
+            }
             let port = port
                 .parse::<u16>()
                 .map_err(|_| format!("invalid base URL {raw:?}: bad port {port:?}"))?;
@@ -495,8 +704,65 @@ pub fn parse_base_url(raw: &str) -> Result<Endpoint, String> {
         }
         None => (authority.to_string(), 80),
     };
-    Ok(Endpoint { host, port, path: path.to_string() })
+    if host.is_empty() {
+        return Err(format!("invalid base URL {raw:?}: missing host"));
+    }
+    Ok((host, port))
 }
+
+/// Loopback means `localhost`, any `127.0.0.0/8` address or `::1`, with or
+/// without brackets.
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// True when the config file carries a literal `api_key` (not `api_key_from`,
+/// which points elsewhere and never duplicates the secret).
+fn file_has_literal_key(file: Option<&Value>) -> bool {
+    file.and_then(|value| text_of(value, "api_key")).is_some()
+}
+
+/// The warning to print when the config file that carries a literal `api_key`
+/// is group/other accessible. Unix-gated so non-unix targets still compile.
+#[cfg(unix)]
+fn insecure_mode_warning(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path).ok()?.permissions().mode() & 0o077;
+    if mode == 0 {
+        return None;
+    }
+    Some(format!(
+        "config file {} is group/other accessible (mode & 0o077 = {:o}) and carries a literal api_key — run: chmod 600 {}",
+        path.display(),
+        mode,
+        path.display()
+    ))
+}
+
+/// Warn (never fail) about a world-readable config file holding a literal key.
+#[cfg(unix)]
+fn warn_insecure_config_file(path: Option<&Path>, file: Option<&Value>) {
+    if path.is_none() || !file_has_literal_key(file) {
+        return;
+    }
+    let path = path.unwrap();
+    if let Some(warning) = insecure_mode_warning(path) {
+        eprintln!("omlx-client: {warning}");
+    }
+}
+
+/// Non-unix targets: no mode to check.
+#[cfg(not(unix))]
+fn warn_insecure_config_file(_path: Option<&Path>, _file: Option<&Value>) {}
 
 #[cfg(test)]
 mod tests {
@@ -527,11 +793,18 @@ mod tests {
     #[test]
     fn environment_beats_everything() {
         let file = json!({"base_url": "http://file:1234/v1", "api_key": "from-file"});
-        let (url, url_source, key) =
-            decide_with(Some("http://env:1/v1"), Some("from-env"), Some(&file), Some(&settings()));
+        let (url, url_source, key) = decide_with(
+            Some("http://env:1/v1"),
+            Some("from-env"),
+            Some(&file),
+            Some(&settings()),
+        );
         assert_eq!(url, "http://env:1/v1");
         assert_eq!(url_source, "OMLX_BASE_URL");
-        assert_eq!(key, KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into()));
+        assert_eq!(
+            key,
+            KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into())
+        );
     }
 
     #[test]
@@ -540,7 +813,10 @@ mod tests {
         let (url, url_source, key) = decide_with(None, None, Some(&file), Some(&settings()));
         assert_eq!(url, "http://file:1234/v1");
         assert_eq!(url_source, "/tmp/env.json");
-        assert_eq!(key, KeyChoice::Literal("from-file".into(), "/tmp/env.json".into()));
+        assert_eq!(
+            key,
+            KeyChoice::Literal("from-file".into(), "/tmp/env.json".into())
+        );
     }
 
     #[test]
@@ -548,7 +824,10 @@ mod tests {
         let (url, url_source, key) = decide_with(None, None, None, Some(&settings()));
         assert_eq!(url, "http://192.0.2.10:9100/v1");
         assert_eq!(url_source, "/tmp/settings.json");
-        assert_eq!(key, KeyChoice::Literal("from-settings".into(), "/tmp/settings.json".into()));
+        assert_eq!(
+            key,
+            KeyChoice::Literal("from-settings".into(), "/tmp/settings.json".into())
+        );
     }
 
     #[test]
@@ -556,7 +835,10 @@ mod tests {
         let file = json!({"base_url": "http://file:1234/v1"});
         let (url, _, key) = decide_with(None, Some("from-env"), Some(&file), Some(&settings()));
         assert_eq!(url, "http://file:1234/v1");
-        assert_eq!(key, KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into()));
+        assert_eq!(
+            key,
+            KeyChoice::Literal("from-env".into(), "OMLX_API_KEY".into())
+        );
     }
 
     #[test]
@@ -565,13 +847,24 @@ mod tests {
         let (_, _, key) = decide_with(None, None, Some(&file), None);
         assert_eq!(
             key,
-            KeyChoice::FromFile("~/.omlx/settings.json#/auth/api_key".into(), "/tmp/env.json".into())
+            KeyChoice::FromFile(
+                "~/.omlx/settings.json#/auth/api_key".into(),
+                "/tmp/env.json".into()
+            )
         );
     }
 
     #[test]
     fn missing_configuration_explains_itself() {
-        let err = decide(None, None, None, None, None, Path::new("/tmp/settings.json")).unwrap_err();
+        let err = decide(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Path::new("/tmp/settings.json"),
+        )
+        .unwrap_err();
         assert!(err.contains("OMLX_BASE_URL"), "{err}");
         assert!(err.contains("env.json"), "{err}");
         assert!(err.contains("init-config.sh"), "{err}");
@@ -587,7 +880,14 @@ mod tests {
     #[test]
     fn parses_url_with_path_and_port() {
         let endpoint = parse_base_url("http://127.0.0.1:8000/v1").unwrap();
-        assert_eq!(endpoint, Endpoint { host: "127.0.0.1".into(), port: 8000, path: "/v1".into() });
+        assert_eq!(
+            endpoint,
+            Endpoint {
+                host: "127.0.0.1".into(),
+                port: 8000,
+                path: "/v1".into()
+            }
+        );
         assert_eq!(endpoint.joined("/models"), "/v1/models");
         assert_eq!(endpoint.authority(), "127.0.0.1:8000");
     }
@@ -601,7 +901,9 @@ mod tests {
 
     #[test]
     fn defaults_port_and_path() {
-        let endpoint = parse_base_url("http://omlx.local").unwrap();
+        // Non-loopback needs the explicit opt-in; the port/path defaults are
+        // what this test is about.
+        let endpoint = parse_base_url_checked("http://omlx.local", true).unwrap();
         assert_eq!(endpoint.port, 80);
         assert_eq!(endpoint.path, "");
         assert_eq!(endpoint.joined("/models"), "/models");
@@ -611,11 +913,182 @@ mod tests {
     fn rejects_https_with_explanation() {
         let err = parse_base_url("https://127.0.0.1:8000/v1").unwrap_err();
         assert!(err.contains("http://"), "{err}");
+        // The refusal states WHY (no TLS stack) and what follows (a remote
+        // non-loopback host is only reachable over plain http, cleartext).
+        assert!(err.contains("no TLS stack"), "{err}");
+        assert!(err.contains(ALLOW_INSECURE_ENV), "{err}");
     }
 
     #[test]
     fn rejects_bad_port() {
         assert!(parse_base_url("http://127.0.0.1:notaport/v1").is_err());
+    }
+
+    #[test]
+    fn base_url_matrix_accepts_loopback_plain_http() {
+        for raw in [
+            "http://localhost:8000/v1",
+            "http://LOCALHOST:8000/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://127.9.8.7:8000/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(parse_base_url(raw).is_ok(), "{raw} must be accepted");
+        }
+    }
+
+    #[test]
+    fn base_url_matrix_refuses_cleartext_to_non_loopback_with_the_override_named() {
+        for raw in [
+            "http://omlx.local/v1",
+            "http://192.0.2.10:9100/v1",
+            "http://[2001:db8::1]/v1",
+        ] {
+            let err = parse_base_url(raw).unwrap_err();
+            assert!(err.contains("OMLX_ALLOW_INSECURE_BASE_URL"), "{raw}: {err}");
+            assert!(err.contains("cleartext"), "{raw}: {err}");
+        }
+        // The opt-in admits the same URLs.
+        assert!(parse_base_url_checked("http://omlx.local/v1", true).is_ok());
+    }
+
+    #[test]
+    fn base_url_matrix_rejects_userinfo() {
+        let err = parse_base_url("http://user:pass@127.0.0.1:8000/v1").unwrap_err();
+        assert!(err.contains("userinfo"), "{err}");
+        assert!(parse_base_url_checked("http://user@omlx.local/v1", true).is_err());
+    }
+
+    #[test]
+    fn base_url_matrix_handles_ipv6_literals() {
+        let endpoint = parse_base_url("http://[::1]:8000/v1").unwrap();
+        // The brackets stay: they make the Host header unambiguous.
+        assert_eq!(endpoint.host, "[::1]");
+        assert_eq!(endpoint.port, 8000);
+        assert_eq!(endpoint.authority(), "[::1]:8000");
+        let endpoint = parse_base_url("http://[::1]").unwrap();
+        assert_eq!(endpoint.port, 80);
+        assert!(
+            parse_base_url("http://[::1").is_err(),
+            "unterminated literal"
+        );
+        assert!(
+            parse_base_url("http://[]:8000/v1").is_err(),
+            "empty literal"
+        );
+        assert!(
+            parse_base_url("http://::1:8000/v1").is_err(),
+            "bare IPv6 must be bracketed"
+        );
+    }
+
+    #[test]
+    fn the_insecure_opt_in_is_explicit() {
+        assert!(!is_insecure_opt_in(""));
+        assert!(!is_insecure_opt_in("0"));
+        assert!(!is_insecure_opt_in("false"));
+        assert!(!is_insecure_opt_in("no"));
+        assert!(!is_insecure_opt_in("off"));
+        assert!(is_insecure_opt_in("1"));
+        assert!(is_insecure_opt_in("true"));
+        assert!(is_insecure_opt_in("YES"));
+    }
+
+    #[test]
+    fn the_insecure_opt_in_refuses_typos_and_placeholders() {
+        // A placeholder or typo must not silently enable cleartext: only an
+        // explicit affirmative value counts.
+        assert!(!is_insecure_opt_in("changeme"));
+        assert!(!is_insecure_opt_in("ture"));
+        assert!(!is_insecure_opt_in("1x"));
+        // The existing affirmative case stays affirmative.
+        assert!(is_insecure_opt_in("1"));
+        assert!(is_insecure_opt_in("true"));
+        assert!(is_insecure_opt_in("YES"));
+    }
+
+    #[test]
+    fn the_insecure_opt_in_refusal_names_the_accepted_values() {
+        let err = validate_insecure_opt_in("changeme").unwrap_err();
+        assert!(err.contains(ALLOW_INSECURE_ENV), "{err}");
+        // The refusal names the accepted affirmative values.
+        assert!(err.contains("1") && err.contains("true"), "{err}");
+        assert!(err.contains("yes") && err.contains("on"), "{err}");
+        // Explicit negatives and the empty value stay valid refusals.
+        assert!(validate_insecure_opt_in("").is_ok());
+        assert!(validate_insecure_opt_in("0").is_ok());
+        assert!(validate_insecure_opt_in("false").is_ok());
+        assert!(validate_insecure_opt_in("off").is_ok());
+        // Affirmative values: case-insensitive, whitespace-tolerant.
+        assert!(validate_insecure_opt_in("1").is_ok());
+        assert!(validate_insecure_opt_in(" TRUE ").is_ok());
+        assert!(validate_insecure_opt_in("Yes").is_ok());
+    }
+
+    #[test]
+    fn debug_redacts_the_api_key() {
+        let secret = "sk-super-secret-1234567890";
+        let config = Config {
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            endpoint: parse_base_url("http://127.0.0.1:8000/v1").unwrap(),
+            api_key: Some(secret.into()),
+            base_url_source: "OMLX_BASE_URL".into(),
+            api_key_source: "OMLX_API_KEY".into(),
+            config_file: None,
+            model: None,
+            paths: Paths::default(),
+            limits: Limits::default(),
+            serve: ServeConfig::default(),
+        };
+        let rendered = format!("{config:?}");
+        // The invariant: the secret's content never appears in `Debug`,
+        // while its presence and length may. Every expectation derives
+        // from the secret's own content, not from whatever formatting
+        // happens to be produced (a hard-coded "N chars" assertion just
+        // pins the current rendering and goes stale with it).
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("1234567890"), "{rendered}");
+        // Length may appear; derive it from the secret, never hard-code it.
+        let length = secret.chars().count().to_string();
+        assert!(rendered.contains(&length), "length may show: {rendered}");
+        // Without a key the field renders as absent, still no leak.
+        let mut without = config.clone();
+        without.api_key = None;
+        let rendered = format!("{without:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warns_only_when_the_config_file_is_group_or_other_accessible() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("omlx-perm-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("env.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            insecure_mode_warning(&path).is_none(),
+            "0600 must stay silent"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let warning = insecure_mode_warning(&path).expect("0644 must warn");
+        assert!(warning.contains("chmod 600"), "{warning}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(insecure_mode_warning(&path).is_some(), "0666 must warn");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mode_check_only_cares_about_literal_keys_in_the_file() {
+        let file = json!({"api_key": "literal"});
+        assert!(file_has_literal_key(Some(&file)));
+        let via_pointer = json!({"api_key_from": "~/secret"});
+        assert!(!file_has_literal_key(Some(&via_pointer)));
+        assert!(!file_has_literal_key(None));
     }
 
     #[test]
@@ -642,7 +1115,11 @@ mod tests {
     #[test]
     fn default_config_path_lives_outside_repositories() {
         if let Some(path) = default_config_path() {
-            assert!(path.ends_with("ai_suite/configs/omlx/env.json"), "{}", path.display());
+            assert!(
+                path.ends_with("ai_suite/configs/omlx/env.json"),
+                "{}",
+                path.display()
+            );
         }
     }
 
@@ -663,13 +1140,19 @@ mod tests {
         assert_eq!(Limits::default().max_tokens_per_minute, None);
         // Config file supplies it.
         let file = json!({"limits": {"max_tokens_per_minute": 4000}});
-        assert_eq!(decide_limits(None, Some(&file)).max_tokens_per_minute, Some(4000));
+        assert_eq!(
+            decide_limits(None, Some(&file)).max_tokens_per_minute,
+            Some(4000)
+        );
         // Environment wins per field; untouched fields survive from the file.
         let env = json!({"max_tokens_per_minute": 2000});
         let limits = decide_limits(Some(&env), Some(&file));
         assert_eq!(limits.max_tokens_per_minute, Some(2000));
         // Environment alone over the default.
-        assert_eq!(decide_limits(Some(&env), None).max_tokens_per_minute, Some(2000));
+        assert_eq!(
+            decide_limits(Some(&env), None).max_tokens_per_minute,
+            Some(2000)
+        );
     }
 
     #[test]
@@ -744,5 +1227,46 @@ mod tests {
         assert_eq!(decide_serve(None, Some(&file)).port, 8082);
         let file = json!({"serve": {"port": 70000}});
         assert_eq!(decide_serve(None, Some(&file)).port, 8082);
+    }
+
+    /// The connection bound layers like the rest: default unset (today's
+    /// unbounded behaviour), config file supplies it, environment wins per
+    /// field, and a zero limit is ignored rather than refusing everything.
+    #[test]
+    fn serve_connection_limit_layers_like_the_rest() {
+        assert_eq!(ServeConfig::default().max_connections, None);
+        let file = json!({"serve": {"max_connections": 64}});
+        assert_eq!(decide_serve(None, Some(&file)).max_connections, Some(64));
+        let env = json!({"max_connections": 32});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file)).max_connections,
+            Some(32)
+        );
+        // The bare object shape works too.
+        let env = json!({"max_connections": 16});
+        assert_eq!(decide_serve(Some(&env), None).max_connections, Some(16));
+        // A zero limit would refuse every connection: ignored, default kept.
+        let file = json!({"serve": {"max_connections": 0}});
+        assert_eq!(decide_serve(None, Some(&file)).max_connections, None);
+    }
+
+    #[test]
+    fn serve_read_timeout_layers_like_the_rest_and_zero_disables() {
+        // Default: unset, the historical "wait indefinitely".
+        assert_eq!(ServeConfig::default().read_timeout, None);
+        let file = json!({"serve": {"read_timeout_secs": 30}});
+        assert_eq!(
+            decide_serve(None, Some(&file)).read_timeout,
+            Some(Duration::from_secs(30))
+        );
+        // Environment wins per field.
+        let env = json!({"serve": {"read_timeout_secs": 5}});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file)).read_timeout,
+            Some(Duration::from_secs(5))
+        );
+        // Zero turns the bound back off.
+        let env = json!({"read_timeout_secs": 0});
+        assert_eq!(decide_serve(Some(&env), Some(&file)).read_timeout, None);
     }
 }

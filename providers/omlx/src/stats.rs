@@ -72,7 +72,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 print!("{USAGE}");
                 return Ok(());
             }
-            other => return Err(format!("unexpected argument {other:?} for `omlx-client stats`\n{USAGE}")),
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `omlx-client stats`\n{USAGE}"
+                ))
+            }
         }
         index += 1;
     }
@@ -150,7 +154,11 @@ fn render(stats: &Value, usage: Option<&Value>) {
     let rows: [(&str, Option<f64>, bool); 5] = [
         ("requests", number(stats, "/total_requests"), true),
         ("prompt tokens", number(stats, "/total_prompt_tokens"), true),
-        ("output tokens", number(stats, "/total_completion_tokens"), true),
+        (
+            "output tokens",
+            number(stats, "/total_completion_tokens"),
+            true,
+        ),
         ("cached tokens", number(stats, "/total_cached_tokens"), true),
         ("generation", number(stats, "/avg_generation_tps"), false),
     ];
@@ -170,10 +178,21 @@ fn render(stats: &Value, usage: Option<&Value>) {
     }
 
     if let Some(efficiency) = number(stats, "/cache_efficiency") {
-        let _ = writeln!(out, "{:<width$}  {efficiency:.1}%", "cache hit rate", width = width);
+        let _ = writeln!(
+            out,
+            "{:<width$}  {efficiency:.1}%",
+            "cache hit rate",
+            width = width
+        );
     }
     if let Some(uptime) = number(stats, "/uptime_seconds") {
-        let _ = writeln!(out, "{:<width$}  {}", "uptime", human_duration(uptime), width = width);
+        let _ = writeln!(
+            out,
+            "{:<width$}  {}",
+            "uptime",
+            human_duration(uptime),
+            width = width
+        );
     }
 
     if let Some(usage) = usage {
@@ -195,7 +214,11 @@ fn render(stats: &Value, usage: Option<&Value>) {
         let _ = writeln!(out, "  prompt    {prompt:.0}");
         let _ = writeln!(out, "  output    {completion:.0}");
         if let Some(cached) = number(usage, "/totals/cached_tokens") {
-            let hit = if prompt > 0.0 { cached / prompt * 100.0 } else { 0.0 };
+            let hit = if prompt > 0.0 {
+                cached / prompt * 100.0
+            } else {
+                0.0
+            };
             let _ = writeln!(out, "  cached    {cached:.0} ({hit:.0}%)");
         }
         if let Some(dropped) = number(usage, "/dropped_requests") {
@@ -262,7 +285,8 @@ mod tests {
 
     #[test]
     fn reads_numbers_from_the_servers_shape() {
-        let stats = json!({"total_requests": 83, "avg_generation_tps": 164.5, "cache_efficiency": 97.6});
+        let stats =
+            json!({"total_requests": 83, "avg_generation_tps": 164.5, "cache_efficiency": 97.6});
         assert_eq!(number(&stats, "/total_requests"), Some(83.0));
         assert_eq!(number(&stats, "/avg_generation_tps"), Some(164.5));
         assert_eq!(number(&stats, "/missing"), None);

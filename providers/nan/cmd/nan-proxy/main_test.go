@@ -2,26 +2,301 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/Javi3Code/nan-proxy/internal/budget"
+	"github.com/Javi3Code/nan-proxy/internal/gates"
+	"github.com/Javi3Code/nan-proxy/internal/relay"
 )
 
-// artifact writes a gates document shaped exactly like the platform's renderer
-// emits, so the wiring tests fail if the contract drifts.
+// writeArtifact writes a gates document shaped exactly like the platform's
+// renderer emits, with the limits object the test pins, so the wiring tests
+// fail if the contract drifts.
+func writeArtifact(t *testing.T, enforced, limits string) string {
+	t.Helper()
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"platform/agents/ai-suite-orchestrator.json","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":` + enforced + `,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":` + limits + `,"upstreamBaseUrl":"https://api.nan.builders/v1","provider":{"id":"nan","baseUrl":"http://127.0.0.1:8083/v1","models":["glm5.3"]}}]}`
+	path := filepath.Join(t.TempDir(), "gates.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	return path
+}
+
+// artifact writes an artifact whose gate states every dimension, the shape the
+// rest of the wiring tests assume.
 func artifact(t *testing.T, enforced bool) string {
 	t.Helper()
 	flag := "true"
 	if !enforced {
 		flag = "false"
 	}
-	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"platform/agents/ai-suite-orchestrator.json","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":` + flag + `,"proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300},"upstreamBaseUrl":"https://api.nan.builders/v1","provider":{"id":"nan","baseUrl":"http://127.0.0.1:8083/v1","models":["glm5.3"]}}]}`
-	path := filepath.Join(t.TempDir(), "gates.json")
+	return writeArtifact(t, flag, `{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300}`)
+}
+
+// artifactWithLimits writes an artifact whose gate states exactly the limits a
+// test pins, so the gate's own declaration is the only thing that varies.
+func artifactWithLimits(t *testing.T, limits string) string {
+	t.Helper()
+	return writeArtifact(t, "true", limits)
+}
+
+// limitsOverrideFile writes a --limits file with the given object body and
+// returns its path. It is the same shape a gate's "limits" field carries, which
+// is what lets an operator copy the documented numbers without translation.
+func limitsOverrideFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "limits.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatalf("write artifact: %v", err)
+		t.Fatalf("write the limits override: %v", err)
 	}
 	return path
+}
+
+// wiringMux builds the mux run() serves over a real relay pointed at an
+// httptest stub, with the gate's own limits and no override. It is the
+// registration under test, not a reconstruction of it.
+func wiringMux(t *testing.T, upstream *httptest.Server) *http.ServeMux {
+	t.Helper()
+	return meteringMux(t, artifact(t, true), "", upstream)
+}
+
+// meteringMux builds the mux run() serves for a given artifact and an optional
+// --limits override, through the same limit-resolution path run() uses, so a
+// test observes the limits actually in force instead of rebuilding the merge.
+func meteringMux(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server) *http.ServeMux {
+	t.Helper()
+	isolateState(t)
+	doc, err := gates.Load(artifactPath)
+	if err != nil {
+		t.Fatalf("load the gates artifact: %v", err)
+	}
+	gate, err := doc.Enforcing("nan")
+	if err != nil {
+		t.Fatalf("resolve the gate: %v", err)
+	}
+	gate, err = withLimitsOverride(gate, limitsPath)
+	if err != nil {
+		t.Fatalf("resolve the limits in force: %v", err)
+	}
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	guard, err := budget.Open(budgetStatePath(), budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000})
+	if err != nil {
+		t.Fatalf("open the budget guard: %v", err)
+	}
+	service, err := relay.New(relay.Config{Gate: gate, Upstream: target, Transport: upstream.Client().Transport, Budget: guard})
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	return serveMux(service)
+}
+
+// TestEveryDeclaredRouteReachesTheRelay dispatches every path the relay
+// declares through the mux run() serves: a path added to relay.Paths must be
+// reachable, never silently answered by the mux's own plain-text 404. The
+// list iterated is the relay's declaration itself, so a future route cannot
+// be added to Paths and left unreachable.
+func TestEveryDeclaredRouteReachesTheRelay(t *testing.T) {
+	var seen []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	for _, path := range relay.Paths {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"glm5.3"}`)))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s must reach the relay and be forwarded, got status %d and body %q", path, recorder.Code, recorder.Body.String())
+		}
+	}
+	if len(seen) != len(relay.Paths) {
+		t.Fatalf("the upstream must receive one attempt per declared route: got %d of %d (%v)", len(seen), len(relay.Paths), seen)
+	}
+}
+
+// TestV2RerankWiringForwardsToTheBaseRelativeRerankPath is the regression
+// test for the /v2/rerank defect: the alias is declared in relay.Paths but the
+// mux only registered /v1/, so the request never reached the relay at all.
+// The assertion is on the upstream path, not the status alone: the alias must
+// arrive as the base-relative /v1/rerank, never as the doubled /v1/v2/rerank.
+func TestV2RerankWiringForwardsToTheBaseRelativeRerankPath(t *testing.T) {
+	var seen string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.Path
+		_, _ = w.Write([]byte(`{"results":[{"index":1,"relevance_score":0.91}]}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v2/rerank", strings.NewReader(`{"model":"glm5.3","query":"q","documents":["d"]}`)))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/v2/rerank must reach the relay and pass the answer through, got status %d and body %q", recorder.Code, recorder.Body.String())
+	}
+	if seen != "/v1/rerank" {
+		t.Fatalf("the upstream must receive the base-relative /v1/rerank, got %q", seen)
+	}
+	if seen == "/v1/v2/rerank" {
+		t.Fatal("/v1/v2/rerank is a doubled prefix no provider serves")
+	}
+}
+
+// TestUnknownVersionedPathGetsTheRelayErrorEnvelope pins the error shape at
+// the mux boundary: an unknown path under a declared version prefix must get
+// the relay's OpenAI-shaped 404 with unknown_path, never the mux's plain-text
+// "404 page not found". The /v1 case is the control that isolates the defect:
+// it always reached the relay; /v2 did not.
+func TestUnknownVersionedPathGetsTheRelayErrorEnvelope(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("an unknown path must never reach the upstream, got %s", r.URL.Path)
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	for _, path := range []string{"/v1/definitely-not-proxied", "/v2/definitely-not-proxied"} {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("%s must be a 404, got %d", path, recorder.Code)
+		}
+		if contentType := recorder.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+			t.Fatalf("%s must be answered in the OpenAI error shape, got content type %q", path, contentType)
+		}
+		var envelope struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("%s must carry the relay's JSON error envelope, got plain text %q", path, recorder.Body.String())
+		}
+		if envelope.Error.Code != "unknown_path" {
+			t.Fatalf("%s must name the refusal unknown_path, got %q", path, envelope.Error.Code)
+		}
+	}
+}
+
+// TestOperatorEndpointsStayWired keeps /healthz and /metrics reachable next
+// to the relay's routes: they are the operator's window into the process and
+// must survive any change to the route registration.
+func TestOperatorEndpointsStayWired(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK || strings.TrimSpace(recorder.Body.String()) != `{"ok":true}` {
+		t.Fatalf("/healthz must answer the ok envelope, got %d %q", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "nan_proxy_requests_total") {
+		t.Fatalf("/metrics must expose the request counter, got %d %q", recorder.Code, recorder.Body.String())
+	}
+}
+
+// TestMetricsSplitUpstreamFailureContract pins the /metrics surface of the
+// upstream failure counters: an answered error response and a transport
+// failure are distinct facts, exposed under distinct names, and the old
+// ambiguous name nan_proxy_upstream_failures_total is gone for good. The
+// observed defect this replaces: the single counter only ever moved on
+// transport errors, so a dashboard built on it silently under-reported
+// upstream distress through 429s and 5xx answers.
+func TestMetricsSplitUpstreamFailureContract(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream","type":"server_error","code":"internal_error"}}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("the 500 must pass through, got %d", recorder.Code)
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	for _, want := range []string{
+		"nan_proxy_upstream_error_responses_total 1\n",
+		"nan_proxy_upstream_transport_failures_total 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "nan_proxy_upstream_failures_total") {
+		t.Fatal("the ambiguous name must not be exposed any more")
+	}
+}
+
+// TestMetricsExposeTheStreamInterruptedCounter pins the /metrics surface of
+// the third upstream-failure fact: a stream that dies after the status
+// headers were sent moves nan_proxy_stream_interrupted_total, and neither of
+// the two answer-based counters. The upstream aborts a real connection
+// mid-stream — the same wire shape a dead provider leaves — so the counter
+// is exercised end to end through the mux run() serves, not only through a
+// fake transport.
+func TestMetricsExposeTheStreamInterruptedCounter(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack the upstream connection: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3","stream":true}`)))
+	if recorder.Body.String() != "data: first\n\n" {
+		t.Fatalf("the caller must see exactly the truncated stream, got %q", recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	for _, want := range []string{
+		"nan_proxy_stream_interrupted_total 1\n",
+		"nan_proxy_stream_client_left_total 0\n",
+		"nan_proxy_upstream_transport_failures_total 0\n",
+		"nan_proxy_upstream_error_responses_total 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
+		}
+	}
 }
 
 func TestRefusesToServeWithoutAGatePath(t *testing.T) {
@@ -163,5 +438,325 @@ func TestRefusesACorruptBudgetState(t *testing.T) {
 	err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
 	if err == nil || !strings.Contains(err.Error(), statePath) {
 		t.Fatalf("a corrupt budget state must be refused by name, got %v", err)
+	}
+}
+
+// chatBody is one chat request that names a model, which is what per-model
+// slot selection reads from a bounded peek of the body.
+const chatBody = `{"model":"glm5.3","messages":[{"role":"user","content":"ping"}]}`
+
+// send serves one chat request through mux and returns the recorded answer, so
+// a test asserts on the status and the error shape the caller receives.
+func send(mux *http.ServeMux) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(chatBody)))
+	return recorder
+}
+
+// sendWithin serves one request with a bounded wait. The requests it is used on
+// must be refused without the upstream ever being touched, so a regression that
+// forwards them instead of refusing fails here instead of blocking on the held
+// upstream until Go's own test timeout.
+func sendWithin(t *testing.T, mux *http.ServeMux) *httptest.ResponseRecorder {
+	t.Helper()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- send(mux) }()
+	select {
+	case recorder := <-done:
+		return recorder
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request must be refused, not forwarded: it is still waiting on the held upstream")
+		return nil
+	}
+}
+
+// openAIError decodes the relay's error envelope, which is the shape a
+// consumer branches on.
+func openAIError(t *testing.T, body []byte) (code, message string) {
+	t.Helper()
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("the refusal must be an OpenAI-shaped JSON error, got %q: %v", body, err)
+	}
+	return envelope.Error.Code, envelope.Error.Message
+}
+
+// instantUpstream answers every request immediately, so a test about metering
+// never depends on upstream timing.
+func instantUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// blockingUpstream holds every request open until the test releases it, so a
+// test can occupy concurrency slots without sleeping on a clock.
+type blockingUpstream struct {
+	server  *httptest.Server
+	arrived chan string
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBlockingUpstream(t *testing.T) *blockingUpstream {
+	t.Helper()
+	upstream := &blockingUpstream{arrived: make(chan string, 16), release: make(chan struct{})}
+	upstream.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		upstream.arrived <- string(body)
+		<-upstream.release
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(func() {
+		upstream.unblock()
+		upstream.server.Close()
+	})
+	return upstream
+}
+
+// unblock releases every held request exactly once.
+func (b *blockingUpstream) unblock() { b.once.Do(func() { close(b.release) }) }
+
+// waitArrival waits until the upstream received one request: the request holds
+// its slot from then until the test releases it.
+func (b *blockingUpstream) waitArrival(t *testing.T) string {
+	t.Helper()
+	select {
+	case body := <-b.arrived:
+		return body
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream must receive the request the relay admitted")
+		return ""
+	}
+}
+
+// TestNoOverrideKeepsTheGatesOwnLimits is the control for the optional local
+// override: with no --limits file the gate's own declaration is the only thing
+// that meters, including the empty declaration that meters nothing today, and
+// the startup report gains no line at all.
+func TestNoOverrideKeepsTheGatesOwnLimits(t *testing.T) {
+	t.Run("an empty gate refuses nothing", func(t *testing.T) {
+		mux := meteringMux(t, artifactWithLimits(t, `{}`), "", instantUpstream(t))
+		for i := 0; i < 4; i++ {
+			if recorder := send(mux); recorder.Code != http.StatusOK {
+				t.Fatalf("request %d must pass: an empty limits object meters nothing, got %d and %q", i+1, recorder.Code, recorder.Body.String())
+			}
+		}
+	})
+
+	t.Run("the gates own numbers decide", func(t *testing.T) {
+		mux := meteringMux(t, artifactWithLimits(t, `{"requestsPerMinute":1}`), "", instantUpstream(t))
+		if recorder := send(mux); recorder.Code != http.StatusOK {
+			t.Fatalf("the first request is inside the gate's budget, got %d", recorder.Code)
+		}
+		refused := send(mux)
+		if refused.Code != http.StatusTooManyRequests {
+			t.Fatalf("the gate's own requestsPerMinute 1 must be the wall, got %d and %q", refused.Code, refused.Body.String())
+		}
+		if code, _ := openAIError(t, refused.Body.Bytes()); code != "rate_limit_exceeded" {
+			t.Fatalf("the refusal must name the rate limit, got %q", code)
+		}
+	})
+
+	t.Run("the startup report is unchanged", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		_ = run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+		report := out.String()
+		if lines := strings.Split(strings.TrimSpace(report), "\n"); len(lines) != 4 {
+			t.Fatalf("no override means no extra startup line, got %d lines:\n%s", len(lines), report)
+		}
+		if strings.Contains(report, "override") {
+			t.Fatalf("the startup report must not mention an override that was not supplied: %q", report)
+		}
+		for _, want := range []string{"nan-limit", "maxConcurrent 5", "requestsPerMinute 60/min", "slotTtl 300s"} {
+			if !strings.Contains(report, want) {
+				t.Fatalf("the startup report must still state %q, got %q", want, report)
+			}
+		}
+	})
+}
+
+// TestValidOverrideMetersAtTheStatedConcurrency: the artifact renders an empty
+// limits object, the override states one slot, and the limiter must actually
+// refuse the second concurrent request instead of serving unmetered traffic.
+func TestValidOverrideMetersAtTheStatedConcurrency(t *testing.T) {
+	upstream := newBlockingUpstream(t)
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"maxConcurrent":1}`), upstream.server)
+
+	held := make(chan *httptest.ResponseRecorder, 1)
+	go func() { held <- send(mux) }()
+	upstream.waitArrival(t)
+
+	refused := sendWithin(t, mux)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second concurrent request must be refused under maxConcurrent 1, got %d and %q", refused.Code, refused.Body.String())
+	}
+	code, message := openAIError(t, refused.Body.Bytes())
+	if code != "concurrency_limit" {
+		t.Fatalf("the refusal must name the concurrency limit, got %q", code)
+	}
+	if !strings.Contains(message, "up to 1 requests may run at once") {
+		t.Fatalf("the refusal must state the number in force, got %q", message)
+	}
+
+	upstream.unblock()
+	if recorder := <-held; recorder.Code != http.StatusOK {
+		t.Fatalf("the request holding the only slot must finish, got %d", recorder.Code)
+	}
+}
+
+// TestValidOverrideMetersAtTheStatedRPM: the override states the per-minute
+// budget the documented numbers give, and the bucket must refuse the third
+// request while telling the caller when to retry.
+func TestValidOverrideMetersAtTheStatedRPM(t *testing.T) {
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"requestsPerMinute":2}`), instantUpstream(t))
+
+	for i := 0; i < 2; i++ {
+		if recorder := send(mux); recorder.Code != http.StatusOK {
+			t.Fatalf("request %d is inside requestsPerMinute 2, got %d and %q", i+1, recorder.Code, recorder.Body.String())
+		}
+	}
+	refused := send(mux)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the third request must be refused under requestsPerMinute 2, got %d and %q", refused.Code, refused.Body.String())
+	}
+	if code, _ := openAIError(t, refused.Body.Bytes()); code != "rate_limit_exceeded" {
+		t.Fatalf("the refusal must name the rate limit, got %q", code)
+	}
+	if header := refused.Header().Get("Retry-After"); header == "" {
+		t.Fatal("a rate refusal from a live bucket must say when a retry can succeed")
+	}
+}
+
+// TestInvalidOverrideStopsStartup: a limit file that states nonsense must stop
+// the process. Silently ignoring it would leave the relay unmetered while the
+// operator believes a number is in force.
+func TestInvalidOverrideStopsStartup(t *testing.T) {
+	cases := []struct {
+		name       string
+		gateLimits string
+		override   string
+		want       string
+	}{
+		{
+			"a zero limit",
+			`{}`,
+			`{"maxConcurrent":0}`,
+			"limit maxConcurrent must be >= 1, got 0",
+		},
+		{
+			"a misspelt limit",
+			`{}`,
+			`{"maxConcurrency":7}`,
+			`unknown field "maxConcurrency"`,
+		},
+		{
+			"a per-model sum above the gates whole",
+			`{"maxConcurrent":2,"maxConcurrentPerModel":{"glm5.3":2}}`,
+			`{"maxConcurrentPerModel":{"glm5.3":5}}`,
+			"sums to 5, above maxConcurrent 2",
+		},
+		{
+			"an array instead of a limits object",
+			`{}`,
+			`[]`,
+			"must be a JSON object",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateState(t)
+			path := limitsOverrideFile(t, tc.override)
+			var out bytes.Buffer
+			err := run([]string{"--gates", artifactWithLimits(t, tc.gateLimits), "--limits", path, "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil {
+				t.Fatal("an unusable limit must stop the process, never leave the dimension unmetered")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("the refusal must state the rule (%q), got %v", tc.want, err)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Fatalf("the refusal must name the override file %q, got %v", path, err)
+			}
+		})
+	}
+
+	t.Run("a missing file", func(t *testing.T) {
+		isolateState(t)
+		absent := filepath.Join(t.TempDir(), "absent.json")
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifactWithLimits(t, `{}`), "--limits", absent, "--listen", "127.0.0.1:99999"}, &out)
+		if err == nil || !strings.Contains(err.Error(), absent) {
+			t.Fatalf("a limits file that is not there must be refused by name, got %v", err)
+		}
+	})
+}
+
+// TestOverrideKeepsTheGatesModelSpecificLimits: an override states the RPM and
+// says nothing about the per-model map, so the gate's two-slot glm5.3 pool must
+// still be the wall. Losing it would silently widen a limit the manifest stated.
+func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
+	upstream := newBlockingUpstream(t)
+	mux := meteringMux(t,
+		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
+		limitsOverrideFile(t, `{"requestsPerMinute":60}`),
+		upstream.server)
+
+	held := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < 2; i++ {
+		go func() { held <- send(mux) }()
+		upstream.waitArrival(t)
+	}
+
+	refused := sendWithin(t, mux)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the gate's two-slot glm5.3 pool must still refuse the third request, got %d and %q", refused.Code, refused.Body.String())
+	}
+	code, message := openAIError(t, refused.Body.Bytes())
+	if code != "concurrency_limit" {
+		t.Fatalf("the refusal must name the concurrency limit, got %q", code)
+	}
+	if !strings.Contains(message, "up to 2 concurrent requests for model glm5.3") {
+		t.Fatalf("the refusal must name the model pool in force, got %q", message)
+	}
+
+	upstream.unblock()
+	for i := 0; i < 2; i++ {
+		if recorder := <-held; recorder.Code != http.StatusOK {
+			t.Fatalf("admitted request %d must finish, got %d", i+1, recorder.Code)
+		}
+	}
+}
+
+// TestOverrideCanExplicitlyReplaceThePerModelLimits: an override that states an
+// empty maxConcurrentPerModel is a deliberate replacement, so the model returns
+// to the global pool. Absent and empty are different statements.
+func TestOverrideCanExplicitlyReplaceThePerModelLimits(t *testing.T) {
+	upstream := newBlockingUpstream(t)
+	mux := meteringMux(t,
+		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
+		limitsOverrideFile(t, `{"maxConcurrentPerModel":{}}`),
+		upstream.server)
+
+	held := make(chan *httptest.ResponseRecorder, 3)
+	for i := 0; i < 3; i++ {
+		go func() { held <- send(mux) }()
+		upstream.waitArrival(t)
+	}
+
+	upstream.unblock()
+	for i := 0; i < 3; i++ {
+		if recorder := <-held; recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be admitted by the global five-slot pool, got %d and %q", i+1, recorder.Code, recorder.Body.String())
+		}
 	}
 }

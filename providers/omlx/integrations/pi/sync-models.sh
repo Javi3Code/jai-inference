@@ -21,6 +21,12 @@
 # `vlm` is mirrored, an entry with no usable type is kept, and every other model
 # is reported on stdout and skipped.
 #
+# Any failure leaves the file untouched: a models.json that is not a JSON object,
+# a non-object `providers` or `providers.omlx`, an unreadable file and an unusable
+# model list are refused rather than rewritten, and the refusal says so. A silent
+# `omlx models --json` is a malfunction, not an empty catalog, so --allow-empty
+# does not cover it.
+#
 # Environment:
 #     OMLX_PI_MODELS_PATH   file to update (default ~/.gentle-shell/agent/models.json)
 #     OMLX_BIN              omlx binary (default: this checkout's release build)
@@ -54,7 +60,10 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    # The header comment above `set` is the documentation. Deriving the range
+    # instead of hardcoding line numbers keeps --help whole when the header
+    # grows, and keeps shell code out of it.
+    sed -n '2,/^[^#]/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 for argument in "$@"; do
@@ -134,7 +143,7 @@ warn_if_duplicate_server() {
 }
 
 main() {
-    local bin base_url target
+    local bin base_url target status
     warn_if_duplicate_server
     bin=$(resolve_bin)
     if [ -z "$bin" ]; then
@@ -162,6 +171,15 @@ main() {
     fi
 
     python3 "$MERGER" "${python_args[@]}"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        # The merger refuses before it opens anything for writing, so any
+        # failure leaves the user's file exactly as it was. Say so: the caller
+        # cannot tell a refusal from a half-finished write otherwise.
+        printf 'sync-models: %s was not modified\n' "$target" >&2
+        return "$status"
+    fi
+    return 0
 }
 
 main "$@"

@@ -10,7 +10,10 @@
 //! limits are in-memory, so a per-invocation CLI client cannot share them
 //! across processes — a long-running host is the only sound place for them.
 //! Request bodies are forwarded byte for byte: the proxy never rewrites
-//! history, which keeps the OMLX server's prefix cache intact. `--request-log`
+//! history, which keeps the OMLX server's prefix cache intact — the one
+//! exception is the qwen4 context cap, which clamps a capped model's
+//! `max_tokens` to the remaining context and refuses an over-cap prompt
+//! before the lease and the upstream. `--request-log`
 //! appends one metadata-only JSON line per forwarded request (never bodies,
 //! headers or credentials). `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
@@ -39,6 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
 use crate::config::{self, Config};
+use crate::context_cap;
 use crate::http::{self, Request};
 use jai_inference_rate_limiter_adapter::RateLimiter;
 
@@ -67,7 +71,18 @@ every request reserves its estimate (body chars/4 plus max_tokens,
 else a 1024 fallback) against a sliding one-minute budget before
 taking a lease, and settles the real usage when the answer completes,
 so a 40K-token context turn cannot starve 30-token tool pings.
-/healthz answers locally, unthrottled. /stats answers locally the same way
+Per-model context caps: qwen4 models are capped at 300000 context
+tokens — a request whose prompt estimate (chars/4 over the request
+body) exceeds the cap is refused with 400 before the lease and the
+upstream, and a request carrying max_tokens past the remaining context
+(cap - prompt estimate) is forwarded with max_tokens clamped to it,
+never below 1.
+`serve.max_connections` (config file or OMLX_SERVE_JSON, default unset)
+bounds the concurrent connections the proxy accepts: beyond it a
+connection is answered 503 in the overload shape instead of spawning
+another thread; unset keeps the unbounded one-thread-per-connection
+behaviour. /healthz answers locally, unthrottled. /stats answers locally
+the same way
 with live observability: requests served, errors, TTFT (ms from the
 request fully read to the first upstream response body byte) and
 tok/s over the last 64 forwarded requests, plus the limiter
@@ -110,18 +125,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let arg = args[index].as_str();
         match arg {
             "--port" => {
-                let value = args.get(index + 1).ok_or_else(|| "--port needs a value".to_string())?;
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--port needs a value".to_string())?;
                 port = Some(
                     value
                         .parse::<u16>()
                         .ok()
                         .filter(|port| *port > 0)
-                        .ok_or_else(|| format!("--port expects a number between 1 and 65535, got {value:?}"))?,
+                        .ok_or_else(|| {
+                            format!("--port expects a number between 1 and 65535, got {value:?}")
+                        })?,
                 );
                 index += 1;
             }
             "--request-log" => {
-                let value = args.get(index + 1).ok_or_else(|| "--request-log needs a value".to_string())?;
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--request-log needs a value".to_string())?;
                 request_log_path = Some(value.clone());
                 index += 1;
             }
@@ -137,7 +158,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let config = Arc::new(config::resolve()?);
     // CLI flags beat the config chain; the config chain beats the defaults.
     let port = port.unwrap_or(config.serve.port);
-    let limiter = Arc::new(RateLimiter::new(config.limits.adapter_config()));
+    // The limiter validates its configuration up front: degenerate limits
+    // (e.g. `max_concurrent` of 0) surface as an actionable startup failure
+    // naming the key and its accepted range, never a panic at startup.
+    let limiter = Arc::new(RateLimiter::new(
+        config
+            .limits
+            .try_adapter_config()
+            .map_err(|err| format!("cannot start the proxy: {err}"))?,
+    ));
     // Token-aware admission is opt-in: a budget only exists when the limits
     // name one (OMLX_LIMITS_JSON > config file > default disabled).
     let token_budget = config
@@ -158,9 +187,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|err| format!("cannot listen on 127.0.0.1:{port}: {err}"))?;
-    let stats = Arc::new(ProxyStats::new(config.limits.max_concurrent, token_budget.clone()));
+    let stats = Arc::new(ProxyStats::new(
+        config.limits.max_concurrent,
+        token_budget.clone(),
+    ));
+    // Optional connection bound: when set, connections beyond the limit are
+    // refused with 503 instead of spawning unbounded threads. Unset keeps
+    // today's unbounded behaviour.
+    let gate = config
+        .serve
+        .max_connections
+        .map(|max| Arc::new(ConnGate::new(max)));
     eprintln!(
-        "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}){}",
+        "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}{}{})",
         config.base_url,
         config.limits.max_concurrent,
         config
@@ -170,12 +209,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         config
             .limits
             .max_tokens_per_minute
-            .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min"))
+            .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min")),
+        config
+            .serve
+            .max_connections
+            .map_or(String::new(), |max| format!(", max {max} connections"))
     );
 
     // One thread per connection: requests are long-lived streams, and the
     // upstream half of each one blocks for the whole generation. The rate
-    // limiter bounds how many of them touch the upstream at once.
+    // limiter bounds how many of them touch the upstream at once, and
+    // `serve.max_connections` bounds the threads themselves when set.
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let config = Arc::clone(&config);
@@ -183,7 +227,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let stats = Arc::clone(&stats);
         let request_log = request_log.clone();
         let token_budget = token_budget.clone();
+        let mut stream = stream;
+        // Connection bound: beyond the limit the proxy answers 503 in its
+        // existing overload shape and closes, without spawning a thread.
+        let guard = match &gate {
+            None => None,
+            Some(gate) => match gate.try_enter() {
+                None => {
+                    let message = format!(
+                        "too many concurrent connections (limit {}); retry shortly",
+                        gate.max
+                    );
+                    let _ = write_json_headers(
+                        &mut stream,
+                        503,
+                        &json!({"error": {"message": message}}),
+                        &backpressure_headers(0, &stats),
+                    );
+                    continue;
+                }
+                Some(guard) => Some(guard),
+            },
+        };
         std::thread::spawn(move || {
+            let _guard = guard;
             handle(
                 stream,
                 &config,
@@ -205,7 +272,14 @@ fn handle(
     stats: &ProxyStats,
     token_budget: Option<&TokenBudget>,
 ) {
-    if let Err(err) = route(&mut client, config, limiter, request_log, stats, token_budget) {
+    if let Err(err) = route(
+        &mut client,
+        config,
+        limiter,
+        request_log,
+        stats,
+        token_budget,
+    ) {
         eprintln!("omlx-client: {err}");
     }
 }
@@ -218,6 +292,12 @@ fn route(
     stats: &ProxyStats,
     token_budget: Option<&TokenBudget>,
 ) -> Result<(), String> {
+    // Bound how long a client may take to send its head and body: without
+    // this, a slow client holds a thread forever. Unset (the default)
+    // preserves the historical unbounded read.
+    if let Some(timeout) = config.serve.read_timeout {
+        let _ = client.set_read_timeout(Some(timeout));
+    }
     let mut reader = BufReader::new(
         client
             .try_clone()
@@ -225,6 +305,14 @@ fn route(
     );
     let head = http::read_request_head(&mut reader)
         .map_err(|err| format!("reading the request head: {err}"))?;
+    // Request-line hygiene first: a target carrying control bytes or spaces
+    // could inject headers into the upstream request line. A rejected request
+    // answers 400 before any body is read, any lease taken and anything is
+    // sent upstream.
+    if let Err(message) = validate_request_line(&head.method, &head.path) {
+        let _ = write_json(client, 400, &json!({"error": {"message": message}}));
+        return Err(message);
+    }
     let bare_path = head.path.split('?').next().unwrap_or("").to_string();
 
     // Health is the proxy's own endpoint: it answers locally, unthrottled,
@@ -246,6 +334,28 @@ fn route(
             return Err(failure.1);
         }
     };
+
+    // The per-model context cap: a request for a capped model is refused
+    // before the lease and the upstream when its prompt estimate exceeds
+    // the cap, and its max_tokens is clamped to the remaining context. The
+    // model id is read once here and reused for the request log below.
+    let model = model_of(body.as_deref());
+    let mut forwarded: Option<Vec<u8>> = None;
+    if let Some(model) = model.as_deref() {
+        if let Some(cap) = context_cap::cap_for(model) {
+            let estimate = context_cap::prompt_estimate(body.as_deref().unwrap_or(&[]));
+            if estimate > cap {
+                let message = context_cap::over_cap_message(model, cap, estimate);
+                let _ = write_json(client, 400, &json!({"error": {"message": message}}));
+                return Err(message);
+            }
+            if let Some(body) = body.as_deref() {
+                if let Some(clamped) = context_cap::clamp_body_max_tokens(body, cap, estimate) {
+                    forwarded = Some(clamped);
+                }
+            }
+        }
+    }
 
     // The lease spans the whole upstream exchange and drops when this frame
     // ends: concurrency and RPM are enforced against the OMLX server, while
@@ -280,15 +390,12 @@ fn route(
         }
     };
     let wait_time_ms = admission_start.elapsed().as_millis() as u64;
-    // Read-only peek at the model id for the request log; the body itself is
-    // forwarded byte for byte below, never rewritten.
-    let model = model_of(body.as_deref());
 
     let request = Request {
         method: &head.method,
         path: &head.path,
         api_key: config.api_key.as_deref(),
-        body: body.as_deref(),
+        body: forwarded.as_deref().or(body.as_deref()),
         content_type: head.header("content-type"),
     };
 
@@ -311,7 +418,9 @@ fn route(
         .header("content-type")
         .unwrap_or("application/json")
         .to_string();
-    http::write_response_head(client, upstream.head.status, &content_type, &backpressure_headers(wait_time_ms, stats))
+    let mut extra = backpressure_headers(wait_time_ms, stats);
+    extra.extend(passthrough_headers(&upstream.head));
+    http::write_response_head(client, upstream.head.status, &content_type, &extra)
         .map_err(|err| format!("writing the response head: {err}"))?;
 
     // Forward body bytes as they arrive and flush each chunk, so a streamed
@@ -325,24 +434,23 @@ fn route(
     let mut last_chunk: Option<Instant> = None;
     let mut body_bytes: u64 = 0;
     let mut ttft_ms: Option<u64> = None;
-    let forward_result = upstream
-        .read_body(&mut |chunk| {
-            let now = Instant::now();
-            if first_chunk.is_none() {
-                first_chunk = Some(now);
-                ttft_ms = Some(t_start.elapsed().as_millis() as u64);
-            }
-            last_chunk = Some(now);
-            body_bytes += chunk.len() as u64;
-            writer.write_all(chunk)?;
-            writer.flush()?;
-            tail.extend_from_slice(chunk);
-            if tail.len() > LOG_TAIL_BYTES {
-                let excess = tail.len() - LOG_TAIL_BYTES;
-                tail.drain(..excess);
-            }
-            Ok(())
-        });
+    let forward_result = upstream.read_body(&mut |chunk| {
+        let now = Instant::now();
+        if first_chunk.is_none() {
+            first_chunk = Some(now);
+            ttft_ms = Some(t_start.elapsed().as_millis() as u64);
+        }
+        last_chunk = Some(now);
+        body_bytes += chunk.len() as u64;
+        writer.write_all(chunk)?;
+        writer.flush()?;
+        tail.extend_from_slice(chunk);
+        if tail.len() > LOG_TAIL_BYTES {
+            let excess = tail.len() - LOG_TAIL_BYTES;
+            tail.drain(..excess);
+        }
+        Ok(())
+    });
     if let Err(err) = forward_result {
         stats.error();
         // Client disconnect or mid-stream failure: settle with the heuristic
@@ -441,10 +549,15 @@ impl ProxyStats {
             count = json!(window.len());
             let sum: u64 = window.iter().map(|sample| sample.ttft_ms).sum();
             avg_ttft = json!((sum as f64 / window.len() as f64).round() as u64);
-            min_ttft = json!(window.iter().map(|sample| sample.ttft_ms).min().unwrap_or(0));
+            min_ttft = json!(window
+                .iter()
+                .map(|sample| sample.ttft_ms)
+                .min()
+                .unwrap_or(0));
             let toks: Vec<f64> = window.iter().filter_map(|sample| sample.tok_s).collect();
             if !toks.is_empty() {
-                avg_tok = json!((toks.iter().sum::<f64>() / toks.len() as f64 * 100.0).round() / 100.0);
+                avg_tok =
+                    json!((toks.iter().sum::<f64>() / toks.len() as f64 * 100.0).round() / 100.0);
             }
         }
         json!({
@@ -510,7 +623,11 @@ impl TokenBudget {
             if used + estimate <= self.max_tokens_per_minute as u64 {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 entries.push((id, now, estimate));
-                return Some(Reservation { budget: self, id, settled: Cell::new(false) });
+                return Some(Reservation {
+                    budget: self,
+                    id,
+                    settled: Cell::new(false),
+                });
             }
             drop(entries);
             std::thread::sleep(TOKEN_POLL);
@@ -519,7 +636,9 @@ impl TokenBudget {
 
     /// The tokens currently reserved inside the window (the /stats read).
     fn reserved(&self) -> u64 {
-        let Ok(entries) = self.entries.lock() else { return 0 };
+        let Ok(entries) = self.entries.lock() else {
+            return 0;
+        };
         let now = Instant::now();
         entries
             .iter()
@@ -576,9 +695,14 @@ struct TokenAdmission<'a> {
 
 impl<'a> TokenAdmission<'a> {
     fn new(budget: Option<&'a TokenBudget>, body: Option<&[u8]>) -> Self {
-        let prompt_estimate = body.map(|body| heuristic_tokens(body.len() as u64)).unwrap_or(0);
+        let prompt_estimate = body
+            .map(|body| heuristic_tokens(body.len() as u64))
+            .unwrap_or(0);
         let reservation = budget.and_then(|budget| budget.reserve(estimate_request_tokens(body)));
-        Self { reservation, prompt_estimate }
+        Self {
+            reservation,
+            prompt_estimate,
+        }
     }
 
     /// Settle with the real completion charge: the reservation becomes the
@@ -595,13 +719,189 @@ impl<'a> TokenAdmission<'a> {
 /// design, like the tok/s estimate) plus the request's `max_tokens` when
 /// it carries one, else DEFAULT_COMPLETION_RESERVE. A bodyless request
 /// (GET /models) carries no reservation: there is nothing to estimate.
+///
+/// `max_tokens` is read by a targeted scan of the body — a body can be up to
+/// MAX_BODY_BYTES (64 MB) and a full JSON parse just to read one integer is
+/// wasted work. The scan falls back to the full parse only when it cannot
+/// answer (the key appears more than once at the top level — the server may
+/// honour the other occurrence — or a value is not a bare number); a scan
+/// that proves the key absent needs no parse at all. The fallback is bounded:
+/// the body is rejected with 413 above MAX_BODY_BYTES (64 MB) before it ever
+/// reaches here, so the parse can never exceed that cap.
 fn estimate_request_tokens(body: Option<&[u8]>) -> u64 {
     let Some(body) = body else { return 0 };
-    let completion = serde_json::from_slice::<serde_json::Value>(body)
+    let completion = match scan_max_tokens(body) {
+        MaxTokensScan::Found(value) => Some(value),
+        MaxTokensScan::Ambiguous => full_parse_max_tokens(body),
+        MaxTokensScan::Absent => None,
+    }
+    .unwrap_or(DEFAULT_COMPLETION_RESERVE);
+    heuristic_tokens(body.len() as u64) + completion
+}
+
+/// The authoritative reader, kept for the scan's ambiguous cases.
+fn full_parse_max_tokens(body: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| value.get("max_tokens").and_then(|max| max.as_u64()))
-        .unwrap_or(DEFAULT_COMPLETION_RESERVE);
-    heuristic_tokens(body.len() as u64) + completion
+}
+
+/// What the targeted `max_tokens` scan found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxTokensScan {
+    /// A top-level `"max_tokens": <number>` pair.
+    Found(u64),
+    /// The key is there but the scan cannot answer: either a value is not a
+    /// bare number, or the key appears more than once at the top level (the
+    /// server may honour the other occurrence). Only the full parse can tell.
+    Ambiguous,
+    /// No top-level `"max_tokens"` key: the parse would find none either.
+    Absent,
+}
+
+/// Read the top-level `max_tokens` with a single scan that respects strings
+/// and nesting (the same discipline as `usage_after_key`): strings never
+/// contain the key, nested objects never carry the top-level one. A key that
+/// appears more than once at the top level makes the scan ambiguous — the
+/// authoritative reader decides which occurrence wins.
+fn scan_max_tokens(body: &[u8]) -> MaxTokensScan {
+    const KEY: &[u8] = b"\"max_tokens\"";
+    let mut index = 0usize;
+    let mut depth = 0i64;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut found: Option<u64> = None;
+    while index < body.len() {
+        let byte = body[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => {
+                // Top-level object members sit at depth 1.
+                if depth == 1 && body[index..].starts_with(KEY) {
+                    match number_after_colon(&body[index + KEY.len()..]) {
+                        Some(value) => {
+                            if found.replace(value).is_some() {
+                                // A second top-level occurrence: the server
+                                // may honour the other one, so the scan must
+                                // not pick a winner — the full parse does.
+                                return MaxTokensScan::Ambiguous;
+                            }
+                        }
+                        None => return MaxTokensScan::Ambiguous,
+                    }
+                }
+                in_string = true;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    match found {
+        Some(value) => MaxTokensScan::Found(value),
+        None => MaxTokensScan::Absent,
+    }
+}
+
+/// After the key: optional whitespace, `:`, optional whitespace, then a bare
+/// non-negative integer that the JSON grammar would end there. Anything else
+/// is not answerable by the scan.
+fn number_after_colon(rest: &[u8]) -> Option<u64> {
+    let mut index = 0;
+    while index < rest.len() && rest[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if rest.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while index < rest.len() && rest[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let start = index;
+    while index < rest.len() && rest[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == start {
+        return None;
+    }
+    // A number ends at a JSON delimiter or whitespace; anything glued to it
+    // (`64x`, `64.5`) is not a bare integer.
+    if let Some(&next) = rest.get(index) {
+        if !next.is_ascii_whitespace() && !matches!(next, b',' | b'}' | b']') {
+            return None;
+        }
+    }
+    std::str::from_utf8(&rest[start..index]).ok()?.parse().ok()
+}
+
+/// Characters a request target may carry. A control byte, a space or any
+/// other byte outside this set could terminate the request line and inject a
+/// header into the upstream request.
+fn is_safe_target_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'/' | b'_'
+                | b'-'
+                | b'.'
+                | b'?'
+                | b'='
+                | b'&'
+                | b'%'
+                | b':'
+                | b'@'
+                | b'+'
+                | b','
+                | b'~'
+        )
+}
+
+/// Validate the inbound request line before it reaches the upstream request
+/// line: the method is an uppercase ASCII token (1-16 bytes), the target
+/// starts with `/` and carries only safe characters. A violation is a 400 in
+/// the proxy's error shape, answered before the body, the lease and the
+/// upstream are involved.
+fn validate_request_line(method: &str, path: &str) -> Result<(), String> {
+    if method.is_empty()
+        || method.len() > 16
+        || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+    {
+        return Err(format!("invalid request method: {method:?}"));
+    }
+    if !path.starts_with('/') {
+        return Err("invalid request target: must start with '/'".to_string());
+    }
+    if !path.bytes().all(is_safe_target_byte) {
+        return Err(
+            "invalid request target: only letters, digits and / _ - . ? = & % : @ + , ~ are allowed"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Upstream response headers the proxy passes through instead of flattening.
+/// Today: `Retry-After` on a 429, so a rate-limited client can honour the
+/// upstream's own backoff instead of guessing.
+fn passthrough_headers(head: &http::ResponseHead) -> Vec<(&'static str, String)> {
+    if head.status == 429 {
+        if let Some(retry_after) = head.header("retry-after") {
+            return vec![("Retry-After", retry_after.to_string())];
+        }
+    }
+    Vec::new()
 }
 
 /// Decrements the in-flight counter when the request frame ends, on every
@@ -683,7 +983,12 @@ impl RequestLog {
 
 /// One request-log row: ts (UTC RFC3339), status, wait_time_ms always; model
 /// and the usage tokens only when they could be obtained cheaply.
-fn request_log_row(model: Option<&str>, status: u16, wait_time_ms: u64, usage: Option<(u64, u64)>) -> String {
+fn request_log_row(
+    model: Option<&str>,
+    status: u16,
+    wait_time_ms: u64,
+    usage: Option<(u64, u64)>,
+) -> String {
     let mut row = serde_json::Map::new();
     row.insert("ts".to_string(), json!(utc_rfc3339(SystemTime::now())));
     row.insert("status".to_string(), json!(status));
@@ -764,7 +1069,10 @@ fn usage_after_key(text: &str) -> Option<(u64, u64)> {
 /// Current time as UTC RFC3339 (`2026-02-10T12:34:56Z`), computed from the
 /// epoch without spawning `date`.
 fn utc_rfc3339(now: SystemTime) -> String {
-    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let (year, month, day) = civil_from_days((secs / 86400) as i64);
     let rem = secs % 86400;
     format!(
@@ -801,19 +1109,72 @@ fn acquire_lease(
         .map_err(|err| format!("rate limiter rejected the request: {err}"))
 }
 
+/// Bounds the live connections the proxy serves at once. When
+/// `serve.max_connections` is unset the proxy keeps its historical
+/// unbounded one-thread-per-connection behaviour; when set, a connection
+/// beyond the limit is answered 503 in the overload shape instead of
+/// spawning another thread. Lock-free: a slot is taken with one atomic
+/// fetch against the limit and released when the handler frame ends.
+struct ConnGate {
+    live: AtomicUsize,
+    max: usize,
+}
+
+impl ConnGate {
+    fn new(max: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Take a slot, or `None` when the limit is already reached: the
+    /// connection is refused, never queued. The guard carries its own
+    /// reference, so it can move into the connection's thread.
+    fn try_enter(self: &Arc<Self>) -> Option<ConnGuard> {
+        if self.live.fetch_add(1, Ordering::Relaxed) < self.max {
+            Some(ConnGuard(Arc::clone(self)))
+        } else {
+            // Give the slot back: the refusal is not a live connection.
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Live connections right now; the tests read it.
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+}
+
+/// Releases one connection slot when the handler frame ends, on every path.
+struct ConnGuard(Arc<ConnGate>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A client-side failure the proxy can still answer with a status code.
 type ClientError = (u16, String);
 
 /// Read an inbound request body by `Content-Length`. Loopback clients (curl,
 /// SDKs) always send one; chunked uploads are refused rather than misparsed.
-fn read_request_body<R: BufRead>(reader: &mut R, head: &http::RequestHead) -> Result<Option<Vec<u8>>, ClientError> {
+fn read_request_body<R: BufRead>(
+    reader: &mut R,
+    head: &http::RequestHead,
+) -> Result<Option<Vec<u8>>, ClientError> {
     if let Some(encoding) = head.header("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
             let message = "chunked request bodies are not supported".to_string();
             return Err((501, message));
         }
     }
-    let Some(raw) = head.header("content-length") else { return Ok(None) };
+    let Some(raw) = head.header("content-length") else {
+        return Ok(None);
+    };
     let length: usize = raw
         .trim()
         .parse()
@@ -822,7 +1183,10 @@ fn read_request_body<R: BufRead>(reader: &mut R, head: &http::RequestHead) -> Re
         return Ok(Some(Vec::new()));
     }
     if length > MAX_BODY_BYTES {
-        return Err((413, format!("request body of {length} bytes exceeds the {MAX_BODY_BYTES}-byte limit")));
+        return Err((
+            413,
+            format!("request body of {length} bytes exceeds the {MAX_BODY_BYTES}-byte limit"),
+        ));
     }
     let mut buffer = vec![0u8; length];
     reader
@@ -842,13 +1206,21 @@ fn backpressure_headers(wait_time_ms: u64, stats: &ProxyStats) -> Vec<(&'static 
         ("X-Omlx-Queue-Wait-Ms", wait_time_ms.to_string()),
         (
             "X-Omlx-Limiter-In-Use",
-            format!("{}/{}", stats.in_use.load(Ordering::Relaxed), stats.max_concurrent),
+            format!(
+                "{}/{}",
+                stats.in_use.load(Ordering::Relaxed),
+                stats.max_concurrent
+            ),
         ),
     ]
 }
 
 /// Write a JSON body with the proxy's own framing: close-delimited.
-fn write_json(client: &mut TcpStream, status: u16, value: &serde_json::Value) -> Result<(), String> {
+fn write_json(
+    client: &mut TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+) -> Result<(), String> {
     write_json_headers(client, status, value, &[])
 }
 
@@ -890,20 +1262,47 @@ mod tests {
     use jai_inference_rate_limiter_adapter as adapter;
     use std::time::Duration;
 
+    /// Valid configurations only: the builder validates, so a degenerate
+    /// value fails the expect here instead of silently breaking the limiter.
     fn limiter(max_concurrent: usize) -> adapter::RateLimiter {
         adapter::RateLimiter::new(
             adapter::Config::builder()
                 .max_concurrent(max_concurrent)
                 .slot_ttl(std::time::Duration::from_secs(600))
-                .build(),
+                .try_build()
+                .expect("valid test configuration"),
         )
     }
 
     /// A misconfigured (zero-capacity) limiter must surface as an error the
-    /// proxy can answer with 503 — never a hang.
+    /// proxy can answer with 503 — never a panic at startup and never a
+    /// hang. The builder validates via `try_build`, and the proxy's own
+    /// construction path (`Limits::try_adapter_config`) turns the error
+    /// into a startup failure instead of panicking.
     #[test]
     fn zero_capacity_is_an_error_not_a_hang() {
-        assert!(acquire_lease(&limiter(0)).is_err());
+        let err = adapter::Config::builder()
+            .max_concurrent(0)
+            .slot_ttl(Duration::from_secs(600))
+            .try_build()
+            .expect_err("a zero-capacity pool must be refused at construction, not built");
+        // The typed refusal, plus the message naming the offending field
+        // and its accepted range.
+        assert_eq!(err, adapter::ConfigError::ZeroMaxConcurrent);
+        let text = err.to_string();
+        assert!(text.contains("max_concurrent"), "{text}");
+        assert!(text.contains("at least 1"), "{text}");
+        // The limits layer the proxy builds from rejects it the same way,
+        // naming the key and its accepted range.
+        let limits = crate::config::Limits {
+            max_concurrent: 0,
+            ..crate::config::Limits::default()
+        };
+        let err = limits
+            .try_adapter_config()
+            .expect_err("zero capacity must be rejected");
+        assert!(err.contains("max_concurrent"), "{err}");
+        assert!(err.contains("at least 1"), "{err}");
     }
 
     /// With capacity, the lease is granted and held RAII.
@@ -925,7 +1324,10 @@ mod tests {
         // Give the second thread a moment to block, then release the slot.
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(first);
-        let second = second.join().expect("the thread must not panic").expect("admitted after release");
+        let second = second
+            .join()
+            .expect("the thread must not panic")
+            .expect("admitted after release");
         assert!(started.elapsed() >= std::time::Duration::from_millis(100));
         drop(second);
     }
@@ -953,7 +1355,10 @@ mod tests {
 
     #[test]
     fn reads_the_model_from_the_request_body_only() {
-        assert_eq!(model_of(Some(br#"{"model":"fake-small"}"#)).as_deref(), Some("fake-small"));
+        assert_eq!(
+            model_of(Some(br#"{"model":"fake-small"}"#)).as_deref(),
+            Some("fake-small")
+        );
         assert_eq!(model_of(Some(b"not json")), None);
         assert_eq!(model_of(None), None);
     }
@@ -969,8 +1374,8 @@ mod tests {
         assert_eq!(row["completion_tokens"], 8);
         assert!(row["ts"].as_str().unwrap().ends_with('Z'));
         // Without the cheap fields, the keys are simply absent.
-        let bare: serde_json::Value =
-            serde_json::from_str(&request_log_row(None, 502, 0, None)).expect("one valid JSON line");
+        let bare: serde_json::Value = serde_json::from_str(&request_log_row(None, 502, 0, None))
+            .expect("one valid JSON line");
         assert!(bare.get("model").is_none() && bare.get("prompt_tokens").is_none());
     }
 
@@ -978,7 +1383,10 @@ mod tests {
     fn the_stats_window_is_bounded_and_averages_the_recent() {
         let stats = ProxyStats::new(4, None);
         for i in 0..100u64 {
-            stats.record(RequestSample { ttft_ms: i, tok_s: None });
+            stats.record(RequestSample {
+                ttft_ms: i,
+                tok_s: None,
+            });
         }
         let snap = stats.snapshot();
         // Only the last 64 samples survive: ttft 36..=99.
@@ -1015,15 +1423,27 @@ mod tests {
         assert_eq!(header("X-Omlx-Queue-Wait-Ms"), Some("12"));
         assert_eq!(header("X-Omlx-Limiter-In-Use"), Some("2/4"));
         // A request that did not queue measures 0; the header is always present.
-        assert_eq!(backpressure_headers(0, &ProxyStats::new(16, None))[0], ("X-Omlx-Queue-Wait-Ms", "0".to_string()));
+        assert_eq!(
+            backpressure_headers(0, &ProxyStats::new(16, None))[0],
+            ("X-Omlx-Queue-Wait-Ms", "0".to_string())
+        );
     }
 
     #[test]
     fn tok_s_averages_only_measurable_samples() {
         let stats = ProxyStats::new(1, None);
-        stats.record(RequestSample { ttft_ms: 1, tok_s: Some(10.0) });
-        stats.record(RequestSample { ttft_ms: 2, tok_s: Some(20.0) });
-        stats.record(RequestSample { ttft_ms: 3, tok_s: None });
+        stats.record(RequestSample {
+            ttft_ms: 1,
+            tok_s: Some(10.0),
+        });
+        stats.record(RequestSample {
+            ttft_ms: 2,
+            tok_s: Some(20.0),
+        });
+        stats.record(RequestSample {
+            ttft_ms: 3,
+            tok_s: None,
+        });
         let snap = stats.snapshot();
         assert_eq!(snap["window"]["avg_tok_s"], json!(15.0));
     }
@@ -1055,7 +1475,10 @@ mod tests {
         });
         // Give the second thread a moment to block, then settle the first.
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!second.is_finished(), "the second reserve must block while the budget is full");
+        assert!(
+            !second.is_finished(),
+            "the second reserve must block while the budget is full"
+        );
         first.settle(100);
         second.join().expect("the thread must not panic");
         assert!(started.elapsed() >= Duration::from_millis(100));
@@ -1104,16 +1527,151 @@ mod tests {
     #[test]
     fn the_token_estimate_is_chars_over_four_plus_max_tokens() {
         // Body at ~4 bytes per token plus the request's max_tokens.
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"aaaa"}],"max_tokens":64}"#;
-        assert_eq!(estimate_request_tokens(Some(body)), body.len() as u64 / 4 + 64);
+        let body =
+            br#"{"model":"m","messages":[{"role":"user","content":"aaaa"}],"max_tokens":64}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(body)),
+            body.len() as u64 / 4 + 64
+        );
         // No max_tokens: the documented fallback.
         let bare = br#"{"model":"m","messages":[{"role":"user","content":"aa"}]}"#;
-        assert_eq!(estimate_request_tokens(Some(bare)), bare.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE);
+        assert_eq!(
+            estimate_request_tokens(Some(bare)),
+            bare.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
         // Unparseable body: still the chars/4 heuristic plus the fallback.
         let junk = b"not json";
-        assert_eq!(estimate_request_tokens(Some(junk)), junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE);
+        assert_eq!(
+            estimate_request_tokens(Some(junk)),
+            junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
         // A bodyless request (GET /models) carries no reservation.
         assert_eq!(estimate_request_tokens(None), 0);
+    }
+
+    #[test]
+    fn the_token_estimate_scans_max_tokens_without_a_full_parse() {
+        // A large valid body whose max_tokens sits at the end: the scan
+        // answers exactly what the full parse would.
+        let filler = "a".repeat(1_000_000);
+        let body =
+            format!(r#"{{"model":"m","messages":["{filler}"],"max_tokens":64}}"#).into_bytes();
+        assert_eq!(scan_max_tokens(&body), MaxTokensScan::Found(64));
+        assert_eq!(
+            estimate_request_tokens(Some(&body)),
+            body.len() as u64 / 4 + 64
+        );
+        // The key absent anywhere: no parse, the documented fallback.
+        let no_key = format!(r#"{{"model":"m","messages":["{filler}"]}}"#).into_bytes();
+        assert_eq!(scan_max_tokens(&no_key), MaxTokensScan::Absent);
+        assert_eq!(
+            estimate_request_tokens(Some(&no_key)),
+            no_key.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
+        // Key present with a non-numeric value: ambiguous, the full parse
+        // decides (and finds no integer, so the fallback stands).
+        let stringy = br#"{"max_tokens":"64"}"#;
+        assert_eq!(scan_max_tokens(stringy), MaxTokensScan::Ambiguous);
+        assert_eq!(
+            estimate_request_tokens(Some(stringy)),
+            stringy.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
+        // The key trapped inside a string value is not the key: the scan stays
+        // out of strings, and the real top-level key still wins.
+        let trapped = br#"{"messages":["\"max_tokens\": 99"],"max_tokens":8}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(trapped)),
+            trapped.len() as u64 / 4 + 8
+        );
+        // A nested max_tokens (inside a tool schema) is not the top-level one.
+        let nested = br#"{"tools":[{"function":{"parameters":{"max_tokens":5}}}],"max_tokens":7}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(nested)),
+            nested.len() as u64 / 4 + 7
+        );
+        // Junk: absent, the fallback, never a crash.
+        let junk = b"not json";
+        assert_eq!(
+            estimate_request_tokens(Some(junk)),
+            junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
+        assert_eq!(estimate_request_tokens(None), 0);
+    }
+
+    #[test]
+    fn the_token_estimate_never_under_reserves_a_duplicated_max_tokens() {
+        // A valid JSON body that repeats `max_tokens` at the top level: the
+        // server may honour the later occurrence, so the estimate must cover
+        // the larger one, not just the first.
+        let body = br#"{"model":"m","messages":["a"],"max_tokens":64,"max_tokens":4096}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(body)),
+            body.len() as u64 / 4 + 4096
+        );
+        // The mirrored order: the authoritative parse honours the last
+        // occurrence (64), so the estimate must match exactly, not reserve
+        // the first occurrence's 4096.
+        let mirrored = br#"{"model":"m","messages":["a"],"max_tokens":4096,"max_tokens":64}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(mirrored)),
+            mirrored.len() as u64 / 4 + 64
+        );
+        // A duplicate whose later value is not a bare number is still only
+        // the full parse's call (it finds no integer, so the fallback stands).
+        let stringy = br#"{"max_tokens":64,"max_tokens":"4096"}"#;
+        assert_eq!(
+            estimate_request_tokens(Some(stringy)),
+            stringy.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
+        );
+    }
+
+    #[test]
+    fn the_request_line_rejects_control_bytes_spaces_and_bad_methods() {
+        assert!(validate_request_line("POST", "/v1/chat/completions?x=1&a=b%20~a_b-c.d").is_ok());
+        assert!(validate_request_line("GET", "/healthz").is_ok());
+        // A control byte in the target: an injection attempt through the
+        // request line, exactly what parse_request_head lets through.
+        let head =
+            http::parse_request_head("POST /v1/a\u{1}Evil HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert!(validate_request_line(&head.method, &head.path).is_err());
+        assert!(
+            validate_request_line("POST", "/v1/a b").is_err(),
+            "spaces are out"
+        );
+        assert!(
+            validate_request_line("POST", "v1/chat").is_err(),
+            "targets start with /"
+        );
+        assert!(validate_request_line("POST", "").is_err());
+        // The method is an uppercase ASCII token only.
+        assert!(validate_request_line("get", "/x").is_err());
+        assert!(validate_request_line("GE\u{1}T", "/x").is_err());
+        assert!(validate_request_line("", "/x").is_err());
+        assert!(validate_request_line(&"P".repeat(17), "/x").is_err());
+    }
+
+    #[test]
+    fn a_429_carries_the_upstreams_retry_after_through() {
+        let limited = http::ResponseHead {
+            status: 429,
+            headers: vec![("retry-after".to_string(), "30".to_string())],
+        };
+        assert_eq!(
+            passthrough_headers(&limited),
+            vec![("Retry-After", "30".to_string())]
+        );
+        // No header: nothing to pass through.
+        let bare = http::ResponseHead {
+            status: 429,
+            headers: Vec::new(),
+        };
+        assert!(passthrough_headers(&bare).is_empty());
+        // Other statuses keep their shape even with the header present.
+        let ok = http::ResponseHead {
+            status: 200,
+            headers: vec![("retry-after".to_string(), "30".to_string())],
+        };
+        assert!(passthrough_headers(&ok).is_empty());
     }
 
     #[test]
@@ -1132,5 +1690,56 @@ mod tests {
         let snap = ProxyStats::new(16, None).snapshot();
         assert!(snap["tokens"]["max_tokens_per_minute"].is_null());
         assert_eq!(snap["tokens"]["reserved"], 0);
+    }
+
+    /// The connection bound refuses deterministically: beyond the limit a
+    /// connection gets no slot (None), and a dropped guard frees one slot
+    /// for the next connection. No sleeps involved.
+    #[test]
+    fn the_connection_gate_refuses_beyond_its_limit_and_frees_on_drop() {
+        let gate = Arc::new(ConnGate::new(1));
+        let first = gate.try_enter().expect("the first connection enters");
+        assert!(
+            gate.try_enter().is_none(),
+            "the second connection must be refused while one is live"
+        );
+        drop(first);
+        assert!(
+            gate.try_enter().is_some(),
+            "a dropped connection frees its slot"
+        );
+    }
+
+    /// The gate admits exactly the limit live at once and refuses the next
+    /// while they are held: each thread holds its guard until the main
+    /// thread collects it, so no timing is involved.
+    #[test]
+    fn the_connection_gate_refuses_the_next_connection_while_the_limit_is_held() {
+        let gate = Arc::new(ConnGate::new(4));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let guard = gate.try_enter().expect("the first four are admitted");
+                tx.send(guard).expect("the guard reaches the main thread");
+            });
+        }
+        drop(tx);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(rx.recv().expect("a guard from each thread"));
+        }
+        assert_eq!(gate.live(), 4);
+        assert!(
+            gate.try_enter().is_none(),
+            "the fifth connection must be refused while four are held"
+        );
+        drop(held);
+        assert_eq!(gate.live(), 0, "every guard was dropped");
+        assert!(
+            gate.try_enter().is_some(),
+            "a freed slot admits the next connection"
+        );
     }
 }

@@ -3,7 +3,63 @@
 //! A lightweight, provider-agnostic rate limiter for AI inference endpoints.
 //! Acquire a **Slot**, hold it while making a request, and drop it when done.
 //! Leases held past their TTL are reclaimed lazily on acquire, so the pool
-//! never starves and never exceeds `max_concurrent`.
+//! never starves and never exceeds `max_concurrent`. A long-running request
+//! can renew its lease with [`Slot::extend`] instead of being reclaimed.
+//!
+//! # Lease reclamation is NOT request cancellation
+//!
+//! **A reclaimed lease is not proof that the underlying request stopped.**
+//! Reclaim frees *logical* capacity only: the HTTP request behind a zombie
+//! lease may still be in flight, still consuming the provider's resources.
+//! This adapter has no way to observe or cancel it. Enforcing a real timeout
+//! on your HTTP request is the caller's responsibility — set your client's
+//! request timeout so that a dead request eventually stops on its own.
+//! Treating reclaim as "the request is dead now" is the most dangerous
+//! misunderstanding of this crate.
+//!
+//! # Fairness: strict FIFO
+//!
+//! This pool is **FIFO-fair**. Every blocking waiter
+//! ([`RateLimiter::acquire`] / [`RateLimiter::try_acquire_for`]) takes a
+//! monotonically increasing ticket when it starts waiting, and a waiter may
+//! take capacity only while it holds the lowest outstanding ticket (the
+//! head) **and** both capacity and the rate budget allow.
+//! [`RateLimiter::try_acquire`] refuses while any waiter is parked — it
+//! returns `None` ("would block") instead of taking capacity — so it can
+//! never starve a parked thread. On release, reclaim, admission or
+//! retirement, exactly the waiters that could now proceed are signalled —
+//! each through the signal it registered in the ticket queue, never a storm
+//! and never a wake aimed at the wrong waiter.
+//!
+//! A head waiter blocked *only* by the rate budget holds the head position
+//! (head-of-line): a capacity-ready waiter behind it waits its turn. This
+//! cannot deadlock — the sliding window always frees a grant at a finite,
+//! known instant, and every parked waiter computes that same wake deadline,
+//! so the head always wakes and admits when the budget returns.
+//!
+//! **No wake can be lost.** Signalling always happens under the state lock
+//! and a waiter rechecks the state under that same lock immediately before
+//! parking on its own signal, so no signal can race the park; and every
+//! park carries a bounded timeout — a lease deadline, the rate window's
+//! slide edge, or the caller's deadline — so even a wake with no event
+//! behind it expires on its own. No waiter can remain parked after the
+//! queue drains.
+//!
+//! # Thread safety
+//!
+//! [`RateLimiter`] is `Send + Sync` (cloneable, shareable across threads;
+//! clones share the same internal state). [`Slot`] is `Send` — the drop
+//! that releases the lease runs on whichever thread drops it — and also
+//! `Sync`: its `&self` methods are lock-guarded and safe to call from
+//! several threads at once. Compile-time assertions in this module verify
+//! both bounds.
+//!
+//! # Observability
+//!
+//! [`RateLimiter::stats`] returns a plain `Copy` snapshot of the pool
+//! counters (active, available, waiting, expired leases, RPM usage). It is a
+//! cheap snapshot, not a consistent view, and needs no background thread or
+//! metrics dependency.
 //!
 //! # Architecture
 //!
@@ -21,38 +77,70 @@
 //!
 //! ```no_run
 //! use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
+//! use std::time::Duration;
 //!
 //! let config = Config::builder()
 //!     .max_concurrent(5)
-//!     .slot_ttl(std::time::Duration::from_secs(300))
-//!     .build();
+//!     .slot_ttl(Duration::from_secs(300))
+//!     .max_requests_per_minute(60)
+//!     .try_build()
+//!     .expect("valid configuration");
 //! let rl = RateLimiter::new(config);
-//! let slot = rl.acquire().expect("rate limited");
+//!
+//! // Wait at most 2 s for capacity and rate budget; gives up without
+//! // consuming a rate token if the budget never frees.
+//! let slot = rl.try_acquire_for(Duration::from_secs(2)).expect("acquired");
+//!
+//! // A request that legitimately runs long can renew its lease.
+//! slot.extend(Duration::from_secs(60));
 //! // … make the inference request …
 //! drop(slot); // returns the slot to the pool
+//!
+//! let s = rl.stats();
+//! println!("active={} waiting={} expired_total={}", s.active, s.waiting, s.expired_total);
 //! ```
 
 mod semaphore;
 mod window;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use semaphore::Slot;
+
+// Compile-time thread-safety verification for the documented bounds:
+// `RateLimiter` is `Send + Sync`; `Slot` is `Send` (movable across threads)
+// and also `Sync` (its `&self` methods take the pool lock briefly). If a
+// future change breaks either bound, this fails to compile.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RateLimiter>();
+    assert_send_sync::<Slot>();
+};
 
 /// Default length of the requests-per-minute window.
 const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Configuration for the rate limiter.
+///
+/// Fields are `pub` for inspection and interop, but the supported way to
+/// build a config is [`Config::builder`]: struct literals and `Default`
+/// bypass the validation that [`Builder::build`] / [`Builder::try_build`]
+/// enforce, and can produce a limiter that admits nothing.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Maximum concurrent slots allowed.
+    /// Maximum concurrent slots allowed. Must be at least 1.
     pub max_concurrent: usize,
-    /// How long a lease may be held before it's reclaimed (even if not dropped).
+    /// How long a lease may be held before it's reclaimed (even if not
+    /// dropped). Must be greater than zero. Remember that reclaim frees
+    /// *logical* capacity only — it is not proof the underlying request
+    /// stopped (see the crate docs).
     pub slot_ttl: Duration,
     /// Maximum requests admitted per rate window (exact sliding window).
-    /// `None` disables request-rate limiting (concurrency only).
+    /// `None` disables request-rate limiting (concurrency only). `Some(0)`
+    /// is invalid: a zero limit can never admit a grant.
     pub max_requests_per_minute: Option<usize>,
-    /// Length of the request-rate window. Defaults to one minute.
+    /// Length of the request-rate window. Defaults to one minute. Must be
+    /// greater than zero.
     pub rate_window: Duration,
 }
 
@@ -88,39 +176,88 @@ impl Builder {
         Self::default()
     }
 
-    /// Maximum concurrent slots.
+    /// Maximum concurrent slots. Must be at least 1; zero would make the
+    /// pool admit nothing forever.
     pub fn max_concurrent(mut self, value: usize) -> Self {
         self.max_concurrent = value;
         self
     }
 
-    /// TTL per lease before forced reclamation.
+    /// TTL per lease before forced reclamation. Must be greater than zero:
+    /// a zero TTL reclaims every lease the instant it starts. Reclaim frees
+    /// *logical* capacity only — it is **not** proof the underlying request
+    /// stopped, and the caller remains responsible for the real timeout of
+    /// its HTTP request (see the crate docs).
     pub fn slot_ttl(mut self, value: Duration) -> Self {
         self.slot_ttl = value;
         self
     }
 
-    /// Maximum requests per rate window (sliding). Disables RPM limiting
-    /// when unset.
+    /// Maximum requests per rate window (sliding). Must be at least 1;
+    /// zero would never admit a grant, so every acquisition would be
+    /// refused. Leave it unset (`None`) to disable RPM limiting instead.
     pub fn max_requests_per_minute(mut self, value: usize) -> Self {
         self.max_requests_per_minute = Some(value);
         self
     }
 
-    /// Length of the request-rate window (default: one minute).
+    /// Length of the request-rate window (default: one minute). Must be
+    /// greater than zero: a zero window would never admit a grant.
     pub fn rate_window(mut self, value: Duration) -> Self {
         self.rate_window = value;
         self
     }
 
-    /// Build the config.
+    /// Build the config, validating it.
+    ///
+    /// The builder is the supported path: `Config` literals and `Default`
+    /// bypass this validation.
+    ///
+    /// # Panics
+    ///
+    /// Panics with an actionable message when the configuration is
+    /// degenerate and would produce a silently broken limiter:
+    ///
+    /// - `max_concurrent(0)` — the pool could never admit a request.
+    /// - `slot_ttl(Duration::ZERO)` — every lease would expire at once.
+    /// - `rate_window(Duration::ZERO)` — the window would never admit a grant.
+    /// - `max_requests_per_minute(0)` — a zero limit can never admit a
+    ///   grant, so every acquisition would be refused.
+    /// - an absurd `max_requests_per_minute` whose window `VecDeque`
+    ///   allocation would abort the process.
+    ///
+    /// Use [`Builder::try_build`] if you prefer a `Result` over a panic.
     pub fn build(self) -> Config {
-        Config {
+        match self.try_build() {
+            Ok(config) => config,
+            Err(err) => panic!("invalid rate limiter configuration: {err}"),
+        }
+    }
+
+    /// Build the config, returning [`ConfigError`] instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same cases [`Builder::build`] panics on, one variant
+    /// each: zero `max_concurrent`, zero `slot_ttl`, zero `rate_window`, a
+    /// `max_requests_per_minute` of zero (a zero limit can never admit a
+    /// grant, so every acquisition would be refused), and an absurd
+    /// `max_requests_per_minute` whose window `VecDeque` allocation would
+    /// abort the process. Leaving `max_requests_per_minute` unset (`None`)
+    /// is valid: it means no rate limit.
+    pub fn try_build(self) -> Result<Config, ConfigError> {
+        validate(
+            self.max_concurrent,
+            self.slot_ttl,
+            self.max_requests_per_minute,
+            self.rate_window,
+        )?;
+        Ok(Config {
             max_concurrent: self.max_concurrent,
             slot_ttl: self.slot_ttl,
             max_requests_per_minute: self.max_requests_per_minute,
             rate_window: self.rate_window,
-        }
+        })
     }
 }
 
@@ -135,6 +272,95 @@ impl Default for Builder {
     }
 }
 
+/// Largest `max_requests_per_minute` whose window `VecDeque<Instant>`
+/// allocation is guaranteed to fit the platform allocator: capacity bytes
+/// (`capacity * size_of::<Instant>()`) must fit `isize`.
+fn max_window_capacity() -> usize {
+    isize::MAX as usize / std::mem::size_of::<Instant>()
+}
+
+fn validate(
+    max_concurrent: usize,
+    slot_ttl: Duration,
+    max_requests_per_minute: Option<usize>,
+    rate_window: Duration,
+) -> Result<(), ConfigError> {
+    if max_concurrent == 0 {
+        return Err(ConfigError::ZeroMaxConcurrent);
+    }
+    if slot_ttl.is_zero() {
+        return Err(ConfigError::ZeroSlotTtl);
+    }
+    if rate_window.is_zero() {
+        return Err(ConfigError::ZeroRateWindow);
+    }
+    if let Some(limit) = max_requests_per_minute {
+        if limit == 0 {
+            return Err(ConfigError::ZeroMaxRequestsPerMinute);
+        }
+        let max = max_window_capacity();
+        if limit > max {
+            return Err(ConfigError::MaxRequestsPerMinuteTooLarge { value: limit, max });
+        }
+    }
+    Ok(())
+}
+
+/// Error returned by [`Builder::try_build`] for degenerate configuration
+/// values that [`Builder::build`] would panic on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// `max_concurrent` was zero: the pool could never admit a request.
+    ZeroMaxConcurrent,
+    /// `slot_ttl` was zero: every lease would expire before it could be used.
+    ZeroSlotTtl,
+    /// `rate_window` was zero: the RPM window would never admit a grant.
+    ZeroRateWindow,
+    /// `max_requests_per_minute` was `Some(0)`: a zero limit can never admit
+    /// a grant, so every acquisition would be refused. `None` (no rate
+    /// limit) remains valid.
+    ZeroMaxRequestsPerMinute,
+    /// `max_requests_per_minute` is large enough that the window's
+    /// `VecDeque` allocation would abort the process.
+    MaxRequestsPerMinuteTooLarge {
+        /// The rejected value.
+        value: usize,
+        /// The largest value that fits the allocator's size limit.
+        max: usize,
+    },
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::ZeroMaxConcurrent => write!(
+                f,
+                "max_concurrent must be at least 1 (got 0): the pool would never admit a request"
+            ),
+            ConfigError::ZeroSlotTtl => write!(
+                f,
+                "slot_ttl must be greater than zero (got 0): every lease would expire at once"
+            ),
+            ConfigError::ZeroRateWindow => write!(
+                f,
+                "rate_window must be greater than zero (got 0): the window would never admit a grant"
+            ),
+            ConfigError::ZeroMaxRequestsPerMinute => write!(
+                f,
+                "max_requests_per_minute must be at least 1 (got Some(0)): a zero limit can never \
+                 admit a grant, so every acquisition would be refused; omit it to disable rate \
+                 limiting instead"
+            ),
+            ConfigError::MaxRequestsPerMinuteTooLarge { value, max } => write!(
+                f,
+                "max_requests_per_minute of {value} would abort the window allocation; use at most {max}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 /// Error returned when the rate limiter is exhausted.
 #[derive(Debug)]
 pub struct ExhaustedError;
@@ -147,13 +373,69 @@ impl std::fmt::Display for ExhaustedError {
 
 impl std::error::Error for ExhaustedError {}
 
-/// A rate limiter with bounded concurrency and lazy TTL reclamation.
+/// Error returned when a bounded acquire gives up before a slot is granted.
 ///
-/// Thread-safe: it can be cloned (each clone shares the same internal state)
-/// and passed across threads.
+/// Giving up never consumes a rate token: a token is recorded only when a
+/// request is actually admitted.
+#[derive(Debug)]
+pub struct AcquireTimeout;
+
+impl std::fmt::Display for AcquireTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "acquisition timed out before a slot was granted")
+    }
+}
+
+impl std::error::Error for AcquireTimeout {}
+
+/// Point-in-time snapshot of the limiter counters, returned by
+/// [`RateLimiter::stats`].
+///
+/// This is a cheap snapshot, **not** a consistent view: fields are read one
+/// at a time (under the pool lock where needed), so a counter can change
+/// between two fields. Suitable for dashboards and logs, not for exact
+/// invariants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Leases currently held.
+    pub active: usize,
+    /// Capacity still free (`max_concurrent - active`, saturating).
+    pub available: usize,
+    /// Callers currently blocked inside a blocking acquire
+    /// (`acquire` / `try_acquire_for`).
+    pub waiting: usize,
+    /// Cumulative count of reclaimed (zombie) leases. A reclaimed lease is
+    /// not proof the underlying request stopped.
+    pub expired_total: usize,
+    /// Grants currently inside the RPM window; `None` when RPM limiting is
+    /// disabled.
+    pub rpm_used: Option<usize>,
+    /// The configured RPM limit; `None` when RPM limiting is disabled.
+    pub rpm_limit: Option<usize>,
+}
+
+/// A rate limiter with bounded concurrency, lazy TTL reclamation, and strict
+/// FIFO admission.
+///
+/// Thread-safe: it can be cloned (each clone shares the same internal
+/// state) and passed across threads. `RateLimiter` is `Send + Sync` (see
+/// the compile-time assertion in this module).
+///
+/// Blocking acquires admit waiters strictly in ticket order; `try_acquire`
+/// never takes capacity while a waiter is parked (see the fairness note in
+/// the crate docs).
 #[derive(Clone)]
 pub struct RateLimiter {
     semaphore: semaphore::Semaphore,
+}
+
+impl std::fmt::Debug for RateLimiter {
+    /// Renders a live [`Stats`] snapshot of the shared pool state.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimiter")
+            .field("stats", &self.stats())
+            .finish()
+    }
 }
 
 impl RateLimiter {
@@ -167,17 +449,38 @@ impl RateLimiter {
         }
     }
 
-    /// Acquire a slot. Blocks until one is available.
+    /// Acquire a slot. Blocks until one is available, in strict ticket
+    /// order (FIFO): this waiter may admit only while it holds the lowest
+    /// outstanding ticket and both capacity and rate budget allow.
     pub fn acquire(&self) -> Result<Slot, ExhaustedError> {
         self.semaphore.acquire()
     }
 
-    /// Try to acquire a slot without blocking.
+    /// Try to acquire a slot without blocking. Refuses while any waiter is
+    /// parked in [`RateLimiter::acquire`] / [`RateLimiter::try_acquire_for`]
+    /// — it returns `None` ("would block") instead of taking capacity, so
+    /// it can never barge ahead of or starve a parked waiter.
     pub fn try_acquire(&self) -> Option<Slot> {
         self.semaphore.try_acquire()
     }
 
-    /// Manually trigger a reclaim cycle.
+    /// Acquire a slot, blocking at most `timeout`, in strict ticket order.
+    ///
+    /// The timeout is measured on the monotonic clock and covers waiting for
+    /// BOTH capacity and the rate budget. Giving up returns
+    /// [`AcquireTimeout`], never consumes a rate token, and retires the
+    /// waiter's ticket without leaking or stalling the queue.
+    pub fn try_acquire_for(&self, timeout: Duration) -> Result<Slot, AcquireTimeout> {
+        self.semaphore.acquire_for(timeout)
+    }
+
+    /// Manually trigger a reclaim cycle. Returns the number of leases
+    /// reclaimed.
+    ///
+    /// A reclaimed lease is **not** proof that the underlying request
+    /// stopped: reclaim frees *logical* capacity only, and the caller
+    /// remains responsible for the real timeout of its HTTP request (see
+    /// the crate docs).
     pub fn reclaim(&self) -> usize {
         self.semaphore.reclaim_expired()
     }
@@ -185,5 +488,12 @@ impl RateLimiter {
     /// Count expired leases without reclaiming.
     pub fn count_expired(&self) -> usize {
         self.semaphore.count_expired()
+    }
+
+    /// Snapshot of the limiter counters (active, available, waiting,
+    /// expired leases, RPM usage). Cheap and lock-free beyond the existing
+    /// locks; a snapshot, not a consistent view (see [`Stats`]).
+    pub fn stats(&self) -> Stats {
+        self.semaphore.stats()
     }
 }

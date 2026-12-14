@@ -57,14 +57,39 @@ declares as `base_url`, and the canonical endpoint for this binary too
 | machine config | `bash bash/init-config.sh` (also run by `install.sh` when no config exists) |
 
 `install.sh` builds with `cargo build --release` when the release binary is not
-there yet, copies the binary, appends a sourced block to your shell rc, creates
-the config if missing, and installs the `omlx-docs` subagent when a Gentle
-install is present. It is idempotent.
+there yet, installs the binary, appends a sourced block to your shell rc,
+creates the config if missing, and installs the `omlx-docs` subagent when a
+Gentle install is present. It is idempotent.
+
+An upgrade is the same command, and it proves itself before it replaces
+anything:
+
+1. **Preflight** — a candidate artifact that is missing or not executable ends
+the run non-zero before `$PREFIX/omlx-client` is touched. A redeploy that
+removes the artifact can no longer leave the proxy down with ECONNREFUSED.
+2. **Canary** — the candidate listens on a disposable port (the first free one
+   from `OMLX_CANARY_PORT`, `18811` by default; never `8000`, never `8082`) and
+   must answer `GET /healthz` and `GET /v1/models` with a 2xx before it is
+   stopped. No model is loaded and the live agent keeps running.
+3. **Replace** — the candidate is written beside the served binary and renamed
+   onto it: a new vnode, never a copy over the binary the running agent maps
+   (that leaves the old signature attached and launchd refuses the job with
+   `OS_REASON_CODESIGNING`). The previous binary is kept as
+   `$PREFIX/.omlx-client.previous` for the rollback.
+4. **Verify** — the agent restarts with `launchctl bootout` + `bootstrap` (never
+   `kickstart`, which reuses the cached signature) and `GET /healthz` on the
+   served port (`serve.port` in the client config) must answer within bounded
+   attempts (`OMLX_VERIFY_ATTEMPTS`, default 40).
+5. **Roll back** — if it does not answer, the previous binary goes back through
+   the same rename, the agent restarts again, the restored service is verified,
+   and the run exits non-zero naming the rollback. A failed upgrade never leaves
+   the proxy down.
 
 | Flag | Effect |
 | --- | --- |
-| `--dry-run` | print each step, change nothing |
+| `--dry-run` | print the whole plan, including the canary and the rollback, change nothing |
 | `--no-build` | skip `cargo build --release` |
+| `--no-canary` | skip step 2 only, say so; preflight, replace and verify still run |
 | `--uninstall` | remove the binary, the rc block, the subagent and its routing key |
 | `--prefix DIR` | install prefix (default `~/.local/bin`) |
 
@@ -116,6 +141,10 @@ omlx-client chat --stats "count to three"
 `--stats` also asks the server for usage on streamed answers; when the server
 reports none, it says so on stderr.
 
+Capped models (see [Context caps](#context-caps)) are enforced here too: a
+prompt whose estimate exceeds the cap fails before the request is sent, and
+`--max-tokens` is clamped to the remaining context.
+
 ### models
 
 | Flag | Meaning |
@@ -123,7 +152,8 @@ reports none, it says so on stderr.
 | `--status` | read-only residency and device status: `GET /models/status` under the API prefix plus `GET /admin/api/device-info` at the server root |
 | `--json` | JSON array; with `--status` one merged object: `device`, `model_count`, `loaded_count`, `final_ceiling`, `current_model_memory`, and `models` (per model, only these keys: `id`, `loaded`, `is_loading`, `pinned`, `estimated_size`, `resident_estimated_size`, `actual_size`) |
 
-The table shows `ID`, `TYPE` (`model_type`), `CONTEXT` (`max_model_len`). Without
+The table shows `ID`, `TYPE` (`model_type`), `CONTEXT` (`max_model_len`, capped —
+see [Context caps](#context-caps)). Without
 `--status`, `models` behaves exactly as before.
 
 `models --status` is tokenmonitor's "Models alive" source: strictly read-only —
@@ -235,19 +265,28 @@ omlx-client serve --request-log requests.jsonl   # one JSON line per forwarded r
 | --- | --- |
 | Port | `--port` > `serve.port` in the config chain > `8082`; the client uses the same path prefix as the upstream base URL |
 | Forwarding | every request goes to the configured base URL with this binary's own credentials — the client's key never reaches the upstream; responses stream byte for byte, SSE cadence preserved |
-| Cache | request bodies are forwarded byte for byte and history is never rewritten, so the OMLX server's prefix cache stays intact |
+| Cache | request bodies are forwarded byte for byte and history is never rewritten, so the OMLX server's prefix cache stays intact — the one exception is the context cap clamp (see [Context caps](#context-caps)), which rewrites only `max_tokens` of a capped model's request |
 | Request log | `--request-log PATH` appends one JSON line per forwarded request (`ts`, `model`, `status`, `wait_time_ms`, and `prompt_tokens`/`completion_tokens` when the upstream usage block is parseable); bodies, headers and credentials are never logged, and a failed append warns once on stderr without breaking serving |
 | Limits | concurrency/RPM via `jai-inference-rate-limiter-adapter`, plus optional token-aware admission (`max_tokens_per_minute`); beyond a limit a request **blocks** (backpressure), it does not fail |
+| Connection bound | `serve.max_connections` (config file or `OMLX_SERVE_JSON`, default **unset**) caps the concurrent connections the proxy accepts: beyond it a connection is answered `503` in the proxy's existing overload shape instead of spawning another thread; unset keeps the unbounded one-thread-per-connection behaviour |
 | Token admission | with `max_tokens_per_minute` set, every request reserves an estimate — body chars/4 plus the request's `max_tokens` (a documented 1024 fallback when absent) — against a sliding one-minute budget **before** taking a concurrency lease, and blocks (backpressure) until the budget fits; the queue-wait header includes this wait. On completion it settles the real charge: reserve minus actual completion tokens when the upstream usage block is parseable, else the same heuristic over the response body; a client disconnect or unparseable usage settles with that heuristic over the bytes received (a partial stream charges what was delivered, never the whole reserve), and a request that never reached the upstream refunds its full reserve. An estimate that could never fit the whole window is forwarded unreserved rather than blocked forever. The chars/4 estimate is approximate by design — a floor for admission, not a billing number |
 | Backpressure headers | every response that reached the limiter carries `X-Omlx-Queue-Wait-Ms` (milliseconds the request blocked in admission — token budget, then lease; `0` when it did not queue — the same value the request log records) and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`), so an agent can tell "queued behind you" from "server slow" and adapt (back off, reorder) instead of timing out blindly. `/healthz` and `/stats` keep their shapes and carry no such headers |
 | `/healthz` | answers locally, unthrottled, without touching the upstream or acquiring a slot |
 | `/stats` | answers locally, unthrottled and without a slot: `requests_served`, `errors`, a bounded recent window (`count`, `avg_ttft_ms`, `min_ttft_ms`, `avg_tok_s` over the last 64 forwarded requests), the limiter snapshot (`in_use`/`max_concurrent`) and the token reservation (`reserved`/`max_tokens_per_minute`, the latter `null` when token admission is disabled). TTFT is milliseconds from the request fully read to the first upstream response body byte; tok/s uses the upstream usage block when present, else an approximate ~4-bytes-per-token heuristic over the response body (a single-chunk answer reports no rate). Bodies, headers and credentials are never exposed |
-| 503 | only for degenerate config (e.g. `max_concurrent: 0`); upstream failures are 502 |
+| 503 | for degenerate config (e.g. `max_concurrent: 0`) or when the connection bound (`serve.max_connections`) is exceeded; upstream failures are 502 |
+| Context caps | qwen4 requests are refused with `400` before the lease and the upstream when the prompt estimate exceeds the cap, and `max_tokens` past the remaining context is clamped (see [Context caps](#context-caps)) |
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the `limits`
 object in the config file > defaults (`max_concurrent: 16`, no RPM cap, no
 token cap, `slot_ttl: 600s` = the read timeout, so a live generation is never
-reclaimed as a zombie).
+reclaimed as a zombie). The connection bound (`serve.max_connections`) is the
+one setting that refuses instead of blocking, and only when it is set.
+
+**Host operating constraint.** Heavy checks must not run while a large model
+is resident on this host: `omlx-client e2e --profile full` (its admission
+probe), benchmarks and load tests compete with the resident model for the
+same unified memory and can evict or stall it. Run them only when the model
+is unloaded.
 
 The rate limiter is the `rate-limiter-adapter` crate (MIT), consumed as an
 external path dependency from the monorepo's sibling `rate-limiter-adapter/`
@@ -257,14 +296,14 @@ the single source of truth.
 ```json
 {
   "limits": {"max_concurrent": 16, "max_requests_per_minute": 60, "max_tokens_per_minute": 120000, "slot_ttl_secs": 600},
-  "serve": {"port": 8082}
+  "serve": {"port": 8082, "max_connections": 64}
 }
 ```
 
 | Variable | Meaning |
 | --- | --- |
 | `OMLX_LIMITS_JSON` | the limits object itself, e.g. `{"max_concurrent": 4}` (the nested `{"limits": {...}}` shape is accepted too) |
-| `OMLX_SERVE_JSON` | the serve object itself, e.g. `{"port": 9090}` |
+| `OMLX_SERVE_JSON` | the serve object itself, e.g. `{"port": 9090, "max_connections": 64}` |
 
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every
 agent request passes through the limiter: `http://127.0.0.1:8082/v1`.
@@ -304,13 +343,13 @@ server directly: `http://127.0.0.1:8000/v1` with the values OMLX ships with.
 
 | Key | Meaning |
 | --- | --- |
-| `base_url` | what to talk to, path prefix included |
+| `base_url` | what to talk to, path prefix included. Plain `http://` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`); any other host needs the explicit `OMLX_ALLOW_INSECURE_BASE_URL` opt-in, because the API key would travel in cleartext. `https://` is refused outright: this client has no TLS stack, so a remote non-loopback host is reachable only over plain `http://` — cleartext, key included |
 | `api_key_from` | `<path>#<json-pointer>`, or a plain file holding the key |
 | `api_key` | literal key — not recommended, it gets copied around |
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
 | `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none; token-aware admission, reserve/settle), `slot_ttl_secs` (default 600) |
-| `serve` | proxy settings: `port` (default 8082) |
+| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none — unbounded; beyond the limit a connection is answered 503 in the overload shape instead of spawning a thread), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound) |
 
 OMLX serves everything under `/v1` and nowhere else (`/openai/v2` and `/models`
 answer 404), so a config file for it only needs a base URL, a key and a model:
@@ -328,13 +367,18 @@ Plain JSON: read it with `jq`, `yq` or `python3`.
 | Variable | Read by | Meaning |
 | --- | --- | --- |
 | `OMLX_BASE_URL`, `OMLX_API_KEY` | binary | overrides, win over every file |
+| `OMLX_ALLOW_INSECURE_BASE_URL` | binary | explicit opt-in for plain `http://` base URLs on non-loopback hosts (sends the API key in cleartext); off by default |
 | `OMLX_CONFIG` | binary | config file to use |
 | `OMLX_SETTINGS_PATH` | binary, `init-config.sh`, `sync-models.sh` | OMLX settings file |
 | `OMLX_LIMITS_JSON` | binary (`serve`) | proxy limits, win over the config file's `limits` |
-| `OMLX_SERVE_JSON` | binary (`serve`) | proxy settings (`port`), win over the config file's `serve` |
+| `OMLX_SERVE_JSON` | binary (`serve`) | proxy settings (`port`, `max_connections`, `read_timeout_secs`), win over the config file's `serve` |
 | `OMLX_BIN` | `omlx.bash`, `init-config.sh`, `tests/e2e-real.sh` | binary to use |
 | `OMLX_CONFIG_DIR` | `init-config.sh` | directory to write the config into |
 | `OMLX_INSTALL_PREFIX`, `OMLX_RC_FILE`, `OMLX_GENTLE_DIR` | `install.sh` | prefix, shell rc, Gentle install |
+| `OMLX_BUILD_BIN` | `install.sh` | candidate artifact to install and canary (default: the release build under the checkout) |
+| `OMLX_CANARY_PORT` | `install.sh` | first canary port tried (default `18811`; never `8000` or `8082`) |
+| `OMLX_SERVE_PORT` | `install.sh` | port the post-deploy check uses (default: `serve.port` from the client config, else `8082`) |
+| `OMLX_VERIFY_ATTEMPTS`, `OMLX_VERIFY_DELAY` | `install.sh` | bounded-attempt budget per check (default 40 attempts, 0.25s apart) |
 | `OMLX_PI_MODELS_PATH` | `integrations/pi/sync-models.sh` | file to update |
 
 ## Shell extension
@@ -367,14 +411,43 @@ for the guarantees of the sync and the limits of thinking levels on OMLX.
 
 | Layer | Command | Needs |
 | --- | --- | --- |
-| unit | `cargo test --release` | nothing (68 tests) |
+| unit | `cargo test --release` | nothing (154 unit + 1 `serve` proxy integration) |
 | integration | `bash tests/run.sh` | the release binary built (`cargo build --release`); `tests/fake_omlx.py` as upstream (64 checks) |
 | bash + Pi sync | run by `tests/run.sh` through `bash tests/run-bash.sh` | nothing |
+| canary upgrade | run by `tests/run.sh` through `bash tests/install-canary.sh` | nothing; stub `curl`/`launchctl`/artifact, no server, no network |
 | end-to-end | `bash tests/e2e-real.sh` | a live server; its last check runs `omlx-client e2e --json`; `--check-config` skips the server, `--no-build`, `--no-sync`, `--prompt TEXT` |
 | pre-push | `bash tests/publish-check.sh [--quiet]` | nothing; deny terms from `~/ai_suite/configs/publish/deny-terms.txt` or `OMLX_DENY_TERMS` |
 
 `tests/run.sh` isolates `HOME` in a scratch directory outside the repository, so
 it never reads your real config.
+
+## Context caps
+
+The local qwen4 model advertises a larger window on the server than the
+workspace runs it at: **300,000 tokens**. The cap is a module constant
+(`QWEN4_CONTEXT_CAP` in `src/context_cap.rs`) applied uniformly on all three
+surfaces, matched case-insensitively by a `qwen4` substring in the model id
+(the live catalog's only match is the model served as `qwen4`):
+
+- **models listing**: the table's `CONTEXT` column shows the effective
+  (capped) context and a note names the cap; `--json` keeps each entry's own
+  `max_model_len` as the server reported it and adds a `context_cap` field to
+  each capped model so clients can respect it.
+- **proxy (`serve`)**: a request for a capped model whose prompt estimate
+  exceeds the cap is refused with `400` before the lease and the upstream,
+  with an error naming the model, the cap and the estimate. A request
+  carrying `max_tokens` past the remaining context (cap minus prompt
+  estimate) is forwarded with `max_tokens` clamped to the remaining context,
+  never below 1 — the one body rewrite the proxy makes, reserved for capped
+  models.
+- **chat client**: same rule — an over-cap prompt fails with the same error
+  before the request is sent, and `--max-tokens` is clamped to the remaining
+  context.
+
+The prompt estimate is the documented **chars/4** heuristic over the
+serialized request body (the same heuristic the token-aware admission uses):
+approximate by design and conservative, since the JSON envelope counts too.
+No tokenizer is bundled; the estimate is a guard rail, not a billing number.
 
 ## Limits
 

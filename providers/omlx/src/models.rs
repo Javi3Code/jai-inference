@@ -31,7 +31,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             other => {
-                return Err(format!("unexpected argument {other:?} for `omlx-client models`\n{USAGE}"));
+                return Err(format!(
+                    "unexpected argument {other:?} for `omlx-client models`\n{USAGE}"
+                ));
             }
         }
     }
@@ -44,7 +46,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let models = catalog::fetch(&config)?;
     if as_json {
-        let array = Value::Array(models);
+        // Capped models carry their `context_cap` so JSON clients see the cap
+        // the proxy and the chat client enforce.
+        let array = Value::Array(catalog::annotate(models));
         let text = serde_json::to_string_pretty(&array)
             .map_err(|err| format!("cannot serialize models: {err}"))?;
         println!("{text}");
@@ -112,7 +116,12 @@ fn build_status_payload(models_status: &Value, device_info: &Value) -> Value {
 
     let mut payload = Map::new();
     payload.insert("device".to_string(), device_info.clone());
-    for key in ["model_count", "loaded_count", "final_ceiling", "current_model_memory"] {
+    for key in [
+        "model_count",
+        "loaded_count",
+        "final_ceiling",
+        "current_model_memory",
+    ] {
         payload.insert(
             key.to_string(),
             models_status.get(key).cloned().unwrap_or(Value::Null),
@@ -211,7 +220,8 @@ mod tests {
 
     #[test]
     fn selects_only_the_s7_model_keys_and_passes_the_rest_through() {
-        let models_status: Value = serde_json::from_str(r#"{
+        let models_status: Value = serde_json::from_str(
+            r#"{
             "model_count": 2,
             "loaded_count": 1,
             "final_ceiling": 130642149376,
@@ -223,7 +233,9 @@ mod tests {
                  "extra_key": "must be dropped"},
                 {"id": "idle-one", "loaded": false}
             ]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let device = json!({"chip_name": "M5", "chip_variant": "Max",
                             "memory_gb": 128, "gpu_cores": 40});
         let payload = build_status_payload(&models_status, &device);
@@ -234,8 +246,15 @@ mod tests {
         assert_eq!(payload["final_ceiling"].as_i64(), Some(130642149376));
         assert_eq!(payload["current_model_memory"].as_i64(), Some(79890890342));
 
-        let s7 = ["id", "loaded", "is_loading", "pinned", "estimated_size",
-                  "resident_estimated_size", "actual_size"];
+        let s7 = [
+            "id",
+            "loaded",
+            "is_loading",
+            "pinned",
+            "estimated_size",
+            "resident_estimated_size",
+            "actual_size",
+        ];
         let models = payload["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
         for model in models {
@@ -251,7 +270,8 @@ mod tests {
 
     #[test]
     fn renders_the_shape_tokenmonitor_expects() {
-        let models_status: Value = serde_json::from_str(r#"{
+        let models_status: Value = serde_json::from_str(
+            r#"{
             "model_count": 2,
             "loaded_count": 1,
             "final_ceiling": 130642149376,
@@ -261,15 +281,29 @@ mod tests {
                  "actual_size": 2147483648, "resident_estimated_size": 2204913664},
                 {"id": "fake-vision", "loaded": false}
             ]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let device = json!({"chip_name": "M5", "chip_variant": "Max",
                             "memory_gb": 128, "gpu_cores": 40});
         let rendered = render_status(&build_status_payload(&models_status, &device));
 
-        assert!(rendered.contains("fake-small  2.0 GB / 2.1 GB resident · pinned"), "{}", rendered);
+        assert!(
+            rendered.contains("fake-small  2.0 GB / 2.1 GB resident · pinned"),
+            "{}",
+            rendered
+        );
         assert!(rendered.contains("fake-vision"), "{}", rendered);
-        assert!(rendered.contains("M5 Max · 128 GB · 40 GPU cores"), "{}", rendered);
-        assert!(rendered.contains("resident 74.4 GB of ceiling 121.7 GB"), "{}", rendered);
+        assert!(
+            rendered.contains("M5 Max · 128 GB · 40 GPU cores"),
+            "{}",
+            rendered
+        );
+        assert!(
+            rendered.contains("resident 74.4 GB of ceiling 121.7 GB"),
+            "{}",
+            rendered
+        );
     }
 
     #[test]
@@ -282,7 +316,11 @@ mod tests {
         assert!(rendered.contains("bare"), "{}", rendered);
         assert!(rendered.contains("n/a / n/a resident"), "{}", rendered);
         assert!(rendered.contains("n/a · n/a · n/a"), "{}", rendered);
-        assert!(rendered.contains("resident n/a of ceiling n/a"), "{}", rendered);
+        assert!(
+            rendered.contains("resident n/a of ceiling n/a"),
+            "{}",
+            rendered
+        );
     }
 
     #[test]

@@ -49,7 +49,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    (0..=haystack.len() - needle.len()).find(|&index| &haystack[index..index + needle.len()] == needle)
+    (0..=haystack.len() - needle.len())
+        .find(|&index| &haystack[index..index + needle.len()] == needle)
 }
 
 fn event_data(frame: &str) -> Option<String> {
@@ -89,7 +90,10 @@ mod tests {
     #[test]
     fn emits_done_sentinel() {
         let mut decoder = Decoder::new();
-        assert_eq!(decoder.push(b"data: [DONE]\n\n"), vec!["[DONE]".to_string()]);
+        assert_eq!(
+            decoder.push(b"data: [DONE]\n\n"),
+            vec!["[DONE]".to_string()]
+        );
     }
 
     #[test]

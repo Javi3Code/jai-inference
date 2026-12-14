@@ -2,7 +2,8 @@ package relay
 
 import (
 	"bytes"
-	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -146,13 +147,67 @@ func TestUpstreamReceivesTheCallersPathWithoutADoubledPrefix(t *testing.T) {
 	}
 	// The allowlist is explicit and ordered: adding a proxied route is a
 	// decision, and this literal is where the decision is recorded.
-	want := []string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/images/generations", "/v1/images/edits"}
+	// GET /v1/models/{id} is deliberately absent: the API does not serve it.
+	// /v2/rerank is served as the alias of /v1/rerank and reaches the upstream
+	// as the base-relative /v1/rerank, never as /v1/v2/rerank.
+	want := []string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v1/rerank", "/v1/images/generations", "/v1/images/edits"}
 	if len(seen) != len(want) {
 		t.Fatalf("the relay serves %d routes, want %d: %v", len(seen), len(want), seen)
 	}
 	for i, path := range want {
 		if i >= len(seen) || seen[i] != path {
 			t.Fatalf("the upstream must receive %q, got %q (all: %v)", path, seen, seen)
+		}
+	}
+}
+
+// TestUpstreamPathResolvesTheRerankAlias pins the path composition directly:
+// only the /v2/rerank alias is rewritten, every other served path is
+// forwarded exactly, and the /v1-based upstream never composes to the
+// nonexistent /v1/v2/rerank.
+func TestUpstreamPathResolvesTheRerankAlias(t *testing.T) {
+	cases := []struct{ served, want string }{
+		{"/v2/rerank", "/v1/rerank"},
+		{"/v1/rerank", "/v1/rerank"},
+		{"/v1/chat/completions", "/v1/chat/completions"},
+		{"/v1/images/edits", "/v1/images/edits"},
+	}
+	for _, tc := range cases {
+		if got := upstreamPath(tc.served); got != tc.want {
+			t.Fatalf("upstreamPath(%q) = %q, want %q", tc.served, got, tc.want)
+		}
+		if got := joinPath("/v1", upstreamPath(tc.served)); strings.HasPrefix(got, "/v1/v2/") {
+			t.Fatalf("upstreamPath(%q) composes to the doubled prefix %q", tc.served, got)
+		}
+	}
+}
+
+// TestRoutePrefixesAreDerivedFromPaths pins that the mux prefixes are derived
+// from Paths and nothing else: every declared path falls under one of the
+// returned prefixes, and today's declaration yields exactly /v1/ and /v2/.
+// A future /vN route added to Paths brings its prefix with it, so the
+// declaration stays the single source of truth for routing.
+func TestRoutePrefixesAreDerivedFromPaths(t *testing.T) {
+	prefixes := RoutePrefixes()
+	for _, path := range Paths {
+		matched := false
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(path, prefix) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("declared path %q falls under no returned prefix %v", path, prefixes)
+		}
+	}
+	want := []string{"/v1/", "/v2/"}
+	if len(prefixes) != len(want) {
+		t.Fatalf("RoutePrefixes() = %v, want %v", prefixes, want)
+	}
+	for i := range want {
+		if prefixes[i] != want[i] {
+			t.Fatalf("RoutePrefixes() = %v, want %v", prefixes, want)
 		}
 	}
 }
@@ -317,8 +372,11 @@ func TestUpstreamFailureIsABadGateway(t *testing.T) {
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("a dead upstream must surface as 502, got %d", recorder.Code)
 	}
-	if server.Metrics.UpstreamFails.Load() != 1 {
-		t.Fatal("the failure must be counted")
+	if got := server.Metrics.UpstreamTransportFailures.Load(); got != 1 {
+		t.Fatalf("the failure must be counted, got %d", got)
+	}
+	if got := server.Metrics.UpstreamErrorResponses.Load(); got != 0 {
+		t.Fatalf("a transport failure produced no upstream response, error responses counted = %d, want 0", got)
 	}
 }
 
@@ -334,33 +392,9 @@ func TestNewRefusesANonEnforcingGate(t *testing.T) {
 	}
 }
 
-func TestSlotTtlReleasesAHungUpstream(t *testing.T) {
-	release := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release // never answers while the test holds it
-	}))
-	defer upstream.Close()
-	defer close(release)
-
-	server := mustServer(t, upstream, enforcing(gates.Limits{MaxConcurrent: ptr(1), SlotTTLSecs: ptr(1)}))
-	hung := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
-	go server.ServeHTTP(httptest.NewRecorder(), hung)
-
-	// Let the slot TTL fire for the request that will never be answered.
-	time.Sleep(1200 * time.Millisecond)
-
-	// The next request must be admitted, not refused: a hung upstream may cost
-	// one slow answer, never the whole capacity. Its own context expires so the
-	// probe cannot block on the upstream the first request is stuck on.
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	probe := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}")).WithContext(ctx)
-	server.ServeHTTP(httptest.NewRecorder(), probe)
-
-	if refused := server.Metrics.RejectedBusy.Load(); refused != 0 {
-		t.Fatalf("the slot ttl must hand capacity back, but %d requests were refused", refused)
-	}
-}
+// TestSlotTtlReleasesAHungUpstream lives in hardening_test.go as a
+// deterministic clock/trigger version: the TTL path is driven through the
+// relay's injected afterTTL hook instead of a real sleep.
 
 // imageGenerationBody is a generations request as the provider documents it.
 const imageGenerationBody = `{"model":"flux-1","prompt":"a cat wearing a hat","size":"512x512"}`
@@ -736,6 +770,276 @@ func TestImageCountIsDerivedFromTheBodyWhenItDeclaresOne(t *testing.T) {
 		if got := imageCount(tc.mediaType, []byte(tc.body)); got != tc.want {
 			t.Fatalf("%s: imageCount = %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// rerankBody is a rerank request as the provider documents it: the same
+// byte-for-byte contract as every other route.
+const rerankBody = `{"model":"rerank-1","query":"cuánto cuesta","documents":["precio","sin precio"],"top_n":2}`
+
+// TestV1RerankIsForwardedByteForByte pins the /v1/rerank route: the JSON
+// arrives unchanged, the caller's own credential travels, and the answer comes
+// back untouched.
+func TestV1RerankIsForwardedByteForByte(t *testing.T) {
+	var seenBody []byte
+	var seenPath string
+	var seenHeaders http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenBody, _ = io.ReadAll(r.Body)
+		seenHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"index":0,"relevance_score":0.98}]}`))
+	}))
+	defer upstream.Close()
+
+	server := mustServer(t, upstream, enforcing(gates.Limits{}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/rerank", bytes.NewReader([]byte(rerankBody)))
+	request.Header.Set("Authorization", "Bearer TEST-KEY")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status must pass through, got %d", recorder.Code)
+	}
+	if seenPath != "/v1/rerank" {
+		t.Fatalf("the upstream received %q, want /v1/rerank", seenPath)
+	}
+	if !bytes.Equal(seenBody, []byte(rerankBody)) {
+		t.Fatalf("the JSON body must reach the upstream byte for byte:\n got %s\nwant %s", seenBody, rerankBody)
+	}
+	if got := seenHeaders.Get("Authorization"); got != "Bearer TEST-KEY" {
+		t.Fatalf("the caller's own credential must travel, got %q", got)
+	}
+	if got := seenHeaders.Get("X-Proxy"); got != "" {
+		t.Fatalf("the relay must add nothing identifying itself, found %q", got)
+	}
+	if !strings.Contains(recorder.Body.String(), "relevance_score") {
+		t.Fatalf("the provider's answer must come back, got %q", recorder.Body.String())
+	}
+}
+
+// TestV2RerankIsForwardedToTheBaseRelativeRerankPath pins the /v2/rerank route
+// and its path composition: the official API serves /v2/rerank as an alias of
+// /v1/rerank, and the relay's upstream base already ends in /v1. The upstream
+// must therefore receive /v1/rerank — never /v1/v2/rerank, which no provider
+// serves — with the body unchanged.
+func TestV2RerankIsForwardedToTheBaseRelativeRerankPath(t *testing.T) {
+	var seenBody []byte
+	var seenPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenBody, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{"results":[{"index":1,"relevance_score":0.91}]}`))
+	}))
+	defer upstream.Close()
+
+	gate := enforcing(gates.Limits{})
+	base, _ := url.Parse(upstream.URL + "/v1")
+	server, err := New(Config{Gate: gate, Upstream: base, Transport: upstream.Client().Transport, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/v2/rerank", bytes.NewReader([]byte(rerankBody)))
+	request.Header.Set("Authorization", "Bearer TEST-KEY")
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status must pass through, got %d", recorder.Code)
+	}
+	if seenPath != "/v1/rerank" {
+		t.Fatalf("the upstream received %q, want the base-relative /v1/rerank alias", seenPath)
+	}
+	if seenPath == "/v1/v2/rerank" {
+		t.Fatal("/v1/v2/rerank is a doubled prefix no provider serves")
+	}
+	if !bytes.Equal(seenBody, []byte(rerankBody)) {
+		t.Fatalf("the JSON body must reach the upstream byte for byte:\n got %s\nwant %s", seenBody, rerankBody)
+	}
+	if !strings.Contains(recorder.Body.String(), "relevance_score") {
+		t.Fatalf("the provider's answer must come back, got %q", recorder.Body.String())
+	}
+
+	// The composition itself, pinned so nobody re-introduces /v1/v2/rerank:
+	// a /v1-based upstream composes the alias to /v1/rerank, while the raw
+	// client path would compose to the doubled prefix the rewrite exists to
+	// prevent.
+	if got := joinPath("/v1", upstreamPath("/v2/rerank")); got != "/v1/rerank" {
+		t.Fatalf("joinPath(%q, upstreamPath(%q)) = %q, want /v1/rerank", "/v1", "/v2/rerank", got)
+	}
+	if got := joinPath("/v1", "/v2/rerank"); got != "/v1/v2/rerank" {
+		t.Fatalf("joinPath(%q, %q) = %q, want /v1/v2/rerank: the rewrite must stay necessary and load-bearing", "/v1", "/v2/rerank", got)
+	}
+}
+
+// TestRerankRoutesStayBehindTheGate proves the new routes are metered like
+// every other one: the per-minute rate limit applies across them, and the
+// image budget is not spent by rerank traffic, which is not an image route.
+func TestRerankRoutesStayBehindTheGate(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer upstream.Close()
+
+	guard, statePath := guarding(t, budget.Limits{ImagesPerMonth: 10, CreditsPerDay: 10})
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: ptr(1)}), Upstream: target, Transport: upstream.Client().Transport, Budget: guard})
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+
+	call := func(path string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(rerankBody)))
+		request.Header.Set("Authorization", "Bearer TEST-KEY")
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	if code := call("/v1/rerank").Code; code != http.StatusOK {
+		t.Fatalf("the first rerank is inside the per-minute budget, got %d", code)
+	}
+	refused := call("/v2/rerank")
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second rerank exceeds a one-per-minute budget, got %d", refused.Code)
+	}
+	if refused.Header().Get("Retry-After") == "" {
+		t.Fatal("a rate refusal must say when to come back")
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("rerank traffic wrote the image budget state (stat error: %v)", err)
+	}
+}
+
+// TestRerankLookalikesAreNotProxied keeps the allowlist exact: only the two
+// documented rerank paths are served, and near misses stay a 404.
+func TestRerankLookalikesAreNotProxied(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("an unknown path must never reach the upstream, got %s", r.URL.Path)
+	}))
+	defer upstream.Close()
+
+	server := mustServer(t, upstream, enforcing(gates.Limits{}))
+	for _, path := range []string{"/v1/reranks", "/v1/rerank/", "/v2/reranks", "/v2/rerank/", "/v2/models"} {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}")))
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("%q must stay a 404, got %d", path, recorder.Code)
+		}
+	}
+}
+
+// TestTheDefaultTransportNegotiatesHTTP2 pins the protocol of the upstream
+// hop. The relay builds its own transport when none is injected, and a
+// hand-built transport does not inherit HTTP/2 from http.DefaultTransport:
+// without ForceAttemptHTTP2 it downgrades to HTTP/1.1, which the provider's
+// models endpoint reproducibly answered with a 400 while the very same request
+// over HTTP/2 answered 200. So this asserts the negotiated protocol on a real
+// TLS hop, not the value of a struct field.
+func TestTheDefaultTransportNegotiatesHTTP2(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		seen   int
+		protos []string
+	)
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen++
+		protos = append(protos, r.Proto)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	// No Transport is injected: the transport under test is the one the relay
+	// configures for itself. Only the trust anchor is handed over, so the
+	// in-process certificate verifies; verification is never disabled.
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+	transport, ok := server.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("the relay's default transport must be its own *http.Transport, got %T", server.client.Transport)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(upstream.Certificate())
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Authorization", "Bearer TEST-KEY")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the request must be served, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen != 1 {
+		t.Fatalf("the request must reach the upstream exactly once, got %d", seen)
+	}
+	if recorder.Body.String() != `{"ok":true}` {
+		t.Fatalf("the upstream body must come back, got %q", recorder.Body.String())
+	}
+	if protos[0] != "HTTP/2.0" {
+		t.Fatalf("the relay's default transport must negotiate HTTP/2 with the upstream, negotiated %q", protos[0])
+	}
+}
+
+// countingTransport records how many attempts went through it, so the test can
+// tell an injected transport that is used from one that is only stored.
+type countingTransport struct {
+	inner http.RoundTripper
+	calls atomic.Int64
+}
+
+func (tr *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls.Add(1)
+	return tr.inner.RoundTrip(req)
+}
+
+// TestAnInjectedTransportIsUsedAsGiven preserves the injection path: a caller
+// that supplies its own RoundTripper owns the hop, and the relay neither wraps
+// it nor replaces it with the transport it builds for itself.
+func TestAnInjectedTransportIsUsedAsGiven(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	injected := &countingTransport{inner: upstream.Client().Transport}
+	server := serverWith(t, upstream, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Transport = injected
+	})
+	if server.client.Transport != http.RoundTripper(injected) {
+		t.Fatalf("an injected transport must be used as given, got %T", server.client.Transport)
+	}
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the request must be served through the injected transport, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if got := injected.calls.Load(); got != 1 {
+		t.Fatalf("the injected transport must carry the attempt, got %d calls", got)
 	}
 }
 

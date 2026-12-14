@@ -79,8 +79,24 @@ else
 fi
 
 # A literal secret in a tracked JSON or shell file.
+#
+# The floor is 6 characters, the value this guard has always used: a short real
+# credential must still be flagged, and raising the floor to 16 to silence
+# fixtures let anything shorter than that pass silently. The explicit trade-off
+# is at the other end: a 1-5 character value is below the floor because at that
+# length it cannot be told apart from structural noise (`""`, `"none"`), so a
+# credential that short would not be reported.
+#
+# Placeholders are whole quoted values (`test*` is the one prefix family):
+# dummy, fake, example, your-*, changeme, xxx, from-*, literal, local-key. A
+# shell lookup is the Pi
+# models.json command indirection, `"!echo ..."`: `!`, a lowercase command
+# word, whitespace, then its argument. A value that merely starts with `!` (for
+# example `"!K3yLookupSecret"`) is not a shell lookup and is still reported.
+PLACEHOLDER_VALUES='from-[a-z-]+|test[^"]*|dummy|fake|example|your-[^"]*|changeme|xxx|literal|local-key'
+SHELL_LOOKUP_VALUE='![a-z][a-z0-9_-]*[[:space:]]+[^"]+'
 secret_hits=$(printf '%s\n' "$TRACKED" | xargs grep -nIE '"(api_key|apiKey|secret|token|password)"[[:space:]]*:[[:space:]]*"[^"]{6,}"' 2>/dev/null |
-    grep -vE '"(from-[a-z-]+|test[^"]*|dummy|fake|example|your-[^"]*|changeme|xxx)"' | head -5)
+    grep -vE "\"($PLACEHOLDER_VALUES|$SHELL_LOOKUP_VALUE)\"" | head -5)
 if [ -n "$secret_hits" ]; then
     blocker "a literal secret looks committed" "$(printf '%s' "$secret_hits" | head -2)"
 else
@@ -101,7 +117,7 @@ HISTORY_FILE="$TMP/history.patch"
 git log --all -p >"$HISTORY_FILE" 2>/dev/null || : >"$HISTORY_FILE"
 
 secret_history=$(grep -nE '^\+.*"(api_key|apiKey|secret_key|token)"[[:space:]]*:[[:space:]]*"[^"]{6,}"' "$HISTORY_FILE" |
-    grep -vE '"(from-[a-z-]+|test[^"]*|dummy|fake|example|your-[^"]*|changeme|xxx)"' | head -5)
+    grep -vE "\"($PLACEHOLDER_VALUES|$SHELL_LOOKUP_VALUE)\"" | head -5)
 if [ -n "$secret_history" ]; then
     blocker "a literal secret appears somewhere in the history" \
         "$(printf '%s' "$secret_history" | head -2)"

@@ -43,7 +43,10 @@ fn rpm_and_concurrency_compose() {
         "concurrency limit must hold even with RPM budget left"
     );
     drop(_b);
-    assert!(rl.try_acquire().is_some(), "freed concurrency allows a request");
+    assert!(
+        rl.try_acquire().is_some(),
+        "freed concurrency allows a request"
+    );
 }
 
 #[test]

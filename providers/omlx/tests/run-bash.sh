@@ -38,6 +38,44 @@ MODE_FAKE_PORT=""
 # The fake upstream's prefix, defined once.
 PREFIX="/v1"
 
+# ------------------------------------------------------ install isolation ---
+# bash/install.sh reads and writes several paths that default under $HOME (the
+# launchd agents directory, its logs, the request log, the client config) and
+# restarts the live agent with launchctl. Every one of those paths points
+# inside $TMP here and launchctl is a stub that only records its calls, so no
+# install test can create or remove a file on the host or boot, bootstrap or
+# kickstart the real agent.
+HOME_REAL="$HOME"
+LABEL="com.javitxy.omlx-client-serve"
+PLIST_DIR="$TMP/launchd/LaunchAgents"
+LOG_DIR="$TMP/logs"
+REQUEST_LOG="$TMP/omlx-requests.jsonl"
+CONFIG_DIR="$TMP/config/omlx"
+CONFIG="$CONFIG_DIR/env.json"
+SETTINGS_PATH="$TMP/none.json"
+LAUNCHCTL_LOG="$TMP/launchctl.log"
+STUB_DIR="$TMP/stub-bin"
+mkdir -p "$PLIST_DIR" "$LOG_DIR" "$CONFIG_DIR" "$STUB_DIR" "$TMP/home-install"
+# install.sh's canary starts `omlx-client serve` on a disposable port and waits
+# for /healthz and /v1/models. That needs a resolvable config, so the isolated
+# install script gets one that points at the fake upstream, never at the host
+# config or the real model server on 8000.
+cat >"$CONFIG" <<JSON
+{
+  "base_url": "$BASE_URL",
+  "api_key": "testkey"
+}
+JSON
+chmod 600 "$CONFIG"
+cat >"$STUB_DIR/launchctl" <<'SH'
+#!/usr/bin/env bash
+# Records every launchctl call and never talks to launchd.
+printf '%s\n' "$*" >>"${LAUNCHCTL_LOG:?}"
+exit 0
+SH
+chmod +x "$STUB_DIR/launchctl"
+: >"$LAUNCHCTL_LOG"
+
 pass() {
     PASS=$((PASS + 1))
     printf 'ok   %s\n' "$1"
@@ -753,9 +791,67 @@ test_sync_unknown_argument() {
     fi
 }
 
-run_install() {
-    env OMLX_INSTALL_PREFIX="$TMP/bin" OMLX_RC_FILE="$TMP/rc" OMLX_BIN="$BIN" \
+# Every path bash/install.sh reads or writes that defaults under $HOME is
+# redirected inside $TMP, and launchctl resolves to the recording stub first on
+# PATH. $1 is the Gentle dir to expose, remaining arguments go to install.sh.
+install_script() {
+    local gentle="$1"
+    shift
+    env PATH="$STUB_DIR:$PATH" \
+        HOME="$TMP/home-install" \
+        OMLX_INSTALL_PREFIX="$TMP/bin" \
+        OMLX_RC_FILE="$TMP/rc" \
+        OMLX_GENTLE_DIR="$gentle" \
+        OMLX_BIN="$BIN" \
+        OMLX_CONFIG="$CONFIG" \
+        OMLX_CONFIG_DIR="$CONFIG_DIR" \
+        OMLX_SETTINGS_PATH="$SETTINGS_PATH" \
+        OMLX_PLIST_DIR="$PLIST_DIR" \
+        OMLX_LOG_DIR="$LOG_DIR" \
+        OMLX_REQUEST_LOG="$REQUEST_LOG" \
+        LAUNCHCTL_LOG="$LAUNCHCTL_LOG" \
         bash "$ROOT/bash/install.sh" --no-build "$@"
+}
+
+# Lists one directory's entries on one line, or <empty>. Never writes.
+dir_listing() {
+    local dir="$1" entry out=""
+    if [ -d "$dir" ]; then
+        for entry in "$dir"/*; do
+            [ -e "$entry" ] || continue
+            out="$out$(basename "$entry") "
+        done
+    fi
+    printf '%s\n' "${out:-<empty>}"
+}
+
+# Read-only fingerprint of everything on the host the installer could touch:
+# the real plist, config, request log and agent logs, the launchd agents
+# directory listing, and the loaded job. Nothing here writes.
+host_snapshot() {
+    local path
+    for path in \
+        "$HOME_REAL/Library/LaunchAgents/$LABEL.plist" \
+        "$HOME_REAL/omlx-requests.jsonl" \
+        "$HOME_REAL/ai_suite/configs/omlx/env.json" \
+        "$HOME_REAL/Library/Logs/omlx-client-serve.log" \
+        "$HOME_REAL/Library/Logs/omlx-client-serve.err.log"; do
+        if [ -e "$path" ]; then
+            printf '%s present %s\n' "$path" \
+                "$(stat -f '%m %z' "$path" 2>/dev/null || stat -c '%Y %s' "$path")"
+        else
+            printf '%s absent\n' "$path"
+        fi
+    done
+    printf 'launchagents: %s\n' "$(dir_listing "$HOME_REAL/Library/LaunchAgents")"
+    printf 'configs: %s\n' "$(dir_listing "$HOME_REAL/ai_suite/configs/omlx")"
+    launchctl list 2>/dev/null | grep -F "$LABEL" || printf 'job: not-loaded\n'
+}
+
+run_install() {
+    # A Gentle dir that never exists: these tests prove the binary and the rc
+    # wiring without installing the subagent.
+    install_script "$TMP/no-gentle-install" "$@"
 }
 
 make_gentle_dir() {
@@ -776,8 +872,7 @@ JSON
 }
 
 run_gentle_install() {
-    env OMLX_INSTALL_PREFIX="$TMP/bin" OMLX_RC_FILE="$TMP/rc" OMLX_GENTLE_DIR="$TMP/gentle" \
-        OMLX_BIN="$BIN" bash "$ROOT/bash/install.sh" --no-build "$@"
+    install_script "$TMP/gentle" "$@"
 }
 
 test_install_adds_doc_subagent() {
@@ -835,8 +930,7 @@ assert data["other-agent"]["model"] == "omlx/fake-model", "unrelated routing rem
 
 test_install_skips_missing_gentle() {
     rm -rf "$TMP/no-gentle"
-    if env OMLX_INSTALL_PREFIX="$TMP/bin" OMLX_RC_FILE="$TMP/rc" OMLX_GENTLE_DIR="$TMP/no-gentle" \
-        OMLX_BIN="$BIN" bash "$ROOT/bash/install.sh" --no-build >"$TMP/ng.txt" 2>&1; then
+    if install_script "$TMP/no-gentle" >"$TMP/ng.txt" 2>&1; then
         if grep -q 'skipped the omlx-docs subagent' "$TMP/ng.txt"; then
             pass "install: no Gentle install means the subagent is skipped, not invented"
         else
@@ -891,6 +985,46 @@ test_uninstall_removes_both() {
     fi
 }
 
+test_install_launchd_is_isolated() {
+    local before after real_plist calls
+    real_plist="$HOME_REAL/Library/LaunchAgents/$LABEL.plist"
+    make_gentle_dir
+    : >"$LAUNCHCTL_LOG"
+    before=$(host_snapshot)
+
+    if ! run_gentle_install >"$TMP/iso-install.txt" 2>&1; then
+        fail "install: launchd and the HOME-defaulting paths stay inside the scratch dir" \
+            "install failed: $(cat "$TMP/iso-install.txt")"
+        return
+    fi
+    # A plain install manages no agent (the isolated plist dir is empty), so it
+    # must not call launchctl at all.
+    if [ -s "$LAUNCHCTL_LOG" ]; then
+        fail "install: launchd and the HOME-defaulting paths stay inside the scratch dir" \
+            "a plain install called launchctl: $(cat "$LAUNCHCTL_LOG")"
+        return
+    fi
+
+    run_gentle_install --uninstall >"$TMP/iso-uninstall.txt" 2>&1
+    after=$(host_snapshot)
+    calls=$(cat "$LAUNCHCTL_LOG")
+    if [ "$before" != "$after" ]; then
+        fail "install: launchd and the HOME-defaulting paths stay inside the scratch dir" \
+            "host state changed; before=[$before] after=[$after]"
+    elif ! grep -qF "bootout gui/$UID/$LABEL" "$LAUNCHCTL_LOG"; then
+        fail "install: launchd and the HOME-defaulting paths stay inside the scratch dir" \
+            "the stub launchctl recorded no bootout of $LABEL: [$calls]"
+    elif grep -qF "$real_plist" "$LAUNCHCTL_LOG" ||
+        grep -qF "$HOME_REAL" "$LAUNCHCTL_LOG" ||
+        grep -qF 'Library/LaunchAgents' "$LAUNCHCTL_LOG";
+    then
+        fail "install: launchd and the HOME-defaulting paths stay inside the scratch dir" \
+            "the stub launchctl saw a real path: [$calls]"
+    else
+        pass "install: launchd and the HOME-defaulting paths stay inside the scratch dir"
+    fi
+}
+
 test_install_puts_binary_on_prefix
 test_install_adds_doc_subagent
 test_install_subagent_is_idempotent
@@ -899,6 +1033,7 @@ test_install_skips_missing_gentle
 test_install_is_idempotent
 test_install_dry_run_writes_nothing
 test_uninstall_removes_both
+test_install_launchd_is_isolated
 test_bash_functions_defined
 test_bash_wrapper_uses_binary
 test_bash_health_ok

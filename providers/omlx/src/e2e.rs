@@ -17,6 +17,7 @@ use crate::config::{self, Config};
 use crate::http::{self, Request};
 use crate::sse;
 use crate::stats;
+use crate::tools;
 
 const USAGE: &str = "\
 usage: omlx-client e2e [--profile quick|full] [--model ID] [--admission-tokens N]
@@ -143,17 +144,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 print!("{USAGE}");
                 return Ok(());
             }
-            other => return Err(format!("unexpected argument {other:?} for `omlx-client e2e`\n{USAGE}")),
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `omlx-client e2e`\n{USAGE}"
+                ))
+            }
         }
         index += 1;
     }
 
     let config = config::resolve()?;
-    let pids = server_pids();
+    let pids = server_pids()?;
     // Only a single candidate is worth probing: zero never reaches the probes
     // and more than one already decides the exit code.
     let answers = pids.len() == 1 && base_url_answers(&config);
-    let ports_by_pid = if pids.is_empty() { None } else { listening_ports(&pids) };
+    let ports_by_pid = if pids.is_empty() {
+        None
+    } else {
+        listening_ports(&pids)
+    };
     let preflight = preflight_exit(pids.len(), answers, require_server);
     let probes = if preflight == 0 {
         run_probes(&config, model_flag.as_deref(), profile, admission_tokens)
@@ -168,7 +177,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         preflight
     };
 
-    let summary = summary(exit_code, preflight, &config, &pids, ports_by_pid.as_ref(), &probes);
+    let summary = summary(
+        exit_code,
+        preflight,
+        &config,
+        &pids,
+        ports_by_pid.as_ref(),
+        &probes,
+    );
     let mut ports: Vec<u16> = ports_by_pid
         .as_ref()
         .map(|by_pid| by_pid.values().copied().collect())
@@ -236,8 +252,14 @@ fn summary(
             "FAIL more than one omlx-server process: {}",
             describe_processes(pids, ports_by_pid)
         ),
-        (2, _) => format!("no server listening on {}; nothing to test yet", config.base_url),
-        (1, 1) => format!("FAIL no server found on {} (--require-server)", config.base_url),
+        (2, _) => format!(
+            "no server listening on {}; nothing to test yet",
+            config.base_url
+        ),
+        (1, 1) => format!(
+            "FAIL no server found on {} (--require-server)",
+            config.base_url
+        ),
         (1, _) => {
             let failed = probes
                 .iter()
@@ -270,7 +292,11 @@ struct Probe {
 
 impl Probe {
     fn new(name: &'static str, status: &'static str, reason: impl Into<String>) -> Self {
-        Probe { name, status, reason: reason.into() }
+        Probe {
+            name,
+            status,
+            reason: reason.into(),
+        }
     }
     fn pass(name: &'static str, reason: impl Into<String>) -> Self {
         Probe::new(name, "pass", reason)
@@ -375,7 +401,10 @@ fn health_probe(config: &Config) -> Probe {
         Ok(pressure) => health_verdict(&version, loaded, pressure.as_deref()),
         Err(err) => Probe::fail(
             "health",
-            format!("{version}, {counted}; memory pressure unreadable: {}", first_line(&err)),
+            format!(
+                "{version}, {counted}; memory pressure unreadable: {}",
+                first_line(&err)
+            ),
         ),
     }
 }
@@ -386,22 +415,33 @@ fn health_probe(config: &Config) -> Probe {
 fn status_summary(config: &Config) -> Result<(String, u64), String> {
     if let Ok((200, body, _)) = http_get(config, SERVER_STATUS_PATH) {
         let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let version = value.get("version").and_then(Value::as_str).unwrap_or(VERSION_UNKNOWN);
-        let loaded = value.get("models_loaded").and_then(Value::as_u64).unwrap_or(0);
+        let version = value
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or(VERSION_UNKNOWN);
+        let loaded = value
+            .get("models_loaded")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         return Ok((version.to_string(), loaded));
     }
     let path = config.endpoint.joined("/models/status");
     match http_get(config, &path) {
         Ok((200, body, server)) => {
             let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let loaded = value.get("loaded_count").and_then(Value::as_u64).unwrap_or(0);
+            let loaded = value
+                .get("loaded_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let version = server
                 .as_deref()
                 .filter(|text| !text.is_empty())
                 .unwrap_or(VERSION_UNKNOWN);
             Ok((version.to_string(), loaded))
         }
-        Ok((status, _, _)) => Err(format!("server does not answer: {path} returned HTTP {status}")),
+        Ok((status, _, _)) => Err(format!(
+            "server does not answer: {path} returned HTTP {status}"
+        )),
         Err(err) => Err(format!("server does not answer: {err}")),
     }
 }
@@ -421,7 +461,10 @@ fn models_loaded_text(loaded: u64) -> String {
 fn health_verdict(version: &str, loaded: u64, pressure: Option<&str>) -> Probe {
     let counted = models_loaded_text(loaded);
     if version == VERSION_UNKNOWN {
-        return Probe::fail("health", format!("{counted}; the server reported no version"));
+        return Probe::fail(
+            "health",
+            format!("{counted}; the server reported no version"),
+        );
     }
     if loaded == 0 {
         return Probe::fail(
@@ -430,10 +473,15 @@ fn health_verdict(version: &str, loaded: u64, pressure: Option<&str>) -> Probe {
         );
     }
     match pressure {
-        Some("ok") => Probe::pass("health", format!("{version}, {counted}, memory pressure ok")),
+        Some("ok") => Probe::pass(
+            "health",
+            format!("{version}, {counted}, memory pressure ok"),
+        ),
         Some(level) => Probe::fail(
             "health",
-            format!("{version}, {counted}, memory pressure {level}; not ok, so admission is at risk"),
+            format!(
+                "{version}, {counted}, memory pressure {level}; not ok, so admission is at risk"
+            ),
         ),
         None => Probe::fail(
             "health",
@@ -538,9 +586,15 @@ fn chat_probe(config: &Config, model_flag: Option<&str>) -> Probe {
 /// Pure S4.3 verdict: non-null content plus both usage counters, with the
 /// counts and the model id in the reason.
 fn chat_verdict(model: &str, value: &Value) -> Probe {
-    let content = value.pointer("/choices/0/message/content").and_then(Value::as_str);
-    let prompt = value.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
-    let completion = value.pointer("/usage/completion_tokens").and_then(Value::as_u64);
+    let content = value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str);
+    let prompt = value
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64);
+    let completion = value
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64);
     let mut missing: Vec<&str> = Vec::new();
     if content.map_or(true, |text| text.trim().is_empty()) {
         missing.push("non-null content");
@@ -563,7 +617,11 @@ fn chat_verdict(model: &str, value: &Value) -> Probe {
     }
     Probe::fail(
         "chat",
-        format!("{model}: missing {}; observed {}", missing.join(", "), observed_completion(value)),
+        format!(
+            "{model}: missing {}; observed {}",
+            missing.join(", "),
+            observed_completion(value)
+        ),
     )
 }
 
@@ -622,7 +680,10 @@ fn stream_probe(config: &Config, model_flag: Option<&str>) -> Probe {
     };
     if connection.head.status != 200 {
         let body = connection.read_to_vec().unwrap_or_default();
-        return Probe::fail("stream", http::upstream_error(connection.head.status, &body));
+        return Probe::fail(
+            "stream",
+            http::upstream_error(connection.head.status, &body),
+        );
     }
     let mut decoder = sse::Decoder::new();
     let mut shape = StreamShape::default();
@@ -648,8 +709,10 @@ fn absorb_event(shape: &mut StreamShape, event: &str) {
         return;
     };
     shape.events += 1;
-    let delta = value.pointer("/choices/0/delta/content").and_then(Value::as_str);
-    if delta.map_or(false, |text| !text.is_empty()) && shape.usage.is_none() {
+    let delta = value
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str);
+    if delta.is_some_and(|text| !text.is_empty()) && shape.usage.is_none() {
         shape.deltas_before_usage += 1;
     }
     if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
@@ -768,13 +831,23 @@ fn tools_verdict(model: &str, value: &Value) -> Probe {
     });
     let observed = format!(
         "finish_reason {finish}, {}",
-        if call.is_some() { "one tool_calls entry" } else { "no tool_calls entry" }
+        if call.is_some() {
+            "one tool_calls entry"
+        } else {
+            "no tool_calls entry"
+        }
     );
     if finish != "tool_calls" {
-        return Probe::fail("tools", format!("{model}: {observed}; want finish_reason tool_calls"));
+        return Probe::fail(
+            "tools",
+            format!("{model}: {observed}; want finish_reason tool_calls"),
+        );
     }
     let Some(name) = name else {
-        return Probe::fail("tools", format!("{model}: {observed}; the entry names no function"));
+        return Probe::fail(
+            "tools",
+            format!("{model}: {observed}; the entry names no function"),
+        );
     };
     match parsed {
         Some(Value::Object(arguments)) => Probe::pass(
@@ -835,7 +908,14 @@ fn admission_probe(config: &Config, model_flag: Option<&str>, target: u64) -> Pr
     let local_ttft = started.elapsed().as_secs_f64();
     let status = connection.head.status;
     let body = connection.read_to_vec().unwrap_or_default();
-    admission_verdict(&model, expected, calibrated, status, &body, Some(local_ttft))
+    admission_verdict(
+        &model,
+        expected,
+        calibrated,
+        status,
+        &body,
+        Some(local_ttft),
+    )
 }
 
 /// The admission prompt plus its expected token count: the seed repeated enough
@@ -848,16 +928,24 @@ fn plan_prompt(target: u64, tokens_per_seed: Option<u64>) -> (String, u64, bool)
             let repeats = div_ceil(target, count);
             (repeats, count * repeats, true)
         }
-        None => (div_ceil(target * CHARS_PER_TOKEN, seed_chars), target, false),
+        None => (
+            div_ceil(target * CHARS_PER_TOKEN, seed_chars),
+            target,
+            false,
+        ),
     };
-    (ADMISSION_SEED.repeat(repeats.max(1) as usize), expected, calibrated)
+    (
+        ADMISSION_SEED.repeat(repeats.max(1) as usize),
+        expected,
+        calibrated,
+    )
 }
 
 fn div_ceil(value: u64, by: u64) -> u64 {
     if by == 0 {
         return 0;
     }
-    (value + by - 1) / by
+    value.div_ceil(by)
 }
 
 /// How many tokens the admission seed costs, from the cheapest endpoint that
@@ -865,20 +953,29 @@ fn div_ceil(value: u64, by: u64) -> u64 {
 /// payload. `None` means no endpoint answered with a usable count.
 fn tokenize_count(config: &Config, model: &str) -> Option<u64> {
     let payload = json!({"model": model, "text": ADMISSION_SEED});
-    let paths = [config.endpoint.joined(TOKENIZE_PATH), TOKENIZE_PATH.to_string()];
-    paths.iter().find_map(|path| match post_json(config, path, &payload) {
-        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|value| token_count(&value)),
-        _ => None,
-    })
+    let paths = [
+        config.endpoint.joined(TOKENIZE_PATH),
+        TOKENIZE_PATH.to_string(),
+    ];
+    paths
+        .iter()
+        .find_map(|path| match post_json(config, path, &payload) {
+            Ok((200, body)) => serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|value| token_count(&value)),
+            _ => None,
+        })
 }
 
 /// The count out of whichever shape the server answers: a counter field, or the
 /// token list itself. Zero is as unusable as absent.
 fn token_count(value: &Value) -> Option<u64> {
     for pointer in ["/count", "/n_tokens", "/num_tokens", "/usage/total_tokens"] {
-        if let Some(count) = value.pointer(pointer).and_then(Value::as_u64).filter(|count| *count > 0) {
+        if let Some(count) = value
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+        {
             return Some(count);
         }
     }
@@ -908,7 +1005,10 @@ fn admission_verdict(
     if status == 400 && text.contains(GUARD_REJECTION) {
         return Probe::fail(
             "admission",
-            format!("{model}: {sized} was rejected by the prefill memory guard: {}", guard_detail(body)),
+            format!(
+                "{model}: {sized} was rejected by the prefill memory guard: {}",
+                guard_detail(body)
+            ),
         );
     }
     if status != 200 {
@@ -926,7 +1026,9 @@ fn admission_verdict(
             )
         }
     };
-    let prompt_tokens = value.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+    let prompt_tokens = value
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64);
     let cached = value
         .pointer("/usage/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64);
@@ -952,9 +1054,14 @@ fn guard_detail(body: &[u8]) -> String {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|value| {
-            ["/error/message", "/error", "/message"].iter().find_map(|pointer| {
-                value.pointer(pointer).and_then(Value::as_str).map(str::to_string)
-            })
+            ["/error/message", "/error", "/message"]
+                .iter()
+                .find_map(|pointer| {
+                    value
+                        .pointer(pointer)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
         })
         .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
     shortened(first_line(&message), 300)
@@ -1038,7 +1145,10 @@ fn capability_probes(config: &Config) -> Vec<Probe> {
                 .collect();
         }
     };
-    CAPABILITIES.iter().map(|&kind| capability_probe(kind, &ids)).collect()
+    CAPABILITIES
+        .iter()
+        .map(|&kind| capability_probe(kind, &ids))
+        .collect()
 }
 
 /// Every model id the server serves, in the order it listed them.
@@ -1098,9 +1208,14 @@ fn describe_processes(pids: &[String], ports_by_pid: Option<&HashMap<String, u16
 }
 
 /// Every `omlx-server` process on the host: one pid per non-empty pgrep line.
-/// pgrep exits 1 with no match, which is an empty list, not an error.
-fn server_pids() -> Vec<String> {
-    Command::new("/usr/bin/pgrep")
+/// pgrep exits 1 with no match, which is an empty list, not an error. The
+/// tool resolves through `PATH` first, then `/usr/bin/pgrep`; when neither
+/// exists the run fails with an explicit message instead of reporting an
+/// empty list that would read as "no server".
+fn server_pids() -> Result<Vec<String>, String> {
+    let pgrep = tools::resolve("pgrep", "/usr/bin/pgrep")
+        .ok_or_else(|| "pgrep not found on PATH nor at /usr/bin/pgrep".to_string())?;
+    Command::new(pgrep)
         .args(["-f", "omlx-server"])
         .output()
         .map(|output| {
@@ -1111,18 +1226,23 @@ fn server_pids() -> Vec<String> {
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+        .map_err(|err| format!("cannot run pgrep: {err}"))
 }
 
 /// Listening ports of the counted pids, from one lsof pass filtered by pid.
-/// `None` means lsof itself could not run, which triggers the pgrep -l
-/// fallback for naming; the JSON `ports` list is then empty.
+/// `None` means lsof could not run or could not be resolved (PATH first,
+/// then `/usr/sbin/lsof`), which triggers the pgrep -l fallback for naming;
+/// the JSON `ports` list is then empty.
 fn listening_ports(pids: &[String]) -> Option<HashMap<String, u16>> {
-    let output = Command::new("/usr/sbin/lsof")
+    let lsof = tools::resolve("lsof", "/usr/sbin/lsof")?;
+    let output = Command::new(lsof)
         .args(["-nP", "-iTCP", "-sTCP:LISTEN"])
         .output()
         .ok()?;
-    Some(ports_from_lsof(&String::from_utf8_lossy(&output.stdout), pids))
+    Some(ports_from_lsof(
+        &String::from_utf8_lossy(&output.stdout),
+        pids,
+    ))
 }
 
 /// Pure parse of `lsof -nP -iTCP -sTCP:LISTEN` output: the first listening
@@ -1140,7 +1260,11 @@ fn ports_from_lsof(text: &str, pids: &[String]) -> HashMap<String, u16> {
         // NAME is `127.0.0.1:8000`, with a possible ` (LISTEN)` suffix.
         let name = fields[8..].join(" ");
         let address = name.split_whitespace().next().unwrap_or("");
-        if let Some(port) = address.rsplit(':').next().and_then(|port| port.parse::<u16>().ok()) {
+        if let Some(port) = address
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+        {
             ports.entry(fields[1].to_string()).or_insert(port);
         }
     }
@@ -1148,8 +1272,13 @@ fn ports_from_lsof(text: &str, pids: &[String]) -> HashMap<String, u16> {
 }
 
 /// `pgrep -l omlx-server` as pid → command name, for the lsof fallback.
+/// Resolved like `server_pids`: PATH first, then `/usr/bin/pgrep`; an
+/// unresolvable tool yields no names, the same as a failed run.
 fn pgrep_names() -> HashMap<String, String> {
-    Command::new("/usr/bin/pgrep")
+    let Some(pgrep) = tools::resolve("pgrep", "/usr/bin/pgrep") else {
+        return HashMap::new();
+    };
+    Command::new(pgrep)
         .args(["-l", "omlx-server"])
         .output()
         .map(|output| {
@@ -1251,16 +1380,28 @@ mod tests {
         assert!(empty.reason.contains("0 models loaded"), "{}", empty.reason);
         let unversioned = health_verdict(VERSION_UNKNOWN, 1, Some("ok"));
         assert_eq!(unversioned.status, "fail");
-        assert!(unversioned.reason.contains("no version"), "{}", unversioned.reason);
+        assert!(
+            unversioned.reason.contains("no version"),
+            "{}",
+            unversioned.reason
+        );
         for level in ["soft", "hard"] {
             let guarded = health_verdict("0.8.6rc1", 2, Some(level));
             assert_eq!(guarded.status, "fail");
             assert!(guarded.reason.contains(level), "{}", guarded.reason);
-            assert!(guarded.reason.contains("admission is at risk"), "{}", guarded.reason);
+            assert!(
+                guarded.reason.contains("admission is at risk"),
+                "{}",
+                guarded.reason
+            );
         }
         let unreported = health_verdict("0.8.6rc1", 1, None);
         assert_eq!(unreported.status, "fail");
-        assert!(unreported.reason.contains("no memory pressure level"), "{}", unreported.reason);
+        assert!(
+            unreported.reason.contains("no memory pressure level"),
+            "{}",
+            unreported.reason
+        );
     }
 
     #[test]
@@ -1288,9 +1429,21 @@ mod tests {
         let no_usage = json!({"choices": [{"message": {"content": "ok"}}]});
         let missing = chat_verdict("fake-small", &no_usage);
         assert_eq!(missing.status, "fail");
-        assert!(missing.reason.contains("usage.prompt_tokens"), "{}", missing.reason);
-        assert!(missing.reason.contains("usage.completion_tokens"), "{}", missing.reason);
-        assert!(missing.reason.contains("usage absent"), "{}", missing.reason);
+        assert!(
+            missing.reason.contains("usage.prompt_tokens"),
+            "{}",
+            missing.reason
+        );
+        assert!(
+            missing.reason.contains("usage.completion_tokens"),
+            "{}",
+            missing.reason
+        );
+        assert!(
+            missing.reason.contains("usage absent"),
+            "{}",
+            missing.reason
+        );
     }
 
     #[test]
@@ -1305,26 +1458,52 @@ mod tests {
         absorb_event(&mut good, "[DONE]");
         let pass = stream_verdict("fake-small", &good);
         assert_eq!(pass.status, "pass");
-        assert!(pass.reason.contains("2 content deltas then usage"), "{}", pass.reason);
-        assert!(pass.reason.contains("14 prompt + 8 completion tokens"), "{}", pass.reason);
+        assert!(
+            pass.reason.contains("2 content deltas then usage"),
+            "{}",
+            pass.reason
+        );
+        assert!(
+            pass.reason.contains("14 prompt + 8 completion tokens"),
+            "{}",
+            pass.reason
+        );
 
         // Deltas but no terminal usage block.
         let mut unaccounted = StreamShape::default();
-        absorb_event(&mut unaccounted, r#"{"choices":[{"delta":{"content":"Ho"}}]}"#);
+        absorb_event(
+            &mut unaccounted,
+            r#"{"choices":[{"delta":{"content":"Ho"}}]}"#,
+        );
         let no_usage = stream_verdict("fake-small", &unaccounted);
         assert_eq!(no_usage.status, "fail");
-        assert!(no_usage.reason.contains("no final usage block"), "{}", no_usage.reason);
+        assert!(
+            no_usage.reason.contains("no final usage block"),
+            "{}",
+            no_usage.reason
+        );
 
         // The usage block alone is not a stream.
         let mut usage_only = StreamShape::default();
-        absorb_event(&mut usage_only, r#"{"choices":[],"usage":{"prompt_tokens":1}}"#);
+        absorb_event(
+            &mut usage_only,
+            r#"{"choices":[],"usage":{"prompt_tokens":1}}"#,
+        );
         let no_delta = stream_verdict("fake-small", &usage_only);
         assert_eq!(no_delta.status, "fail");
-        assert!(no_delta.reason.contains("no content delta"), "{}", no_delta.reason);
+        assert!(
+            no_delta.reason.contains("no content delta"),
+            "{}",
+            no_delta.reason
+        );
 
         let nothing = stream_verdict("fake-small", &StreamShape::default());
         assert_eq!(nothing.status, "fail");
-        assert!(nothing.reason.contains("no SSE events"), "{}", nothing.reason);
+        assert!(
+            nothing.reason.contains("no SSE events"),
+            "{}",
+            nothing.reason
+        );
     }
 
     #[test]
@@ -1343,15 +1522,27 @@ mod tests {
         assert_eq!(pass.status, "pass");
         assert!(pass.reason.contains("omlx_e2e_clock"), "{}", pass.reason);
         assert!(pass.reason.contains("Madrid"), "{}", pass.reason);
-        assert!(pass.reason.contains("finish_reason tool_calls"), "{}", pass.reason);
+        assert!(
+            pass.reason.contains("finish_reason tool_calls"),
+            "{}",
+            pass.reason
+        );
 
         let plain = json!({
             "choices": [{"message": {"content": "Madrid"}, "finish_reason": "stop"}],
         });
         let absent = tools_verdict("fake-small", &plain);
         assert_eq!(absent.status, "fail");
-        assert!(absent.reason.contains("finish_reason stop"), "{}", absent.reason);
-        assert!(absent.reason.contains("no tool_calls entry"), "{}", absent.reason);
+        assert!(
+            absent.reason.contains("finish_reason stop"),
+            "{}",
+            absent.reason
+        );
+        assert!(
+            absent.reason.contains("no tool_calls entry"),
+            "{}",
+            absent.reason
+        );
 
         let malformed = json!({
             "choices": [{
@@ -1377,7 +1568,11 @@ mod tests {
         let miss = models_verdict("ghost", &ids, Some("other"));
         assert_eq!(miss.status, "fail");
         assert!(miss.reason.contains("ghost"), "{}", miss.reason);
-        assert!(miss.reason.contains("fake-small, fake-vision"), "{}", miss.reason);
+        assert!(
+            miss.reason.contains("fake-small, fake-vision"),
+            "{}",
+            miss.reason
+        );
     }
 
     #[test]
@@ -1416,35 +1611,99 @@ mod tests {
     fn admission_passes_a_sized_prompt_and_reports_ttft_and_reuse() {
         let answered = json!({"usage": {"prompt_tokens": 60, "completion_tokens": 8,
             "prompt_tokens_details": {"cached_tokens": 30}, "time_to_first_token": 0.33}});
-        let pass = admission_verdict("fake-small", 60, true, 200, answered.to_string().as_bytes(), Some(1.5));
+        let pass = admission_verdict(
+            "fake-small",
+            60,
+            true,
+            200,
+            answered.to_string().as_bytes(),
+            Some(1.5),
+        );
         assert_eq!(pass.status, "pass");
-        assert!(pass.reason.contains("the 60-token prompt"), "{}", pass.reason);
-        assert!(pass.reason.contains("sized by /tokenize"), "{}", pass.reason);
+        assert!(
+            pass.reason.contains("the 60-token prompt"),
+            "{}",
+            pass.reason
+        );
+        assert!(
+            pass.reason.contains("sized by /tokenize"),
+            "{}",
+            pass.reason
+        );
         // The server's own timing wins over our wall clock.
         assert!(pass.reason.contains("ttft 0.33s"), "{}", pass.reason);
-        assert!(pass.reason.contains("reused 30 of 60 tokens"), "{}", pass.reason);
+        assert!(
+            pass.reason.contains("reused 30 of 60 tokens"),
+            "{}",
+            pass.reason
+        );
 
         // Unreported reuse and an uncalibrated size are said, not invented.
-        let plain = admission_verdict("fake-small", 60, false, 200, br#"{"usage": {"prompt_tokens": 60}}"#, Some(1.5));
+        let plain = admission_verdict(
+            "fake-small",
+            60,
+            false,
+            200,
+            br#"{"usage": {"prompt_tokens": 60}}"#,
+            Some(1.5),
+        );
         assert_eq!(plain.status, "pass");
-        assert!(plain.reason.contains("no usable /tokenize"), "{}", plain.reason);
+        assert!(
+            plain.reason.contains("no usable /tokenize"),
+            "{}",
+            plain.reason
+        );
         assert!(plain.reason.contains("ttft 1.50s"), "{}", plain.reason);
-        assert!(plain.reason.contains("reused tokens not reported"), "{}", plain.reason);
+        assert!(
+            plain.reason.contains("reused tokens not reported"),
+            "{}",
+            plain.reason
+        );
     }
 
     #[test]
     fn admission_quotes_the_guard_numbers_when_it_rejects() {
         let guarded = json!({"error": {"message": "oMLX prefill memory guard rejected this prompt (KV+SDPA 2.24 MB; prefill limit 46.02 GB, below current 46.73 GB)"}});
-        let rejected = admission_verdict("fake-small", 8000, true, 400, guarded.to_string().as_bytes(), Some(0.2));
+        let rejected = admission_verdict(
+            "fake-small",
+            8000,
+            true,
+            400,
+            guarded.to_string().as_bytes(),
+            Some(0.2),
+        );
         assert_eq!(rejected.status, "fail");
-        assert!(rejected.reason.contains("prefill memory guard rejected"), "{}", rejected.reason);
-        assert!(rejected.reason.contains("KV+SDPA 2.24 MB"), "{}", rejected.reason);
-        assert!(rejected.reason.contains("prefill limit 46.02 GB"), "{}", rejected.reason);
+        assert!(
+            rejected.reason.contains("prefill memory guard rejected"),
+            "{}",
+            rejected.reason
+        );
+        assert!(
+            rejected.reason.contains("KV+SDPA 2.24 MB"),
+            "{}",
+            rejected.reason
+        );
+        assert!(
+            rejected.reason.contains("prefill limit 46.02 GB"),
+            "{}",
+            rejected.reason
+        );
 
         // Any other 400 is a plain upstream failure, not a guard verdict.
-        let other = admission_verdict("fake-small", 60, true, 400, br#"{"error": {"message": "bad model"}}"#, Some(0.2));
+        let other = admission_verdict(
+            "fake-small",
+            60,
+            true,
+            400,
+            br#"{"error": {"message": "bad model"}}"#,
+            Some(0.2),
+        );
         assert_eq!(other.status, "fail");
-        assert!(other.reason.contains("upstream returned 400: bad model"), "{}", other.reason);
+        assert!(
+            other.reason.contains("upstream returned 400: bad model"),
+            "{}",
+            other.reason
+        );
 
         // A 200 with an unreadable body fails instead of passing blind.
         let garbled = admission_verdict("fake-small", 60, true, 200, b"not json", None);
@@ -1470,7 +1729,11 @@ mod tests {
         ];
         let embeddings = capability_probe("embeddings", &ids);
         assert_eq!(embeddings.status, "skip");
-        assert!(embeddings.reason.contains("fake-embed"), "{}", embeddings.reason);
+        assert!(
+            embeddings.reason.contains("fake-embed"),
+            "{}",
+            embeddings.reason
+        );
         let audio = capability_probe("audio", &ids);
         assert!(audio.reason.contains("fake-tts"), "{}", audio.reason);
         // Nothing registered is still a skip, never a failure.
@@ -1487,8 +1750,15 @@ mod tests {
         assert_eq!(skipped.len(), PROBES.len() + CAPABILITIES.len());
         for probe in &skipped {
             assert_eq!(probe.status, "skip");
-            assert_eq!(probe.reason, "not run: no server to probe", "{}", probe.name);
+            assert_eq!(
+                probe.reason, "not run: no server to probe",
+                "{}",
+                probe.name
+            );
         }
-        assert_eq!(skipped_before_run(3)[0].reason, "not run: more than one omlx-server process");
+        assert_eq!(
+            skipped_before_run(3)[0].reason,
+            "not run: more than one omlx-server process"
+        );
     }
 }

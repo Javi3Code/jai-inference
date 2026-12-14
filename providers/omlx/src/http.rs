@@ -8,9 +8,15 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 
 use crate::config::{Endpoint, CONNECT_TIMEOUT, READ_TIMEOUT};
+use crate::errors::{self, Error};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Cap on a buffered response body. `read_to_vec` exists for the commands
+/// that need the whole answer (`chat --json`, `e2e`, `stats`); without a cap
+/// a hostile upstream can OOM the client. 256 MB is generous enough that no
+/// real model answer ever hits it.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ResponseHead {
@@ -64,29 +70,61 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn read_body(&mut self, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), String> {
-        read_body(&mut self.reader, self.framing, sink).map_err(|err| format!("reading response body: {err}"))
+    pub fn read_body(
+        &mut self,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), String> {
+        read_body(&mut self.reader, self.framing, sink)
+            .map_err(|err| format!("reading response body: {err}"))
     }
 
     pub fn read_to_vec(&mut self) -> Result<Vec<u8>, String> {
-        let mut buffer = Vec::new();
-        self.read_body(&mut |chunk| {
-            buffer.extend_from_slice(chunk);
-            Ok(())
-        })?;
-        Ok(buffer)
+        read_to_vec_capped(&mut self.reader, self.framing, MAX_RESPONSE_BYTES)
+            .map_err(|err| format!("reading response body: {err}"))
     }
 }
 
+/// Buffer a whole body, refusing to grow past `cap` bytes: the error names
+/// the cap so a truncated stream is never mistaken for a short answer.
+fn read_to_vec_capped<R: BufRead>(
+    reader: &mut R,
+    framing: Framing,
+    cap: usize,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    read_body(reader, framing, &mut |chunk| {
+        if buffer.len() + chunk.len() > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("response body exceeds the {cap}-byte cap"),
+            ));
+        }
+        buffer.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(buffer)
+}
+
 pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String> {
-    let address = (endpoint.host.as_str(), endpoint.port)
+    // An IPv6 literal keeps its brackets in the URL and the Host header;
+    // the resolver wants the bare address.
+    let host = endpoint
+        .host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(endpoint.host.as_str());
+    let address = (host, endpoint.port)
         .to_socket_addrs()
         .map_err(|err| format!("cannot resolve {}: {err}", endpoint.authority()))?
         .next()
         .ok_or_else(|| format!("cannot resolve {}", endpoint.authority()))?;
 
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|err| format!("cannot reach {}: {err} (is OMLX running?)", endpoint.authority()))?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|err| {
+        format!(
+            "cannot reach {}: {err} (is OMLX running?)",
+            endpoint.authority()
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -97,7 +135,11 @@ pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader).map_err(|err| format!("reading response head: {err}"))?;
     let framing = framing_of(&head);
-    Ok(Connection { reader, head, framing })
+    Ok(Connection {
+        reader,
+        head,
+        framing,
+    })
 }
 
 /// Convenience wrapper: open, require 200, return the whole body.
@@ -111,6 +153,13 @@ pub fn request_body(endpoint: &Endpoint, request: &Request) -> Result<Vec<u8>, S
 }
 
 pub fn upstream_error(status: u16, body: &[u8]) -> String {
+    upstream_failure(status, body).to_string()
+}
+
+/// The typed form of the upstream error: the status is exposed as a field and
+/// the kind routes 4xx/5xx without anyone parsing rendered text (see
+/// `Error::is_unauthorized`, `is_rate_limited`, `is_server_error`).
+pub fn upstream_failure(status: u16, body: &[u8]) -> Error {
     let detail = extract_error_message(body).unwrap_or_else(|| {
         let text = String::from_utf8_lossy(body).trim().to_string();
         if text.is_empty() {
@@ -119,7 +168,11 @@ pub fn upstream_error(status: u16, body: &[u8]) -> String {
             truncate(&text, 300)
         }
     });
-    format!("upstream returned {status}: {detail}")
+    Error::new(
+        errors::kind_of_status(status),
+        Some(status),
+        format!("upstream returned {status}: {detail}"),
+    )
 }
 
 fn extract_error_message(body: &[u8]) -> Option<String> {
@@ -180,11 +233,17 @@ fn read_raw_head<R: BufRead>(reader: &mut R) -> io::Result<String> {
         let mut line: Vec<u8> = Vec::new();
         let read = reader.read_until(b'\n', &mut line)?;
         if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed before status line"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before status line",
+            ));
         }
         buffer.extend_from_slice(&line);
         if buffer.len() > MAX_HEAD_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "response head too large",
+            ));
         }
         let text = String::from_utf8_lossy(&line).to_string();
         if text.trim().is_empty() && buffer.len() > line.len() {
@@ -246,7 +305,11 @@ pub fn parse_request_head(raw: &str) -> Option<RequestHead> {
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
-    Some(RequestHead { method, path, headers })
+    Some(RequestHead {
+        method,
+        path,
+        headers,
+    })
 }
 
 /// Read one inbound request head from the wire, headers included.
@@ -322,7 +385,10 @@ fn read_exact_length<R: BufRead>(
         let want = remaining.min(buffer.len());
         let read = reader.read(&mut buffer[..want])?;
         if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed mid-body"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed mid-body",
+            ));
         }
         sink(&buffer[..read])?;
         remaining -= read;
@@ -330,7 +396,10 @@ fn read_exact_length<R: BufRead>(
     Ok(())
 }
 
-fn read_until_eof<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn read_until_eof<R: BufRead>(
+    reader: &mut R,
+    sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let read = reader.read(&mut buffer)?;
@@ -342,11 +411,17 @@ fn read_until_eof<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> io:
 }
 
 /// Decode a `Transfer-Encoding: chunked` body, forwarding payload bytes only.
-pub fn read_chunked<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+pub fn read_chunked<R: BufRead>(
+    reader: &mut R,
+    sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     loop {
         let mut line: Vec<u8> = Vec::new();
         if reader.read_until(b'\n', &mut line)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked body"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunked body",
+            ));
         }
         let text = String::from_utf8_lossy(&line).to_string();
         let size_field = text.trim();
@@ -356,7 +431,10 @@ pub fn read_chunked<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> i
         }
         let size_hex = size_field.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("invalid chunk size {size_hex:?}"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid chunk size {size_hex:?}"),
+            )
         })?;
         if size == 0 {
             // Consume optional trailers up to the closing blank line.
@@ -376,7 +454,10 @@ pub fn read_chunked<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> i
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
         if &crlf != b"\r\n" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after chunk"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk",
+            ));
         }
     }
 }
@@ -384,6 +465,7 @@ pub fn read_chunked<R: BufRead>(reader: &mut R, sink: &mut dyn FnMut(&[u8]) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::ErrorKind;
     use std::io::Cursor;
 
     fn collect(input: &[u8], framing: Framing) -> (Vec<u8>, usize) {
@@ -434,7 +516,10 @@ mod tests {
 
     #[test]
     fn parses_head_and_prefers_chunked_over_length() {
-        let head = parse_head("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let head = parse_head(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
         assert_eq!(head.status, 200);
         assert_eq!(framing_of(&head), Framing::Chunked);
         let head = parse_head("HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\n").unwrap();
@@ -452,6 +537,61 @@ mod tests {
         assert_eq!(err, "upstream returned 500: boom");
         let err = upstream_error(503, b"");
         assert_eq!(err, "upstream returned 503: empty response");
+    }
+
+    #[test]
+    fn the_typed_upstream_error_exposes_status_and_class() {
+        let error = upstream_failure(401, br#"{"error":{"message":"invalid api key"}}"#);
+        assert_eq!(error.status, Some(401));
+        assert_eq!(error.kind, ErrorKind::Upstream);
+        assert!(error.is_unauthorized());
+        let error = upstream_failure(429, b"slow down");
+        assert!(error.is_rate_limited());
+        assert_eq!(error.status, Some(429));
+        let error = upstream_failure(503, b"");
+        assert!(error.is_server_error());
+        // The typed and string forms render identically.
+        assert_eq!(
+            upstream_failure(500, b"boom").to_string(),
+            upstream_error(500, b"boom")
+        );
+    }
+
+    #[test]
+    fn a_buffered_body_past_the_cap_is_refused_with_the_cap_named() {
+        // The production cap is 256 MB; the mechanism is tested at a small cap.
+        let mut reader = Cursor::new(b"0123456789".to_vec());
+        let err = read_to_vec_capped(&mut reader, Framing::Length(10), 4).unwrap_err();
+        assert!(err.to_string().contains("4-byte cap"), "{err}");
+        // Exactly at the cap still buffers.
+        let mut reader = Cursor::new(b"0123".to_vec());
+        assert_eq!(
+            read_to_vec_capped(&mut reader, Framing::Length(4), 4).unwrap(),
+            b"0123"
+        );
+        // Well under the cap: unchanged behaviour.
+        let mut reader = Cursor::new(b"hola".to_vec());
+        assert_eq!(
+            read_to_vec_capped(&mut reader, Framing::Length(4), MAX_RESPONSE_BYTES).unwrap(),
+            b"hola"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_host_resolves_without_its_brackets() {
+        // The bracket stripping `open` does, in isolation: the resolver form
+        // of `[::1]` is `::1`.
+        let endpoint = crate::config::parse_base_url("http://[::1]:8000/v1").unwrap();
+        let bare = endpoint
+            .host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(endpoint.host.as_str());
+        assert_eq!(bare, "::1");
+        assert_eq!(
+            bare.parse::<std::net::IpAddr>().unwrap(),
+            std::net::IpAddr::V6("::1".parse().unwrap())
+        );
     }
 
     #[test]

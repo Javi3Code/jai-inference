@@ -2,6 +2,13 @@
 // declares. It reads the artifact the platform renders from its manifest and
 // refuses to start without an enforcing gate: this process is only useful as a
 // meter, so serving unmetered traffic would be a silent lie.
+//
+// The gate's numbers are the ones in force. One thing can change them: the
+// optional --limits file, which carries the same object a gate's "limits" field
+// carries and is validated by the same rules. It exists because the artifact is
+// rendered by a repository this one does not edit: an operator who needs the
+// relay metered before that render lands states the numbers here, visibly, and
+// without touching the platform. Absent, the file changes nothing at all.
 package main
 
 import (
@@ -16,7 +23,9 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,6 +56,7 @@ func run(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("nan-proxy", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	gatesPath := flags.String("gates", "", "path to the rendered jai-full-agent.gates/v1 artifact (required)")
+	limitsPath := flags.String("limits", "", "optional path to a JSON limits object that overrides the gate's numbers (same shape as the gate's \"limits\")")
 	listen := flags.String("listen", defaultListen, "loopback address to serve on")
 	provider := flags.String("provider", defaultProvider, "upstream provider id to meter")
 	upstreamOverride := flags.String("upstream", "", "override the upstream base URL the gate's provider declares")
@@ -65,6 +75,14 @@ func run(args []string, stdout io.Writer) error {
 	// reported, never served. The forward target is the gate's own field, never
 	// the provider's baseUrl: the platform rewrites that to this proxy.
 	gate, err := doc.Enforcing(*provider)
+	if err != nil {
+		return err
+	}
+	// The gate's own numbers are reported as they were declared, even when a
+	// local override changes them: an operator must be able to see the two
+	// apart.
+	declared := gate.Limits
+	gate, err = withLimitsOverride(gate, *limitsPath)
 	if err != nil {
 		return err
 	}
@@ -110,30 +128,56 @@ func run(args []string, stdout io.Writer) error {
 		defer usageLog.Close()
 	}
 
-	service, err := relay.New(relay.Config{Gate: gate, Upstream: target, Usage: usageLog, Budget: imageBudget})
+	// The retry path and the two upstream timeouts are opt-in: unset keeps
+	// today's one-attempt, unbounded behaviour. A value that is set but
+	// unreadable stops the process, like every other stated limit.
+	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", 0)
+	if err != nil {
+		return err
+	}
+	responseHeaderTimeout, err := durationEnv("NAN_PROXY_RESPONSE_HEADER_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	requestTimeout, err := durationEnv("NAN_PROXY_REQUEST_TIMEOUT")
 	if err != nil {
 		return err
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/v1/", service)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+	service, err := relay.New(relay.Config{
+		Gate:                  gate,
+		Upstream:              target,
+		Usage:                 usageLog,
+		Budget:                imageBudget,
+		Retry:                 relay.Retry{MaxRetries: retries},
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		RequestTimeout:        requestTimeout,
 	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
-		fmt.Fprintf(w, "nan_proxy_rejected_concurrency_total %d\n", service.Metrics.RejectedBusy.Load())
-		fmt.Fprintf(w, "nan_proxy_rejected_rate_total %d\n", service.Metrics.RejectedRate.Load())
-		fmt.Fprintf(w, "nan_proxy_rejected_budget_total %d\n", service.Metrics.RejectedBudget.Load())
-		fmt.Fprintf(w, "nan_proxy_upstream_failures_total %d\n", service.Metrics.UpstreamFails.Load())
-	})
+	if err != nil {
+		return err
+	}
+
+	mux := serveMux(service)
+	reloader := &limitsReloader{
+		gatesPath:  *gatesPath,
+		limitsPath: *limitsPath,
+		provider:   *provider,
+		declared:   declared,
+		service:    service,
+		out:        stdout,
+	}
 
 	// State the configuration before binding: an operator reading a failed start
 	// needs to know which gate and which numbers were in force.
-	fmt.Fprintf(stdout, "nan-proxy: %s → %s under gate %s (%s)\n", *listen, target.Host, gate.ID, describeLimits(gate.Limits))
+	fmt.Fprintf(stdout, "nan-proxy: %s → %s under gate %s (%s)\n", *listen, target.Host, gate.ID, describeLimits(declared))
+	if *limitsPath != "" {
+		// The override is stated on its own line, with the numbers that came
+		// out of the merge: silently changing a gate's limits is exactly what
+		// this process must never do.
+		fmt.Fprintf(stdout, "nan-proxy: limits override %s in force: %s\n", *limitsPath, describeLimits(gate.Limits))
+	}
 	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
+	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrUnset(responseHeaderTimeout), durationOrUnset(requestTimeout))
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine())
 
 	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -144,6 +188,14 @@ func run(args []string, stdout io.Writer) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// SIGHUP reloads the limits source this process was started with. It is a
+	// separate channel from NotifyContext's Interrupt/SIGTERM, so shutdown
+	// semantics are untouched: the same signal still stops the relay the same
+	// way.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go watchReloads(ctx, hup, reloader.reload)
 	go sweep(service)
 	go func() {
 		<-ctx.Done()
@@ -156,6 +208,195 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	return nil
+}
+
+// serveMux wires the operator endpoints next to the relay. The route
+// prefixes it dispatches come from relay.RoutePrefixes(), derived from the
+// relay's own Paths declaration, so the served paths stay the single source
+// of truth for routing and no route list is kept here twice.
+func serveMux(service *relay.Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	for _, prefix := range relay.RoutePrefixes() {
+		mux.Handle(prefix, service)
+	}
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
+		fmt.Fprintf(w, "nan_proxy_rejected_concurrency_total %d\n", service.Metrics.RejectedBusy.Load())
+		fmt.Fprintf(w, "nan_proxy_rejected_rate_total %d\n", service.Metrics.RejectedRate.Load())
+		fmt.Fprintf(w, "nan_proxy_rejected_budget_total %d\n", service.Metrics.RejectedBudget.Load())
+		// Two distinct facts, two distinct names: the transport counter moves
+		// only when the upstream never answered; the response counter moves
+		// only on 429/5xx answers. Neither stands in for the other.
+		fmt.Fprintf(w, "nan_proxy_upstream_transport_failures_total %d\n", service.Metrics.UpstreamTransportFailures.Load())
+		fmt.Fprintf(w, "nan_proxy_upstream_error_responses_total %d\n", service.Metrics.UpstreamErrorResponses.Load())
+		fmt.Fprintf(w, "nan_proxy_stream_interrupted_total %d\n", service.Metrics.StreamInterrupted.Load())
+		// A client departure is not upstream distress: it moves its own
+		// counter and never nan_proxy_stream_interrupted_total.
+		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
+	})
+	return mux
+}
+
+// limitsReloader re-reads the limits source the relay was started with and
+// applies it to the running service. With a --limits file that file is the
+// source (merged over the gate declaration captured at startup, field by field,
+// exactly like the startup merge); without one the gates artifact is re-read.
+type limitsReloader struct {
+	gatesPath  string
+	limitsPath string
+	provider   string
+	declared   gates.Limits
+	service    *relay.Server
+	out        io.Writer
+}
+
+func (r *limitsReloader) source() string {
+	if r.limitsPath != "" {
+		return r.limitsPath
+	}
+	return r.gatesPath
+}
+
+func (r *limitsReloader) resolve() (gates.Limits, error) {
+	if r.limitsPath != "" {
+		override, err := gates.LoadLimits(r.limitsPath)
+		if err != nil {
+			return gates.Limits{}, err
+		}
+		return r.declared.Override(override, r.limitsPath)
+	}
+	doc, err := gates.Load(r.gatesPath)
+	if err != nil {
+		return gates.Limits{}, err
+	}
+	gate, err := doc.Enforcing(r.provider)
+	if err != nil {
+		return gates.Limits{}, err
+	}
+	return gate.Limits, nil
+}
+
+// reload applies one reload and logs exactly one line: what changed (or that
+// nothing changed), or the refusal with the offending value. A refused reload
+// leaves the limits in force untouched and never stops the process.
+func (r *limitsReloader) reload() {
+	current := r.service.Limits()
+	next, err := r.resolve()
+	if err == nil {
+		err = r.service.ApplyLimits(next)
+	}
+	if err != nil {
+		fmt.Fprintf(r.out, "nan-proxy: limits reload refused (%s): %v; keeping limits in force: %s\n", r.source(), err, describeLimits(current))
+		return
+	}
+	changes := diffLimits(current, next)
+	if len(changes) == 0 {
+		fmt.Fprintf(r.out, "nan-proxy: limits reload (%s): nothing changed; in force: %s\n", r.source(), describeLimits(next))
+		return
+	}
+	fmt.Fprintf(r.out, "nan-proxy: limits reload (%s): %s; in force: %s\n", r.source(), strings.Join(changes, ", "), describeLimits(next))
+}
+
+// watchReloads runs reload for every SIGHUP until the process context ends.
+func watchReloads(ctx context.Context, hup <-chan os.Signal, reload func()) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			reload()
+		}
+	}
+}
+
+// diffLimits describes what changed between two limits objects, deterministically
+// and without exposing anything but limit numbers.
+func diffLimits(before, after gates.Limits) []string {
+	var changes []string
+	addInt := func(name string, before, after *int) {
+		if sameLimitValue(before, after) {
+			return
+		}
+		changes = append(changes, fmt.Sprintf("%s %s -> %s", name, describeLimitValue(before), describeLimitValue(after)))
+	}
+	addInt("maxConcurrent", before.MaxConcurrent, after.MaxConcurrent)
+	addInt("requestsPerMinute", before.RequestsPerMinute, after.RequestsPerMinute)
+	addInt("slotTtlSecs", before.SlotTTLSecs, after.SlotTTLSecs)
+	if !samePerModel(before.MaxConcurrentPerModel, after.MaxConcurrentPerModel) {
+		changes = append(changes, fmt.Sprintf("maxConcurrentPerModel %s -> %s", describePerModel(before.MaxConcurrentPerModel), describePerModel(after.MaxConcurrentPerModel)))
+	}
+	return changes
+}
+
+func sameLimitValue(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func describeLimitValue(value *int) string {
+	if value == nil {
+		return "unstated"
+	}
+	return strconv.Itoa(*value)
+}
+
+func samePerModel(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for model, value := range a {
+		other, ok := b[model]
+		if !ok || other != value {
+			return false
+		}
+	}
+	return true
+}
+
+func describePerModel(perModel map[string]int) string {
+	if len(perModel) == 0 {
+		return "{}"
+	}
+	// Sort explicitly so the diff line is deterministic even before encoding.
+	models := make([]string, 0, len(perModel))
+	for model := range perModel {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	parts := make([]string, 0, len(models))
+	for _, model := range models {
+		parts = append(parts, fmt.Sprintf("%q:%d", model, perModel[model]))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// withLimitsOverride resolves the numbers in force. An empty path leaves the
+// gate untouched, which is what keeps a relay started exactly as before
+// behaving exactly as before. A supplied file goes through the same validation a
+// rendered gate gets and is merged field by field: a field the override states
+// wins, a field it omits keeps what the gate declared — including
+// maxConcurrentPerModel, whose explicit {} is the only way to clear it.
+func withLimitsOverride(gate gates.Gate, path string) (gates.Gate, error) {
+	if path == "" {
+		return gate, nil
+	}
+	override, err := gates.LoadLimits(path)
+	if err != nil {
+		return gates.Gate{}, err
+	}
+	limits, err := gate.Limits.Override(override, path)
+	if err != nil {
+		return gates.Gate{}, err
+	}
+	gate.Limits = limits
+	return gate, nil
 }
 
 // budgetLimits reads the two image ceilings. An unset variable takes the
@@ -185,6 +426,42 @@ func positiveEnv(name string, fallback int) (int, error) {
 	return parsed, nil
 }
 
+// nonNegativeEnv reads an optional count whose zero is a meaningful value
+// (retries: 0 disables the retry path). A value that is set but unreadable
+// stops the process, like every other stated limit.
+func nonNegativeEnv(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s=%q is not a non-negative integer", name, value)
+	}
+	return parsed, nil
+}
+
+// durationEnv reads an optional duration; unset means 0, which keeps today's
+// unbounded behaviour. A value that is set but unreadable stops the process.
+func durationEnv(name string) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return 0, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s=%q is not a valid duration", name, value)
+	}
+	return parsed, nil
+}
+
+func durationOrUnset(d time.Duration) string {
+	if d <= 0 {
+		return "unset"
+	}
+	return d.String()
+}
+
 // budgetStatePath is where the counters live: an explicit path wins, otherwise
 // the state directory, never the repository.
 func budgetStatePath() string {
@@ -208,6 +485,11 @@ func describeLimits(limits gates.Limits) string {
 	add("maxConcurrent", limits.MaxConcurrent, "")
 	add("requestsPerMinute", limits.RequestsPerMinute, "/min")
 	add("slotTtl", limits.SlotTTLSecs, "s")
+	if len(limits.MaxConcurrentPerModel) > 0 {
+		// json.Marshal sorts map keys, so the startup line stays deterministic.
+		encoded, _ := json.Marshal(limits.MaxConcurrentPerModel)
+		parts = append(parts, "maxConcurrentPerModel "+string(encoded))
+	}
 	encoded, _ := json.Marshal(parts)
 	return string(encoded)
 }

@@ -12,14 +12,21 @@ package relay
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +46,47 @@ var imagePaths = []string{"/v1/images/generations", "/v1/images/edits"}
 
 // Paths are the OpenAI-compatible routes this relay serves. Anything else is a
 // 404: it proxies a known surface, not an arbitrary tunnel.
-var Paths = append([]string{"/v1/models", "/v1/chat/completions", "/v1/embeddings"}, imagePaths...)
+//
+// /v1/usage is proxied even though it is not a generation surface: the API
+// meters it with its own per-key budget (30 rpm upstream), so callers query it
+// through the same gate instead of bypassing it. /v1/responses is the
+// reasoning-effort surface; it is passed through byte for byte like every
+// other route.
+//
+// /v1/rerank and /v2/rerank are the rerank surface: the official API serves
+// the same endpoint on both, /v2/rerank as an alias of /v1/rerank. The relay
+// accepts both paths; see upstreamPath for how /v2/rerank reaches the
+// upstream.
+//
+// GET /v1/models/{id} is deliberately NOT served: the provider's API does not
+// expose single-model retrieval, so proxying it would tunnel a route that
+// always answers 404 upstream.
+var Paths = append([]string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v2/rerank"}, imagePaths...)
+
+// RoutePrefixes returns the distinct mux dispatch patterns the served paths
+// live under ("/v1/", "/v2/" today), in the order Paths first names them.
+// It is derived from Paths and nothing else, so the declaration above stays
+// the single source of truth for routing: a path added to Paths brings its
+// prefix with it, and no second route list can drift out of sync. The patterns
+// are subtree patterns, so anything under a declared prefix still reaches the
+// relay and gets its own OpenAI-shaped refusal rather than a router 404.
+func RoutePrefixes() []string {
+	seen := map[string]bool{}
+	prefixes := []string{}
+	for _, path := range Paths {
+		rest := strings.TrimPrefix(path, "/")
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			continue // a path with no route segment names no subtree to dispatch
+		}
+		prefix := "/" + rest[:slash+1]
+		if !seen[prefix] {
+			seen[prefix] = true
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	return prefixes
+}
 
 // Config is what the service wires in. Gate must be an enforcing gate; New
 // rejects anything else rather than serving unmetered traffic.
@@ -57,7 +104,59 @@ type Config struct {
 	// image bill nobody has measured. A relay built without one would have to
 	// forward image routes blind, so it is not built at all.
 	Budget *budget.Guard
+	// Retry bounds the retry path for forwarded requests. MaxRetries is 0 by
+	// default, which disables retries entirely and preserves today's
+	// one-attempt behaviour.
+	Retry Retry
+	// ResponseHeaderTimeout bounds the time from sending a request to receiving
+	// the response headers, so a hung upstream cannot hold a slot until the
+	// slot TTL fires. It applies to the relay's own default transport only; a
+	// caller-supplied Transport owns its own timeout. Zero (the default) means
+	// unbounded, which is today's behaviour.
+	ResponseHeaderTimeout time.Duration
+	// RequestTimeout is the overall deadline for one forwarded request, applied
+	// per request through its context. Zero (the default) means no deadline,
+	// which is today's behaviour: streaming answers are not held back by a
+	// client-side timeout.
+	RequestTimeout time.Duration
+	// Warn receives one low-level line per mid-stream failure. Nil (the
+	// default) logs through the standard logger. The line never carries
+	// headers, credentials or bodies.
+	Warn func(format string, args ...any)
 }
+
+// Retry is the bounded retry policy for one forwarded request. One retry
+// budget applies per client request, never per hop: the budget guard is
+// debited once in ServeHTTP and a retry never re-admits it.
+type Retry struct {
+	// MaxRetries is the number of additional attempts after the first. 0
+	// disables the retry path entirely.
+	MaxRetries int
+	// RetryAfterCap bounds how long an upstream Retry-After may delay a retry.
+	// Zero picks defaultRetryAfterCap.
+	RetryAfterCap time.Duration
+}
+
+const (
+	// retryBackoffBase and retryBackoffMax bound the capped exponential
+	// backoff used when the upstream did not state a Retry-After.
+	retryBackoffBase     = 250 * time.Millisecond
+	retryBackoffMax      = 2 * time.Second
+	defaultRetryAfterCap = 30 * time.Second
+	// maxRetryBodyBytes bounds how much of a request body the relay holds in
+	// memory so a retry can re-wrap it. A body beyond this is forwarded
+	// byte for byte but never retried: a consumed body is never resent from a
+	// saved prefix alone.
+	maxRetryBodyBytes = 1 << 20
+	// maxDrainBytes bounds how much of a response body is drained before
+	// closing it after an early client exit, so the connection can return to
+	// the keep-alive pool without holding a megabyte.
+	maxDrainBytes = 8 << 10
+	// modelPeekBytes bounds the request-body prefix read to learn which model
+	// a request names for per-model slot selection: the same bounded peek the
+	// telemetry capture uses, never a second full body read.
+	modelPeekBytes = 16 * 1024
+)
 
 // Metrics are the counters a /metrics endpoint exposes.
 type Metrics struct {
@@ -65,21 +164,66 @@ type Metrics struct {
 	RejectedBusy   atomic.Int64
 	RejectedRate   atomic.Int64
 	RejectedBudget atomic.Int64
-	UpstreamFails  atomic.Int64
+	// UpstreamTransportFailures counts forwarded attempts that never got an
+	// upstream response: the client's Do failed at the transport level
+	// (connection refused, DNS failure, timeout). An answered status is not
+	// a transport failure, whatever the status was.
+	UpstreamTransportFailures atomic.Int64
+	// UpstreamErrorResponses counts forwarded attempts whose response was
+	// retryable or failed: 429 and the 5xx range. It counts responses, not
+	// client requests, so a retried attempt that also answered 5xx adds one
+	// more. Terminal-by-design statuses (402, 404, and every other non-
+	// retryable 4xx) never count: the provider gave a final answer.
+	UpstreamErrorResponses atomic.Int64
+	StreamInterrupted      atomic.Int64
+	// StreamClientLeft counts responses whose stream ended because the
+	// caller left before the body did: a failed write to the caller, or an
+	// upstream read that failed after the caller's request context was
+	// already cancelled. It never overlaps StreamInterrupted — a departure
+	// is not upstream distress — so a dashboard watching for interrupted
+	// streams stays clean when clients come and go.
+	StreamClientLeft atomic.Int64
 }
 
 // Server proxies one upstream under one gate's limits.
 type Server struct {
-	gate      gates.Gate
-	upstream  *url.URL
-	client    *http.Client
-	slots     chan struct{}
-	slotsMax  int
-	slotTTL   time.Duration
-	perCaller *ratelimit.Limiter
-	usage     *telemetry.Logger
-	budget    *budget.Guard
-	Metrics   Metrics
+	gate     gates.Gate
+	upstream *url.URL
+	client   *http.Client
+
+	// slotsMu guards the live concurrency state that a reload may replace while
+	// requests are in flight. Held tokens are counted rather than attached to
+	// fixed-size channels, so the in-flight total survives a reload: lowering
+	// maxConcurrent can refuse new admissions without invalidating tokens
+	// already held by forwarded requests.
+	slotsMu sync.Mutex
+	limits  gates.Limits
+	// slotsMax is the current global bound (0 = unstated/unmetered) and
+	// slotTTL the current lease ceiling for newly admitted requests.
+	slotsMax int
+	slotTTL  time.Duration
+	// perModel caps the models it names inside the global queue. It reserves
+	// nothing: a model absent from it is bounded by the global queue alone.
+	perModel map[string]int
+	// globalHeld and modelHeld count requests currently holding a token. The
+	// model count is tracked even for unlisted models so a reload that adds a
+	// cap counts requests already in flight for that model.
+	globalHeld int
+	modelHeld  map[string]int
+
+	// perCaller is swapped atomically when a reload changes
+	// requestsPerMinute; an unchanged rate keeps the same limiter (and its
+	// caller buckets) in place.
+	perCaller      atomic.Pointer[ratelimit.Limiter]
+	usage          *telemetry.Logger
+	budget         *budget.Guard
+	retry          Retry
+	requestTimeout time.Duration
+	warn           func(format string, args ...any)
+	// afterTTL schedules the slot-TTL release. It is a field so a test can
+	// drive the TTL path deterministically instead of sleeping.
+	afterTTL func(d time.Duration, release func()) (cancel func())
+	Metrics  Metrics
 }
 
 // New validates the configuration. A gate that is not enforcing is an error:
@@ -101,27 +245,181 @@ func New(cfg Config) (*Server, error) {
 		transport = &http.Transport{
 			Proxy:               nil,
 			MaxIdleConnsPerHost: 8,
+			// A hand-built transport does not inherit HTTP/2 from
+			// http.DefaultTransport: without this it negotiates HTTP/1.1,
+			// and the provider's models endpoint reproducibly answered 400
+			// on that hop while the same request over HTTP/2 answered 200.
+			ForceAttemptHTTP2: true,
 			// Streaming must not be held back by a client-side timeout; the
-			// gate's slot TTL is what bounds a hung upstream.
-			ResponseHeaderTimeout: 0,
+			// configured response-header timeout and the gate's slot TTL are
+			// what bound a hung upstream. Unset means unbounded, as before.
+			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 			DisableCompression:    true,
 		}
 	}
 
+	if cfg.Retry.MaxRetries < 0 {
+		return nil, fmt.Errorf("retry maxRetries must be >= 0, got %d", cfg.Retry.MaxRetries)
+	}
+	retry := cfg.Retry
+	if retry.RetryAfterCap <= 0 {
+		retry.RetryAfterCap = defaultRetryAfterCap
+	}
+
+	limits := cloneLimits(cfg.Gate.Limits)
+	// The per-model subdivision travels with the gate, like every other limit:
+	// it may only subdivide the declared global gate, never exceed it. A request
+	// for a named model holds one token of that pool and one global token, so the
+	// whole stays the hard bound on what is forwarded upstream.
+	if err := validateLimits(limits); err != nil {
+		return nil, err
+	}
+
 	server := &Server{
-		gate:      cfg.Gate,
-		upstream:  cfg.Upstream,
-		client:    &http.Client{Transport: transport},
-		slotsMax:  limitOrZero(cfg.Gate.Limits.MaxConcurrent),
-		slotTTL:   slotTTL(cfg.Gate.Limits.SlotTTLSecs),
-		perCaller: ratelimit.New(limitOrZero(cfg.Gate.Limits.RequestsPerMinute)),
+		gate:           cfg.Gate,
+		upstream:       cfg.Upstream,
+		client:         &http.Client{Transport: transport},
+		limits:         limits,
+		slotsMax:       limitOrZero(limits.MaxConcurrent),
+		slotTTL:        slotTTL(limits.SlotTTLSecs),
+		perModel:       clonePerModel(limits.MaxConcurrentPerModel),
+		modelHeld:      make(map[string]int),
+		retry:          retry,
+		requestTimeout: cfg.RequestTimeout,
+		warn:           cfg.Warn,
+		afterTTL:       defaultAfterTTL,
 	}
-	if server.slotsMax > 0 {
-		server.slots = make(chan struct{}, server.slotsMax)
+	if server.warn == nil {
+		server.warn = log.Printf
 	}
+	server.perCaller.Store(ratelimit.New(limitOrZero(limits.RequestsPerMinute)))
 	server.usage = cfg.Usage
 	server.budget = cfg.Budget
 	return server, nil
+}
+
+// validateLimits applies the rules a complete limits object must satisfy: every
+// stated number and per-model pool is at least 1, a per-model map needs a stated
+// maxConcurrent, and it may not sum above it. New and ApplyLimits share it so a
+// reloaded object is held to exactly the startup rules.
+func validateLimits(limits gates.Limits) error {
+	fields := []struct {
+		name  string
+		value *int
+	}{
+		{"maxConcurrent", limits.MaxConcurrent},
+		{"requestsPerMinute", limits.RequestsPerMinute},
+		{"slotTtlSecs", limits.SlotTTLSecs},
+	}
+	for _, field := range fields {
+		if field.value != nil && *field.value < 1 {
+			return fmt.Errorf("limit %s must be >= 1, got %d", field.name, *field.value)
+		}
+	}
+	perModel := limits.MaxConcurrentPerModel
+	if len(perModel) > 0 {
+		slotsMax := limitOrZero(limits.MaxConcurrent)
+		total := 0
+		for model, limit := range perModel {
+			if limit < 1 {
+				return fmt.Errorf("per-model concurrency for %s must be >= 1, got %d", model, limit)
+			}
+			total += limit
+		}
+		if slotsMax == 0 {
+			return errors.New("per-model concurrency requires the gate to state maxConcurrent: a subdivision needs the whole it subdivides")
+		}
+		if total > slotsMax {
+			return fmt.Errorf("per-model concurrency sums to %d, above the gate's maxConcurrent %d", total, slotsMax)
+		}
+	}
+	return nil
+}
+
+// cloneLimits copies a limits object so a caller cannot mutate the numbers in
+// force through a shared pointer or map.
+func cloneLimits(limits gates.Limits) gates.Limits {
+	cloned := limits
+	cloned.MaxConcurrent = cloneInt(limits.MaxConcurrent)
+	cloned.RequestsPerMinute = cloneInt(limits.RequestsPerMinute)
+	cloned.SlotTTLSecs = cloneInt(limits.SlotTTLSecs)
+	if limits.MaxConcurrentPerModel != nil {
+		cloned.MaxConcurrentPerModel = clonePerModel(limits.MaxConcurrentPerModel)
+	}
+	return cloned
+}
+
+func cloneInt(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func clonePerModel(perModel map[string]int) map[string]int {
+	if perModel == nil {
+		return make(map[string]int)
+	}
+	copied := make(map[string]int, len(perModel))
+	for model, limit := range perModel {
+		copied[model] = limit
+	}
+	return copied
+}
+
+// Limits reports the numbers currently in force, as a copy.
+func (s *Server) Limits() gates.Limits {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	return cloneLimits(s.limits)
+}
+
+// ApplyLimits replaces the limits in force without touching the listener or the
+// tokens already held by in-flight requests. Validation follows New's rules; an
+// invalid object is refused and leaves every number in force unchanged.
+//
+// Concurrency accounting is a count of held tokens, not fixed-size channels, so
+// a reload has one explicit rule for tokens held across a change: already-held
+// tokens are honoured to completion and keep counting against the new bounds.
+// If maxConcurrent or a per-model cap is lowered below the number of requests
+// already in flight, no new request is admitted on that bound until enough
+// in-flight requests finish to bring the held count below the new cap. That
+// keeps every admission made under the new bound within it without dropping a
+// request already forwarded. Raising a bound takes effect at once.
+//
+// Entries removed from maxConcurrentPerModel become unlisted: in-flight requests
+// keep their global token and no model token is required. Entries added start
+// enforcing immediately, counting requests already in flight for that model
+// against the new pool. A changed requestsPerMinute installs a fresh limiter (so
+// each caller starts with a full bucket under the new budget); an unchanged rate
+// keeps the existing limiter and its buckets. A new slot TTL applies to requests
+// admitted after the reload; tokens already held keep the TTL they were
+// admitted with.
+func (s *Server) ApplyLimits(limits gates.Limits) error {
+	limits = cloneLimits(limits)
+	if err := validateLimits(limits); err != nil {
+		return err
+	}
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	oldRPM := limitOrZero(s.limits.RequestsPerMinute)
+	newRPM := limitOrZero(limits.RequestsPerMinute)
+	s.limits = limits
+	s.slotsMax = limitOrZero(limits.MaxConcurrent)
+	s.slotTTL = slotTTL(limits.SlotTTLSecs)
+	s.perModel = clonePerModel(limits.MaxConcurrentPerModel)
+	if oldRPM != newRPM {
+		s.perCaller.Store(ratelimit.New(newRPM))
+	}
+	return nil
+}
+
+// defaultAfterTTL arms the slot TTL with a real timer and hands back the
+// cancel function that stops it when the request finishes on its own.
+func defaultAfterTTL(d time.Duration, release func()) (cancel func()) {
+	timer := time.AfterFunc(d, release)
+	return func() { timer.Stop() }
 }
 
 // ServeHTTP routes only the known paths and meters every one of them.
@@ -135,22 +433,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	s.Metrics.Requests.Add(1)
 
-	caller := callerKey(r)
-	if !s.perCaller.Allow(caller) {
+	caller := meteringKey(r)
+	limiter := s.perCaller.Load()
+	if !limiter.Allow(caller) {
 		s.Metrics.RejectedRate.Add(1)
-		if wait := s.perCaller.RetryAfter(caller); wait > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+		if header := retryAfterHeader(limiter.RetryAfter(caller)); header != "" {
+			w.Header().Set("Retry-After", header)
 		}
-		s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests)
+		s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests, caller)
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "per-minute budget for this caller is spent")
 		return
 	}
 
-	release, ok := s.acquireSlot()
+	// The model is derived from a bounded peek of the body before the slot is
+	// taken, so a per-model pool can be chosen without a second full body read.
+	// Without a per-model map nothing is peeked and the global pool serves.
+	model := ""
+	if s.hasPerModel() && r.Body != nil {
+		model, r.Body = peekModel(r)
+	}
+
+	release, bound, ok := s.acquireSlot(model)
 	if !ok {
 		s.Metrics.RejectedBusy.Add(1)
-		s.recordRefusal(r, started, "concurrency", http.StatusTooManyRequests)
-		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", fmt.Sprintf("up to %d requests may run at once", s.slotsMax))
+		// A refused request must not have spent the caller's rate budget: the
+		// token Allow consumed here is returned, capped at the burst.
+		limiter.Refund(caller)
+		// The refusal names the bound that refused: a model's own pool reads as
+		// that model (concurrency:<model>), and the global queue reads as the
+		// global bound (concurrency), whoever the request named.
+		s.recordRefusal(r, started, bound.reason, http.StatusTooManyRequests, caller)
+		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", bound.message)
 		return
 	}
 	defer release()
@@ -165,25 +478,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// An unwritable counter would let the ceiling drift, so nothing is
 			// forwarded: a broken budget is a refusal, not a blind request.
 			s.Metrics.RejectedBudget.Add(1)
-			s.recordRefusal(r, started, "budget_state", http.StatusServiceUnavailable)
+			limiter.Refund(caller)
+			s.recordRefusal(r, started, "budget_state", http.StatusServiceUnavailable, caller)
 			writeOpenAIError(w, http.StatusServiceUnavailable, "budget_state_unavailable", fmt.Sprintf("the image budget cannot be recorded, so nothing was forwarded: %v", err))
 			return
 		}
 		if !decision.Allowed {
 			s.Metrics.RejectedBudget.Add(1)
-			s.recordRefusal(r, started, decision.Kind, http.StatusTooManyRequests)
+			limiter.Refund(caller)
+			s.recordRefusal(r, started, decision.Kind, http.StatusTooManyRequests, caller)
 			writeOpenAIError(w, http.StatusTooManyRequests, refusalCode(decision.Kind), decision.Message)
 			return
 		}
 	}
 
-	s.forward(w, r)
+	s.forward(w, r, caller)
 }
 
 // recordRefusal logs a request the relay refused before it reached the
 // upstream. A refusal is a failure with no tokens: leaving it out of the log
 // would understate the failure rate and hide the relay's own load.
-func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string, status int) {
+func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string, status int, caller string) {
 	if s.usage == nil {
 		return
 	}
@@ -193,32 +508,112 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 		Status:         status,
 		DurationMillis: time.Since(started).Milliseconds(),
 		Rejected:       reason,
+		Caller:         caller,
 	})
 }
 
-// acquireSlot takes a concurrency slot. The TTL guarantees a slot comes back
-// even if the upstream never finishes, so a hung provider cannot shrink
-// capacity permanently.
-func (s *Server) acquireSlot() (func(), bool) {
-	if s.slots == nil {
-		return func() {}, true
-	}
-	select {
-	case s.slots <- struct{}{}:
-	default:
-		return nil, false
-	}
-
-	var once sync.Once
-	release := func() { once.Do(func() { <-s.slots }) }
-	if s.slotTTL > 0 {
-		timer := time.AfterFunc(s.slotTTL, release)
-		return func() { timer.Stop(); release() }, true
-	}
-	return release, true
+// slotBound is the limit a concurrency refusal hit, in the shape the refusal and
+// its telemetry already travel in: the reason names the exact bound, and the
+// message states the number it enforces.
+type slotBound struct {
+	reason  string
+	message string
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
+// acquireSlot takes the concurrency one request needs. There is one physical
+// queue of maxConcurrent tokens, and the per-model map is a cap on the models it
+// names, never a reservation: a model named in the map holds one token of its
+// own pool AND one queue token, while any other model — including one whose body
+// named no readable model — holds one queue token and falls to the shared global
+// pool. The queue token therefore keeps total in flight at or below the whole,
+// and a burst of unlisted traffic can occupy global capacity a named model
+// needs.
+//
+// Admission is a non-blocking attempt: a spent bound refuses at once instead of
+// queueing behind the requests in flight. The model token is taken first so a
+// refusal by the model's own pool never spends a queue token, and a queue
+// refusal hands the model token back. The TTL guarantees every token comes back
+// even if the upstream never finishes, and release is idempotent, so the TTL and
+// the request's own deferred release return the same tokens exactly once.
+func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+
+	// A named model spends its own cap first; the queue is the second bound
+	// every request must pass, named or not. Checking both before counting
+	// anything means a refusal never spends a token of either pool.
+	if model != "" {
+		if ownLimit, listed := s.perModel[model]; listed && s.modelHeld[model] >= ownLimit {
+			return nil, &slotBound{
+				reason:  "concurrency:" + model,
+				message: fmt.Sprintf("up to %d concurrent requests for model %s", ownLimit, model),
+			}, false
+		}
+	}
+	if s.slotsMax > 0 && s.globalHeld >= s.slotsMax {
+		return nil, &slotBound{
+			reason:  "concurrency",
+			message: fmt.Sprintf("up to %d requests may run at once", s.slotsMax),
+		}, false
+	}
+
+	// Admitted: count the global token and, when a model was named, the model
+	// in flight. The model count is tracked even while the model is unlisted so
+	// a reload that later lists it counts requests already in flight.
+	s.globalHeld++
+	if model != "" {
+		s.modelHeld[model]++
+	}
+	ttl := s.slotTTL
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.slotsMu.Lock()
+			defer s.slotsMu.Unlock()
+			if s.globalHeld > 0 {
+				s.globalHeld--
+			}
+			if model != "" {
+				if s.modelHeld[model] > 0 {
+					s.modelHeld[model]--
+				}
+				if s.modelHeld[model] == 0 {
+					delete(s.modelHeld, model)
+				}
+			}
+		})
+	}
+	if ttl > 0 {
+		cancel := s.afterTTL(ttl, release)
+		return func() { cancel(); release() }, nil, true
+	}
+	return release, nil, true
+}
+
+// hasPerModel reports whether the live map names any model, which is what tells
+// ServeHTTP whether the body must be peeked for a model id.
+func (s *Server) hasPerModel() bool {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	return len(s.perModel) > 0
+}
+
+// globalInFlight reports how many requests currently hold a global token.
+func (s *Server) globalInFlight() int {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	return s.globalHeld
+}
+
+// modelInFlight reports how many requests currently hold a token for model.
+func (s *Server) modelInFlight(model string) int {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	return s.modelHeld[model]
+}
+
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) {
 	started := time.Now()
 	recorder := &telemetry.StatusRecorder{ResponseWriter: w, Status: http.StatusOK}
 
@@ -233,21 +628,25 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 		images = telemetry.NewImageCount()
 	}
 	upstreamFailed := false
+	streamInterrupted := false
 	defer func() {
 		if capture == nil {
 			return
 		}
 		prompt, completion, seen := capture.Usage()
 		record := telemetry.Record{
-			Timestamp:        started.UTC(),
-			Path:             r.URL.Path,
-			Status:           recorder.Status,
-			DurationMillis:   time.Since(started).Milliseconds(),
-			Model:            capture.Model(),
-			PromptTokens:     prompt,
-			CompletionTokens: completion,
-			UsageSeen:        seen,
-			UpstreamError:    upstreamFailed,
+			Timestamp:         started.UTC(),
+			Path:              r.URL.Path,
+			Status:            recorder.Status,
+			DurationMillis:    time.Since(started).Milliseconds(),
+			Model:             capture.Model(),
+			PromptTokens:      prompt,
+			CompletionTokens:  completion,
+			CachedTokens:      capture.CachedTokens(),
+			UsageSeen:         seen,
+			UpstreamError:     upstreamFailed,
+			Caller:            caller,
+			StreamInterrupted: streamInterrupted,
 		}
 		if images != nil {
 			record.Images = images.Count()
@@ -255,46 +654,96 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 		_ = s.usage.Write(record)
 	}()
 
+	ctx := r.Context()
+	if s.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
+		defer cancel()
+	}
+
 	target := *s.upstream
-	target.Path = joinPath(s.upstream.Path, r.URL.Path)
+	target.Path = joinPath(s.upstream.Path, upstreamPath(r.URL.Path))
 	target.RawQuery = r.URL.RawQuery
 
-	var body io.Reader = r.Body
-	if capture != nil {
-		body = capture.RequestBody(r.Body)
-	}
-
-	outbound, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
-	if err != nil {
-		writeOpenAIError(recorder, http.StatusBadRequest, "invalid_request", "the request could not be rebuilt for the upstream")
-		return
-	}
-	// Only the caller's own headers travel: the relay adds nothing that would
-	// identify itself to the provider, and never injects a credential.
-	for name, values := range r.Header {
-		for _, value := range values {
-			outbound.Header.Add(name, value)
+	// A retry can only resend a body the relay still holds: with retries on,
+	// the body is buffered up to maxRetryBodyBytes so every attempt gets a
+	// fresh reader over the same bytes. A body beyond the bound is forwarded
+	// byte for byte but never retried, and a body that was already consumed is
+	// never resent from a saved prefix alone.
+	makeBody := func() io.Reader { return r.Body }
+	attempts := 1
+	if s.retry.MaxRetries > 0 {
+		if buffered, ok := bufferForRetry(r.Body); ok {
+			makeBody = func() io.Reader { return bytes.NewReader(buffered) }
+			attempts = 1 + s.retry.MaxRetries
+		} else {
+			makeBody = func() io.Reader { return bufferedBody(buffered, r.Body) }
 		}
 	}
-	outbound.ContentLength = r.ContentLength
 
-	response, err := s.client.Do(outbound)
-	if err != nil {
-		if r.Context().Err() != nil {
-			return // the caller left; the slot is already released by defer
+	var response *http.Response
+	for attempt := 1; ; attempt++ {
+		var body io.Reader = makeBody()
+		if capture != nil {
+			body = capture.RequestBody(body)
 		}
-		s.Metrics.UpstreamFails.Add(1)
-		upstreamFailed = true
-		writeOpenAIError(recorder, http.StatusBadGateway, "upstream_unavailable", "the upstream provider did not answer")
-		return
+
+		outbound, err := http.NewRequestWithContext(ctx, r.Method, target.String(), body)
+		if err != nil {
+			writeOpenAIError(recorder, http.StatusBadRequest, "invalid_request", "the request could not be rebuilt for the upstream")
+			return
+		}
+		// Only the caller's own headers travel: the relay adds nothing that would
+		// identify itself to the provider, and never injects a credential.
+		for name, values := range r.Header {
+			for _, value := range values {
+				outbound.Header.Add(name, value)
+			}
+		}
+		outbound.ContentLength = r.ContentLength
+
+		var doErr error
+		response, doErr = s.client.Do(outbound)
+		if doErr != nil {
+			if ctx.Err() != nil {
+				return // the caller left; the slot is already released by defer
+			}
+			s.Metrics.UpstreamTransportFailures.Add(1)
+			upstreamFailed = true
+			writeOpenAIError(recorder, http.StatusBadGateway, "upstream_unavailable", "the upstream provider did not answer")
+			return
+		}
+
+		// A response the upstream actually answered lands here whatever its
+		// status: a 429 or 5xx is upstream distress the transport counter
+		// cannot see, so it is counted here, once per attempt, before the
+		// retry decision. Terminal statuses fall through uncounted.
+		if retryableStatus(response.StatusCode) {
+			s.Metrics.UpstreamErrorResponses.Add(1)
+		}
+
+		// One retry budget per client request: the status decides, the hop never
+		// multiplies it, and the budget guard was debited once upstream of here.
+		if attempt < attempts && retryableStatus(response.StatusCode) {
+			wait := retryDelay(response, attempt, s.retry.RetryAfterCap)
+			drainBounded(response.Body, maxDrainBytes)
+			response.Body.Close()
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+			}
+			continue
+		}
+		break
 	}
 	defer response.Body.Close()
 
-	for name, values := range response.Header {
-		for _, value := range values {
-			recorder.Header().Add(name, value)
-		}
-	}
+	copyResponseHeaders(recorder.Header(), response.Header)
 	recorder.WriteHeader(response.StatusCode)
 
 	var responseBody io.Reader = response.Body
@@ -305,36 +754,69 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 		responseBody = images.Observe(responseBody)
 	}
 
-	stream(recorder, responseBody)
+	clientLeft, interrupted := stream(recorder, responseBody, r.Context())
+	if interrupted {
+		// The caller already has the truncated stream; the failure is made
+		// visible here instead of being invented as an SSE error frame.
+		streamInterrupted = true
+		upstreamFailed = true
+		s.Metrics.StreamInterrupted.Add(1)
+		s.warn("nan-proxy: upstream stream interrupted after headers were sent (path %s, status %d)", r.URL.Path, recorder.Status)
+	}
+	if clientLeft {
+		// A departure is its own fact: the caller stopped wanting the answer.
+		// It is never upstream distress, so it moves its own counter only.
+		s.Metrics.StreamClientLeft.Add(1)
+		// Drain a small bounded amount so the connection can return to the
+		// keep-alive pool instead of being discarded mid-answer.
+		drainBounded(response.Body, maxDrainBytes)
+	}
 }
 
 // stream copies the body out as it arrives. A buffered copy would turn
 // server-sent events into one late lump, which is the difference between a
-// streaming answer and a stalled one.
-func stream(w http.ResponseWriter, body io.Reader) {
+// streaming answer and a stalled one. It reports whether the client left
+// before the body ended — at the write boundary, or at a read failure that
+// happened after the caller's request context was already cancelled — and
+// whether the upstream read failed for a reason other than a clean end of
+// stream, with a live request context, after the headers were already sent.
+//
+// The context consulted on the read-failure path is the caller's own request
+// context, never the relay's derived timeout context: a request timeout is
+// the relay's own deadline, and a read failure under it is still an upstream
+// that did not finish, not a departure.
+func stream(w http.ResponseWriter, body io.Reader, ctx context.Context) (clientLeft, interrupted bool) {
 	flusher, _ := w.(http.Flusher)
 	buffer := make([]byte, 8*1024)
 	for {
 		read, readErr := body.Read(buffer)
 		if read > 0 {
 			if _, writeErr := w.Write(buffer[:read]); writeErr != nil {
-				return
+				return true, false
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
 		}
 		if readErr != nil {
-			return
+			if errors.Is(readErr, io.EOF) {
+				return false, false
+			}
+			if ctx.Err() != nil {
+				// The caller left: the read failure is the cancellation
+				// becoming visible on the wire, not an upstream fault.
+				return true, false
+			}
+			return false, true
 		}
 	}
 }
 
 // Sweep evicts idle caller buckets, bounding the relay's own memory.
-func (s *Server) Sweep(maxIdle time.Duration) { s.perCaller.Sweep(maxIdle) }
+func (s *Server) Sweep(maxIdle time.Duration) { s.perCaller.Load().Sweep(maxIdle) }
 
 // Callers reports how many caller buckets are held, for metrics.
-func (s *Server) Callers() int { return s.perCaller.Keys() }
+func (s *Server) Callers() int { return s.perCaller.Load().Keys() }
 
 // joinPath appends the caller's path to the upstream's base path without
 // doubling a prefix they share. A provider whose base URL already ends in /v1
@@ -349,6 +831,21 @@ func joinPath(base, request string) string {
 	default:
 		return trimmed + request
 	}
+}
+
+// upstreamPath resolves the path to request from the upstream for a served
+// client path. Every other served path is forwarded exactly as the caller
+// sent it. /v2/rerank is the documented alias of /v1/rerank, and this plumbing
+// can only compose paths under the upstream base, which already ends in /v1:
+// forwarding /v2/rerank literally would request /v1/v2/rerank, a path no
+// provider serves. So /v2/rerank is forwarded to the base-relative rerank
+// path (/v1/rerank on the standard base), the same endpoint the alias names.
+// Nothing else is rewritten.
+func upstreamPath(path string) string {
+	if path == "/v2/rerank" {
+		return "/v1/rerank"
+	}
+	return path
 }
 
 func isServed(path string) bool {
@@ -416,37 +913,66 @@ var (
 // A request that declares nothing costs one image, and so does a count that
 // cannot be read as a positive number: the debit is never zero.
 func imageCount(contentType string, body []byte) int {
-	pattern := countPattern(contentType)
-	if pattern == nil {
-		return 1
-	}
-	match := pattern.FindSubmatch(body)
-	if match == nil {
-		return 1
-	}
-	count, err := strconv.Atoi(string(match[1]))
-	if err != nil || count < 1 {
-		return 1
-	}
-	return count
-}
-
-// countPattern picks the one pattern the body's media type declares its count
-// with, and nil when the media type declares none: an unknown body is metered as
-// one image, never guessed at.
-func countPattern(contentType string) *regexp.Regexp {
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
-		return nil
+		return 1
 	}
 	switch mediaType {
 	case "application/json":
-		return jsonImageCountPattern
+		return jsonCount(body)
 	case "multipart/form-data":
-		return formImageCountPattern
+		match := formImageCountPattern.FindSubmatch(body)
+		if match == nil {
+			return 1
+		}
+		count, err := strconv.Atoi(string(match[1]))
+		if err != nil || count < 1 {
+			return 1
+		}
+		return count
 	default:
-		return nil
+		return 1
 	}
+}
+
+// jsonCount reads the declared count from a JSON body, taking the first
+// `"n"` that sits OUTSIDE a string value: a prompt is the caller's own words,
+// and a literal "n":9 inside it must not be charged to the month. In valid
+// JSON an in-string occurrence is always escaped (\"n\") and the count
+// pattern cannot match it anyway; the string-aware scan is the guard for
+// lenient bodies that carry the quotes unescaped.
+func jsonCount(body []byte) int {
+	for _, match := range jsonImageCountPattern.FindAllSubmatchIndex(body, -1) {
+		if insideJSONString(body, match[0]) {
+			continue
+		}
+		count, err := strconv.Atoi(string(body[match[2]:match[3]]))
+		if err != nil || count < 1 {
+			return 1
+		}
+		return count
+	}
+	return 1
+}
+
+// insideJSONString reports whether offset falls inside a JSON string value,
+// honouring backslash escapes. It is one bounded walk over the peeked prefix:
+// the walk stops at offset, so the cost stays inside the peek window.
+func insideJSONString(body []byte, offset int) bool {
+	inString := false
+	escaped := false
+	for i := 0; i < offset && i < len(body); i++ {
+		c := body[i]
+		switch {
+		case escaped:
+			escaped = false
+		case inString && c == '\\':
+			escaped = true
+		case c == '"':
+			inString = !inString
+		}
+	}
+	return inString
 }
 
 // refusalCode names the budget limit in the error code an OpenAI client parses.
@@ -466,6 +992,158 @@ func callerKey(r *http.Request) string {
 	return host
 }
 
+// meteringKey identifies a caller for the per-minute bucket. The provider
+// meters 60 requests per minute per API key, so the bucket is keyed on the
+// caller's credential: a short SHA-256 fingerprint of the Authorization
+// header value, which is not reversible to the credential and never appears
+// in state, logs or telemetry beyond this fingerprint. Without an
+// Authorization header the caller's address is the only identity available,
+// and the bucket falls back to it so nothing that works today breaks.
+func meteringKey(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		sum := sha256.Sum256([]byte(auth))
+		return "cred:" + hex.EncodeToString(sum[:8])
+	}
+	return "ip:" + callerKey(r)
+}
+
+// hopByHopHeaders are the headers RFC 9110 forbids forwarding between hops:
+// they describe one single transport-level connection, so copying them to the
+// caller (or upstream) would speak for a connection the relay does not own.
+var hopByHopHeaders = []string{
+	"Connection", "Keep-Alive", "Transfer-Encoding", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Upgrade",
+}
+
+// copyResponseHeaders copies the upstream's response headers to the caller,
+// minus the hop-by-hop set and whatever names the Connection header lists.
+func copyResponseHeaders(dst, src http.Header) {
+	listed := map[string]bool{}
+	for _, value := range src["Connection"] {
+		for _, name := range strings.Split(value, ",") {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				listed[http.CanonicalHeaderKey(trimmed)] = true
+			}
+		}
+	}
+	for name, values := range src {
+		canonical := http.CanonicalHeaderKey(name)
+		if slices.Contains(hopByHopHeaders, canonical) || listed[canonical] {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(name, value)
+		}
+	}
+}
+
+// drainBounded reads at most limit bytes and discards them, so a connection
+// with a mostly-read body can return to the keep-alive pool.
+func drainBounded(r io.Reader, limit int64) {
+	if r == nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, r, limit)
+}
+
+// retryableStatus is the whole retry rule: 429 and the 5xx range (which
+// covers 524), and never a 4xx client-side status such as 400, 401, 402, 403
+// or 404, which no amount of retrying would change.
+func retryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || (status >= 500 && status <= 599)
+}
+
+// retryDelay decides how long to wait before the next attempt: an upstream
+// Retry-After header, in seconds or as an HTTP-date, honoured and capped at
+// cap; when the header is absent or unreadable, a capped exponential backoff
+// with full jitter, so a retry storm cannot synchronise on the same instant.
+func retryDelay(response *http.Response, attempt int, cap time.Duration) time.Duration {
+	if header := response.Header.Get("Retry-After"); header != "" {
+		header = strings.TrimSpace(header)
+		if seconds, err := strconv.Atoi(header); err == nil {
+			if seconds < 0 {
+				seconds = 0
+			}
+			return min(time.Duration(seconds)*time.Second, cap)
+		}
+		if when, err := http.ParseTime(header); err == nil {
+			wait := time.Until(when)
+			if wait < 0 {
+				wait = 0
+			}
+			return min(wait, cap)
+		}
+	}
+	backoff := retryBackoffBase * time.Duration(1<<uint(attempt-1))
+	if backoff > retryBackoffMax {
+		backoff = retryBackoffMax
+	}
+	return time.Duration(rand.Int64N(int64(backoff)))
+}
+
+// retryAfterHeader renders a Retry-After value: whole seconds, rounded up,
+// and only when the wait truly exceeds zero. A rate refusal whose bucket has
+// already refilled to a usable token says nothing rather than promising a
+// wait of milliseconds rounded up to a second.
+func retryAfterHeader(wait time.Duration) string {
+	if wait <= 0 {
+		return ""
+	}
+	seconds := int((wait + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return strconv.Itoa(seconds)
+}
+
+// bufferForRetry reads at most maxRetryBodyBytes of the body and reports
+// whether the whole of it fit: only a body held in full can be re-wrapped for
+// a second attempt. A body that does not fit (or whose read fails partway)
+// comes back as the bytes read so far, and the caller re-wraps them with the
+// remainder: the request is then single-attempt but still byte for byte.
+func bufferForRetry(body io.Reader) ([]byte, bool) {
+	if body == nil {
+		return nil, false
+	}
+	const chunk = 32 * 1024
+	buffered := make([]byte, 0, chunk)
+	for len(buffered) <= maxRetryBodyBytes {
+		tmp := make([]byte, chunk)
+		read, err := body.Read(tmp)
+		if read > 0 {
+			buffered = append(buffered, tmp[:read]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(buffered) <= maxRetryBodyBytes {
+				return buffered, true
+			}
+			return buffered, false
+		}
+	}
+	return buffered, false
+}
+
+// bufferedBody re-wraps a partially buffered body with its remainder, so the
+// upstream still receives every byte byte for byte.
+func bufferedBody(prefix []byte, body io.Reader) io.Reader {
+	return io.MultiReader(bytes.NewReader(prefix), body)
+}
+
+// peekModel reads at most modelPeekBytes of the body to learn which model the
+// request names, and returns a reader that still yields every byte: the same
+// bounded-peek-and-rewrap contract the image budget uses, so per-model slot
+// selection never costs a second full body read.
+func peekModel(r *http.Request) (string, io.ReadCloser) {
+	limit := int64(modelPeekBytes)
+	if r.ContentLength >= 0 && r.ContentLength < limit {
+		limit = r.ContentLength
+	}
+	prefix := make([]byte, limit)
+	read, _ := io.ReadFull(r.Body, prefix)
+	prefix = prefix[:read]
+	return telemetry.ModelFromPrefix(prefix), &readerCloser{Reader: io.MultiReader(bytes.NewReader(prefix), r.Body), Closer: r.Body}
+}
+
 func limitOrZero(value *int) int {
 	if value == nil {
 		return 0
@@ -483,11 +1161,26 @@ func slotTTL(seconds *int) time.Duration {
 }
 
 // writeOpenAIError answers in the shape an OpenAI client already parses, so a
-// throttled caller sees a first-class error instead of a bare status.
+// throttled caller sees a first-class error instead of a bare status. The type
+// follows the status: a rate refusal is a rate_limit_error, any other 4xx is
+// an invalid_request_error, and a 5xx is a server_error. The code keeps
+// naming the exact limit or failure, so consumers that branch on code are
+// unaffected by the type mapping.
 func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]any{"message": message, "type": "rate_limit_error", "code": code},
+		"error": map[string]any{"message": message, "type": errorType(status), "code": code},
 	})
+}
+
+func errorType(status int) string {
+	switch {
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status >= 400 && status < 500:
+		return "invalid_request_error"
+	default:
+		return "server_error"
+	}
 }
