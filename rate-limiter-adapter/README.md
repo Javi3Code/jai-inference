@@ -1,21 +1,17 @@
 # jai-inference-rate-limiter-adapter
 
-Slot-based concurrency control with TTL reclamation and an exact sliding-window
-RPM limiter, for AI inference providers. Zero external dependencies.
+Slot-based concurrency control with lazy TTL reclamation and an exact
+sliding-window requests-per-minute limiter, for AI inference providers. Zero
+external dependencies: `std::sync` and `std::time` only.
 
-- Acquire a **Slot**, hold it while making the request, drop it when done.
-- Leases held past `slot_ttl` are reclaimed lazily (on any acquire, or via
-  `reclaim()`), so the pool never starves and never exceeds `max_concurrent`.
-- A legitimately long request renews its lease with `Slot::extend` instead of
-  being reclaimed mid-flight.
-- Optional requests-per-window limiting (`max_requests_per_minute` +
-  `rate_window`) on an exact sliding window.
-- **FIFO-fair** admission: blocking waiters are served strictly in ticket
-  order, and `try_acquire` never takes capacity from under a parked waiter.
-- `stats()` exposes cheap, dependency-free counters: active, available,
-  waiting, expired leases, RPM usage.
+Acquire a `Slot`, hold it during the request, drop it when done. A lease older
+than `slot_ttl` is a zombie: it is reclaimed lazily on acquire (or by
+`reclaim()`) so the pool never starves, and the pool never exceeds
+`max_concurrent`. A request that legitimately runs long renews its lease with
+`Slot::extend`. RPM limiting is optional and composed with concurrency: a
+request needs both free capacity and rate budget.
 
-## Usage
+## Use it
 
 ```rust
 use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
@@ -51,59 +47,41 @@ println!(
 );
 ```
 
-## Consuming it from another crate
-
-The crate is provider-agnostic and dependency-free: depend on it and use the
-crate root only (`Config`, `Builder`, `ConfigError`, `RateLimiter`, `Slot`,
-`Stats`, `AcquireTimeout`, `ExhaustedError`). Nothing else is public, and no
-consumer needs to reach into internals.
-
-A runnable, self-contained consumer program ships with the crate and uses the
-public API alone (no `unsafe`, no internals, no third-party crates). It builds
-a config through `try_build`, acquires a lease, extends it, reads `stats()`,
-handles the `try_build` validation errors and a `try_acquire_for` timeout:
+The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
+`RateLimiter`, `Slot`, `Stats`, `AcquireTimeout`, `ExhaustedError`. No consumer
+needs to reach into internals.
 
 ```sh
 cargo run -p jai-inference-rate-limiter-adapter --example consumer_flow
+cargo test -p jai-inference-rate-limiter-adapter --test consumer_api_tests -- --test-threads=1
 ```
 
-The same flow is asserted as an integration test over the public path in
-`tests/consumer_api_tests.rs` (`cargo test -p jai-inference-rate-limiter-adapter --test consumer_api_tests -- --test-threads=1`),
-including that leases never exceed the configured capacity and that a bounded
-acquisition times out instead of hanging.
+`examples/consumer_flow.rs` is a self-contained consumer program over the public
+API alone (no `unsafe`, no internals, no third-party crates); the same flow is
+asserted in `tests/consumer_api_tests.rs`, including that leases never exceed
+the configured capacity and that a bounded acquisition times out instead of
+hanging.
 
-**Two error types a caller must handle:**
+## Errors a caller must handle
 
-- `ConfigError` — returned by `Builder::try_build()` for a degenerate
-  configuration, one variant per rejected field. Handle it (report, fix the
-  config, fall back to defaults) instead of unwrapping a user-supplied config.
-- `AcquireTimeout` — returned by `RateLimiter::try_acquire_for()` when no slot
-  was granted before the caller's deadline. Giving up consumes no rate token;
-  retry later or fail the request.
+| Type | Returned by | Meaning |
+| --- | --- | --- |
+| `ConfigError` | `Builder::try_build()` | a degenerate configuration, one variant per rejected field |
+| `AcquireTimeout` | `RateLimiter::try_acquire_for()` | no slot granted before the deadline; consumes no rate token |
+| `ExhaustedError` | `RateLimiter::acquire()` | unreachable through a validated builder — only a hand-built `Config` literal that bypasses it can still exhaust |
 
-`RateLimiter::acquire()` returns a third type, `ExhaustedError`, which is
-unreachable through a validated builder: every configuration that could
-permanently refuse every acquisition (zero `max_concurrent`, a
-`max_requests_per_minute` of zero) is rejected by `try_build` / `build`.
-Only a hand-built `Config` literal that bypasses the builder can still
-exhaust; `None` for `max_requests_per_minute` means no rate limit at all.
-
-**`build()` panics by contract; `try_build()` is the non-panicking path.**
-`Builder::build()` panics with an actionable message on any configuration that
-would produce a silently broken limiter (`max_concurrent(0)`, a zero
-`slot_ttl`, a zero `rate_window`, a `max_requests_per_minute` of zero, an absurd
-RPM limit). If the configuration
-can be wrong at runtime — a config file, a CLI flag, an environment variable —
-call `try_build()` and handle `ConfigError`. `build()` is for constants and
-tests where a wrong value is a programming error worth panicking on.
+Call `try_build()` and handle `ConfigError` for anything that can be wrong at
+runtime — a config file, a CLI flag, an environment variable. `build()` panics by
+contract and is for constants and tests, where a wrong value is a programming
+error worth panicking on. `None` for `max_requests_per_minute` means no rate
+limit at all.
 
 ## Invariants you must not misunderstand
 
-**Reclamation is not cancellation.** A reclaimed lease is **not** proof that
-the underlying request stopped. Reclaim frees *logical* capacity only: the HTTP
-request behind a zombie lease may still be in flight, still consuming the
-provider's resources, and this crate has no way to observe or cancel it.
-Enforcing a real timeout on your HTTP request is the caller's responsibility.
+**Reclamation is not cancellation.** A reclaimed lease is not proof that the
+underlying request stopped. Reclaim frees logical capacity only: the request
+behind a zombie lease may still be in flight and still consuming the provider's
+resources. Enforcing a real timeout on your HTTP request is the caller's job.
 
 **Late drops and renewals are generation-guarded.** Every lease carries a
 generation number. A `Slot` dropped — or extended — after its lease was
@@ -111,57 +89,53 @@ reclaimed is a no-op: it can never resurrect capacity or release a lease that
 reused its slot id.
 
 **FIFO-fair.** Every blocking waiter (`acquire` / `try_acquire_for`) takes a
-monotonically increasing ticket when it starts waiting. A waiter may take
-capacity only while it holds the lowest outstanding ticket (the head) **and**
-both capacity and the rate budget allow. A head blocked *only* by the rate
-budget holds the head position (head-of-line): a capacity-ready waiter behind
-it waits its turn. That cannot deadlock — the sliding window always frees a
-grant at a finite, known instant, and every parked waiter computes that same
-wake deadline, so the head always wakes and admits when the budget returns.
-`try_acquire` never takes capacity while any waiter is parked: it returns
-`None` ("would block") instead, so it can never barge ahead of or starve a
-parked thread. On release, reclaim, admission or retirement, exactly the
-waiters that could now proceed are signalled — each through the signal it
-registered in the ticket queue (a per-waiter condvar), never a storm and
-never a wake aimed at the wrong waiter. A waiter that times out or gives up
-retires its ticket and its signal without leaking or stalling the queue.
+monotonically increasing ticket. A waiter may take capacity only while it holds
+the lowest outstanding ticket and both capacity and the rate budget allow. A
+head blocked only by the rate budget holds the head position (head-of-line);
+that cannot deadlock, because the sliding window frees a grant at a finite,
+known instant and every parked waiter computes the same wake deadline.
+`try_acquire` never takes capacity while any waiter is parked: it returns `None`
+("would block") instead, so it can never barge ahead of or starve a parked
+thread. Each waiter parks on its own signal registered in the ticket queue, so a
+release signals exactly the waiters that could proceed — never a storm, never the
+wrong waiter. A waiter that times out or gives up retires its ticket and signal
+without leaking or stalling the queue.
 
-**No wake can be lost.** Signalling always happens under the state lock, and
-a waiter rechecks the state under that same lock immediately before parking
-on its own signal, so no signal can race the park; every park additionally
-carries a bounded timeout (a lease deadline, the rate window's slide edge, or
-the caller's deadline), so even a wake with no event behind it expires on its
-own. No waiter can remain parked after the queue drains.
+**No wake can be lost.** Signalling always happens under the state lock, and a
+waiter rechecks the state under that same lock immediately before parking on its
+own signal, so no signal can race the park. Every park also carries a bounded
+timeout (a lease deadline, the rate window's slide edge, or the caller's
+deadline), so a park with no event behind it expires on its own.
 
 **`stats()` is a snapshot.** Fields are read one at a time under the existing
-locks; counters can change between fields. Fine for dashboards and logs, not
-for exact invariants.
+locks; counters can change between fields. Fine for dashboards and logs, not for
+exact invariants.
 
 ## Thread budget and benchmarks
 
 This crate's test suite once spawned raw OS threads without any bound — up to
 1,000 at once in one test and 10,000 parked waiters in another — and because
-`cargo test` runs tests in parallel, several thousand threads existed at once.
-Twice this kernel-panicked the host, with 7,824 and 9,003 threads observed in
-the benchmark test binary (`benchmarks-*`). The suite is now structurally
-incapable of doing that again:
+`cargo test` runs tests in parallel, thousands of threads existed at once and
+twice panicked the host kernel (7,824 and 9,003 threads observed in the
+benchmark test binary, `benchmarks-*`). The suite is now structurally incapable
+of repeating that:
 
 - **Thread budget.** Every thread spawn under `tests/` goes through
-  `spawn_bounded` in `tests/common/mod.rs`, which attributes live spawns to
-  the spawning test and refuses to exceed the budget with a panic naming the
-  budget and the override variable. Default budget: **32** threads per test.
-- **Override.** `JAI_RL_TEST_MAX_THREADS=<n>` (values 1..=64). An override
-  above the hard ceiling of **64** is clamped by the code itself; invalid
-  values panic. Lowering the budget below a test's fixed worker count scales
-  that test's fan-out down instead of failing it.
-- **Benchmarks are opt-in.** The timing/throughput exercises in
-  `tests/benchmarks.rs` (deep-queue admissions, throughput) are marked
-  `#[ignore]` and never run in a routine `cargo test`; each names its exact
-  opt-in invocation. Correctness assertions stay in the default run and do
-  not depend on timing; performance numbers are printed, not asserted, except
-  two kept generous order-of-magnitude bounds (the deep-queue `< 1 s`
-  admission bound and the throughput `< 1 s` completion bound), noted inline.
-- **Do not run benchmarks while the host holds a 42 GB model resident.** The
+  `spawn_bounded` in `tests/common/mod.rs`, which attributes live spawns to the
+  spawning test and refuses to exceed the budget with a panic naming the budget
+  and the override variable. Default: **32** threads per test.
+- **Override.** `JAI_RL_TEST_MAX_THREADS=<n>` (values 1..=64). A value above the
+  hard ceiling of **64** is clamped by the code itself; invalid values panic.
+  Lowering the budget below a test's fixed worker count scales that test's
+  fan-out down instead of failing it.
+- **Benchmarks are opt-in.** The timing and throughput exercises in
+  `tests/benchmarks.rs` are marked `#[ignore]` and never run in a routine
+  `cargo test`; each names its exact opt-in invocation. Correctness assertions
+  stay in the default run and do not depend on timing; performance numbers are
+  printed, not asserted, except two kept generous order-of-magnitude bounds (the
+  deep-queue `< 1 s` admission bound and the throughput `< 1 s` completion
+  bound), noted inline.
+- **Do not run benchmarks while the machine holds a 42 GB model resident.** The
   kernel-panic history above happened under that condition; a measurement is
   worthless if it takes the machine down.
 
@@ -179,16 +153,15 @@ cargo test --test benchmarks -- --include-ignored --test-threads=1
 JAI_RL_TEST_MAX_THREADS=16 cargo test --test benchmarks -- --test-threads=1
 ```
 
-This crate has no criterion harness today, so criterion flags do not apply.
-If a criterion benchmark is ever added here, it must run with
-`--sample-size 10 --measurement-time 2`, single-threaded, and under the same
-thread budget and 42 GB-residency constraint.
+This crate has no criterion harness today, so criterion flags do not apply. A
+criterion benchmark added here later must run with `--sample-size 10
+--measurement-time 2`, single-threaded, under the same thread budget and the
+same resident-model constraint.
 
-**Dimensions this host cannot measure safely:** the 1,000-thread fan-out and
-the 10,000-waiter deep queue that the old `tests/benchmarks.rs` spawned are
-not run here anymore. The deep-queue property is still measured at the
-thread-budget dimension (default 32 waiters); extrapolating that result to
-1,000 or 10,000 waiters is not a measurement on this host and is not claimed.
+**Dimensions this crate no longer measures:** the 1,000-thread fan-out and the
+10,000-waiter deep queue the old `tests/benchmarks.rs` spawned. The deep-queue
+property is measured at the thread-budget dimension (default 32 waiters);
+extrapolating that result to 1,000 or 10,000 waiters is not claimed.
 
 ## Validation gate
 
@@ -198,3 +171,7 @@ cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test --all
 ```
+
+## License
+
+MIT — see [LICENSE](../LICENSE).

@@ -8,10 +8,10 @@ today — the relay forwards every request it is handed, with no concurrency
 ceiling, no per-minute budget and no reclamation of slots held by a hung
 upstream.
 
-This document is a hand-off, not an edit: the gate artifact lives in the
-platform repository (`jai_full_agent`), which this repository never modifies.
-The numbers below are what the manifest should state; applying them means
-editing `platform/base.json` there and re-rendering.
+This document is a hand-off, not an edit: the gate artifact is rendered by the
+platform, outside this repository, which never modifies it. The numbers below
+are what the manifest should state; applying them means editing the manifest
+in the platform repository and re-rendering.
 
 There are two ways to put these numbers in force, and they are not exclusive:
 
@@ -205,29 +205,28 @@ fact:
 
 ## Where the read-only side lives
 
-- Manifest source: `platform/base.json` lines 53-63 of the platform repository
-  (`$HOME/workspaces/jai_full_agent`) — the `nan-limit` gate entry,
-  currently `"limits": {}` with the note that an empty limit means the
-  dimension is not metered.
-- Rendered artifact: `.gates/gates.json` in that repository (generated, never
-  committed), read by the relay via `--gates`.
+- Manifest source: lines 53-63 of the platform repository's manifest — the
+  `nan-limit` gate entry, currently `"limits": {}` with the note that an empty
+  limit means the dimension is not metered.
+- Rendered artifact: `.gates/gates.json` in the platform repository (generated,
+  never committed), read by the relay via `--gates`.
 - Render command, run in the platform repository:
 
 ```bash
 node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>
 ```
 
-This document never edits that artifact. The change path is: edit
-`platform/base.json` in the platform repository, re-render, restart the relay.
+This document never edits that artifact. The change path is: edit the manifest
+in the platform repository, re-render, restart the relay.
 
 ## Model allow-list note
 
 The gate's `provider.models` today lists only `glm5.3`, `qwen3-embedding` and
 `rerank`, so the zero-credit models `gemma4` and `qwen4-35b-a3b` cannot be
 exercised through the gate — a request naming them is not part of the declared
-surface. Add both to `providers[].models` of the `nan` provider in
-`platform/base.json` (zero-credit per the NaN API reference recorded with the
-hardening task). Also add `qwen3.6` — **UNVERIFIED**: the repository does not
+surface. Add both to `providers[].models` of the `nan` provider in the platform
+manifest (zero-credit per the NaN API reference recorded with the hardening
+task). Also add `qwen3.6` — **UNVERIFIED**: the repository does not
 record its zero-credit status, so confirm it against the live API before
 relying on it as a free surface.
 
@@ -236,7 +235,7 @@ relying on it as a free surface.
 Both paths end in the same two observations: health, and metering. After the
 manifest change and re-render, in order:
 
-1. Re-render the artifact (in `$HOME/workspaces/jai_full_agent`):
+1. Re-render the artifact (in the platform repository):
 
    ```bash
    node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <gates.json>
@@ -335,7 +334,8 @@ launcher's own default URL — the known NaN models endpoint
 (`security find-generic-password -s NAN_KEY -w`), so no credential is on a
 command line, in a plist or in a file this sync writes.
 `providers.nan.apiKey` in `models.json` is never read as a credential, and a run
-with no usable key is refused with a pointer to `task -g nan:check`.
+with no usable key is refused: the refusal names the `NAN_KEY` keychain item and
+the unset `NAN_API_KEY`, and never prints the key.
 The manual command is the same code path, documented in
 `providers/nan/README.md` under "Refresh the Pi model list" and run from
 `providers/nan`:
@@ -362,8 +362,8 @@ Where the numbers in this file meet that cadence:
   yesterday's list
 - the refresh is not metered by this gate and does not alter it: it does not
   refresh or re-render this artifact, and it never writes to it. A gate change
-  still means editing the manifest in `jai_full_agent`, re-rendering and
-  re-running the installer
+  still means editing the platform manifest, re-rendering and re-running the
+  installer
 - the manual command is the same code path, so a schedule that needs checking is
   checked without waiting for 04:17: `bash scripts/sync-models.sh --dry-run`
   reports exactly what the next scheduled run would change. That run reads the

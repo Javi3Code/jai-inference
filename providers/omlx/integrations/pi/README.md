@@ -5,15 +5,13 @@ Pi (and Gentle, which runs on top of it) keeps its provider list in a JSON file,
 provider block of that file from what the server is actually serving, so the list
 never rots when a model is added or renamed.
 
-It is the only Pi-aware code in the repository. Everything else works with any
+It is the only Pi-aware code in this repository. Everything else works with any
 OpenAI-compatible client that talks to the OMLX server's own listener, on the
 server's own host, port and `/v1` prefix.
 
-## Use it
-
 ```bash
-bash integrations/pi/sync-models.sh --dry-run   # report, write nothing
-bash integrations/pi/sync-models.sh             # update the provider block
+bash integrations/pi/sync-models.sh --dry-run      # report, write nothing
+bash integrations/pi/sync-models.sh                # update the provider block
 bash integrations/pi/sync-models.sh --allow-empty  # accept an empty chat list
 ```
 
@@ -35,8 +33,8 @@ From a shell with `bash/omlx.bash` sourced, that is `omlx-sync`.
 - the previous file is copied to `models.json.bak.<timestamp>-<microseconds>`
   before a write, with a unique name per change; a failed backup aborts first
 - the write is atomic (`mkstemp` + `fsync` + `os.replace` in the target's own
-  directory, then the directory itself is flushed), keeps the original
-  file mode, and follows a symlinked target instead of replacing the link
+  directory, then the directory itself is flushed), keeps the original file mode,
+  and follows a symlinked target instead of replacing the link
 - `apiKey` stays the dynamic lookup the file already had, so the key never lands
   in it in plain text
 
@@ -49,8 +47,8 @@ Nothing is written on any of these paths, and the file stays byte-identical:
   that is not an object (a string, an array, a number). That value is the user's
   data, not a stale cache, so it is reported and left alone; `null` still means
   "no block yet" and gets one
-- a `models.json` that cannot be read at all (a directory, a permission problem):
-  the refusal is a `sync-models:` message, never a Python traceback
+- a `models.json` that cannot be read at all (a directory, a permission
+  problem): the refusal is a `sync-models:` message, never a Python traceback
 - an unusable model list from the server: invalid JSON, a non-array, or a silent
   run that printed nothing. The message names the server's list, not the scratch
   file the sync wrote it to, and `--allow-empty` deliberately does not cover a
@@ -58,11 +56,8 @@ Nothing is written on any of these paths, and the file stays byte-identical:
   included, so silence is a malfunction rather than an empty catalog
 - a model listing that fails (non-zero exit from `omlx models --json`)
 
-Whenever the merger refuses, the script says so plainly:
-
-```text
-sync-models: /Users/you/.gentle-shell/agent/models.json was not modified
-```
+Whenever the merger refuses, the script says so plainly and names the file it
+left alone, as `sync-models: <path> was not modified`.
 
 The emitted `providers.omlx` block itself is unchanged by any of this: same
 keys, same `api`, same `apiKey` lookup, same model entry shape.
@@ -83,12 +78,11 @@ sync-models: skipped non-chat models: Qwen3-TTS-12Hz-0.6B-Base-8bit (audio_tts)
 ```
 
 An entry whose `model_type` carries no type at all — missing, blank (`""`,
-`"   "`), or not a string — is kept as-is: it cannot be classified positively,
-so the old behaviour stands. And if filtering leaves no usable model at all, the
+`"   "`), or not a string — is kept as-is: it cannot be classified positively, so
+the old behaviour stands. And if filtering leaves no usable model at all, the
 sync refuses instead of emptying the list, with the same exit code and the same
 `--allow-empty` override an empty discovery gets (the message text names the
-non-chat case, it is not identical). `--allow-empty` is the deliberate override,
-and it reaches the merger from the documented entry point:
+non-chat case, it is not identical). `--allow-empty` is the deliberate override:
 
 ```bash
 bash integrations/pi/sync-models.sh --allow-empty
@@ -109,10 +103,9 @@ Set it by hand on the entry you care about:
 ```
 
 The sync keeps that field (and its position) as long as the model still exists.
-
-Request-time control lives in the CLI, not in Pi's config: `omlx-client chat
---no-thinking`, `--reasoning-effort`, `--thinking-budget`. Those change what our
-client sends; they do not change what Pi sends.
+Request-time control lives in the CLI, not in Pi's config:
+`omlx-client chat --no-thinking`, `--reasoning-effort`, `--thinking-budget`. Those
+change what this client sends; they do not change what Pi sends.
 
 ## Thinking levels do not reach OMLX
 
@@ -170,7 +163,7 @@ uses: environment, then `~/ai_suite/configs/omlx/env.json`, then
 
 ## Tests
 
-Two suites cover this adapter, and only one of them needs anything built.
+Only one suite needs anything built.
 
 ### The deterministic suite
 
@@ -178,13 +171,13 @@ Two suites cover this adapter, and only one of them needs anything built.
 bash tests/pi-sync.sh
 ```
 
-This is the command to run after touching `sync-models.sh` or
-`merge_models.py`. It needs no `omlx` binary, no server and no network: the
-model list comes from a stub `$OMLX_BIN` that prints a fixture, which is the
-documented injection point of the script. The whole run lives in one
-`mktemp -d` scratch directory, and `HOME` and `OMLX_SETTINGS_PATH` point inside
-it, so no run can reach `~/.gentle-shell/agent/models.json` or
-`~/.omlx/settings.json`. It proves, test by test:
+Run this after touching `sync-models.sh` or `merge_models.py`. It needs no `omlx`
+binary, no server and no network: the model list comes from a stub `$OMLX_BIN`
+that prints a fixture, which is the documented injection point of the script. The
+whole run lives in one `mktemp -d` scratch directory, and `HOME` and
+`OMLX_SETTINGS_PATH` point inside it, so no run can reach
+`~/.gentle-shell/agent/models.json` or `~/.omlx/settings.json`. It proves, test
+by test:
 
 - other providers and unknown top-level keys keep their value and key order,
   and only `providers.omlx` moves
@@ -203,13 +196,12 @@ it, so no run can reach `~/.gentle-shell/agent/models.json` or
 - an unreadable target is refused without a Python traceback
 - `--help` prints the whole header (`Single-server invariant` included) and no
   shell code
-- the write puts its temporary file beside the target and renames it into
-  place, and a failing flush or a failing rename leaves the original bytes and
-  no temporary file behind
+- the write puts its temporary file beside the target and renames it into place,
+  and a failing flush or a failing rename leaves the original bytes and no
+  temporary file behind
 
-It imports `merge_models.py` in-process for the last three checks, because a
-failure between `fsync` and `os.replace` cannot be provoked through file
-permissions.
+It imports `merge_models.py` in-process for the last checks, because a failure
+between `fsync` and `os.replace` cannot be provoked through file permissions.
 
 ### The integration suite
 
@@ -223,5 +215,5 @@ override, cleanup on failure and on interrupts, and a silent stderr on success.
 ## Adding another integration
 
 Give it a directory here only if the client owns a config file that has to be
-kept in sync. Otherwise point the client straight at the OMLX server's own
-host, port and `/v1` prefix, and skip the code.
+kept in sync. Otherwise point the client straight at the OMLX server's own host,
+port and `/v1` prefix, and skip the code.
