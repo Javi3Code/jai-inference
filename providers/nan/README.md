@@ -253,6 +253,13 @@ with `--wire-pi`, the installed model refresh at
 `NAN_SYNC_DIR`) plus a launchd job that runs it at every load and daily at 04:17
 local.
 
+Passing the live artifact paths back as the source is accepted and idempotent:
+when the gates file (or the `--limits` file) already is its own copy target, the
+installer reports it as already in place and still writes the plist, restarts the
+job and waits for `/healthz`; `--dry-run` reports the same and writes nothing.
+A link to the live file counts as the live file itself — the judgement is
+canonical-path equality, not string equality.
+
 Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`, `NAN_PROXY_REQUEST_TIMEOUT`,
 `NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
@@ -363,6 +370,7 @@ writer.
 go vet ./... && go test ./...
 bash scripts/tests/pi-wire.sh
 bash scripts/tests/limits-wiring.sh
+bash scripts/tests/same-file-artifacts.sh
 bash scripts/tests/model-sync.sh
 ```
 

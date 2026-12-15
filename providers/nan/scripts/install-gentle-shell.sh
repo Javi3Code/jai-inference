@@ -4,9 +4,12 @@
 # that provider at the relay with --wire-pi.
 #
 # Idempotent: running it twice replaces the job and the binary, never duplicates
-# them, and a second --wire-pi is a no-op. It never prints or copies a
-# credential: the caller's Authorization header stays with the caller, the gates
-# artifact carries no secret, and models.json is never echoed.
+# them, and a second --wire-pi is a no-op. Passing the live artifact path back
+# as its own source is accepted too: the installer reports the gates artifact or
+# the limits override as already in place and carries on, instead of failing the
+# self-copy. It never prints or copies a credential: the caller's Authorization
+# header stays with the caller, the gates artifact carries no secret, and
+# models.json is never echoed.
 #
 # The launchd job it writes is only written while that job runs the binary this
 # installer installs: the label is fixed, so a plist at that path running another
@@ -19,7 +22,11 @@
 #     bash scripts/install-gentle-shell.sh --pi-only --wire-pi|--unwire-pi
 #
 # Options:
-#     --gates FILE   rendered gates artifact (same as the positional argument)
+#     --gates FILE   rendered gates artifact (same as the positional argument).
+#                    A source that is already its own copy target is accepted:
+#                    the artifact is reported as already in place and the
+#                    install carries on to the plist, the restart and the
+#                    /healthz wait, exactly like a copied artifact.
 #     --limits FILE  local limits override to run the job with. The file is
 #                    validated before anything is copied or written: it must be
 #                    a JSON object whose stated numbers are whole numbers >= 1,
@@ -30,10 +37,12 @@
 #                    the job's ProgramArguments as --limits <copy>, so a
 #                    launchd-hosted relay meters with it instead of with the
 #                    gate alone. The relay merges it field by field over the
-#                    gate's numbers. Without this flag no --limits argument is
-#                    written at all: the job stays byte-identical to the one
-#                    this installer has always produced. --uninstall removes the
-#                    copy the job names.
+#                    gate's numbers. Passing the live target itself is accepted
+#                    the same way: the override is reported as already in place,
+#                    and --dry-run reports it without copying. Without this flag
+#                    no --limits argument is written at all: the job stays
+#                    byte-identical to the one this installer has always
+#                    produced. --uninstall removes the copy the job names.
 #     --listen ADDR  listen address (default 127.0.0.1:8083)
 #     --wire-pi      point providers.nan.baseUrl in Pi's models.json at
 #                    http://<listen>/v1, after the relay answers /healthz,
@@ -170,6 +179,42 @@ gates_hint() {
     printf '  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>\n' >&2
     printf 'then pass it here as a positional argument or with --gates.\n' >&2
     printf 'This installer never invents limits.\n' >&2
+}
+
+# The canonical path of an existing path: every symlink resolved, including a
+# symlinked file name itself. `cd -P` resolves the directory components; a file
+# name that is itself a link is followed through a bounded chain so a cyclic
+# link cannot spin forever. Returns 1 when the path cannot be resolved.
+canonical_path() {
+    local path="$1" dir base target links=0
+    dir="$(dirname -- "$path")" || return 1
+    base="$(basename -- "$path")" || return 1
+    dir="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || return 1
+    while [ -L "$dir/$base" ]; do
+        links=$((links + 1))
+        if [ "$links" -gt 16 ]; then
+            return 1
+        fi
+        target="$(readlink -- "$dir/$base")" || return 1
+        case "$target" in
+            /*) dir="$(dirname -- "$target")" ;;
+            *)  dir="$(dirname -- "$dir/$target")" ;;
+        esac
+        base="$(basename -- "$target")"
+        dir="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || return 1
+    done
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+# The same-file judgement the installer needs when an operator-supplied source
+# may be its own copy target: canonical-path equality with symlinks resolved,
+# never string equality of the two arguments. Two spellings of one file -- the
+# live artifact path passed back as the source, or a link to it -- are one file.
+same_file() {
+    local a b
+    a="$(canonical_path "$1")" || return 1
+    b="$(canonical_path "$2")" || return 1
+    [ "$a" = "$b" ]
 }
 
 # The rules the relay applies to a limits object when it loads it (the gate
@@ -917,9 +962,17 @@ run_after_wire() {
 
 if [ "$DRY_RUN" -eq 1 ]; then
     would "copy the binary to $BIN"
-    would "copy the gates artifact to $GATES_TARGET"
+    if same_file "$GATES" "$GATES_TARGET"; then
+        say "install: the gates artifact at $GATES_TARGET is already in place"
+    else
+        would "copy the gates artifact to $GATES_TARGET"
+    fi
     if [ -n "$LIMITS" ]; then
-        would "copy the limits override to $LIMITS_TARGET"
+        if same_file "$LIMITS" "$LIMITS_TARGET"; then
+            say "install: the limits override at $LIMITS_TARGET is already in place"
+        else
+            would "copy the limits override to $LIMITS_TARGET"
+        fi
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN, limits $LIMITS_TARGET)"
     else
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN)"
@@ -945,15 +998,26 @@ install -m 755 "$BUILT" "$BIN" || exit 1
 did "installed $BIN"
 
 mkdir -p "$(dirname "$GATES_TARGET")" || exit 1
-install -m 644 "$GATES" "$GATES_TARGET" || exit 1
-did "installed the gates artifact at $GATES_TARGET"
+if same_file "$GATES" "$GATES_TARGET"; then
+    # The operator handed the installer the file it installs to: the live
+    # artifact is already in place, and install(1) refuses a copy onto itself.
+    # Nothing is written and the job goes on like a copied artifact.
+    did "the gates artifact at $GATES_TARGET is already in place"
+else
+    install -m 644 "$GATES" "$GATES_TARGET" || exit 1
+    did "installed the gates artifact at $GATES_TARGET"
+fi
 
 # Copied, never referenced: the job must not depend on a file the operator may
 # move or edit after the install, and the copy is what --uninstall removes.
 if [ -n "$LIMITS" ]; then
     mkdir -p "$(dirname "$LIMITS_TARGET")" || exit 1
-    install -m 644 "$LIMITS" "$LIMITS_TARGET" || exit 1
-    did "installed the limits override at $LIMITS_TARGET"
+    if same_file "$LIMITS" "$LIMITS_TARGET"; then
+        did "the limits override at $LIMITS_TARGET is already in place"
+    else
+        install -m 644 "$LIMITS" "$LIMITS_TARGET" || exit 1
+        did "installed the limits override at $LIMITS_TARGET"
+    fi
 fi
 
 mkdir -p "$PLIST_DIR" || exit 1
