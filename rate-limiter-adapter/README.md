@@ -34,7 +34,8 @@ slot.extend(Duration::from_secs(60)); // a request that legitimately runs long
 // ... make the inference request ...
 drop(slot); // returns the slot to the pool
 
-let s = rl.stats(); // active, available, waiting, expired_total, rpm_used, rpm_limit
+let s = rl.stats(); // active, available, waiting, expired_total, rpm_used, rpm_limit,
+                    // admitted_total, shed_total, timed_out_total, wait_nanos_total, oldest_wait
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
@@ -71,6 +72,14 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   configuration still surfaces `ExhaustedError` — never `Overloaded`, never a
   hang.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
+- **Extended stats (R7).** `Stats` gained five additive fields: `admitted_total`
+  (successful grants from every acquire path), `shed_total` (callers refused at
+  once because the bounded wait queue was full), `timed_out_total` (bounded
+  acquires that gave up), `wait_nanos_total` (saturating sum of the parked time
+  of waiters that were later admitted — a waiter admitted immediately without
+  parking contributes zero), and `oldest_wait` (`Option<Duration>`: the head
+  parked waiter's age right now, `None` when the queue is empty). All existing
+  fields keep their name and meaning; `Stats` stays `Copy`.
 
 ## Thread budget and benchmarks
 

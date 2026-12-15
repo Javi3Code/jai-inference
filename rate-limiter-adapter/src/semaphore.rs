@@ -79,7 +79,7 @@
 //! the caller's responsibility (see the crate docs).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -155,13 +155,23 @@ struct Lease {
     generation: u64,
 }
 
-/// A parked waiter: its ticket plus its own signal. The entry lives in the
-/// ticket queue from registration until the waiter admits, times out or is
-/// refused; while it waits, the pool can signal exactly this waiter through
-/// its own condvar — targeted wakeups, no forwarding (see the module docs).
+/// A parked waiter: its ticket, the instant it began waiting, whether it
+/// actually parked, plus its own signal. The entry lives in the ticket queue
+/// from registration until the waiter admits, times out or is refused; while
+/// it waits, the pool can signal exactly this waiter through its own condvar
+/// — targeted wakeups, no forwarding (see the module docs).
 struct Waiter {
     ticket: u64,
     cvar: Arc<Condvar>,
+    /// When this waiter began waiting, recorded at registration. Used for
+    /// the `oldest_wait` snapshot (the head's age right now); never used
+    /// for admission decisions.
+    started_waiting_at: Instant,
+    /// True once this waiter has parked on its condvar at least once. Only
+    /// waiters that actually parked contribute to `wait_nanos_total`; a
+    /// waiter registered and admitted immediately (capacity was free) never
+    /// parked and contributes zero parked time.
+    parked: bool,
 }
 
 /// State protected by one mutex.
@@ -213,6 +223,18 @@ struct Pool {
     never_admits: bool,
     /// Cumulative count of reclaimed (zombie) leases.
     expired_total: AtomicUsize,
+    /// Cumulative count of successful grants from every acquire path
+    /// (R7 `Stats.admitted_total`).
+    admitted_total: AtomicU64,
+    /// Cumulative count of callers refused at once because the bounded
+    /// waiter queue was full (R7 `Stats.shed_total`).
+    shed_total: AtomicU64,
+    /// Cumulative count of bounded acquires that gave up before a slot
+    /// was granted (R7 `Stats.timed_out_total`).
+    timed_out_total: AtomicU64,
+    /// Saturating sum of the parked time of waiters that were later
+    /// admitted, in nanoseconds (R7 `Stats.wait_nanos_total`).
+    wait_nanos_total: AtomicU64,
     /// Callers currently blocked inside a blocking acquire.
     waiting: AtomicUsize,
 }
@@ -241,6 +263,10 @@ impl Pool {
             max_waiters,
             never_admits,
             expired_total: AtomicUsize::new(0),
+            admitted_total: AtomicU64::new(0),
+            shed_total: AtomicU64::new(0),
+            timed_out_total: AtomicU64::new(0),
+            wait_nanos_total: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
         }
     }
@@ -258,15 +284,18 @@ impl Pool {
     /// [`Condvar`]; the caller parks on it until signalled, and the entry
     /// (signal included) leaves the queue when the caller admits, times out
     /// or is refused.
-    fn register_waiter_locked(state: &mut PoolState) -> (u64, Arc<Condvar>) {
+    fn register_waiter_locked(state: &mut PoolState) -> (u64, Arc<Condvar>, Instant) {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         let cvar = Arc::new(Condvar::new());
+        let started_waiting_at = Instant::now();
         state.queue.push_back(Waiter {
             ticket,
             cvar: Arc::clone(&cvar),
+            started_waiting_at,
+            parked: false,
         });
-        (ticket, cvar)
+        (ticket, cvar, started_waiting_at)
     }
 
     /// Remove a waiter's entry — ticket and its own signal — from the queue
@@ -278,6 +307,16 @@ impl Pool {
         if let Some(pos) = state.queue.iter().position(|w| w.ticket == ticket) {
             state.queue.remove(pos);
             state.queue.make_contiguous();
+        }
+    }
+
+    /// Mark this waiter as having parked on its condvar at least once.
+    /// Caller holds the lock. Only waiters that actually parked contribute
+    /// to `wait_nanos_total`; a waiter registered and admitted immediately
+    /// (capacity was free) never parks and contributes zero.
+    fn mark_parked_locked(state: &mut PoolState, ticket: u64) {
+        if let Some(waiter) = state.queue.iter_mut().find(|w| w.ticket == ticket) {
+            waiter.parked = true;
         }
     }
 
@@ -425,7 +464,10 @@ impl Pool {
                 return None;
             }
         }
-        Some(Self::start_lease_locked(&mut state, self.slot_ttl, now))
+        let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+        // R7: a grant on this path counts as admitted.
+        self.admitted_total.fetch_add(1, Ordering::Relaxed);
+        Some(lease)
     }
 
     /// Acquire, blocking until a lease is available, in strict ticket order
@@ -449,13 +491,16 @@ impl Pool {
             Self::wake_admissible(self, &state, now);
         }
         if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+            // R7: a caller refused at once by the bounded queue counts as
+            // shed; it takes no ticket, capacity or rate budget.
+            self.shed_total.fetch_add(1, Ordering::Relaxed);
             return Err(crate::AcquireError::Overloaded(err));
         }
         // Register the ticket and the waiter's own signal, and bump the
         // waiting counter, in one critical section: an observer that sees
         // `waiting == k` through `stats()` (same lock) is guaranteed to see
         // `k` tickets queued in order.
-        let (ticket, cvar) = Self::register_waiter_locked(&mut state);
+        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         loop {
             let now = Instant::now();
@@ -475,11 +520,29 @@ impl Pool {
                     None => true,
                 };
                 if admissible {
+                    // R7: check whether this waiter actually parked before
+                    // retiring its entry (the entry leaves the queue with
+                    // the admission). An immediate admit (capacity was
+                    // free) never parked and contributes zero parked time.
+                    let was_parked = state
+                        .queue
+                        .iter()
+                        .find(|w| w.ticket == ticket)
+                        .is_some_and(|w| w.parked);
                     // Admitted as the head: retire this waiter's own entry
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    // R7: record the parked time only if the waiter
+                    // actually parked (saturating sum).
+                    if was_parked {
+                        self.wait_nanos_total.fetch_add(
+                            now.saturating_duration_since(started_waiting_at).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    self.admitted_total.fetch_add(1, Ordering::Relaxed);
                     // Capacity may still be free after this admission (a
                     // burst of releases can free several slots at once):
                     // signal exactly as many further waiters as could
@@ -524,6 +587,7 @@ impl Pool {
             // its own condvar. The park additionally carries the bounded
             // timeout computed above, so even a wake with no event behind it
             // expires on its own.
+            Self::mark_parked_locked(&mut state, ticket);
             state = self.wait(&cvar, state, timeout);
         }
     }
@@ -549,9 +613,12 @@ impl Pool {
             Self::wake_admissible(self, &state, now);
         }
         if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+            // R7: a caller refused at once by the bounded queue counts as
+            // shed; it takes no ticket, capacity or rate budget.
+            self.shed_total.fetch_add(1, Ordering::Relaxed);
             return Err(crate::AcquireError::Overloaded(err));
         }
-        let (ticket, cvar) = Self::register_waiter_locked(&mut state);
+        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let caller_deadline = Instant::now().checked_add(timeout);
         loop {
@@ -568,11 +635,29 @@ impl Pool {
                     None => true,
                 };
                 if admissible {
+                    // R7: check whether this waiter actually parked before
+                    // retiring its entry (the entry leaves the queue with
+                    // the admission). An immediate admit (capacity was
+                    // free) never parked and contributes zero parked time.
+                    let was_parked = state
+                        .queue
+                        .iter()
+                        .find(|w| w.ticket == ticket)
+                        .is_some_and(|w| w.parked);
                     // Admitted as the head: retire this waiter's own entry
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    // R7: record the parked time only if the waiter
+                    // actually parked (saturating sum).
+                    if was_parked {
+                        self.wait_nanos_total.fetch_add(
+                            now.saturating_duration_since(started_waiting_at).as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    self.admitted_total.fetch_add(1, Ordering::Relaxed);
                     // Capacity may still be free after this admission: signal
                     // exactly as many further waiters as could proceed, each
                     // through its own signal.
@@ -587,6 +672,9 @@ impl Pool {
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     Self::wake_admissible(self, &state, now);
+                    // R7: a bounded acquire that gave up counts as timed out;
+                    // it consumed no rate token.
+                    self.timed_out_total.fetch_add(1, Ordering::Relaxed);
                     return Err(crate::AcquireError::TimedOut(crate::AcquireTimeout));
                 }
             }
@@ -604,6 +692,7 @@ impl Pool {
             // forwarding, and the bounded wake above guarantees the park
             // expires on its own (see the no-lost-wake rule in
             // `acquire_blocking`).
+            Self::mark_parked_locked(&mut state, ticket);
             state = self.wait(
                 &cvar,
                 state,
@@ -683,6 +772,12 @@ impl Pool {
         let now = Instant::now();
         let state = Self::lock_state(&self.state);
         let active = state.in_use;
+        // R7 `oldest_wait`: the head parked waiter's age right now, read
+        // under the same pool lock — `None` when nobody is parked.
+        let oldest_wait = state
+            .queue
+            .front()
+            .map(|waiter| now.saturating_duration_since(waiter.started_waiting_at));
         let (rpm_used, rpm_limit) = match &self.rpm {
             Some(window) => (Some(window.used(now)), Some(window.limit())),
             None => (None, None),
@@ -695,6 +790,11 @@ impl Pool {
             expired_total: self.expired_total.load(Ordering::Relaxed),
             rpm_used,
             rpm_limit,
+            admitted_total: self.admitted_total.load(Ordering::Relaxed),
+            shed_total: self.shed_total.load(Ordering::Relaxed),
+            timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
+            wait_nanos_total: self.wait_nanos_total.load(Ordering::Relaxed),
+            oldest_wait,
         }
     }
 }

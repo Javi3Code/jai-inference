@@ -244,6 +244,9 @@ fn bounded_acquire_timeout_retires_its_ticket_and_admits_nothing_afterwards() {
     let holder = rl.acquire().expect("holder");
     assert_eq!(rl.stats().rpm_used, Some(1));
 
+    // R7: every timeout outcome counts once, from the first attempt.
+    assert_eq!(rl.stats().timed_out_total, 0, "the holder never timed out");
+
     // W1 takes the head ticket and gives up on its deadline.
     let rl_w1 = rl.clone();
     let w1 = within(Duration::from_secs(5), move || {
@@ -254,6 +257,11 @@ fn bounded_acquire_timeout_retires_its_ticket_and_admits_nothing_afterwards() {
         Err(AcquireError::TimedOut(_)) => {}
         other => panic!("the bounded acquire must time out, got {other:?}"),
     }
+    assert_eq!(
+        rl.stats().timed_out_total,
+        1,
+        "R7: the first timed-out acquire counts once"
+    );
     assert_eq!(
         rl.stats().waiting,
         0,
@@ -286,6 +294,11 @@ fn bounded_acquire_timeout_retires_its_ticket_and_admits_nothing_afterwards() {
         matches!(w2_result, Err(AcquireError::TimedOut(_))),
         "the fresh bounded waiter times out, got {w2_result:?}"
     );
+    assert_eq!(
+        rl.stats().timed_out_total,
+        2,
+        "R7: the second timed-out acquire counts once too"
+    );
 
     // After the release, exactly one fresh caller is admitted — the
     // timed-out W1 never receives a slot afterwards, and no ghost lease
@@ -295,6 +308,10 @@ fn bounded_acquire_timeout_retires_its_ticket_and_admits_nothing_afterwards() {
     let s = rl.stats();
     assert_eq!(s.active, 1, "only the fresh caller holds a lease");
     assert_eq!(s.waiting, 0, "no stale ticket survived the timeouts");
+    assert_eq!(
+        s.admitted_total, 2,
+        "R7: the fresh caller is the second admitted grant"
+    );
     assert_eq!(
         s.rpm_used,
         Some(2),

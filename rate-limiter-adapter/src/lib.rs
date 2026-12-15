@@ -69,8 +69,10 @@
 //! # Observability
 //!
 //! [`RateLimiter::stats`] returns a plain `Copy` snapshot of the pool
-//! counters (active, available, waiting, expired leases, RPM usage). It is a
-//! cheap snapshot, not a consistent view, and needs no background thread or
+//! counters (active, available, waiting, expired leases, RPM usage, plus the
+//! R7 cumulative totals — admitted, shed, timed out — the saturating sum of
+//! parked wait time, and the head parked waiter's age). It is a cheap
+//! snapshot, not a consistent view, and needs no background thread or
 //! metrics dependency.
 //!
 //! # Architecture
@@ -109,7 +111,17 @@
 //! drop(slot); // returns the slot to the pool
 //!
 //! let s = rl.stats();
-//! println!("active={} waiting={} expired_total={}", s.active, s.waiting, s.expired_total);
+//! println!(
+//!     "active={} waiting={} expired_total={} admitted_total={} shed_total={} timed_out_total={} wait_nanos_total={} oldest_wait={:?}",
+//!     s.active,
+//!     s.waiting,
+//!     s.expired_total,
+//!     s.admitted_total,
+//!     s.shed_total,
+//!     s.timed_out_total,
+//!     s.wait_nanos_total,
+//!     s.oldest_wait
+//! );
 //! ```
 
 mod semaphore;
@@ -501,6 +513,25 @@ pub struct Stats {
     pub rpm_used: Option<usize>,
     /// The configured RPM limit; `None` when RPM limiting is disabled.
     pub rpm_limit: Option<usize>,
+    /// Cumulative count of successful grants from every acquire path
+    /// (`acquire`, `try_acquire`, `try_acquire_for`).
+    pub admitted_total: u64,
+    /// Cumulative count of callers refused at once because the bounded
+    /// waiter queue (`Config.max_waiters`) was full: they took no ticket,
+    /// no capacity and no rate budget.
+    pub shed_total: u64,
+    /// Cumulative count of bounded acquires (`try_acquire_for`) that gave
+    /// up before a slot was granted. Giving up never consumes a rate token.
+    pub timed_out_total: u64,
+    /// Saturating sum, in nanoseconds, of the parked time of waiters that
+    /// were later admitted. A waiter that timed out or was shed is not
+    /// counted here; neither is a grant admitted without parking.
+    pub wait_nanos_total: u64,
+    /// Age right now of the head parked waiter: `Some(d)` while at least
+    /// one waiter is parked, `None` when the queue is empty. It grows
+    /// while the head waits and is `None` again as soon as the queue
+    /// drains. Like every other field, it is a point-in-time read.
+    pub oldest_wait: Option<Duration>,
 }
 
 /// A rate limiter with bounded concurrency, lazy TTL reclamation, and strict
@@ -594,8 +625,9 @@ impl RateLimiter {
     }
 
     /// Snapshot of the limiter counters (active, available, waiting,
-    /// expired leases, RPM usage). Cheap and lock-free beyond the existing
-    /// locks; a snapshot, not a consistent view (see [`Stats`]).
+    /// expired leases, RPM usage, admitted/shed/timed-out totals, wait
+    /// nanoseconds, head-waiter age). Cheap and lock-free beyond the
+    /// existing locks; a snapshot, not a consistent view (see [`Stats`]).
     pub fn stats(&self) -> Stats {
         self.semaphore.stats()
     }
