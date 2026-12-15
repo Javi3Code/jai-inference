@@ -60,6 +60,17 @@
 //! could admit someone is delivered (targeted signal or bounded park expiry),
 //! and no waiter can remain parked after the queue drains.
 //!
+//! # Bounded waiter queue
+//!
+//! [`Pool::max_waiters`] caps the ticket queue: with `Some(n)` at most `n`
+//! waiters ever park, and a caller that cannot be admitted immediately and
+//! finds the queue full is refused at once with `AcquireError::Overloaded`
+//! — before it registers a ticket, so it spends no capacity and no rate
+//! budget and leaves the queue length unchanged. `Some(0)` never parks.
+//! Configurations that can never admit a request (zero concurrency or zero
+//! RPM limit) are exempt from the bound: they keep surfacing
+//! `AcquireError::Exhausted`, never `Overloaded`, never a hang.
+//!
 //! # Reclamation is not cancellation
 //!
 //! A reclaimed lease is **not** proof that the underlying request stopped.
@@ -194,6 +205,12 @@ struct Pool {
     max_concurrent: usize,
     slot_ttl: Duration,
     rpm: Option<crate::window::SlidingWindow>,
+    /// Bound on the parked waiter queue (`None`: unbounded).
+    max_waiters: Option<usize>,
+    /// True when this pool can never admit a request (zero concurrency or
+    /// zero RPM limit): such a configuration surfaces exhaustion instead
+    /// of parking or shedding, whatever `max_waiters` says.
+    never_admits: bool,
     /// Cumulative count of reclaimed (zombie) leases.
     expired_total: AtomicUsize,
     /// Callers currently blocked inside a blocking acquire.
@@ -205,7 +222,10 @@ impl Pool {
         max_concurrent: usize,
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
+        max_waiters: Option<usize>,
     ) -> Self {
+        let never_admits =
+            max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
         Self {
             state: Mutex::new(PoolState {
                 free: VecDeque::new(),
@@ -218,6 +238,8 @@ impl Pool {
             max_concurrent,
             slot_ttl,
             rpm,
+            max_waiters,
+            never_admits,
             expired_total: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
         }
@@ -306,6 +328,42 @@ impl Pool {
         reclaimed
     }
 
+    /// R4 queue bound: refuse a caller that would have to park when the
+    /// parked queue is already full — before it registers a ticket, so it
+    /// spends no capacity and no rate budget and leaves the queue length
+    /// unchanged. Returns the `OverloadedError` to shed with, or `None`
+    /// when the caller may proceed (register and park, or admit at once).
+    /// Caller must hold the lock.
+    ///
+    /// "Would have to park" excludes the case where the caller could be
+    /// admitted immediately (free capacity and rate budget, empty queue):
+    /// that caller registers and admits without parking. Configurations
+    /// that can never admit (`never_admits`) are exempt — they surface
+    /// exhaustion instead, as before.
+    fn shed_if_queue_full_locked(
+        &self,
+        state: &PoolState,
+        now: Instant,
+    ) -> Option<crate::OverloadedError> {
+        let max_waiters = self.max_waiters?;
+        if self.never_admits {
+            return None;
+        }
+        let can_admit_now = state.in_use < self.max_concurrent
+            && match &self.rpm {
+                Some(window) => window.remaining(now) > 0,
+                None => true,
+            };
+        // With a non-empty queue the caller must wait its turn (strict
+        // FIFO), so it would park; with an empty queue it parks only when
+        // capacity or the rate budget does not allow an immediate admit.
+        let would_park = !(state.queue.is_empty() && can_admit_now);
+        if would_park && state.queue.len() >= max_waiters {
+            return Some(crate::OverloadedError { max_waiters });
+        }
+        None
+    }
+
     /// Start a new lease. Caller must hold the lock and have capacity checked
     /// AFTER lazy reclaim. Returns the (id, generation) key for the new Slot.
     fn start_lease_locked(state: &mut PoolState, ttl: Duration, now: Instant) -> (usize, u64) {
@@ -374,10 +432,25 @@ impl Pool {
     /// (FIFO). The condvar wait is deadline-aware: even without any
     /// notification, a lease expiring on its own — or the rate window
     /// sliding — wakes us within a known bound, so there is no busy
-    /// polling and no starvation. Returns `Err` only for permanently
-    /// exhausted configurations (zero concurrency or zero RPM limit).
-    fn acquire_blocking(&self) -> Result<(usize, u64), crate::ExhaustedError> {
+    /// polling and no starvation. With a bounded queue (`max_waiters`), a
+    /// caller that would have to park and finds the queue full is refused
+    /// at once with `Overloaded` — no ticket, no capacity, no rate budget.
+    /// `Err` is otherwise only `Exhausted` for permanently exhausted
+    /// configurations (zero concurrency or zero RPM limit), never a hang.
+    fn acquire_blocking(&self) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
+        // Reclaim before the queue-bound check so a zombie's freed capacity
+        // is visible to it: a shed caller is never refused capacity that
+        // reclaim would have granted it.
+        let now = Instant::now();
+        let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+        self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if reclaimed > 0 {
+            Self::wake_admissible(self, &state, now);
+        }
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+            return Err(crate::AcquireError::Overloaded(err));
+        }
         // Register the ticket and the waiter's own signal, and bump the
         // waiting counter, in one critical section: an observer that sees
         // `waiting == k` through `stats()` (same lock) is guaranteed to see
@@ -438,7 +511,7 @@ impl Pool {
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     Self::wake_admissible(self, &state, now);
-                    return Err(crate::ExhaustedError);
+                    return Err(crate::AcquireError::Exhausted(crate::ExhaustedError));
                 }
                 None => Duration::from_millis(1),
             };
@@ -459,12 +532,25 @@ impl Pool {
     /// deadline covers waiting for BOTH capacity and the RPM budget. Giving
     /// up never consumes a rate token: a token is recorded only on the admit
     /// path. The giving-up waiter retires its ticket without leaking or
-    /// stalling the queue.
+    /// stalling the queue. With a bounded queue (`max_waiters`), a caller
+    /// that would have to park and finds the queue full is refused at once
+    /// with `Overloaded` instead of parking.
     ///
     /// A `timeout` so large that `now + timeout` cannot be represented waits
     /// on the pool's own wake sources only (effectively unbounded).
-    fn acquire_for(&self, timeout: Duration) -> Result<(usize, u64), crate::AcquireTimeout> {
+    fn acquire_for(&self, timeout: Duration) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
+        // Reclaim before the queue-bound check so a zombie's freed capacity
+        // is visible to it (see `acquire_blocking`).
+        let now = Instant::now();
+        let reclaimed = Self::reclaim_expired_locked(&mut state, now);
+        self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if reclaimed > 0 {
+            Self::wake_admissible(self, &state, now);
+        }
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+            return Err(crate::AcquireError::Overloaded(err));
+        }
         let (ticket, cvar) = Self::register_waiter_locked(&mut state);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let caller_deadline = Instant::now().checked_add(timeout);
@@ -501,7 +587,7 @@ impl Pool {
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
                     Self::wake_admissible(self, &state, now);
-                    return Err(crate::AcquireTimeout);
+                    return Err(crate::AcquireError::TimedOut(crate::AcquireTimeout));
                 }
             }
             let wait_until = Self::next_wake(&state, &self.rpm, now);
@@ -645,15 +731,18 @@ impl Semaphore {
         max_concurrent: usize,
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
+        max_waiters: Option<usize>,
     ) -> Self {
-        let pool = Arc::new(Pool::new(max_concurrent, slot_ttl, rpm));
+        let pool = Arc::new(Pool::new(max_concurrent, slot_ttl, rpm, max_waiters));
         Self { pool }
     }
 
     /// Acquire a lease. Blocks until one is available, in strict ticket
-    /// order. Returns `Err` only for permanently exhausted configurations
-    /// (zero concurrency or zero RPM limit).
-    pub fn acquire(&self) -> Result<Slot, crate::ExhaustedError> {
+    /// order. With a bounded queue, a caller that would have to park and
+    /// finds the queue full is refused at once with `Overloaded`. `Err` is
+    /// otherwise only `Exhausted` for permanently exhausted configurations
+    /// (zero concurrency or zero RPM limit), never a hang.
+    pub fn acquire(&self) -> Result<Slot, crate::AcquireError> {
         let (id, generation) = self.pool.acquire_blocking()?;
         Ok(Slot {
             id,
@@ -662,9 +751,11 @@ impl Semaphore {
         })
     }
 
-    /// Acquire a lease, blocking at most `timeout`. Returns `Err` when the
-    /// budget (capacity and RPM) does not become available in time.
-    pub fn acquire_for(&self, timeout: Duration) -> Result<Slot, crate::AcquireTimeout> {
+    /// Acquire a lease, blocking at most `timeout`. Returns `Err(TimedOut)`
+    /// when the budget (capacity and RPM) does not become available in time,
+    /// or `Err(Overloaded)` at once when a bounded queue is full and this
+    /// caller would have to park.
+    pub fn acquire_for(&self, timeout: Duration) -> Result<Slot, crate::AcquireError> {
         let (id, generation) = self.pool.acquire_for(timeout)?;
         Ok(Slot {
             id,
@@ -708,7 +799,7 @@ mod regression_specs {
     /// bounded by max_concurrent across zombie cycles (verifier blocker).
     #[test]
     fn reclaim_returns_ids_to_free_list() {
-        let sem = Semaphore::new(2, Duration::from_millis(20), None);
+        let sem = Semaphore::new(2, Duration::from_millis(20), None, None);
         let _s1 = sem.try_acquire().unwrap();
         let _s2 = sem.try_acquire().unwrap();
         std::thread::sleep(Duration::from_millis(60));
@@ -737,13 +828,29 @@ mod regression_specs {
     /// Zero limits must surface exhaustion instead of parking forever.
     #[test]
     fn degenerate_zero_limits_surface_exhausted() {
-        let sem = Semaphore::new(0, Duration::from_secs(30), None);
+        let sem = Semaphore::new(0, Duration::from_secs(30), None, None);
         assert!(sem.try_acquire().is_none());
         assert!(sem.acquire().is_err(), "zero concurrency must not hang");
 
         let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
-        let sem = Semaphore::new(5, Duration::from_secs(30), Some(window));
+        let sem = Semaphore::new(5, Duration::from_secs(30), Some(window), None);
         assert!(sem.try_acquire().is_none());
         assert!(sem.acquire().is_err(), "zero RPM must not hang");
+
+        // A bounded queue never turns a degenerate config into `Overloaded`
+        // or a hang: exhaustion comes first, whatever the bound says.
+        for bound in [Some(0), Some(2)] {
+            let sem = Semaphore::new(0, Duration::from_secs(30), None, bound);
+            assert!(matches!(
+                sem.acquire(),
+                Err(crate::AcquireError::Exhausted(_))
+            ));
+            let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
+            let sem = Semaphore::new(5, Duration::from_secs(30), Some(window), bound);
+            assert!(matches!(
+                sem.acquire(),
+                Err(crate::AcquireError::Exhausted(_))
+            ));
+        }
     }
 }

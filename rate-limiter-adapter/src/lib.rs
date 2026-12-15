@@ -31,6 +31,18 @@
 //! each through the signal it registered in the ticket queue, never a storm
 //! and never a wake aimed at the wrong waiter.
 //!
+//! # Bounded waiter queue
+//!
+//! [`Config::max_waiters`] caps how many callers may park: with
+//! `Some(n)` the ticket queue never holds more than `n` waiters. A caller
+//! that cannot be admitted immediately and finds the queue full is refused
+//! at once with [`AcquireError::Overloaded`] — it takes no ticket, no
+//! capacity and no rate budget. `Some(0)` never parks: every caller that
+//! cannot be admitted immediately is refused. The default (`None`) is
+//! unbounded, the pre-bound behaviour. A degenerate zero-limit
+//! configuration keeps surfacing [`AcquireError::Exhausted`] — never
+//! `Overloaded`, never a hang — whatever the bound says.
+//!
 //! A head waiter blocked *only* by the rate budget holds the head position
 //! (head-of-line): a capacity-ready waiter behind it waits its turn. This
 //! cannot deadlock — the sliding window always frees a grant at a finite,
@@ -142,6 +154,14 @@ pub struct Config {
     /// Length of the request-rate window. Defaults to one minute. Must be
     /// greater than zero.
     pub rate_window: Duration,
+    /// Bound on the parked waiter queue. `None` (the default) is
+    /// unbounded — every caller that cannot be admitted immediately parks
+    /// and waits its turn. `Some(n)` caps the queue at `n` parked waiters:
+    /// a caller that cannot be admitted immediately and finds the queue
+    /// full is refused at once with [`AcquireError::Overloaded`], taking
+    /// no ticket, no capacity and no rate budget. `Some(0)` never parks:
+    /// every caller that cannot be admitted immediately is refused.
+    pub max_waiters: Option<usize>,
 }
 
 impl Config {
@@ -158,6 +178,7 @@ impl Default for Config {
             slot_ttl: Duration::from_secs(10),
             max_requests_per_minute: None,
             rate_window: DEFAULT_RATE_WINDOW,
+            max_waiters: None,
         }
     }
 }
@@ -169,6 +190,7 @@ pub struct Builder {
     slot_ttl: Duration,
     max_requests_per_minute: Option<usize>,
     rate_window: Duration,
+    max_waiters: Option<usize>,
 }
 
 impl Builder {
@@ -205,6 +227,17 @@ impl Builder {
     /// greater than zero: a zero window would never admit a grant.
     pub fn rate_window(mut self, value: Duration) -> Self {
         self.rate_window = value;
+        self
+    }
+
+    /// Bound the parked waiter queue. `Some(n)`: the queue never holds
+    /// more than `n` parked waiters, and a caller that cannot be admitted
+    /// immediately and finds the queue full is refused at once with
+    /// [`AcquireError::Overloaded`] (no ticket, no capacity, no rate
+    /// budget). `Some(0)` never parks. Leave it unset (`None`, the
+    /// default) for the unbounded queue.
+    pub fn max_waiters(mut self, value: usize) -> Self {
+        self.max_waiters = Some(value);
         self
     }
 
@@ -257,6 +290,7 @@ impl Builder {
             slot_ttl: self.slot_ttl,
             max_requests_per_minute: self.max_requests_per_minute,
             rate_window: self.rate_window,
+            max_waiters: self.max_waiters,
         })
     }
 }
@@ -268,6 +302,7 @@ impl Default for Builder {
             slot_ttl: Duration::from_secs(10),
             max_requests_per_minute: None,
             rate_window: DEFAULT_RATE_WINDOW,
+            max_waiters: None,
         }
     }
 }
@@ -373,6 +408,60 @@ impl std::fmt::Display for ExhaustedError {
 
 impl std::error::Error for ExhaustedError {}
 
+/// Error returned when a bounded waiter queue is full and a caller that
+/// cannot be admitted immediately is refused at once.
+///
+/// The refusal takes no ticket, no capacity and no rate budget: the caller
+/// is shed before it ever joins the queue. Unreachable while
+/// [`Config::max_waiters`] is `None` (the unbounded default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverloadedError {
+    /// The configured `max_waiters` bound — the number of parked waiters
+    /// that filled the queue.
+    pub max_waiters: usize,
+}
+
+impl std::fmt::Display for OverloadedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rate limiter overloaded: the wait queue is full ({} waiters parked, \
+             max_waiters={}); the request was refused without a ticket, capacity \
+             or rate token",
+            self.max_waiters, self.max_waiters
+        )
+    }
+}
+
+impl std::error::Error for OverloadedError {}
+
+/// The error contract of the blocking acquire paths
+/// ([`RateLimiter::acquire`] / [`RateLimiter::try_acquire_for`]).
+#[derive(Debug)]
+pub enum AcquireError {
+    /// The configuration can never admit a request (degenerate zero-limit
+    /// setup). Unreachable through a validated builder; never a hang.
+    Exhausted(ExhaustedError),
+    /// The bounded waiter queue (`Config::max_waiters`) is full: the caller
+    /// is refused at once, with no ticket, capacity or rate budget spent.
+    Overloaded(OverloadedError),
+    /// A bounded acquire (`try_acquire_for`) gave up before a slot was
+    /// granted; it consumed no rate token.
+    TimedOut(AcquireTimeout),
+}
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AcquireError::Exhausted(err) => err.fmt(f),
+            AcquireError::Overloaded(err) => err.fmt(f),
+            AcquireError::TimedOut(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AcquireError {}
+
 /// Error returned when a bounded acquire gives up before a slot is granted.
 ///
 /// Giving up never consumes a rate token: a token is recorded only when a
@@ -445,14 +534,25 @@ impl RateLimiter {
             .max_requests_per_minute
             .map(|limit| window::SlidingWindow::new(limit, config.rate_window));
         Self {
-            semaphore: semaphore::Semaphore::new(config.max_concurrent, config.slot_ttl, rpm),
+            semaphore: semaphore::Semaphore::new(
+                config.max_concurrent,
+                config.slot_ttl,
+                rpm,
+                config.max_waiters,
+            ),
         }
     }
 
     /// Acquire a slot. Blocks until one is available, in strict ticket
     /// order (FIFO): this waiter may admit only while it holds the lowest
     /// outstanding ticket and both capacity and rate budget allow.
-    pub fn acquire(&self) -> Result<Slot, ExhaustedError> {
+    ///
+    /// With a bounded queue ([`Config::max_waiters`]), a caller that cannot
+    /// be admitted immediately and finds the parked queue full is refused
+    /// at once with [`AcquireError::Overloaded`] — no ticket, no capacity,
+    /// no rate budget. A degenerate zero-limit configuration still surfaces
+    /// [`AcquireError::Exhausted`], never a hang.
+    pub fn acquire(&self) -> Result<Slot, AcquireError> {
         self.semaphore.acquire()
     }
 
@@ -468,9 +568,12 @@ impl RateLimiter {
     ///
     /// The timeout is measured on the monotonic clock and covers waiting for
     /// BOTH capacity and the rate budget. Giving up returns
-    /// [`AcquireTimeout`], never consumes a rate token, and retires the
-    /// waiter's ticket without leaking or stalling the queue.
-    pub fn try_acquire_for(&self, timeout: Duration) -> Result<Slot, AcquireTimeout> {
+    /// [`AcquireError::TimedOut`], never consumes a rate token, and retires
+    /// the waiter's ticket without leaking or stalling the queue. With a
+    /// bounded queue ([`Config::max_waiters`]), a caller that cannot be
+    /// admitted immediately and finds the parked queue full is refused at
+    /// once with [`AcquireError::Overloaded`] instead of parking.
+    pub fn try_acquire_for(&self, timeout: Duration) -> Result<Slot, AcquireError> {
         self.semaphore.acquire_for(timeout)
     }
 

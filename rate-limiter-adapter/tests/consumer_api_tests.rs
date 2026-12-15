@@ -14,7 +14,7 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{AcquireTimeout, Config, ConfigError, RateLimiter};
+use jai_inference_rate_limiter_adapter::{AcquireError, Config, ConfigError, RateLimiter};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -160,7 +160,7 @@ fn bounded_acquisition_returns_acquire_timeout_instead_of_hanging() {
     let result = rl.try_acquire_for(Duration::from_millis(100));
     let elapsed = started.elapsed();
 
-    assert!(matches!(result, Err(AcquireTimeout)));
+    assert!(matches!(result, Err(AcquireError::TimedOut(_))));
     assert!(
         elapsed >= Duration::from_millis(100),
         "the bounded acquire must wait for its whole timeout, gave up after {elapsed:?}"

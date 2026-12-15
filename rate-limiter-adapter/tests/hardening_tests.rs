@@ -8,7 +8,7 @@
 mod common;
 
 use common::thread_budget;
-use jai_inference_rate_limiter_adapter::{AcquireTimeout, Config, ConfigError, RateLimiter};
+use jai_inference_rate_limiter_adapter::{AcquireError, Config, ConfigError, RateLimiter};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ fn try_acquire_for_times_out_without_consuming_rate_budget() {
 
     // Real clock: the timeout is measured against Instant.
     let result = rl.try_acquire_for(Duration::from_millis(50));
-    assert!(matches!(result, Err(AcquireTimeout)));
+    assert!(matches!(result, Err(AcquireError::TimedOut(_))));
 
     // The timed-out caller consumed no rate token.
     let s = rl.stats();

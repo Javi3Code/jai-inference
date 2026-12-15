@@ -1099,8 +1099,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Acquire a rate-limit lease for forwarding one request. Blocks while the
-/// limiter is at capacity (backpressure). `Err` only for a misconfigured
-/// (zero-limit) setup, which the proxy answers with 503 instead of hanging.
+/// limiter is at capacity (backpressure). `Err` carries the limiter's
+/// `AcquireError` rendered to text: `Exhausted` for a misconfigured
+/// (zero-limit) setup, or `Overloaded` when a bounded `max_waiters` queue
+/// is full — both answered with 503 instead of hanging. The proxy leaves
+/// `max_waiters` unset (unbounded queue), so only `Exhausted` can occur
+/// until the limits layer wires the bound (feature phase 1, S9).
 fn acquire_lease(
     limiter: &RateLimiter,
 ) -> Result<jai_inference_rate_limiter_adapter::Slot, String> {

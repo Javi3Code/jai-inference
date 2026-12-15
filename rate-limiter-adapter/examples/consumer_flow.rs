@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Everything here comes from the crate root (`Config`, `ConfigError`,
-//! `RateLimiter`, `AcquireTimeout`) plus `std`: no internals, no `unsafe`,
+//! `RateLimiter`, `AcquireError`) plus `std`: no internals, no `unsafe`,
 //! no third-party crates. It is the same flow the integration test
 //! `tests/consumer_api_tests.rs` asserts.
 //!
@@ -21,7 +21,7 @@
 //!   reclaim frees logical capacity only. Enforcing the real HTTP timeout is
 //!   the caller's job.
 
-use jai_inference_rate_limiter_adapter::{AcquireTimeout, Config, RateLimiter};
+use jai_inference_rate_limiter_adapter::{AcquireError, Config, RateLimiter};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -107,10 +107,10 @@ fn lease_lifecycle() {
     println!();
 }
 
-/// A bounded acquisition gives up with `AcquireTimeout` instead of hanging,
-/// and consumes no rate token by doing so.
+/// A bounded acquisition gives up with `AcquireError::TimedOut` instead of
+/// hanging, and consumes no rate token by doing so.
 fn acquisition_timeout() {
-    println!("3. try_acquire_for() times out with AcquireTimeout");
+    println!("3. try_acquire_for() times out with AcquireError::TimedOut");
 
     let config = Config::builder()
         .max_concurrent(1)
@@ -125,12 +125,13 @@ fn acquisition_timeout() {
     let started = Instant::now();
     match rl.try_acquire_for(Duration::from_millis(150)) {
         Ok(_) => println!("   unexpected: capacity was granted while this thread holds it"),
-        Err(AcquireTimeout) => {
+        Err(AcquireError::TimedOut(_)) => {
             println!(
-                "   Err(AcquireTimeout) after {:?} (asked for 150ms)",
+                "   Err(AcquireError::TimedOut) after {:?} (asked for 150ms)",
                 started.elapsed()
             )
         }
+        Err(other) => println!("   unexpected error variant: {other}"),
     }
     report("after the timeout", &rl);
     drop(held);

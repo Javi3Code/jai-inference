@@ -11,7 +11,7 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{AcquireTimeout, Config, RateLimiter};
+use jai_inference_rate_limiter_adapter::{AcquireError, Config, RateLimiter};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -152,7 +152,7 @@ fn timed_out_waiter_retires_its_ticket_without_stalling_the_queue() {
     let w1 = common::spawn_bounded(move || rl_w1.try_acquire_for(Duration::from_millis(120)));
     wait_for_parked(&rl, 1);
     assert!(
-        matches!(w1.join().expect("W1"), Err(AcquireTimeout)),
+        matches!(w1.join().expect("W1"), Err(AcquireError::TimedOut(_))),
         "the bounded acquire must time out while the holder keeps the slot"
     );
 

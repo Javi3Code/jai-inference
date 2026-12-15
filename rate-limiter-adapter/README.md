@@ -27,7 +27,7 @@ let config = Config::builder()
 let rl = RateLimiter::new(config);
 
 // Unbounded, or bounded: waits for BOTH capacity and rate budget, gives up
-// with `AcquireTimeout` without consuming a rate token:
+// with `AcquireError::TimedOut` without consuming a rate token:
 let slot = rl.try_acquire_for(Duration::from_secs(2)).expect("acquired");
 
 slot.extend(Duration::from_secs(60)); // a request that legitimately runs long
@@ -38,15 +38,18 @@ let s = rl.stats(); // active, available, waiting, expired_total, rpm_used, rpm_
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
-`RateLimiter`, `Slot`, `Stats`, `AcquireTimeout`, `ExhaustedError`.
+`RateLimiter`, `Slot`, `Stats`, `AcquireError`, `AcquireTimeout`,
+`OverloadedError`, `ExhaustedError`.
 
 ## Errors a caller must handle
 
 | Type | Returned by | Meaning |
 | --- | --- | --- |
 | `ConfigError` | `Builder::try_build()` | a degenerate configuration, one variant per rejected field |
-| `AcquireTimeout` | `RateLimiter::try_acquire_for()` | no slot granted before the deadline; consumes no rate token |
-| `ExhaustedError` | `RateLimiter::acquire()` | unreachable through a validated builder |
+| `AcquireError` | `RateLimiter::acquire()` / `RateLimiter::try_acquire_for()` | the acquire error contract: `Exhausted`, `Overloaded` or `TimedOut` |
+| `OverloadedError` | inside `AcquireError::Overloaded` | the bounded wait queue (`Config.max_waiters`) is full: refused at once, no ticket, no capacity, no rate token |
+| `AcquireTimeout` | inside `AcquireError::TimedOut` | no slot granted before the deadline; consumes no rate token |
+| `ExhaustedError` | inside `AcquireError::Exhausted` | unreachable through a validated builder |
 
 `None` for `max_requests_per_minute` means no rate limit. Use `try_build()` and
 handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
@@ -60,6 +63,13 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   extended after its lease was reclaimed is a no-op.
 - **FIFO-fair.** Blocking waiters take capacity strictly in ticket order;
   `try_acquire` never takes capacity while a waiter is parked.
+- **A bounded waiter queue sheds instead of growing.** `Config.max_waiters`
+  (`Option<usize>`, default `None` = unbounded) caps the parked queue: a caller
+  that cannot be admitted immediately and finds the queue full is refused at
+  once with `AcquireError::Overloaded` — no ticket, no capacity, no rate token,
+  queue length unchanged. `Some(0)` never parks. A degenerate zero-limit
+  configuration still surfaces `ExhaustedError` — never `Overloaded`, never a
+  hang.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
 
 ## Thread budget and benchmarks
