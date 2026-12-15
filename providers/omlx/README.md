@@ -138,19 +138,32 @@ headers and credentials are never logged.
   taking a concurrency lease, and on completion the real charge is settled from
   the upstream usage block (or the same heuristic over the response body).
   Beyond a limit a request **blocks** (backpressure), it does not fail. The
-  exception is `serve.max_connections` (config file or `OMLX_SERVE_JSON`,
-  default unset): beyond it a connection is answered `503`. Upstream failures
-  are `502`.
+  exceptions are `serve.max_connections` (config file or `OMLX_SERVE_JSON`,
+  default unset): beyond it a connection is answered `503`; and a bounded
+  `limits.max_waiters` queue: a caller that would have to park into a full
+  queue is shed at once with `503` + `Retry-After: 1`. Upstream failures are
+  `502`. The limiter also carries the R6 enforcement surface: `limits.mode`
+  (`"enforce"` default, `"shadow"` admits every request immediately while
+  keeping the accounting), `limits.enforce_permille` (`0..=1000`, default
+  `1000`: the fraction of admissions enforcement applies to, evenly spread)
+  and the runtime kill switch (`RateLimiter::set_enforced`, not wired to a
+  config key). An unknown `mode` or an out-of-range permille fails startup
+  with an actionable message naming the key.
 - **Backpressure headers**: responses that reached the limiter carry
-  `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`).
-  `/healthz` and `/stats` answer locally, unthrottled and without a slot;
-  `/stats` reports `requests_served`, `errors`, a bounded recent window
+  `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`);
+  a shed lease refusal also carries `Retry-After: 1`. `/healthz` and `/stats`
+  answer locally, unthrottled and without a slot; `/stats` reports
+  `requests_served`, `errors`, a bounded recent window
   (`count`, `avg_ttft_ms`, `min_ttft_ms`, `avg_tok_s` over the last 64
-  requests), the limiter snapshot and the token reservation.
+  requests), the limiter snapshot — `in_use`, `max_concurrent`, plus the
+  adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
+  `shadow_blocked_total`, `wait_nanos_total`, `oldest_wait_ms` and
+  `enforced` (the kill-switch state) — and the token reservation.
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 `limits` > defaults (`max_concurrent: 16`, no RPM cap, no token cap, `slot_ttl:
-600s` = the read timeout).
+600s` = the read timeout, no waiter-queue bound, `mode: "enforce"`,
+`enforce_permille: 1000`).
 
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.
@@ -182,7 +195,7 @@ fills `model` only if the server answers.
 | `api_key_from` / `api_key` | a `<path>#<json-pointer>` or plain file holding the key / a literal key (not recommended, it gets copied around) |
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
-| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600) |
+| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unbounded), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`) |
 | `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound) |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,

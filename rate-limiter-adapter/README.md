@@ -7,9 +7,9 @@ external dependencies: `std::sync` and `std::time` only.
 Acquire a `Slot`, hold it during the request, drop it when done. A lease older
 than `slot_ttl` is a zombie: it is reclaimed lazily on acquire (or by
 `reclaim()`) so the pool never starves, and the pool never exceeds
-`max_concurrent`. A long-running request renews its lease with `Slot::extend`.
-RPM limiting is optional and composed with concurrency: a request needs both
-free capacity and rate budget.
+`max_concurrent` in enforced mode. A long-running request renews its lease with
+`Slot::extend`. RPM limiting is optional and composed with concurrency: a request
+needs both free capacity and rate budget.
 
 ## Use it
 
@@ -34,12 +34,27 @@ slot.extend(Duration::from_secs(60)); // a request that legitimately runs long
 // ... make the inference request ...
 drop(slot); // returns the slot to the pool
 
+// Shadow mode (R6): every request is admitted immediately — never parked,
+// shed or timed out — while the lease is still tracked and the rate token
+// still recorded. The kill switch flips enforcement at runtime.
+let shadow = RateLimiter::new(
+    Config::builder()
+        .max_concurrent(2)
+        .mode(Mode::Shadow)
+        .try_build()
+        .expect("valid configuration"),
+);
+let _probe = shadow.acquire().expect("shadow never refuses");
+shadow.set_enforced(false); // every later acquire takes the shadow path
+assert!(!shadow.is_enforced());
+
 let s = rl.stats(); // active, available, waiting, expired_total, rpm_used, rpm_limit,
-                    // admitted_total, shed_total, timed_out_total, wait_nanos_total, oldest_wait
+                    // admitted_total, shed_total, timed_out_total, shadow_blocked_total,
+                    // wait_nanos_total, oldest_wait
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
-`RateLimiter`, `Slot`, `Stats`, `AcquireError`, `AcquireTimeout`,
+`Mode`, `RateLimiter`, `Slot`, `Stats`, `AcquireError`, `AcquireTimeout`,
 `OverloadedError`, `ExhaustedError`.
 
 ## Errors a caller must handle
@@ -72,6 +87,21 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   configuration still surfaces `ExhaustedError` — never `Overloaded`, never a
   hang.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
+- **Shadow mode, the enforce fraction, and the kill switch (R6).** Enforcement
+  is a decision: an acquire is enforced when `mode == Mode::Enforce`, the
+  runtime kill switch (`set_enforced`/`is_enforced`, initially on) is on, and
+  the deterministic `enforce_permille` sample (default `1000`, valid `0..=1000`,
+  out of range rejected by `try_build` naming the key) selects it — with a
+  monotonic sequence counter `n`, enforced when
+  `floor((n+1)*p/1000) > floor(n*p/1000)`: `p=1000` always, `p=0` never,
+  `p=500` every other admission, evenly spread. An unenforced acquire is
+  admitted immediately — never parks, never sheds, never times out — yet the
+  lease is still tracked (TTL, generation-guarded drop, reclaim) and a rate
+  token is still recorded while the window has room.
+  `Stats.shadow_blocked_total` counts admissions whose enforced decision would
+  have refused at that instant (capacity or RPM budget already exhausted).
+  **Documented exception:** `in_use <= max_concurrent` holds in enforced mode;
+  shadow admissions may exceed it and `available` saturates to 0.
 - **Extended stats (R7).** `Stats` gained five additive fields: `admitted_total`
   (successful grants from every acquire path), `shed_total` (callers refused at
   once because the bounded wait queue was full), `timed_out_total` (bounded

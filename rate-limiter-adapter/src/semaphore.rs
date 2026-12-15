@@ -71,6 +71,24 @@
 //! RPM limit) are exempt from the bound: they keep surfacing
 //! `AcquireError::Exhausted`, never `Overloaded`, never a hang.
 //!
+//! # Shadow mode: the unenforced acquire path
+//!
+//! Every acquire path first asks the effective enforcement question (R6):
+//! mode `Enforce` AND the runtime kill switch on AND the deterministic
+//! `enforce_permille` sample selects the request (`sample_admitted`). When
+//! the decision is not enforced, `admit_shadow_locked` admits immediately
+//! — never parks, never sheds, never times out — while keeping the full
+//! lease accounting: the lease carries a TTL deadline and a generation
+//! (so reclaim and the generation-guarded drop apply), a rate token is
+//! recorded while the RPM window has room, and `shadow_blocked_total`
+//! counts the admissions whose enforced decision would have refused at
+//! that instant (capacity or RPM budget already exhausted before the
+//! grant). This is the documented exception to `in_use <= max_concurrent`:
+//! shadow admissions may exceed it and `available` saturates to 0. The
+//! anti-barge rule of `try_acquire` protects enforced fairness; with
+//! enforcement off there is none left to protect, so an unenforced
+//! `try_acquire` admits immediately even with waiters parked.
+//!
 //! # Reclamation is not cancellation
 //!
 //! A reclaimed lease is **not** proof that the underlying request stopped.
@@ -79,7 +97,7 @@
 //! the caller's responsibility (see the crate docs).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -221,10 +239,22 @@ struct Pool {
     /// zero RPM limit): such a configuration surfaces exhaustion instead
     /// of parking or shedding, whatever `max_waiters` says.
     never_admits: bool,
+    /// R6 enforcement mode: `Shadow` never enforces; every acquire takes
+    /// the shadow path (`admit_shadow_locked`).
+    mode: crate::Mode,
+    /// R6 enforce fraction in permille (`0..=1000`), validated by the
+    /// builder; the deterministic sample consumes the sequence counter.
+    enforce_permille: u16,
+    /// R6 runtime kill switch (S8): initially on; off sends every later
+    /// acquire down the shadow path. Atomic and lock-free.
+    enforced: AtomicBool,
+    /// Monotonic sampling counter for the `enforce_permille` sample (S6):
+    /// each sampled acquire consumes one step, starting at 0.
+    sequence: AtomicU64,
     /// Cumulative count of reclaimed (zombie) leases.
     expired_total: AtomicUsize,
     /// Cumulative count of successful grants from every acquire path
-    /// (R7 `Stats.admitted_total`).
+    /// (R7 `Stats.admitted_total`), shadow admissions included.
     admitted_total: AtomicU64,
     /// Cumulative count of callers refused at once because the bounded
     /// waiter queue was full (R7 `Stats.shed_total`).
@@ -232,6 +262,9 @@ struct Pool {
     /// Cumulative count of bounded acquires that gave up before a slot
     /// was granted (R7 `Stats.timed_out_total`).
     timed_out_total: AtomicU64,
+    /// Cumulative count of shadow admissions whose enforced decision would
+    /// have refused at that instant (R6 `Stats.shadow_blocked_total`).
+    shadow_blocked_total: AtomicU64,
     /// Saturating sum of the parked time of waiters that were later
     /// admitted, in nanoseconds (R7 `Stats.wait_nanos_total`).
     wait_nanos_total: AtomicU64,
@@ -245,6 +278,8 @@ impl Pool {
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
         max_waiters: Option<usize>,
+        mode: crate::Mode,
+        enforce_permille: u16,
     ) -> Self {
         let never_admits =
             max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
@@ -262,10 +297,15 @@ impl Pool {
             rpm,
             max_waiters,
             never_admits,
+            mode,
+            enforce_permille,
+            enforced: AtomicBool::new(true),
+            sequence: AtomicU64::new(0),
             expired_total: AtomicUsize::new(0),
             admitted_total: AtomicU64::new(0),
             shed_total: AtomicU64::new(0),
             timed_out_total: AtomicU64::new(0),
+            shadow_blocked_total: AtomicU64::new(0),
             wait_nanos_total: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
         }
@@ -442,15 +482,93 @@ impl Pool {
         }
     }
 
+    /// R6 effective enforcement (S6/S8): mode `Enforce` AND the runtime
+    /// kill switch on AND the deterministic sample selects this request.
+    /// The sample consumes one step of the monotonic sequence counter only
+    /// when mode and switch allow enforcement, so shadow admissions never
+    /// disturb the enforced sampling pattern.
+    fn enforced_decision(&self) -> bool {
+        self.enforced.load(Ordering::Relaxed)
+            && self.mode == crate::Mode::Enforce
+            && self.sample_admitted()
+    }
+
+    /// The deterministic permille sample (S6): with a monotonic sequence
+    /// counter `n` starting at 0, the request is enforced when
+    /// `floor((n+1)*p/1000) > floor(n*p/1000)` — `p=1000` always, `p=0`
+    /// never, `p=500` every other admission (the first admission sees
+    /// `n=0`, so the pattern alternates starting unenforced), evenly
+    /// spread. u128 arithmetic: no counter value can overflow.
+    fn sample_admitted(&self) -> bool {
+        let n = u128::from(self.sequence.fetch_add(1, Ordering::Relaxed));
+        let p = u128::from(self.enforce_permille);
+        (n + 1) * p / 1000 > n * p / 1000
+    }
+
+    /// R6 shadow admission (S7): admit immediately — never parks, never
+    /// sheds, never times out. The lease is a full lease (TTL deadline,
+    /// generation-guarded drop, lazy reclaim); a rate token is recorded
+    /// while the window has room. Counts `shadow_blocked_total` when the
+    /// enforced decision would have refused at this instant: capacity
+    /// already full, or the RPM window already at its limit — both read
+    /// before the grant, one count per admission.
+    ///
+    /// Caller holds the lock. This is the documented exception to
+    /// `in_use <= max_concurrent`: `in_use` may grow past the limit and
+    /// `available` saturates to 0.
+    fn admit_shadow_locked(&self, state: &mut PoolState, now: Instant) -> (usize, u64) {
+        let capacity_full = state.in_use >= self.max_concurrent;
+        let budget_full = match &self.rpm {
+            Some(window) => window.remaining(now) == 0,
+            None => false,
+        };
+        if let Some(window) = &self.rpm {
+            // Still record a token: while the window has room the shadow
+            // request pays for it like any grant; when it is full the
+            // record fails and that refusal is exactly what `budget_full`
+            // counts.
+            let _ = window.try_record(now);
+        }
+        if capacity_full || budget_full {
+            self.shadow_blocked_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let lease = Self::start_lease_locked(state, self.slot_ttl, now);
+        // A shadow admission is a successful grant like any other.
+        self.admitted_total.fetch_add(1, Ordering::Relaxed);
+        lease
+    }
+
+    /// R6 runtime kill switch (S8). Atomic: never blocks an in-flight
+    /// acquire; waiters already parked keep their bounded park.
+    fn set_enforced(&self, enforced: bool) {
+        self.enforced.store(enforced, Ordering::Relaxed);
+    }
+
+    /// The runtime kill switch state (S8): `true` while switched on (the
+    /// initial state). Reports the switch, not any acquire's effective
+    /// decision.
+    fn is_enforced(&self) -> bool {
+        self.enforced.load(Ordering::Relaxed)
+    }
+
     /// Try to acquire without blocking. Refuses while any waiter is parked:
     /// this path may never barge ahead of the ticket queue (S4 fairness),
     /// so it returns `None` ("would block") instead of taking capacity from
     /// under a parked waiter.
+    ///
+    /// The anti-barge rule protects enforced fairness: an unenforced
+    /// acquire (R6 shadow path) admits immediately even with waiters
+    /// parked — with enforcement off there is no fairness left to protect.
     fn try_acquire(&self) -> Option<(usize, u64)> {
         let mut state = Self::lock_state(&self.state);
         let now = Instant::now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if !self.enforced_decision() {
+            // R6: an unenforced decision is admitted immediately (S7) —
+            // never parks, never sheds, never times out.
+            return Some(self.admit_shadow_locked(&mut state, now));
+        }
         if !state.queue.is_empty() {
             // A parked waiter holds claim to the next capacity; taking it
             // here would starve the queue.
@@ -489,6 +607,12 @@ impl Pool {
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if reclaimed > 0 {
             Self::wake_admissible(self, &state, now);
+        }
+        if !self.enforced_decision() {
+            // R6: an unenforced decision is admitted immediately (S7) —
+            // before the shed check, so a shadow caller is never shed, and
+            // before the ticket registration, so it never parks.
+            return Ok(self.admit_shadow_locked(&mut state, now));
         }
         if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
             // R7: a caller refused at once by the bounded queue counts as
@@ -611,6 +735,12 @@ impl Pool {
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if reclaimed > 0 {
             Self::wake_admissible(self, &state, now);
+        }
+        if !self.enforced_decision() {
+            // R6: an unenforced decision is admitted immediately (S7) —
+            // before the shed check and before the deadline logic, so a
+            // shadow caller is never shed and never times out.
+            return Ok(self.admit_shadow_locked(&mut state, now));
         }
         if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
             // R7: a caller refused at once by the bounded queue counts as
@@ -793,6 +923,7 @@ impl Pool {
             admitted_total: self.admitted_total.load(Ordering::Relaxed),
             shed_total: self.shed_total.load(Ordering::Relaxed),
             timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
+            shadow_blocked_total: self.shadow_blocked_total.load(Ordering::Relaxed),
             wait_nanos_total: self.wait_nanos_total.load(Ordering::Relaxed),
             oldest_wait,
         }
@@ -808,6 +939,9 @@ impl std::fmt::Debug for Pool {
         f.debug_struct("Pool")
             .field("max_concurrent", &self.max_concurrent)
             .field("slot_ttl", &self.slot_ttl)
+            .field("mode", &self.mode)
+            .field("enforce_permille", &self.enforce_permille)
+            .field("enforced", &self.enforced.load(Ordering::Relaxed))
             .field("in_use", &state.in_use)
             .field("queued_waiters", &state.queue.len())
             .field("waiting", &self.waiting.load(Ordering::Relaxed))
@@ -832,8 +966,17 @@ impl Semaphore {
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
         max_waiters: Option<usize>,
+        mode: crate::Mode,
+        enforce_permille: u16,
     ) -> Self {
-        let pool = Arc::new(Pool::new(max_concurrent, slot_ttl, rpm, max_waiters));
+        let pool = Arc::new(Pool::new(
+            max_concurrent,
+            slot_ttl,
+            rpm,
+            max_waiters,
+            mode,
+            enforce_permille,
+        ));
         Self { pool }
     }
 
@@ -889,6 +1032,17 @@ impl Semaphore {
     pub fn stats(&self) -> crate::Stats {
         self.pool.stats()
     }
+
+    /// R6 runtime kill switch (S8): off sends every later acquire down the
+    /// shadow path; on restores enforcement subject to mode and sample.
+    pub fn set_enforced(&self, enforced: bool) {
+        self.pool.set_enforced(enforced);
+    }
+
+    /// The runtime kill switch state (S8): `true` while switched on.
+    pub fn is_enforced(&self) -> bool {
+        self.pool.is_enforced()
+    }
 }
 
 #[cfg(test)]
@@ -899,7 +1053,14 @@ mod regression_specs {
     /// bounded by max_concurrent across zombie cycles (verifier blocker).
     #[test]
     fn reclaim_returns_ids_to_free_list() {
-        let sem = Semaphore::new(2, Duration::from_millis(20), None, None);
+        let sem = Semaphore::new(
+            2,
+            Duration::from_millis(20),
+            None,
+            None,
+            crate::Mode::Enforce,
+            1000,
+        );
         let _s1 = sem.try_acquire().unwrap();
         let _s2 = sem.try_acquire().unwrap();
         std::thread::sleep(Duration::from_millis(60));
@@ -928,25 +1089,53 @@ mod regression_specs {
     /// Zero limits must surface exhaustion instead of parking forever.
     #[test]
     fn degenerate_zero_limits_surface_exhausted() {
-        let sem = Semaphore::new(0, Duration::from_secs(30), None, None);
+        let sem = Semaphore::new(
+            0,
+            Duration::from_secs(30),
+            None,
+            None,
+            crate::Mode::Enforce,
+            1000,
+        );
         assert!(sem.try_acquire().is_none());
         assert!(sem.acquire().is_err(), "zero concurrency must not hang");
 
         let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
-        let sem = Semaphore::new(5, Duration::from_secs(30), Some(window), None);
+        let sem = Semaphore::new(
+            5,
+            Duration::from_secs(30),
+            Some(window),
+            None,
+            crate::Mode::Enforce,
+            1000,
+        );
         assert!(sem.try_acquire().is_none());
         assert!(sem.acquire().is_err(), "zero RPM must not hang");
 
         // A bounded queue never turns a degenerate config into `Overloaded`
         // or a hang: exhaustion comes first, whatever the bound says.
         for bound in [Some(0), Some(2)] {
-            let sem = Semaphore::new(0, Duration::from_secs(30), None, bound);
+            let sem = Semaphore::new(
+                0,
+                Duration::from_secs(30),
+                None,
+                bound,
+                crate::Mode::Enforce,
+                1000,
+            );
             assert!(matches!(
                 sem.acquire(),
                 Err(crate::AcquireError::Exhausted(_))
             ));
             let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
-            let sem = Semaphore::new(5, Duration::from_secs(30), Some(window), bound);
+            let sem = Semaphore::new(
+                5,
+                Duration::from_secs(30),
+                Some(window),
+                bound,
+                crate::Mode::Enforce,
+                1000,
+            );
             assert!(matches!(
                 sem.acquire(),
                 Err(crate::AcquireError::Exhausted(_))

@@ -14,7 +14,7 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{AcquireError, Config, RateLimiter};
+use jai_inference_rate_limiter_adapter::{AcquireError, Config, Mode, RateLimiter};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -336,6 +336,10 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             max_requests_per_minute: None,
             rate_window: Duration::from_secs(60),
             max_waiters: bound,
+            // Enforced mode: the degenerate contract is an enforced-mode
+            // contract — a shadow config would admit instead of exhausting.
+            mode: Mode::Enforce,
+            enforce_permille: 1000,
         };
         let rl = RateLimiter::new(config);
         assert!(
@@ -357,6 +361,8 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             max_requests_per_minute: Some(0),
             rate_window: Duration::from_secs(60),
             max_waiters: bound,
+            mode: Mode::Enforce,
+            enforce_permille: 1000,
         };
         let rl = RateLimiter::new(config);
         assert!(

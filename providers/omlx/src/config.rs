@@ -87,6 +87,19 @@ pub struct Limits {
     pub max_tokens_per_minute: Option<usize>,
     /// How long a lease may be held before reclamation.
     pub slot_ttl: Duration,
+    /// Bound on the parked waiter queue (R4). `None` (the default) is
+    /// unbounded; `Some(n)` sheds a caller that would have to park into a
+    /// full queue with 503 + `Retry-After: 1`; `Some(0)` never parks.
+    pub max_waiters: Option<usize>,
+    /// Enforcement mode (R6): `"enforce"` (the default) or `"shadow"`.
+    /// An unknown value is rejected by [`Limits::try_adapter_config`]
+    /// with an actionable message naming the key and its accepted values.
+    pub mode: String,
+    /// Fraction of admissions enforcement applies to, in permille (R6).
+    /// Default `1000` (every admission); valid `0..=1000`, validated by
+    /// the adapter builder. Values that do not fit a `u16` keep the
+    /// default, like the other out-of-range inputs this layer ignores.
+    pub enforce_permille: u16,
 }
 
 impl Default for Limits {
@@ -96,6 +109,9 @@ impl Default for Limits {
             max_requests_per_minute: None,
             max_tokens_per_minute: None,
             slot_ttl: READ_TIMEOUT,
+            max_waiters: None,
+            mode: "enforce".to_string(),
+            enforce_permille: 1000,
         }
     }
 }
@@ -106,13 +122,30 @@ impl Limits {
     /// A degenerate limit — `max_concurrent` of 0, a zero `slot_ttl` — is
     /// an error naming the key and its accepted range, so `serve` surfaces
     /// it as a startup failure instead of panicking or building a pool
-    /// that admits nothing forever.
+    /// that admits nothing forever. An unknown `mode` is rejected the same
+    /// way, naming `"enforce"` and `"shadow"`; the adapter builder rejects
+    /// an `enforce_permille` outside `0..=1000` naming the key.
     pub fn try_adapter_config(&self) -> Result<jai_inference_rate_limiter_adapter::Config, String> {
+        let mode = match self.mode.as_str() {
+            "enforce" => jai_inference_rate_limiter_adapter::Mode::Enforce,
+            "shadow" => jai_inference_rate_limiter_adapter::Mode::Shadow,
+            other => {
+                return Err(format!(
+                    "invalid limits configuration: mode must be \"enforce\" or \"shadow\" \
+                     (got {other:?})"
+                ))
+            }
+        };
         let mut builder = jai_inference_rate_limiter_adapter::Config::builder()
             .max_concurrent(self.max_concurrent)
-            .slot_ttl(self.slot_ttl);
+            .slot_ttl(self.slot_ttl)
+            .mode(mode)
+            .enforce_permille(self.enforce_permille);
         if let Some(rpm) = self.max_requests_per_minute {
             builder = builder.max_requests_per_minute(rpm);
+        }
+        if let Some(max_waiters) = self.max_waiters {
+            builder = builder.max_waiters(max_waiters);
         }
         builder
             .try_build()
@@ -215,6 +248,22 @@ fn apply_limits(limits: &mut Limits, value: &Value) {
     }
     if let Some(secs) = value.get("slot_ttl_secs").and_then(Value::as_u64) {
         limits.slot_ttl = Duration::from_secs(secs);
+    }
+    // R6 wiring (S9): the queue bound, the enforcement mode and the
+    // enforce fraction, layered like the rest. An unknown mode string is
+    // kept as-is and rejected by `try_adapter_config` with an actionable
+    // message; a permille that does not fit a `u16` keeps the default,
+    // like the other out-of-range inputs this layer ignores.
+    if let Some(waiters) = value.get("max_waiters").and_then(Value::as_u64) {
+        limits.max_waiters = Some(waiters as usize);
+    }
+    if let Some(mode) = value.get("mode").and_then(Value::as_str) {
+        limits.mode = mode.to_string();
+    }
+    if let Some(permille) = value.get("enforce_permille").and_then(Value::as_u64) {
+        if permille <= u16::MAX as u64 {
+            limits.enforce_permille = permille as u16;
+        }
     }
 }
 
@@ -1196,6 +1245,100 @@ mod tests {
         let file = json!({"limits": {"max_concurrent": 0}});
         let limits = decide_limits(None, Some(&file));
         assert_eq!(limits.max_concurrent, 0);
+    }
+
+    /// R6 wiring: the limits object gains `max_waiters`, `mode` and
+    /// `enforce_permille`, layered like the rest (env > file > defaults)
+    /// and passed through to the adapter config.
+    #[test]
+    fn r6_limits_round_trip_through_the_layers() {
+        // Defaults: unbounded queue, enforce mode, full permille.
+        let limits = Limits::default();
+        assert_eq!(limits.max_waiters, None);
+        assert_eq!(limits.mode, "enforce");
+        assert_eq!(limits.enforce_permille, 1000);
+        let config = limits
+            .try_adapter_config()
+            .expect("the defaults build a valid adapter config");
+        assert_eq!(
+            config.mode,
+            jai_inference_rate_limiter_adapter::Mode::Enforce
+        );
+        assert_eq!(config.enforce_permille, 1000);
+        assert_eq!(config.max_waiters, None);
+
+        // The config file supplies all three.
+        let file = json!({"limits": {
+            "max_waiters": 3,
+            "mode": "shadow",
+            "enforce_permille": 500
+        }});
+        let limits = decide_limits(None, Some(&file));
+        assert_eq!(limits.max_waiters, Some(3));
+        assert_eq!(limits.mode, "shadow");
+        assert_eq!(limits.enforce_permille, 500);
+        let config = limits.try_adapter_config().expect("valid limits");
+        assert_eq!(
+            config.mode,
+            jai_inference_rate_limiter_adapter::Mode::Shadow
+        );
+        assert_eq!(config.enforce_permille, 500);
+        assert_eq!(config.max_waiters, Some(3));
+
+        // Environment wins per field; untouched fields survive from the file.
+        let env = json!({"limits": {"mode": "enforce", "enforce_permille": 250}});
+        let limits = decide_limits(Some(&env), Some(&file));
+        assert_eq!(limits.mode, "enforce");
+        assert_eq!(limits.enforce_permille, 250);
+        assert_eq!(
+            limits.max_waiters,
+            Some(3),
+            "an absent env key keeps the file value"
+        );
+
+        // The bare env object shape works too.
+        let env = json!({"max_waiters": 0, "mode": "shadow"});
+        let limits = decide_limits(Some(&env), None);
+        assert_eq!(limits.max_waiters, Some(0));
+        assert_eq!(limits.mode, "shadow");
+    }
+
+    /// An unknown mode is refused with an actionable message naming the key
+    /// and its accepted values; the permille boundaries 0 and 1000 stay
+    /// valid and out-of-range values are refused naming the key.
+    #[test]
+    fn r6_limits_validation_names_the_offending_key() {
+        let limits = Limits {
+            mode: "silently".to_string(),
+            ..Limits::default()
+        };
+        let err = limits
+            .try_adapter_config()
+            .expect_err("an unknown mode must be rejected");
+        assert!(err.contains("mode"), "{err}");
+        assert!(err.contains("enforce"), "{err}");
+        assert!(err.contains("shadow"), "{err}");
+        assert!(err.contains("silently"), "{err}");
+
+        // The permille is validated by the adapter builder, which names the
+        // key; the boundaries remain valid.
+        let limits = Limits {
+            enforce_permille: 1001,
+            ..Limits::default()
+        };
+        let err = limits
+            .try_adapter_config()
+            .expect_err("an out-of-range permille must be rejected");
+        assert!(err.contains("enforce_permille"), "{err}");
+        for ok in [0u16, 1000] {
+            let limits = Limits {
+                enforce_permille: ok,
+                ..Limits::default()
+            };
+            limits
+                .try_adapter_config()
+                .expect("the permille boundary is valid");
+        }
     }
 
     #[test]

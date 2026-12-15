@@ -43,6 +43,31 @@
 //! configuration keeps surfacing [`AcquireError::Exhausted`] — never
 //! `Overloaded`, never a hang — whatever the bound says.
 //!
+//! # Shadow mode, the enforce fraction, and the kill switch
+//!
+//! Enforcement is a decision, not a property of the acquire paths: an
+//! acquire is enforced when `mode == [`Mode::Enforce`]`, the runtime kill
+//! switch ([`RateLimiter::set_enforced`]) is on, and a deterministic
+//! sample of [`Config::enforce_permille`] selects the request (with a
+//! monotonic sequence counter `n`, enforced when
+//! `floor((n+1)*p/1000) > floor(n*p/1000)` — `p=1000` always, `p=0`
+//! never, `p=500` every other admission, evenly spread).
+//!
+//! An acquire whose effective decision is **not** enforced is admitted
+//! immediately — never parks, never sheds, never times out — yet the lease
+//! is still a full lease (TTL deadline, generation-guarded drop, lazy
+//! reclaim) and a rate token is still recorded while the RPM window has
+//! room. [`Stats::shadow_blocked_total`] counts the admissions whose
+//! enforced decision would have refused at that instant (capacity or RPM
+//! budget already exhausted before the grant), so shadow mode doubles as a
+//! safe rollout: watch what enforcement *would* have done before turning
+//! it on. `set_enforced(false)` is the runtime kill switch: every later
+//! acquire takes the shadow path; `set_enforced(true)` restores
+//! enforcement subject to the configured mode and sample.
+//!
+//! **Documented exception:** `in_use <= max_concurrent` holds in enforced
+//! mode. Shadow admissions may exceed it, and `available` saturates to 0.
+//!
 //! A head waiter blocked *only* by the rate budget holds the head position
 //! (head-of-line): a capacity-ready waiter behind it waits its turn. This
 //! cannot deadlock — the sliding window always frees a grant at a finite,
@@ -90,7 +115,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
+//! use jai_inference_rate_limiter_adapter::{Config, Mode, RateLimiter};
 //! use std::time::Duration;
 //!
 //! let config = Config::builder()
@@ -110,15 +135,29 @@
 //! // … make the inference request …
 //! drop(slot); // returns the slot to the pool
 //!
+//! // Shadow mode admits every request immediately while keeping the
+//! // accounting; the kill switch flips enforcement at runtime.
+//! let shadow = RateLimiter::new(
+//!     Config::builder()
+//!         .max_concurrent(2)
+//!         .mode(Mode::Shadow)
+//!         .try_build()
+//!         .expect("valid configuration"),
+//! );
+//! let _probe = shadow.acquire().expect("shadow never refuses");
+//! shadow.set_enforced(false); // every later acquire takes the shadow path
+//! assert!(!shadow.is_enforced());
+//!
 //! let s = rl.stats();
 //! println!(
-//!     "active={} waiting={} expired_total={} admitted_total={} shed_total={} timed_out_total={} wait_nanos_total={} oldest_wait={:?}",
+//!     "active={} waiting={} expired_total={} admitted_total={} shed_total={} timed_out_total={} shadow_blocked_total={} wait_nanos_total={} oldest_wait={:?}",
 //!     s.active,
 //!     s.waiting,
 //!     s.expired_total,
 //!     s.admitted_total,
 //!     s.shed_total,
 //!     s.timed_out_total,
+//!     s.shadow_blocked_total,
 //!     s.wait_nanos_total,
 //!     s.oldest_wait
 //! );
@@ -130,6 +169,24 @@ mod window;
 use std::time::{Duration, Instant};
 
 pub use semaphore::Slot;
+
+/// Enforcement mode (R6).
+///
+/// [`Mode::Enforce`] (the default) enforces every admission subject to the
+/// runtime kill switch and the [`Config::enforce_permille`] sample.
+/// [`Mode::Shadow`] never enforces: every acquire is admitted immediately
+/// — never parks, never sheds, never times out — while the lease is still
+/// tracked and a rate token is still recorded. See the crate docs for the
+/// documented exception to `in_use <= max_concurrent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Enforce every admission (subject to the kill switch and sample).
+    #[default]
+    Enforce,
+    /// Admit every request immediately; record what enforcement would
+    /// have refused in [`Stats::shadow_blocked_total`].
+    Shadow,
+}
 
 // Compile-time thread-safety verification for the documented bounds:
 // `RateLimiter` is `Send + Sync`; `Slot` is `Send` (movable across threads)
@@ -174,6 +231,18 @@ pub struct Config {
     /// no ticket, no capacity and no rate budget. `Some(0)` never parks:
     /// every caller that cannot be admitted immediately is refused.
     pub max_waiters: Option<usize>,
+    /// Enforcement mode (R6). The default [`Mode::Enforce`] enforces every
+    /// admission subject to the runtime kill switch and the
+    /// `enforce_permille` sample; [`Mode::Shadow`] admits every request
+    /// immediately without enforcing (see the crate docs).
+    pub mode: Mode,
+    /// Fraction of admissions the enforcement applies to, in permille
+    /// (R6). Default `1000` (every admission); valid `0..=1000` — `0`
+    /// never enforces, `500` enforces every other admission, evenly
+    /// spread. The sample is deterministic: with a monotonic internal
+    /// sequence counter `n`, an acquire is enforced when
+    /// `floor((n+1)*p/1000) > floor(n*p/1000)`.
+    pub enforce_permille: u16,
 }
 
 impl Config {
@@ -191,6 +260,8 @@ impl Default for Config {
             max_requests_per_minute: None,
             rate_window: DEFAULT_RATE_WINDOW,
             max_waiters: None,
+            mode: Mode::Enforce,
+            enforce_permille: 1000,
         }
     }
 }
@@ -203,6 +274,8 @@ pub struct Builder {
     max_requests_per_minute: Option<usize>,
     rate_window: Duration,
     max_waiters: Option<usize>,
+    mode: Mode,
+    enforce_permille: u16,
 }
 
 impl Builder {
@@ -253,6 +326,26 @@ impl Builder {
         self
     }
 
+    /// Enforcement mode (R6). [`Mode::Shadow`] admits every request
+    /// immediately without enforcing — never parks, never sheds, never
+    /// times out — while still tracking the lease and recording the rate
+    /// token. The default is [`Mode::Enforce`].
+    pub fn mode(mut self, value: Mode) -> Self {
+        self.mode = value;
+        self
+    }
+
+    /// Fraction of admissions enforcement applies to, in permille (R6).
+    /// Must be `0..=1000` (default `1000` = every admission); an
+    /// out-of-range value is rejected by [`Builder::try_build`] (and
+    /// [`Builder::build`] panics) with a [`ConfigError`] naming
+    /// `enforce_permille`. `0` never enforces, `500` enforces every other
+    /// admission, evenly spread, via a deterministic sample.
+    pub fn enforce_permille(mut self, value: u16) -> Self {
+        self.enforce_permille = value;
+        self
+    }
+
     /// Build the config, validating it.
     ///
     /// The builder is the supported path: `Config` literals and `Default`
@@ -270,6 +363,8 @@ impl Builder {
     ///   grant, so every acquisition would be refused.
     /// - an absurd `max_requests_per_minute` whose window `VecDeque`
     ///   allocation would abort the process.
+    /// - `enforce_permille` outside `0..=1000` — the enforce fraction is a
+    ///   permille of admissions; anything else is a configuration mistake.
     ///
     /// Use [`Builder::try_build`] if you prefer a `Result` over a panic.
     pub fn build(self) -> Config {
@@ -289,13 +384,15 @@ impl Builder {
     /// grant, so every acquisition would be refused), and an absurd
     /// `max_requests_per_minute` whose window `VecDeque` allocation would
     /// abort the process. Leaving `max_requests_per_minute` unset (`None`)
-    /// is valid: it means no rate limit.
+    /// is valid: it means no rate limit. `enforce_permille` outside
+    /// `0..=1000` is rejected with [`ConfigError::EnforcePermilleOutOfRange`].
     pub fn try_build(self) -> Result<Config, ConfigError> {
         validate(
             self.max_concurrent,
             self.slot_ttl,
             self.max_requests_per_minute,
             self.rate_window,
+            self.enforce_permille,
         )?;
         Ok(Config {
             max_concurrent: self.max_concurrent,
@@ -303,6 +400,8 @@ impl Builder {
             max_requests_per_minute: self.max_requests_per_minute,
             rate_window: self.rate_window,
             max_waiters: self.max_waiters,
+            mode: self.mode,
+            enforce_permille: self.enforce_permille,
         })
     }
 }
@@ -315,6 +414,8 @@ impl Default for Builder {
             max_requests_per_minute: None,
             rate_window: DEFAULT_RATE_WINDOW,
             max_waiters: None,
+            mode: Mode::Enforce,
+            enforce_permille: 1000,
         }
     }
 }
@@ -331,6 +432,7 @@ fn validate(
     slot_ttl: Duration,
     max_requests_per_minute: Option<usize>,
     rate_window: Duration,
+    enforce_permille: u16,
 ) -> Result<(), ConfigError> {
     if max_concurrent == 0 {
         return Err(ConfigError::ZeroMaxConcurrent);
@@ -340,6 +442,11 @@ fn validate(
     }
     if rate_window.is_zero() {
         return Err(ConfigError::ZeroRateWindow);
+    }
+    if enforce_permille > 1000 {
+        return Err(ConfigError::EnforcePermilleOutOfRange {
+            value: enforce_permille,
+        });
     }
     if let Some(limit) = max_requests_per_minute {
         if limit == 0 {
@@ -375,6 +482,13 @@ pub enum ConfigError {
         /// The largest value that fits the allocator's size limit.
         max: usize,
     },
+    /// `enforce_permille` was outside `0..=1000` (R6): the enforce
+    /// fraction is a permille of admissions, so a value above 1000 is a
+    /// configuration mistake.
+    EnforcePermilleOutOfRange {
+        /// The rejected value.
+        value: u16,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -401,6 +515,12 @@ impl std::fmt::Display for ConfigError {
             ConfigError::MaxRequestsPerMinuteTooLarge { value, max } => write!(
                 f,
                 "max_requests_per_minute of {value} would abort the window allocation; use at most {max}"
+            ),
+            ConfigError::EnforcePermilleOutOfRange { value } => write!(
+                f,
+                "enforce_permille must be within 0..=1000 (got {value}): \
+                 the enforce fraction is a permille of admissions — \
+                 1000 enforces every admission, 0 never enforces"
             ),
         }
     }
@@ -523,6 +643,13 @@ pub struct Stats {
     /// Cumulative count of bounded acquires (`try_acquire_for`) that gave
     /// up before a slot was granted. Giving up never consumes a rate token.
     pub timed_out_total: u64,
+    /// Cumulative count of shadow admissions (R6: unenforced acquire —
+    /// shadow mode, kill switch off, or the `enforce_permille` sample not
+    /// selecting the request) whose enforced decision would have refused at
+    /// that instant: capacity (`in_use >= max_concurrent`) or the RPM
+    /// window already at its limit before the grant. One count per such
+    /// admission, never per exhausted resource.
+    pub shadow_blocked_total: u64,
     /// Saturating sum, in nanoseconds, of the parked time of waiters that
     /// were later admitted. A waiter that timed out or was shed is not
     /// counted here; neither is a grant admitted without parking.
@@ -570,8 +697,31 @@ impl RateLimiter {
                 config.slot_ttl,
                 rpm,
                 config.max_waiters,
+                config.mode,
+                config.enforce_permille,
             ),
         }
+    }
+
+    /// Runtime kill switch (R6, S8): initially `true`.
+    ///
+    /// `set_enforced(false)` sends every later acquire down the shadow
+    /// path — admitted immediately, never parked, shed or timed out, still
+    /// tracked and still rate-tokened. `set_enforced(true)` restores
+    /// enforcement, subject to the configured [`Mode`] and
+    /// [`Config::enforce_permille`] sample. Atomic and lock-free: it never
+    /// blocks an in-flight acquire, and waiters already parked keep their
+    /// bounded park.
+    pub fn set_enforced(&self, enforced: bool) {
+        self.semaphore.set_enforced(enforced);
+    }
+
+    /// The runtime kill switch state (R6, S8): `true` while enforcement is
+    /// switched on (the initial state). Independent of [`Mode`] and of the
+    /// `enforce_permille` sample — it reports the switch, not the effective
+    /// decision of any particular acquire.
+    pub fn is_enforced(&self) -> bool {
+        self.semaphore.is_enforced()
     }
 
     /// Acquire a slot. Blocks until one is available, in strict ticket
@@ -583,6 +733,12 @@ impl RateLimiter {
     /// at once with [`AcquireError::Overloaded`] — no ticket, no capacity,
     /// no rate budget. A degenerate zero-limit configuration still surfaces
     /// [`AcquireError::Exhausted`], never a hang.
+    ///
+    /// An acquire whose effective enforcement decision is not enforced
+    /// (R6: [`Mode::Shadow`], the kill switch off, or the
+    /// [`Config::enforce_permille`] sample not selecting it) is admitted
+    /// immediately instead — never parked, shed or timed out (see the
+    /// crate docs).
     pub fn acquire(&self) -> Result<Slot, AcquireError> {
         self.semaphore.acquire()
     }
@@ -591,6 +747,10 @@ impl RateLimiter {
     /// parked in [`RateLimiter::acquire`] / [`RateLimiter::try_acquire_for`]
     /// — it returns `None` ("would block") instead of taking capacity, so
     /// it can never barge ahead of or starve a parked waiter.
+    ///
+    /// The anti-barge rule protects enforced fairness: with enforcement off
+    /// (R6 shadow path) there is no fairness left to protect, so an
+    /// unenforced acquire is admitted immediately even with waiters parked.
     pub fn try_acquire(&self) -> Option<Slot> {
         self.semaphore.try_acquire()
     }
@@ -604,6 +764,10 @@ impl RateLimiter {
     /// bounded queue ([`Config::max_waiters`]), a caller that cannot be
     /// admitted immediately and finds the parked queue full is refused at
     /// once with [`AcquireError::Overloaded`] instead of parking.
+    ///
+    /// An acquire whose effective enforcement decision is not enforced (R6)
+    /// is admitted immediately regardless of the timeout — an unenforced
+    /// acquire never times out.
     pub fn try_acquire_for(&self, timeout: Duration) -> Result<Slot, AcquireError> {
         self.semaphore.acquire_for(timeout)
     }
@@ -625,9 +789,10 @@ impl RateLimiter {
     }
 
     /// Snapshot of the limiter counters (active, available, waiting,
-    /// expired leases, RPM usage, admitted/shed/timed-out totals, wait
-    /// nanoseconds, head-waiter age). Cheap and lock-free beyond the
-    /// existing locks; a snapshot, not a consistent view (see [`Stats`]).
+    /// expired leases, RPM usage, admitted/shed/timed-out/shadow-blocked
+    /// totals, wait nanoseconds, head-waiter age). Cheap and lock-free
+    /// beyond the existing locks; a snapshot, not a consistent view (see
+    /// [`Stats`]).
     pub fn stats(&self) -> Stats {
         self.semaphore.stats()
     }

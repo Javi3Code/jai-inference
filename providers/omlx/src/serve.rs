@@ -86,7 +86,9 @@ the same way
 with live observability: requests served, errors, TTFT (ms from the
 request fully read to the first upstream response body byte) and
 tok/s over the last 64 forwarded requests, plus the limiter
-snapshot (in_use/max_concurrent) and the token reservation
+snapshot (in_use/max_concurrent, the adapter counters — admitted,
+shed, timed out, shadow-blocked, wait nanos, oldest wait ms — and
+the kill-switch state) and the token reservation
 (reserved/max_tokens_per_minute). Bodies are never exposed.
 
 Every response that reached the limiter carries two backpressure headers:
@@ -190,6 +192,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let stats = Arc::new(ProxyStats::new(
         config.limits.max_concurrent,
         token_budget.clone(),
+        Arc::clone(&limiter),
     ));
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -377,16 +380,22 @@ fn route(
     let mut admission = TokenAdmission::new(token_budget, body.as_deref());
     let _lease = match acquire_lease(limiter) {
         Ok(lease) => lease,
-        Err(err) => {
+        Err(refusal) => {
             let wait_time_ms = admission_start.elapsed().as_millis() as u64;
             stats.error();
+            let mut headers = backpressure_headers(wait_time_ms, stats);
+            // A shed (Overloaded) carries the Retry-After hint so the
+            // client backs off instead of hammering a full queue (S9).
+            if let Some(secs) = refusal.retry_after {
+                headers.push(("Retry-After", secs.to_string()));
+            }
             let _ = write_json_headers(
                 client,
                 503,
-                &json!({"error": {"message": err}}),
-                &backpressure_headers(wait_time_ms, stats),
+                &json!({"error": {"message": refusal.message}}),
+                &headers,
             );
-            return Err(err);
+            return Err(refusal.message);
         }
     };
     let wait_time_ms = admission_start.elapsed().as_millis() as u64;
@@ -505,18 +514,27 @@ struct ProxyStats {
     /// no occupancy read, so the proxy counts its own frames.
     in_use: AtomicUsize,
     max_concurrent: usize,
+    /// The limiter behind the `/stats` limiter snapshot (R7/R6 counters:
+    /// admitted, shed, timed out, shadow-blocked, wait nanoseconds, head
+    /// waiter age, kill-switch state). Read at snapshot time.
+    limiter: Arc<RateLimiter>,
     /// The token budget behind /stats' `tokens` section, when enabled.
     token_budget: Option<Arc<TokenBudget>>,
     window: Mutex<VecDeque<RequestSample>>,
 }
 
 impl ProxyStats {
-    fn new(max_concurrent: usize, token_budget: Option<Arc<TokenBudget>>) -> Self {
+    fn new(
+        max_concurrent: usize,
+        token_budget: Option<Arc<TokenBudget>>,
+        limiter: Arc<RateLimiter>,
+    ) -> Self {
         Self {
             requests_served: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             in_use: AtomicUsize::new(0),
             max_concurrent,
+            limiter,
             token_budget,
             window: Mutex::new(VecDeque::with_capacity(STATS_WINDOW)),
         }
@@ -560,6 +578,10 @@ impl ProxyStats {
                     json!((toks.iter().sum::<f64>() / toks.len() as f64 * 100.0).round() / 100.0);
             }
         }
+        // The limiter snapshot (R7/R6, S9): a point-in-time read of the
+        // adapter counters. `enforced` reports the runtime kill switch
+        // (`RateLimiter::is_enforced`), independent of the configured mode.
+        let limiter_stats = self.limiter.stats();
         json!({
             "requests_served": self.requests_served.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
@@ -572,6 +594,13 @@ impl ProxyStats {
             "limiter": {
                 "in_use": self.in_use.load(Ordering::Relaxed),
                 "max_concurrent": self.max_concurrent,
+                "admitted_total": limiter_stats.admitted_total,
+                "shed_total": limiter_stats.shed_total,
+                "timed_out_total": limiter_stats.timed_out_total,
+                "shadow_blocked_total": limiter_stats.shadow_blocked_total,
+                "wait_nanos_total": limiter_stats.wait_nanos_total,
+                "oldest_wait_ms": limiter_stats.oldest_wait.map(|wait| wait.as_millis() as u64),
+                "enforced": self.limiter.is_enforced(),
             },
             "tokens": {
                 "reserved": self.token_budget.as_ref().map_or(json!(0u64), |budget| json!(budget.reserved())),
@@ -1099,18 +1128,39 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Acquire a rate-limit lease for forwarding one request. Blocks while the
-/// limiter is at capacity (backpressure). `Err` carries the limiter's
-/// `AcquireError` rendered to text: `Exhausted` for a misconfigured
-/// (zero-limit) setup, or `Overloaded` when a bounded `max_waiters` queue
-/// is full — both answered with 503 instead of hanging. The proxy leaves
-/// `max_waiters` unset (unbounded queue), so only `Exhausted` can occur
-/// until the limits layer wires the bound (feature phase 1, S9).
+/// limiter is at capacity (backpressure). `Err` carries a [`LeaseRefusal`]:
+/// the limiter's `AcquireError` rendered to text, answered with 503 in the
+/// proxy's overload shape instead of hanging.
 fn acquire_lease(
     limiter: &RateLimiter,
-) -> Result<jai_inference_rate_limiter_adapter::Slot, String> {
-    limiter
-        .acquire()
-        .map_err(|err| format!("rate limiter rejected the request: {err}"))
+) -> Result<jai_inference_rate_limiter_adapter::Slot, LeaseRefusal> {
+    limiter.acquire().map_err(lease_refusal)
+}
+
+/// A lease refusal rendered for the client: the message for the 503 body
+/// plus an optional `Retry-After` (seconds). Only the `Overloaded` shed
+/// (bounded `max_waiters` queue full) carries the hint — a client backed
+/// off by one second instead of hammering a full queue; `Exhausted` (and
+/// the unreachable `TimedOut` on the unbounded acquire) carry none.
+#[derive(Debug)]
+struct LeaseRefusal {
+    message: String,
+    retry_after: Option<u64>,
+}
+
+/// Map the limiter's error contract (S4) to the client-facing refusal:
+/// every variant keeps the existing 503 overload shape (the message); only
+/// `Overloaded` adds `Retry-After: 1` (S9).
+fn lease_refusal(err: jai_inference_rate_limiter_adapter::AcquireError) -> LeaseRefusal {
+    let retry_after = match err {
+        jai_inference_rate_limiter_adapter::AcquireError::Overloaded(_) => Some(1),
+        jai_inference_rate_limiter_adapter::AcquireError::Exhausted(_)
+        | jai_inference_rate_limiter_adapter::AcquireError::TimedOut(_) => None,
+    };
+    LeaseRefusal {
+        message: format!("rate limiter rejected the request: {err}"),
+        retry_after,
+    }
 }
 
 /// Bounds the live connections the proxy serves at once. When
@@ -1278,6 +1328,15 @@ mod tests {
         )
     }
 
+    /// A `ProxyStats` wired to a small test limiter, for snapshot tests.
+    fn proxy_stats(max_concurrent: usize, token_budget: Option<Arc<TokenBudget>>) -> ProxyStats {
+        ProxyStats::new(
+            max_concurrent,
+            token_budget,
+            Arc::new(limiter(max_concurrent)),
+        )
+    }
+
     /// A misconfigured (zero-capacity) limiter must surface as an error the
     /// proxy can answer with 503 — never a panic at startup and never a
     /// hang. The builder validates via `try_build`, and the proxy's own
@@ -1336,6 +1395,97 @@ mod tests {
         drop(second);
     }
 
+    /// S9 mapping: every limiter refusal keeps the existing 503 overload
+    /// shape (the message), and only the `Overloaded` shed carries the
+    /// `Retry-After: 1` hint.
+    #[test]
+    fn the_lease_refusal_maps_the_error_contract() {
+        let exhausted = lease_refusal(adapter::AcquireError::Exhausted(adapter::ExhaustedError));
+        assert!(
+            exhausted
+                .message
+                .contains("rate limiter rejected the request"),
+            "{:?}",
+            exhausted
+        );
+        assert_eq!(exhausted.retry_after, None, "Exhausted carries no hint");
+
+        let overloaded = lease_refusal(adapter::AcquireError::Overloaded(
+            adapter::OverloadedError { max_waiters: 4 },
+        ));
+        assert_eq!(
+            overloaded.retry_after,
+            Some(1),
+            "a shed gets Retry-After: 1"
+        );
+        assert!(
+            overloaded.message.contains("overloaded"),
+            "the shed message names the full queue: {:?}",
+            overloaded
+        );
+
+        // Unreachable through the unbounded `acquire()` the proxy uses, but
+        // mapped defensively: a timeout carries no hint either.
+        let timed_out = lease_refusal(adapter::AcquireError::TimedOut(adapter::AcquireTimeout));
+        assert_eq!(timed_out.retry_after, None);
+    }
+
+    /// The blocking path sheds deterministically when a bounded queue is
+    /// full: capacity 1 with `max_waiters(0)` refuses the second lease at
+    /// once, with the `Retry-After` hint.
+    #[test]
+    fn acquire_lease_sheds_with_retry_after_when_the_bounded_queue_is_full() {
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(1)
+                .slot_ttl(Duration::from_secs(600))
+                .max_waiters(0)
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        let _holder = acquire_lease(&limiter).expect("first lease");
+        let refusal = acquire_lease(&limiter).expect_err("the second lease must be shed");
+        assert_eq!(refusal.retry_after, Some(1));
+        assert!(refusal
+            .message
+            .contains("rate limiter rejected the request"));
+    }
+
+    /// S9: the `/stats` limiter snapshot carries the R6/R7 counters next to
+    /// the existing occupancy fields, and `enforced` reports the kill
+    /// switch state.
+    #[test]
+    fn the_stats_snapshot_carries_the_limiter_counters() {
+        let limiter = Arc::new(adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(1)
+                .slot_ttl(Duration::from_secs(600))
+                .mode(adapter::Mode::Shadow)
+                .try_build()
+                .expect("valid test configuration"),
+        ));
+        let stats = ProxyStats::new(1, None, Arc::clone(&limiter));
+        let snap = stats.snapshot();
+        let l = &snap["limiter"];
+        assert_eq!(l["in_use"], 0);
+        assert_eq!(l["max_concurrent"], 1);
+        assert_eq!(l["admitted_total"], 0);
+        assert_eq!(l["shed_total"], 0);
+        assert_eq!(l["timed_out_total"], 0);
+        assert_eq!(l["shadow_blocked_total"], 0);
+        assert_eq!(l["wait_nanos_total"], 0);
+        assert!(l["oldest_wait_ms"].is_null(), "nobody is parked");
+        assert_eq!(l["enforced"], true, "the kill switch starts on");
+
+        // Two shadow leases past capacity: one would-block, two grants.
+        let _a = limiter.acquire().expect("shadow admits");
+        let _b = limiter.acquire().expect("shadow admits");
+        let snap = stats.snapshot();
+        assert_eq!(snap["limiter"]["admitted_total"], 2);
+        assert_eq!(snap["limiter"]["shadow_blocked_total"], 1);
+        assert_eq!(snap["limiter"]["enforced"], true);
+    }
+
     #[test]
     fn formats_utc_rfc3339_from_the_epoch() {
         assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
@@ -1385,7 +1535,7 @@ mod tests {
 
     #[test]
     fn the_stats_window_is_bounded_and_averages_the_recent() {
-        let stats = ProxyStats::new(4, None);
+        let stats = proxy_stats(4, None);
         for i in 0..100u64 {
             stats.record(RequestSample {
                 ttft_ms: i,
@@ -1404,7 +1554,7 @@ mod tests {
 
     #[test]
     fn the_stats_snapshot_is_null_before_any_request() {
-        let snap = ProxyStats::new(16, None).snapshot();
+        let snap = proxy_stats(16, None).snapshot();
         assert_eq!(snap["requests_served"], 0);
         assert_eq!(snap["errors"], 0);
         assert_eq!(snap["window"]["count"], 0);
@@ -1415,7 +1565,7 @@ mod tests {
 
     #[test]
     fn backpressure_headers_carry_the_wait_and_the_occupancy() {
-        let stats = ProxyStats::new(4, None);
+        let stats = proxy_stats(4, None);
         stats.in_use.fetch_add(2, Ordering::Relaxed);
         let headers = backpressure_headers(12, &stats);
         let header = |name: &str| {
@@ -1428,14 +1578,14 @@ mod tests {
         assert_eq!(header("X-Omlx-Limiter-In-Use"), Some("2/4"));
         // A request that did not queue measures 0; the header is always present.
         assert_eq!(
-            backpressure_headers(0, &ProxyStats::new(16, None))[0],
+            backpressure_headers(0, &proxy_stats(16, None))[0],
             ("X-Omlx-Queue-Wait-Ms", "0".to_string())
         );
     }
 
     #[test]
     fn tok_s_averages_only_measurable_samples() {
-        let stats = ProxyStats::new(1, None);
+        let stats = proxy_stats(1, None);
         stats.record(RequestSample {
             ttft_ms: 1,
             tok_s: Some(10.0),
@@ -1681,7 +1831,7 @@ mod tests {
     #[test]
     fn the_stats_snapshot_reports_the_token_budget() {
         let budget = Arc::new(TokenBudget::new(1600));
-        let stats = ProxyStats::new(16, Some(Arc::clone(&budget)));
+        let stats = proxy_stats(16, Some(Arc::clone(&budget)));
         let snap = stats.snapshot();
         assert_eq!(snap["tokens"]["max_tokens_per_minute"], 1600);
         assert_eq!(snap["tokens"]["reserved"], 0);
@@ -1691,7 +1841,7 @@ mod tests {
         assert_eq!(stats.snapshot()["tokens"]["reserved"], 42);
         drop(reservation);
         // Without a budget the section reports disabled.
-        let snap = ProxyStats::new(16, None).snapshot();
+        let snap = proxy_stats(16, None).snapshot();
         assert!(snap["tokens"]["max_tokens_per_minute"].is_null());
         assert_eq!(snap["tokens"]["reserved"], 0);
     }
