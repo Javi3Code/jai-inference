@@ -37,6 +37,14 @@
 //! locked state, so the head always wakes and admits when the budget
 //! returns.
 //!
+//! With priority classes configured (R8/S5) one refinement applies: a
+//! waiter blocked *only* by its own class's share is skipped by later
+//! waiters whose bounds allow (their arrival order preserved among them),
+//! while a waiter blocked by total capacity or by the rate budget still
+//! holds the head position exactly as above. Single-tier configs (no
+//! classes) behave exactly as before: the class rule reduces to the plain
+//! capacity check and only the head may admit.
+//!
 //! # Targeted wakeups: no wake is lost
 //!
 //! std's `Condvar` cannot signal one chosen waiter out of many sharing one,
@@ -86,8 +94,9 @@
 //! (so reclaim and the generation-guarded drop apply), a rate token is
 //! recorded while the RPM window has room, and `shadow_blocked_total`
 //! counts the admissions whose enforced decision would have refused at
-//! that instant (capacity or RPM budget already exhausted before the
-//! grant). This is the documented exception to `in_use <= max_concurrent`:
+//! that instant (capacity, the class rule, or the RPM budget already
+//! exhausted before the grant). This is the documented exception to
+//! `in_use <= max_concurrent`:
 //! shadow admissions may exceed it and `available` saturates to 0. The
 //! anti-barge rule of `try_acquire` protects enforced fairness; with
 //! enforcement off there is none left to protect, so an unenforced
@@ -105,6 +114,11 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// R8/S3: the tier index of the shared (unclassified) tier. Named class
+/// `i` (declaration order) is tier `1 + i`; `Pool::tier_reserved` and
+/// `PoolState::tier_in_use` are indexed by these.
+const TIER_SHARED: usize = 0;
 
 /// A lease on the pool. Dropping it releases the capacity — unless the lease
 /// was already reclaimed, in which case the drop is a no-op.
@@ -176,6 +190,11 @@ impl Drop for Slot {
 struct Lease {
     deadline: Instant,
     generation: u64,
+    /// R8/S3: the tier this lease counts against — [`TIER_SHARED`] for the
+    /// unclassified tier, `1 + index` for a named class. Every admission
+    /// increments its tier's `in_use` for the lease lifetime; release (drop
+    /// or reclaim) decrements it exactly once.
+    tier: usize,
 }
 
 /// A parked waiter: its ticket, the instant it began waiting, whether it
@@ -200,6 +219,11 @@ struct Waiter {
     /// the RPM budget. The pre-cost API (`acquire` / `try_acquire` /
     /// `try_acquire_for`) registers cost 1.
     cost: NonZeroU32,
+    /// R8/S5: the tier this waiter acquires for — [`TIER_SHARED`] for the
+    /// unclassified tier, `1 + index` for a named class. The class rule of
+    /// the admission decision and the skip-a-class-blocked-head fairness
+    /// rule are evaluated per waiter tier.
+    tier: usize,
 }
 
 /// State protected by one mutex.
@@ -210,6 +234,12 @@ struct PoolState {
     active: Vec<Option<Lease>>,
     /// Number of active leases (invariant: `<= max_concurrent`).
     in_use: usize,
+    /// R8/S3: active leases per tier, indexed like `Pool::tier_reserved`
+    /// (`0` = shared, `1 + i` = named class `i`). `in_use` is the total;
+    /// every admission increments its tier's counter for the lease
+    /// lifetime and every release (drop or reclaim) decrements it exactly
+    /// once, so `in_use == tier_in_use.sum()` always holds.
+    tier_in_use: Vec<usize>,
     /// Monotonic lease generation; invalidates stale `Slot` keys.
     next_generation: u64,
     /// Parked waiters (ticket + own signal) in arrival order. Tickets are
@@ -255,6 +285,14 @@ struct Pool {
     /// R6 enforce fraction in permille (`0..=1000`), validated by the
     /// builder; the deterministic sample consumes the sequence counter.
     enforce_permille: u16,
+    /// R8/S3: reserved slots per tier — index `0` is the shared
+    /// (unclassified) tier's reserve (`max_concurrent.saturating_sub(sum
+    /// of the class reserves)`), index `1 + i` is named class `i`'s reserve
+    /// (`floor(max_concurrent * reserved_permille / 1000)`).
+    tier_reserved: Vec<usize>,
+    /// R8/S5: the named class names, in declaration order; tier `1 + i` is
+    /// class `i`.
+    class_names: Vec<String>,
     /// R6 runtime kill switch (S8): initially on; off sends every later
     /// acquire down the shadow path. Atomic and lock-free.
     enforced: AtomicBool,
@@ -290,14 +328,34 @@ impl Pool {
         max_waiters: Option<usize>,
         mode: crate::Mode,
         enforce_permille: u16,
+        classes: Vec<crate::ClassSpec>,
     ) -> Self {
         let never_admits =
             max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
+        // R8/S3: reserved shares. `floor(max_concurrent * permille / 1000)`
+        // per class (u128 intermediate, saturating back to usize: no
+        // overflow for any hand-built config either), and the shared tier
+        // keeps whatever the named classes did not reserve.
+        let class_reserved: Vec<usize> = classes
+            .iter()
+            .map(|spec| {
+                let shares = u128::from(spec.reserved_permille) * (max_concurrent as u128) / 1000;
+                usize::try_from(shares).unwrap_or(usize::MAX)
+            })
+            .collect();
+        let reserved_sum: usize = class_reserved.iter().sum();
+        let tier_reserved: Vec<usize> =
+            std::iter::once(max_concurrent.saturating_sub(reserved_sum))
+                .chain(class_reserved)
+                .collect();
+        let tier_count = tier_reserved.len();
+        let class_names = classes.iter().map(|spec| spec.name.clone()).collect();
         Self {
             state: Mutex::new(PoolState {
                 free: VecDeque::new(),
                 active: Vec::new(),
                 in_use: 0,
+                tier_in_use: vec![0; tier_count],
                 next_generation: 0,
                 queue: VecDeque::new(),
                 next_ticket: 0,
@@ -309,6 +367,8 @@ impl Pool {
             never_admits,
             mode,
             enforce_permille,
+            tier_reserved,
+            class_names,
             enforced: AtomicBool::new(true),
             sequence: AtomicU64::new(0),
             expired_total: AtomicUsize::new(0),
@@ -335,10 +395,12 @@ impl Pool {
     /// until signalled, and the entry (signal included) leaves the queue
     /// when the caller admits, times out or is refused. `cost` is the
     /// R2 weighted rate budget the waiter spends when it admits (the
-    /// pre-cost API registers cost 1).
+    /// pre-cost API registers cost 1); `tier` is the R8/S5 tier the waiter
+    /// acquires for (shared or a named class).
     fn register_waiter_locked(
         state: &mut PoolState,
         cost: NonZeroU32,
+        tier: usize,
     ) -> (u64, Arc<Condvar>, Instant) {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
@@ -350,6 +412,7 @@ impl Pool {
             started_waiting_at,
             parked: false,
             cost,
+            tier,
         });
         (ticket, cvar, started_waiting_at)
     }
@@ -376,6 +439,58 @@ impl Pool {
         }
     }
 
+    /// R8/S5: resolve a class name to its tier index (`1 + declaration
+    /// index`), or `None` when the limiter has no such class. The refusal
+    /// happens before any pool state is touched.
+    fn class_tier(&self, name: &str) -> Option<usize> {
+        self.class_names
+            .iter()
+            .position(|n| n == name)
+            .map(|i| i + 1)
+    }
+
+    /// R8/S4: the admission rule for a tier. With `in_use` total and
+    /// `unused_reserved_others` the sum of every other tier's unclaimed
+    /// reserve (`Σ_{k ≠ tier} max(0, reserved_k - in_use_k)`), a grant is
+    /// admissible only while
+    /// `in_use + 1 + unused_reserved_others <= max_concurrent` — a class
+    /// may use only the capacity left after protecting every other class's
+    /// unclaimed reserve. With no classes configured this reduces to the
+    /// plain capacity check (`in_use + 1 <= max_concurrent`), so
+    /// single-tier configs behave exactly as before. Caller holds the lock.
+    fn class_rule_holds(&self, state: &PoolState, tier: usize) -> bool {
+        let mut unused_reserved_others = 0usize;
+        for (k, &reserved_k) in self.tier_reserved.iter().enumerate() {
+            if k == tier {
+                continue;
+            }
+            unused_reserved_others = unused_reserved_others
+                .saturating_add(reserved_k.saturating_sub(state.tier_in_use[k]));
+        }
+        state
+            .in_use
+            .saturating_add(1)
+            .saturating_add(unused_reserved_others)
+            <= self.max_concurrent
+    }
+
+    /// R8/S5 fairness: whether every waiter queued ahead of `ticket` is
+    /// blocked only by its own class's share (skippable), and `ticket` is
+    /// still in the queue. A waiter ahead whose class rule holds holds the
+    /// head position (capacity- or rate-blocked) and no waiter behind it
+    /// may admit. Caller holds the lock.
+    fn ahead_all_class_blocked(&self, state: &PoolState, ticket: u64) -> bool {
+        for waiter in state.queue.iter() {
+            if waiter.ticket == ticket {
+                return true;
+            }
+            if self.class_rule_holds(state, waiter.tier) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Signal exactly the parked waiters that could now proceed — never a
     /// wakeup storm, and never a wake aimed at the wrong waiter. Only the
     /// head of the queue can ever admit, and every admission consumes one
@@ -386,7 +501,10 @@ impl Pool {
     /// behind it waits its turn — and each signalled waiter is O(1), no
     /// forwarding. With every cost 1 this signals exactly the first
     /// `min(queue length, free capacity, remaining budget)` entries, as
-    /// before. Callers: release, reclaim, admission, retirement, and a lazy
+    /// before. With classes configured (R8/S5) a waiter blocked only by its
+    /// own class's share is skipped — later admissible waiters are signalled
+    /// instead — while a capacity- or rate-blocked head still holds the
+    /// queue. Callers: release, reclaim, admission, retirement, and a lazy
     /// reclaim inside an acquire loop (which may free capacity for the head
     /// even when this caller is not the head). Caller holds the lock.
     fn wake_admissible(&self, state: &PoolState, now: Instant) {
@@ -401,6 +519,11 @@ impl Pool {
         for waiter in state.queue.iter() {
             if capacity_left == 0 {
                 break;
+            }
+            if !self.class_rule_holds(state, waiter.tier) {
+                // R8/S5: blocked only by its own class's share — skipped by
+                // later admissible waiters; it holds no head position.
+                continue;
             }
             let cost = waiter.cost.get() as usize;
             if budget_left < cost {
@@ -427,6 +550,10 @@ impl Pool {
         for (id, slot) in state.active.iter_mut().enumerate() {
             if let Some(lease) = slot {
                 if lease.deadline <= now {
+                    let tier = lease.tier;
+                    // R8/S3: the reclaimed lease's tier in_use returns
+                    // exactly once (a stale drop after this is a no-op).
+                    state.tier_in_use[tier] -= 1;
                     *slot = None;
                     state.free.push_back(id);
                     reclaimed += 1;
@@ -454,12 +581,16 @@ impl Pool {
         state: &PoolState,
         now: Instant,
         cost: NonZeroU32,
+        tier: usize,
     ) -> Option<crate::OverloadedError> {
         let max_waiters = self.max_waiters?;
         if self.never_admits {
             return None;
         }
+        // R8/S4: the class rule is part of "can admit now" — a caller the
+        // class rule refuses would have to park like any other.
         let can_admit_now = state.in_use < self.max_concurrent
+            && self.class_rule_holds(state, tier)
             && match &self.rpm {
                 Some(window) => window.fits(now, cost.get()),
                 None => true,
@@ -476,13 +607,22 @@ impl Pool {
 
     /// Start a new lease. Caller must hold the lock and have capacity checked
     /// AFTER lazy reclaim. Returns the (id, generation) key for the new Slot.
-    fn start_lease_locked(state: &mut PoolState, ttl: Duration, now: Instant) -> (usize, u64) {
+    fn start_lease_locked(
+        state: &mut PoolState,
+        ttl: Duration,
+        now: Instant,
+        tier: usize,
+    ) -> (usize, u64) {
         let generation = state.next_generation;
         state.next_generation += 1;
         state.in_use += 1;
+        // R8/S3: the admission counts its slot in its tier for the lease
+        // lifetime; release (drop or reclaim) decrements it exactly once.
+        state.tier_in_use[tier] += 1;
         let lease = Lease {
             deadline: deadline_after(now, ttl),
             generation,
+            tier,
         };
         match state.free.pop_front() {
             Some(id) => {
@@ -502,8 +642,11 @@ impl Pool {
         let mut state = Self::lock_state(&self.state);
         if let Some(lease) = &state.active[id] {
             if lease.generation == generation {
+                let tier = lease.tier;
                 state.active[id] = None;
                 state.in_use -= 1;
+                // R8/S3: the tier's in_use returns exactly once.
+                state.tier_in_use[tier] -= 1;
                 state.free.push_back(id);
                 // Signal exactly the waiters that could now proceed — each
                 // through its own signal — instead of notifying an
@@ -562,9 +705,11 @@ impl Pool {
     /// recorded while the window has room for the cost (the cost-1 rule is
     /// unchanged: a token is recorded while a unit of budget is left). Counts
     /// `shadow_blocked_total` when the enforced decision would have refused
-    /// at this instant: capacity already full, or the RPM window without
-    /// room for the cost — both read before the grant, one count per
-    /// admission.
+    /// at this instant: capacity already full, the class rule refusing, or
+    /// the RPM window without room for the cost — all read before the
+    /// grant, one count per admission. R8/S5: the enforced decision
+    /// includes the class rule, so a shadow admission it would have refused
+    /// counts too.
     ///
     /// Caller holds the lock. This is the documented exception to
     /// `in_use <= max_concurrent`: `in_use` may grow past the limit and
@@ -574,8 +719,11 @@ impl Pool {
         state: &mut PoolState,
         now: Instant,
         cost: NonZeroU32,
+        tier: usize,
     ) -> (usize, u64) {
         let capacity_full = state.in_use >= self.max_concurrent;
+        // R8/S5: the enforced decision includes the class rule.
+        let class_refused = !self.class_rule_holds(state, tier);
         let budget_full = match &self.rpm {
             Some(window) => !window.fits(now, cost.get()),
             None => false,
@@ -587,10 +735,10 @@ impl Pool {
             // what `budget_full` counts.
             let _ = window.try_record_weighted(now, cost.get());
         }
-        if capacity_full || budget_full {
+        if capacity_full || class_refused || budget_full {
             self.shadow_blocked_total.fetch_add(1, Ordering::Relaxed);
         }
-        let lease = Self::start_lease_locked(state, self.slot_ttl, now);
+        let lease = Self::start_lease_locked(state, self.slot_ttl, now, tier);
         // A shadow admission is a successful grant like any other.
         self.admitted_total.fetch_add(1, Ordering::Relaxed);
         lease
@@ -622,7 +770,7 @@ impl Pool {
     /// is refused at once (`None` on this path, before the enforcement
     /// decision, so shadow mode refuses it too): no token, no capacity, no
     /// ticket spent. RPM limiting off accepts any cost.
-    fn try_acquire(&self, cost: NonZeroU32) -> Option<(usize, u64)> {
+    fn try_acquire(&self, cost: NonZeroU32, tier: usize) -> Option<(usize, u64)> {
         let mut state = Self::lock_state(&self.state);
         let now = Instant::now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
@@ -633,7 +781,7 @@ impl Pool {
         if !self.enforced_decision() {
             // R6: an unenforced decision is admitted immediately (S7) —
             // never parks, never sheds, never times out.
-            return Some(self.admit_shadow_locked(&mut state, now, cost));
+            return Some(self.admit_shadow_locked(&mut state, now, cost, tier));
         }
         if !state.queue.is_empty() {
             // A parked waiter holds claim to the next capacity; taking it
@@ -643,12 +791,17 @@ impl Pool {
         if state.in_use >= self.max_concurrent {
             return None;
         }
+        // R8/S4: the class rule — a grant must leave every other tier's
+        // unclaimed reserve intact.
+        if !self.class_rule_holds(&state, tier) {
+            return None;
+        }
         if let Some(window) = &self.rpm {
             if !window.try_record_weighted(now, cost.get()) {
                 return None;
             }
         }
-        let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+        let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now, tier);
         // R7: a grant on this path counts as admitted.
         self.admitted_total.fetch_add(1, Ordering::Relaxed);
         Some(lease)
@@ -670,7 +823,11 @@ impl Pool {
     /// nothing spent. A head waiter whose cost does not fit the remaining
     /// budget holds the head position (head-of-line) and always wakes and
     /// admits at a finite slide edge — the composition cannot deadlock.
-    fn acquire_blocking(&self, cost: NonZeroU32) -> Result<(usize, u64), crate::AcquireError> {
+    fn acquire_blocking(
+        &self,
+        cost: NonZeroU32,
+        tier: usize,
+    ) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
         // Reclaim before the queue-bound check so a zombie's freed capacity
         // is visible to it: a shed caller is never refused capacity that
@@ -692,9 +849,9 @@ impl Pool {
             // R6: an unenforced decision is admitted immediately (S7) —
             // before the shed check, so a shadow caller is never shed, and
             // before the ticket registration, so it never parks.
-            return Ok(self.admit_shadow_locked(&mut state, now, cost));
+            return Ok(self.admit_shadow_locked(&mut state, now, cost, tier));
         }
-        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost) {
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost, tier) {
             // R7: a caller refused at once by the bounded queue counts as
             // shed; it takes no ticket, capacity or rate budget.
             self.shed_total.fetch_add(1, Ordering::Relaxed);
@@ -704,7 +861,8 @@ impl Pool {
         // waiting counter, in one critical section: an observer that sees
         // `waiting == k` through `stats()` (same lock) is guaranteed to see
         // `k` tickets queued in order.
-        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state, cost);
+        let (ticket, cvar, started_waiting_at) =
+            Self::register_waiter_locked(&mut state, cost, tier);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         loop {
             let now = Instant::now();
@@ -716,9 +874,18 @@ impl Pool {
                 Self::wake_admissible(self, &state, now);
             }
             // Strict FIFO: only the head ticket may admit. A caller that is
-            // not the head waits its turn even when capacity is free.
+            // not the head waits its turn even when capacity is free. With
+            // classes configured (R8/S5) a waiter blocked only by its own
+            // class's share is skipped by later admissible waiters, while a
+            // waiter blocked by total capacity or by the rate budget still
+            // holds the head position.
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
-            if is_head && state.in_use < self.max_concurrent {
+            let position_ok = if self.tier_reserved.len() <= 1 {
+                is_head
+            } else {
+                self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
+            };
+            if position_ok && state.in_use < self.max_concurrent {
                 let admissible = match &self.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
@@ -737,7 +904,7 @@ impl Pool {
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now, tier);
                     // R7: record the parked time only if the waiter
                     // actually parked (saturating sum).
                     if was_parked {
@@ -816,6 +983,7 @@ impl Pool {
         &self,
         timeout: Duration,
         cost: NonZeroU32,
+        tier: usize,
     ) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
         // Reclaim before the queue-bound check so a zombie's freed capacity
@@ -837,15 +1005,16 @@ impl Pool {
             // R6: an unenforced decision is admitted immediately (S7) —
             // before the shed check and before the deadline logic, so a
             // shadow caller is never shed and never times out.
-            return Ok(self.admit_shadow_locked(&mut state, now, cost));
+            return Ok(self.admit_shadow_locked(&mut state, now, cost, tier));
         }
-        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost) {
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost, tier) {
             // R7: a caller refused at once by the bounded queue counts as
             // shed; it takes no ticket, capacity or rate budget.
             self.shed_total.fetch_add(1, Ordering::Relaxed);
             return Err(crate::AcquireError::Overloaded(err));
         }
-        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state, cost);
+        let (ticket, cvar, started_waiting_at) =
+            Self::register_waiter_locked(&mut state, cost, tier);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let caller_deadline = Instant::now().checked_add(timeout);
         loop {
@@ -855,8 +1024,17 @@ impl Pool {
             if reclaimed > 0 {
                 Self::wake_admissible(self, &state, now);
             }
+            // R8/S5: with classes configured a waiter blocked only by its
+            // own class's share is skipped by later admissible waiters;
+            // a waiter blocked by total capacity or by the rate budget
+            // still holds the head position.
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
-            if is_head && state.in_use < self.max_concurrent {
+            let position_ok = if self.tier_reserved.len() <= 1 {
+                is_head
+            } else {
+                self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
+            };
+            if position_ok && state.in_use < self.max_concurrent {
                 let admissible = match &self.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
@@ -875,7 +1053,7 @@ impl Pool {
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
                     self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now);
+                    let lease = Self::start_lease_locked(&mut state, self.slot_ttl, now, tier);
                     // R7: record the parked time only if the waiter
                     // actually parked (saturating sum).
                     if was_parked {
@@ -1108,6 +1286,7 @@ impl std::fmt::Debug for Pool {
             .field("slot_ttl", &self.slot_ttl)
             .field("mode", &self.mode)
             .field("enforce_permille", &self.enforce_permille)
+            .field("classes", &self.class_names)
             .field("enforced", &self.enforced.load(Ordering::Relaxed))
             .field("in_use", &state.in_use)
             .field("queued_waiters", &state.queue.len())
@@ -1135,6 +1314,7 @@ impl Semaphore {
         max_waiters: Option<usize>,
         mode: crate::Mode,
         enforce_permille: u16,
+        classes: Vec<crate::ClassSpec>,
     ) -> Self {
         let pool = Arc::new(Pool::new(
             max_concurrent,
@@ -1143,8 +1323,15 @@ impl Semaphore {
             max_waiters,
             mode,
             enforce_permille,
+            classes,
         ));
         Self { pool }
+    }
+
+    /// R8/S5: resolve a class name to its tier index (`1 + declaration
+    /// index`), or `None` when the limiter has no such class.
+    pub fn class_tier(&self, name: &str) -> Option<usize> {
+        self.pool.class_tier(name)
     }
 
     /// Acquire a lease of `cost` units (R2). Blocks until one is available,
@@ -1155,7 +1342,22 @@ impl Semaphore {
     /// a hang — and `CostTooLarge` at once for a cost above the configured
     /// limit (never parked, nothing spent).
     pub fn acquire(&self, cost: NonZeroU32) -> Result<Slot, crate::AcquireError> {
-        let (id, generation) = self.pool.acquire_blocking(cost)?;
+        let (id, generation) = self.pool.acquire_blocking(cost, TIER_SHARED)?;
+        Ok(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// R8/S5: acquire a lease of `cost` units for a named class tier,
+    /// blocking until it is admissible (capacity, class rule, rate budget).
+    pub fn acquire_class(
+        &self,
+        tier: usize,
+        cost: NonZeroU32,
+    ) -> Result<Slot, crate::AcquireError> {
+        let (id, generation) = self.pool.acquire_blocking(cost, tier)?;
         Ok(Slot {
             id,
             generation,
@@ -1173,7 +1375,23 @@ impl Semaphore {
         timeout: Duration,
         cost: NonZeroU32,
     ) -> Result<Slot, crate::AcquireError> {
-        let (id, generation) = self.pool.acquire_for(timeout, cost)?;
+        let (id, generation) = self.pool.acquire_for(timeout, cost, TIER_SHARED)?;
+        Ok(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// R8/S5: acquire a lease of `cost` units for a named class tier,
+    /// blocking at most `timeout`.
+    pub fn acquire_for_class(
+        &self,
+        tier: usize,
+        timeout: Duration,
+        cost: NonZeroU32,
+    ) -> Result<Slot, crate::AcquireError> {
+        let (id, generation) = self.pool.acquire_for(timeout, cost, tier)?;
         Ok(Slot {
             id,
             generation,
@@ -1186,7 +1404,18 @@ impl Semaphore {
     /// A cost above the configured limit is refused at once as `None`
     /// (nothing spent), exactly like any other non-admissible cost.
     pub fn try_acquire(&self, cost: NonZeroU32) -> Option<Slot> {
-        let (id, generation) = self.pool.try_acquire(cost)?;
+        let (id, generation) = self.pool.try_acquire(cost, TIER_SHARED)?;
+        Some(Slot {
+            id,
+            generation,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// R8/S5: try to acquire a lease of `cost` units for a named class
+    /// tier without blocking.
+    pub fn try_acquire_class(&self, tier: usize, cost: NonZeroU32) -> Option<Slot> {
+        let (id, generation) = self.pool.try_acquire(cost, tier)?;
         Some(Slot {
             id,
             generation,
@@ -1253,6 +1482,7 @@ mod regression_specs {
             None,
             crate::Mode::Enforce,
             1000,
+            vec![],
         );
         let _s1 = sem.try_acquire(cost_one()).unwrap();
         let _s2 = sem.try_acquire(cost_one()).unwrap();
@@ -1292,6 +1522,7 @@ mod regression_specs {
             None,
             crate::Mode::Enforce,
             1000,
+            vec![],
         );
         assert!(sem.try_acquire(cost_one()).is_none());
         assert!(
@@ -1307,6 +1538,7 @@ mod regression_specs {
             None,
             crate::Mode::Enforce,
             1000,
+            vec![],
         );
         assert!(sem.try_acquire(cost_one()).is_none());
         assert!(sem.acquire(cost_one()).is_err(), "zero RPM must not hang");
@@ -1321,6 +1553,7 @@ mod regression_specs {
                 bound,
                 crate::Mode::Enforce,
                 1000,
+                vec![],
             );
             assert!(matches!(
                 sem.acquire(cost_one()),
@@ -1334,6 +1567,7 @@ mod regression_specs {
                 bound,
                 crate::Mode::Enforce,
                 1000,
+                vec![],
             );
             assert!(matches!(
                 sem.acquire(cost_one()),

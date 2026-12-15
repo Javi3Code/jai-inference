@@ -88,8 +88,67 @@ let s = rl.stats(); // active, available, waiting, expired_total, rpm_used (summ
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 `Mode`, `RateLimiter`, `Slot`, `Stats`, `Admission`, `RateLimitSnapshot`,
-`KeyedRateLimiter`, `KeyedOptions`, `AcquireError`, `AcquireTimeout`,
-`OverloadedError`, `ExhaustedError`, `CostTooLargeError`.
+`KeyedRateLimiter`, `KeyedOptions`, `ClassSpec`, `AcquireError`,
+`AcquireTimeout`, `OverloadedError`, `ExhaustedError`, `CostTooLargeError`,
+`UnknownClassError`.
+
+## Priority classes (R8)
+
+`Config.classes` declares named priority classes with reserved shares. Each
+`ClassSpec { name, reserved_permille }` reserves
+`floor(max_concurrent * reserved_permille / 1000)` slots; the shared
+(unclassified) tier keeps whatever the named classes did not reserve
+(`max_concurrent.saturating_sub(sum)`). Acquire class slots with
+`acquire_class` / `try_acquire_class` / `try_acquire_for_class`; the existing
+non-class methods use the shared tier. An unknown class name is refused at
+once with `AcquireError::UnknownClass` carrying the name — never parked,
+never timed out, nothing spent (the `Option` path refuses it as `None`).
+
+```rust
+use jai_inference_rate_limiter_adapter::{ClassSpec, Config, RateLimiter};
+use std::time::Duration;
+
+let rl = RateLimiter::new(
+    Config::builder()
+        .max_concurrent(10)
+        .slot_ttl(Duration::from_secs(300))
+        .class(ClassSpec {
+            name: "interactive".to_string(),
+            reserved_permille: 400, // 4 of the 10 slots
+        })
+        .try_build()
+        .expect("valid configuration"),
+);
+// The shared tier keeps 6 slots; "interactive" reserves 4.
+let _shared = rl.try_acquire().expect("shared slot");
+let _interactive = rl
+    .try_acquire_class("interactive")
+    .expect("class slot within its reserve");
+assert!(rl.try_acquire_class("ghost").is_none()); // unknown class, at once
+```
+
+Admission of a tier requires capacity plus the class rule: with `in_use`
+total, `in_use_k` per tier and class `c`,
+`unused_reserved_others = Σ_{k ≠ c} max(0, reserved_k - in_use_k)`, and a
+grant is admissible only while
+`in_use + 1 + unused_reserved_others <= max_concurrent` — a class may use
+only the capacity left after protecting every other class's unclaimed
+reserve — plus the rate budget of its cost. Every admission counts its slot
+in its tier's `in_use` for the lease lifetime; release (drop or reclaim)
+decrements it exactly once.
+
+Fairness: the earliest parked waiter is admitted when its bounds allow; a
+waiter blocked only by its own class's share is skipped by later waiters
+whose bounds allow (their arrival order preserved among them), while a waiter
+blocked by total capacity or by the rate budget still holds the head position
+exactly as before. Single-tier configs (no classes) behave exactly as in
+earlier phases. Shadow mode admits regardless and counts
+`shadow_blocked_total` when the enforced decision (including the class rule)
+would have refused.
+
+`try_build` rejects: more than 16 classes, an empty or duplicate name, a
+`reserved_permille` above 1000, or a sum above 1000 — each with
+`ConfigError::InvalidClasses` whose message names `classes`.
 
 ## Keyed rate limiting (R1)
 
@@ -156,11 +215,12 @@ tenant's key.
 | Type | Returned by | Meaning |
 | --- | --- | --- |
 | `ConfigError` | `Builder::try_build()` | a degenerate configuration, one variant per rejected field |
-| `AcquireError` | `RateLimiter::acquire()` / `RateLimiter::try_acquire_for()` | the acquire error contract: `Exhausted`, `Overloaded` or `TimedOut` |
+| `AcquireError` | `RateLimiter::acquire()` / `RateLimiter::try_acquire_for()` (and the cost / class variants) | the acquire error contract: `Exhausted`, `Overloaded`, `TimedOut`, `CostTooLarge` or `UnknownClass` |
 | `OverloadedError` | inside `AcquireError::Overloaded` | a bound is full and the caller is refused at once — no ticket, no capacity, no rate token. `kind` says which: `OverloadKind::WaitQueue` (the bounded wait queue, `Config.max_waiters`) or `OverloadKind::KeyTable` (a `KeyedRateLimiter` table full of live keys, `KeyedOptions.max_keys`); `bound` carries the configured value of that bound |
 | `AcquireTimeout` | inside `AcquireError::TimedOut` | no slot granted before the deadline; consumes no rate token |
 | `ExhaustedError` | inside `AcquireError::Exhausted` | unreachable through a validated builder |
 | `CostTooLargeError` | inside `AcquireError::CostTooLarge` (blocking cost paths) | the weighted cost exceeds the configured RPM limit: refused at once (never parked, never timed out), no ticket, no capacity, no rate token |
+| `UnknownClassError` | inside `AcquireError::UnknownClass` (class paths) | the acquire named a class the limiter was not configured with: refused at once (never parked, never timed out), no ticket, no capacity, no rate token; `class` carries the name. The `Option` path (`try_acquire_class`) refuses an unknown class as `None` |
 
 `None` for `max_requests_per_minute` means no rate limit. Use `try_build()` and
 handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
@@ -197,6 +257,23 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   queue length unchanged. `Some(0)` never parks. A degenerate zero-limit
   configuration still surfaces `ExhaustedError` — never `Overloaded`, never a
   hang.
+- **Priority classes (R8).** `Config.classes` declares named classes with
+  reserved shares (`ClassSpec { name, reserved_permille }`, at most 16,
+  non-empty unique names, each share `0..=1000` and the sum within 1000 —
+  `try_build` rejects anything else with `ConfigError::InvalidClasses` naming
+  `classes`). Each class reserves `floor(max_concurrent *
+  reserved_permille / 1000)` slots; the shared tier keeps the rest. Acquire
+  with `acquire_class` / `try_acquire_class` / `try_acquire_for_class`; the
+  non-class methods use the shared tier. Admission requires capacity plus
+  the class rule (`in_use + 1 + unused_reserved_others <= max_concurrent`,
+  protecting every other tier's unclaimed reserve) plus the rate budget; per
+  tier `in_use` returns exactly once on drop and TTL reclaim. An unknown
+  class is refused at once with `AcquireError::UnknownClass` carrying the
+  name. Fairness: a class-blocked head waiter is skipped by admissible later
+  waiters (arrival order preserved among them); a capacity- or rate-blocked
+  head still holds the queue. Single-tier configs behave exactly as before;
+  shadow mode admits regardless and counts `shadow_blocked_total` when the
+  enforced decision (including the class rule) would have refused.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
 - **Admission probe (R10).** `admission()` is a read-only orchestration hint:
   what a cost-1 `try_acquire` would decide right now, under the acquire paths'

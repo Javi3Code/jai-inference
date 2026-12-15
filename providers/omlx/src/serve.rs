@@ -1190,7 +1190,8 @@ fn lease_refusal(err: jai_inference_rate_limiter_adapter::AcquireError) -> Lease
         jai_inference_rate_limiter_adapter::AcquireError::Overloaded(_) => Some(1),
         jai_inference_rate_limiter_adapter::AcquireError::Exhausted(_)
         | jai_inference_rate_limiter_adapter::AcquireError::TimedOut(_)
-        | jai_inference_rate_limiter_adapter::AcquireError::CostTooLarge(_) => None,
+        | jai_inference_rate_limiter_adapter::AcquireError::CostTooLarge(_)
+        | jai_inference_rate_limiter_adapter::AcquireError::UnknownClass(_) => None,
     };
     LeaseRefusal {
         message: format!("rate limiter rejected the request: {err}"),

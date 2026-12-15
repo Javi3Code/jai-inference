@@ -31,6 +31,12 @@
 //! each through the signal it registered in the ticket queue, never a storm
 //! and never a wake aimed at the wrong waiter.
 //!
+//! With priority classes configured (R8) one refinement applies: a waiter
+//! blocked *only* by its own class's share is skipped by later waiters
+//! whose bounds allow (their arrival order preserved among them), while a
+//! waiter blocked by total capacity or by the rate budget still holds the
+//! head position exactly as before (see *Priority classes*).
+//!
 //! # Weighted cost per request (R2)
 //!
 //! [`Config::max_requests_per_minute`] is a budget of **units** per rate
@@ -51,6 +57,62 @@
 //! budget left. FIFO fairness holds with costs: a head waiter whose cost
 //! does not fit holds the head position and always wakes and admits at a
 //! finite slide edge.
+//!
+//! # Priority classes (R8)
+//!
+//! [`Config::classes`] declares named priority classes with reserved
+//! shares: [`ClassSpec { name, reserved_permille }`]. Each class reserves
+//! `floor(max_concurrent * reserved_permille / 1000)` slots; the shared
+//! (unclassified) tier keeps whatever the named classes did not reserve
+//! (`max_concurrent.saturating_sub(sum)`). Acquire class slots with
+//! [`RateLimiter::acquire_class`], [`RateLimiter::try_acquire_class`] and
+//! [`RateLimiter::try_acquire_for_class`]; the existing non-class methods
+//! use the shared tier. An unknown class name is refused at once with
+//! [`AcquireError::UnknownClass`] carrying the name — never parked, never
+//! timed out, nothing spent.
+//!
+//! Admission of a tier requires capacity plus the class rule: with
+//! `in_use` total, `in_use_k` per tier and class `c`,
+//! `unused_reserved_others = Σ_{k ≠ c} max(0, reserved_k - in_use_k)`, and
+//! a grant is admissible only while
+//! `in_use + 1 + unused_reserved_others <= max_concurrent` — a class may
+//! use only the capacity left after protecting every other class's
+//! unclaimed reserve — plus the rate budget of its cost. Every admission
+//! counts its slot in its tier's `in_use` for the lease lifetime; release
+//! (drop or reclaim) decrements it exactly once.
+//!
+//! Fairness with classes: the earliest parked waiter is admitted when its
+//! bounds allow; a waiter blocked only by its own class's share is skipped
+//! by later waiters whose bounds allow (their arrival order preserved among
+//! them), while a waiter blocked by total capacity or by the rate budget
+//! still holds the head position exactly as before. Single-tier configs
+//! (no classes) behave exactly as in earlier phases. Shadow mode admits
+//! regardless and counts [`Stats::shadow_blocked_total`] when the enforced
+//! decision (including the class rule) would have refused.
+//!
+//! ```
+//! use jai_inference_rate_limiter_adapter::{ClassSpec, Config, RateLimiter};
+//! use std::time::Duration;
+//!
+//! let rl = RateLimiter::new(
+//!     Config::builder()
+//!         .max_concurrent(10)
+//!         .slot_ttl(Duration::from_secs(30))
+//!         .class(ClassSpec {
+//!             name: "interactive".to_string(),
+//!             reserved_permille: 400,
+//!         })
+//!         .try_build()
+//!         .expect("valid configuration"),
+//! );
+//! // The shared tier keeps 6 slots; "interactive" reserves 4.
+//! let _shared = rl.try_acquire().expect("shared slot");
+//! let _interactive = rl
+//!     .try_acquire_class("interactive")
+//!     .expect("class slot within its reserve");
+//! // An unknown class is refused at once, naming it.
+//! assert!(rl.try_acquire_class("ghost").is_none());
+//! ```
 //!
 //! # Bounded waiter queue
 //!
@@ -329,6 +391,13 @@ pub struct Config {
     /// sequence counter `n`, an acquire is enforced when
     /// `floor((n+1)*p/1000) > floor(n*p/1000)`.
     pub enforce_permille: u16,
+    /// Named priority classes with reserved shares (R8). Default empty:
+    /// every acquire uses the shared tier, exactly as before classes
+    /// existed. At most 16 classes, non-empty unique names, each
+    /// `reserved_permille` within `0..=1000` and the sum within 1000 —
+    /// [`Builder::try_build`] rejects anything else with
+    /// [`ConfigError::InvalidClasses`] naming `classes`.
+    pub classes: Vec<ClassSpec>,
 }
 
 impl Config {
@@ -348,8 +417,30 @@ impl Default for Config {
             max_waiters: None,
             mode: Mode::Enforce,
             enforce_permille: 1000,
+            classes: Vec::new(),
         }
     }
+}
+
+/// A named priority class with a reserved share of the pool (R8/S2).
+///
+/// `reserved_permille` is the class's share of [`Config::max_concurrent`],
+/// in permille (`0..=1000`): the class reserves
+/// `floor(max_concurrent * reserved_permille / 1000)` slots, and the
+/// shared (unclassified) tier keeps whatever the named classes did not
+/// reserve. At most 16 classes may be declared, names must be non-empty
+/// and unique, and the sum of the shares must not exceed 1000 —
+/// [`Builder::try_build`] rejects anything else with
+/// [`ConfigError::InvalidClasses`] naming `classes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSpec {
+    /// The class name: non-empty and unique among [`Config::classes`].
+    /// Acquire class slots with [`RateLimiter::acquire_class`] and friends
+    /// by this name; an unknown name is refused at once with
+    /// [`AcquireError::UnknownClass`] carrying it.
+    pub name: String,
+    /// Reserved share of `max_concurrent`, in permille (`0..=1000`).
+    pub reserved_permille: u16,
 }
 
 /// Builder for [`Config`].
@@ -362,6 +453,7 @@ pub struct Builder {
     max_waiters: Option<usize>,
     mode: Mode,
     enforce_permille: u16,
+    classes: Vec<ClassSpec>,
 }
 
 impl Builder {
@@ -435,6 +527,16 @@ impl Builder {
         self
     }
 
+    /// Declare a named priority class with a reserved share (R8/S2).
+    /// Appends to [`Config::classes`]: at most 16 classes, non-empty
+    /// unique names, each `reserved_permille` within `0..=1000` and the
+    /// sum within 1000 — [`Builder::try_build`] rejects anything else
+    /// with [`ConfigError::InvalidClasses`] naming `classes`.
+    pub fn class(mut self, spec: ClassSpec) -> Self {
+        self.classes.push(spec);
+        self
+    }
+
     /// Build the config, validating it.
     ///
     /// The builder is the supported path: `Config` literals and `Default`
@@ -454,6 +556,9 @@ impl Builder {
     ///   allocation would abort the process.
     /// - `enforce_permille` outside `0..=1000` — the enforce fraction is a
     ///   permille of admissions; anything else is a configuration mistake.
+    /// - a `classes` list that is invalid (R8): more than 16 classes, an
+    ///   empty or duplicate name, a `reserved_permille` above 1000, or a
+    ///   sum above 1000.
     ///
     /// Use [`Builder::try_build`] if you prefer a `Result` over a panic.
     pub fn build(self) -> Config {
@@ -474,7 +579,9 @@ impl Builder {
     /// `max_requests_per_minute` whose window `VecDeque` allocation would
     /// abort the process. Leaving `max_requests_per_minute` unset (`None`)
     /// is valid: it means no rate limit. `enforce_permille` outside
-    /// `0..=1000` is rejected with [`ConfigError::EnforcePermilleOutOfRange`].
+    /// `0..=1000` is rejected with [`ConfigError::EnforcePermilleOutOfRange`],
+    /// and an invalid `classes` list (R8) with
+    /// [`ConfigError::InvalidClasses`] naming `classes`.
     pub fn try_build(self) -> Result<Config, ConfigError> {
         validate(
             self.max_concurrent,
@@ -482,6 +589,7 @@ impl Builder {
             self.max_requests_per_minute,
             self.rate_window,
             self.enforce_permille,
+            &self.classes,
         )?;
         Ok(Config {
             max_concurrent: self.max_concurrent,
@@ -491,6 +599,7 @@ impl Builder {
             max_waiters: self.max_waiters,
             mode: self.mode,
             enforce_permille: self.enforce_permille,
+            classes: self.classes,
         })
     }
 }
@@ -505,6 +614,7 @@ impl Default for Builder {
             max_waiters: None,
             mode: Mode::Enforce,
             enforce_permille: 1000,
+            classes: Vec::new(),
         }
     }
 }
@@ -522,6 +632,7 @@ fn validate(
     max_requests_per_minute: Option<usize>,
     rate_window: Duration,
     enforce_permille: u16,
+    classes: &[ClassSpec],
 ) -> Result<(), ConfigError> {
     if max_concurrent == 0 {
         return Err(ConfigError::ZeroMaxConcurrent);
@@ -537,6 +648,7 @@ fn validate(
             value: enforce_permille,
         });
     }
+    validate_classes(classes)?;
     if let Some(limit) = max_requests_per_minute {
         if limit == 0 {
             return Err(ConfigError::ZeroMaxRequestsPerMinute);
@@ -545,6 +657,52 @@ fn validate(
         if limit > max {
             return Err(ConfigError::MaxRequestsPerMinuteTooLarge { value: limit, max });
         }
+    }
+    Ok(())
+}
+
+/// Largest number of named priority classes the pool accepts (R8/S2).
+const MAX_CLASSES: usize = 16;
+
+/// R8/S2 class validation: at most [`MAX_CLASSES`] classes, non-empty
+/// unique names, each `reserved_permille` within `0..=1000`, and the sum
+/// of the shares within 1000. Every rejection is a
+/// [`ConfigError::InvalidClasses`] whose `Display` names `classes`.
+fn validate_classes(classes: &[ClassSpec]) -> Result<(), ConfigError> {
+    if classes.len() > MAX_CLASSES {
+        return Err(ConfigError::InvalidClasses {
+            reason: format!(
+                "more than {MAX_CLASSES} classes (got {}): the class table is bounded",
+                classes.len()
+            ),
+        });
+    }
+    let mut sum: u32 = 0;
+    for (index, spec) in classes.iter().enumerate() {
+        if spec.name.is_empty() {
+            return Err(ConfigError::InvalidClasses {
+                reason: format!("the class at index {index} has an empty name"),
+            });
+        }
+        if classes[..index].iter().any(|other| other.name == spec.name) {
+            return Err(ConfigError::InvalidClasses {
+                reason: format!("duplicate class name {:?}", spec.name),
+            });
+        }
+        if spec.reserved_permille > 1000 {
+            return Err(ConfigError::InvalidClasses {
+                reason: format!(
+                    "class {:?} reserves {} per mille, above 1000",
+                    spec.name, spec.reserved_permille
+                ),
+            });
+        }
+        sum += u32::from(spec.reserved_permille);
+    }
+    if sum > 1000 {
+        return Err(ConfigError::InvalidClasses {
+            reason: format!("the sum of reserved_permille is {sum}, above 1000"),
+        });
     }
     Ok(())
 }
@@ -583,6 +741,14 @@ pub enum ConfigError {
     /// `idle_ttl` was zero (R1): every key would be idle the instant it was
     /// created, so the keyed table could never hold a key long enough to use.
     ZeroIdleTtl,
+    /// The `classes` configuration was rejected (R8/S2): more than 16
+    /// classes, an empty or duplicate name, a `reserved_permille` above
+    /// 1000, or a sum above 1000. `reason` says which; the `Display` names
+    /// `classes`.
+    InvalidClasses {
+        /// Why the class configuration was rejected.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -624,6 +790,10 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "idle_ttl must be greater than zero (got 0): every key would be idle \
                  the instant it was created"
+            ),
+            ConfigError::InvalidClasses { reason } => write!(
+                f,
+                "invalid rate limiter classes configuration: {reason}"
             ),
         }
     }
@@ -749,6 +919,11 @@ pub enum AcquireError {
     /// accepted) and while the configuration is degenerate (`Exhausted`
     /// comes first there).
     CostTooLarge(CostTooLargeError),
+    /// The acquire named a class the limiter was not configured with
+    /// (R8/S5): refused at once — never parked, never timed out, nothing
+    /// spent (no ticket, no capacity, no rate token). The name the caller
+    /// asked for is carried in [`UnknownClassError::class`].
+    UnknownClass(UnknownClassError),
 }
 
 impl std::fmt::Display for AcquireError {
@@ -758,6 +933,7 @@ impl std::fmt::Display for AcquireError {
             AcquireError::Overloaded(err) => err.fmt(f),
             AcquireError::TimedOut(err) => err.fmt(f),
             AcquireError::CostTooLarge(err) => err.fmt(f),
+            AcquireError::UnknownClass(err) => err.fmt(f),
         }
     }
 }
@@ -810,6 +986,32 @@ impl std::fmt::Display for CostTooLargeError {
 }
 
 impl std::error::Error for CostTooLargeError {}
+
+/// Error returned when an acquire names a class the limiter was not
+/// configured with ([`AcquireError::UnknownClass`], R8/S5).
+///
+/// The refusal is immediate — the caller is never parked and never timed
+/// out — and spends nothing: no ticket, no capacity, no rate token. The
+/// name the caller asked for is carried in [`Self::class`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownClassError {
+    /// The class name the caller asked for; the limiter has no such class.
+    pub class: String,
+}
+
+impl std::fmt::Display for UnknownClassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unknown rate limiter class {:?}: the limiter was configured with \
+             no such class; the request was refused without a ticket, capacity \
+             or rate token",
+            self.class
+        )
+    }
+}
+
+impl std::error::Error for UnknownClassError {}
 
 /// Point-in-time snapshot of the limiter counters, returned by
 /// [`RateLimiter::stats`].
@@ -946,8 +1148,21 @@ impl RateLimiter {
                 config.max_waiters,
                 config.mode,
                 config.enforce_permille,
+                config.classes,
             ),
         }
+    }
+
+    /// Resolve a class name to its tier index, or refuse with
+    /// [`AcquireError::UnknownClass`] carrying the name (R8/S5). The
+    /// refusal happens before any pool state is touched: an unknown class
+    /// never parks, never times out and spends nothing.
+    fn class_tier(&self, class: &str) -> Result<usize, AcquireError> {
+        self.semaphore.class_tier(class).ok_or_else(|| {
+            AcquireError::UnknownClass(UnknownClassError {
+                class: class.to_string(),
+            })
+        })
     }
 
     /// Runtime kill switch (R6, S8): initially `true`.
@@ -1069,6 +1284,53 @@ impl RateLimiter {
         cost: NonZeroU32,
     ) -> Result<Slot, AcquireError> {
         self.semaphore.acquire_for(timeout, cost)
+    }
+
+    /// Acquire a slot of cost 1 for a named priority class (R8/S5). Blocks
+    /// until the grant is admissible — free capacity, the class rule and
+    /// the rate budget — in the class-aware ticket order: a waiter blocked
+    /// only by its own class's share is skipped by later admissible
+    /// waiters (their arrival order preserved among them), while a waiter
+    /// blocked by total capacity or by the rate budget still holds the head
+    /// position exactly as before.
+    ///
+    /// An unknown class name is refused at once with
+    /// [`AcquireError::UnknownClass`] carrying the name — never parked,
+    /// never timed out, nothing spent.
+    pub fn acquire_class(&self, class: &str) -> Result<Slot, AcquireError> {
+        let tier = self.class_tier(class)?;
+        self.semaphore.acquire_class(tier, cost_one())
+    }
+
+    /// Try to acquire a slot of cost 1 for a named priority class (R8/S5)
+    /// without blocking. Same anti-barge rule as [`RateLimiter::try_acquire`]:
+    /// it returns `None` ("would block") while any waiter is parked.
+    ///
+    /// An unknown class name is refused at once as `None` — this path's
+    /// contract is `Option<Slot>`: no slot, no wait, nothing spent. The
+    /// named [`AcquireError::UnknownClass`] detail is carried by
+    /// [`RateLimiter::acquire_class`] and
+    /// [`RateLimiter::try_acquire_for_class`].
+    pub fn try_acquire_class(&self, class: &str) -> Option<Slot> {
+        let tier = self.class_tier(class).ok()?;
+        self.semaphore.try_acquire_class(tier, cost_one())
+    }
+
+    /// Acquire a slot of cost 1 for a named priority class (R8/S5),
+    /// blocking at most `timeout`, in the class-aware ticket order.
+    ///
+    /// The timeout covers waiting for capacity, the class rule and the rate
+    /// budget. Giving up returns [`AcquireError::TimedOut`] and spends
+    /// nothing. An unknown class name is refused at once with
+    /// [`AcquireError::UnknownClass`] carrying the name — the timeout never
+    /// elapses, nothing spent.
+    pub fn try_acquire_for_class(
+        &self,
+        class: &str,
+        timeout: Duration,
+    ) -> Result<Slot, AcquireError> {
+        let tier = self.class_tier(class)?;
+        self.semaphore.acquire_for_class(tier, timeout, cost_one())
     }
 
     /// Manually trigger a reclaim cycle. Returns the number of leases

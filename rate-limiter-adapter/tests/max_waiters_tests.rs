@@ -361,6 +361,7 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             // contract — a shadow config would admit instead of exhausting.
             mode: Mode::Enforce,
             enforce_permille: 1000,
+            classes: Vec::new(),
         };
         let rl = RateLimiter::new(config);
         assert!(
@@ -384,6 +385,7 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             max_waiters: bound,
             mode: Mode::Enforce,
             enforce_permille: 1000,
+            classes: Vec::new(),
         };
         let rl = RateLimiter::new(config);
         assert!(
