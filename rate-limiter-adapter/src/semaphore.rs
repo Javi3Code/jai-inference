@@ -469,7 +469,7 @@ impl Pool {
         // capacity or the rate budget does not allow an immediate admit.
         let would_park = !(state.queue.is_empty() && can_admit_now);
         if would_park && state.queue.len() >= max_waiters {
-            return Some(crate::OverloadedError { max_waiters });
+            return Some(crate::OverloadedError::wait_queue_full(max_waiters));
         }
         None
     }

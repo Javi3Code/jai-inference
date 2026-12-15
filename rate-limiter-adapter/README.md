@@ -88,8 +88,68 @@ let s = rl.stats(); // active, available, waiting, expired_total, rpm_used (summ
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 `Mode`, `RateLimiter`, `Slot`, `Stats`, `Admission`, `RateLimitSnapshot`,
-`AcquireError`, `AcquireTimeout`, `OverloadedError`, `ExhaustedError`,
-`CostTooLargeError`.
+`KeyedRateLimiter`, `KeyedOptions`, `AcquireError`, `AcquireTimeout`,
+`OverloadedError`, `ExhaustedError`, `CostTooLargeError`.
+
+## Keyed rate limiting (R1)
+
+`KeyedRateLimiter` maps string keys — a tenant, a model, a caller identity —
+to independent `RateLimiter` pools built from the same `Config`: same budget,
+same limits, fully separate state. Exhausting one key's capacity or rate
+budget never touches another key's.
+
+```rust
+use jai_inference_rate_limiter_adapter::{Config, KeyedOptions, KeyedRateLimiter};
+use std::time::Duration;
+
+let config = Config::builder()
+    .max_concurrent(5)
+    .slot_ttl(Duration::from_secs(300))
+    .max_requests_per_minute(60)
+    .try_build()
+    .expect("valid configuration");
+let keyed = KeyedRateLimiter::try_new(
+    config,
+    KeyedOptions {
+        max_keys: 1024,      // the table never holds more than this many keys
+        idle_ttl: Duration::from_secs(300), // idle longer than this -> evictable
+    },
+)
+.expect("valid keyed options");
+
+let slot = keyed.acquire("tenant-42").expect("acquired for tenant-42");
+// ... make the inference request ...
+drop(slot);
+
+assert!(keyed.stats("tenant-42").is_some()); // per-key snapshot
+assert!(keyed.stats("nobody").is_none());    // unknown key
+assert_eq!(keyed.len(), 1);                  // live keys in the table
+keyed.evict_idle();                          // sweep keys idle beyond idle_ttl
+```
+
+The key table is **bounded** (memory-DoS safety): it never holds more than
+`max_keys` entries. On a miss with the table full, the limiter evicts one
+idle key — the least recently used — and inserts the new key; when every
+entry is live, the request is refused immediately with
+`AcquireError::Overloaded` and nothing is allocated for it. A key is *idle*
+when it has no active lease, no parked waiter, and has not been touched for
+`idle_ttl` ("touched" = an acquire-path call for that key; reads do not
+touch). `evict_idle()` sweeps those keys on demand. Eviction is lazy — on
+access and on `evict_idle()` — never on a background thread. The table is
+sharded across a fixed number of interior mutex shards so unrelated keys do
+not contend; zero external dependencies.
+
+An evicted key's budget does **not** survive: `stats(key)` is `None` for an
+unknown or evicted key, and a later access to an evicted key starts from a
+fresh limiter. `try_new` rejects `max_keys` 0 and a zero `idle_ttl`, each
+error naming the field.
+
+**Identity note:** keys must come from an **authenticated principal** — a
+verified credential, tenant id or model id the server itself resolved —
+never a raw client-supplied header (`X-Forwarded-For`, `Forwarded`,
+`X-Request-Id`, body fields). A client-chosen key lets one client mint
+unlimited keys and walk around the `max_keys` bound, or pin another
+tenant's key.
 
 ## Errors a caller must handle
 
@@ -97,7 +157,7 @@ The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 | --- | --- | --- |
 | `ConfigError` | `Builder::try_build()` | a degenerate configuration, one variant per rejected field |
 | `AcquireError` | `RateLimiter::acquire()` / `RateLimiter::try_acquire_for()` | the acquire error contract: `Exhausted`, `Overloaded` or `TimedOut` |
-| `OverloadedError` | inside `AcquireError::Overloaded` | the bounded wait queue (`Config.max_waiters`) is full: refused at once, no ticket, no capacity, no rate token |
+| `OverloadedError` | inside `AcquireError::Overloaded` | a bound is full and the caller is refused at once — no ticket, no capacity, no rate token. `kind` says which: `OverloadKind::WaitQueue` (the bounded wait queue, `Config.max_waiters`) or `OverloadKind::KeyTable` (a `KeyedRateLimiter` table full of live keys, `KeyedOptions.max_keys`); `bound` carries the configured value of that bound |
 | `AcquireTimeout` | inside `AcquireError::TimedOut` | no slot granted before the deadline; consumes no rate token |
 | `ExhaustedError` | inside `AcquireError::Exhausted` | unreachable through a validated builder |
 | `CostTooLargeError` | inside `AcquireError::CostTooLarge` (blocking cost paths) | the weighted cost exceeds the configured RPM limit: refused at once (never parked, never timed out), no ticket, no capacity, no rate token |

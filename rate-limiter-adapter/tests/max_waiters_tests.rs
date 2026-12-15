@@ -14,7 +14,9 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{AcquireError, Config, Mode, RateLimiter};
+use jai_inference_rate_limiter_adapter::{
+    AcquireError, Config, Mode, OverloadKind, OverloadedError, RateLimiter,
+};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,9 +87,11 @@ fn bounded_queue_admits_holder_parks_second_and_sheds_the_third() {
         .expect("the shed caller must be refused immediately, not parked");
     match shed {
         Err(AcquireError::Overloaded(err)) => {
+            assert_eq!(err.bound, 1, "the refusal names the configured queue bound");
             assert_eq!(
-                err.max_waiters, 1,
-                "the refusal names the configured queue bound"
+                err.kind,
+                OverloadKind::WaitQueue,
+                "the bounded-queue shed identifies as a wait-queue overload"
             );
             assert!(
                 !err.to_string().is_empty(),
@@ -119,6 +123,23 @@ fn bounded_queue_admits_holder_parks_second_and_sheds_the_third() {
         rl.stats().rpm_used,
         Some(2),
         "exactly two tokens: holder + W2"
+    );
+}
+
+/// The bounded-wait refusal keeps the wait-queue wording and names the
+/// `max_waiters` bound: kind, bound and the exact message, through the
+/// public constructor (the key-table wording belongs to
+/// `OverloadKind::KeyTable`, never to a wait-queue shed).
+#[test]
+fn wait_queue_overload_keeps_the_wait_queue_wording() {
+    let err = OverloadedError::wait_queue_full(4);
+    assert_eq!(err.kind, OverloadKind::WaitQueue);
+    assert_eq!(err.bound, 4, "the refusal names the configured queue bound");
+    assert_eq!(
+        err.to_string(),
+        "rate limiter overloaded: the wait queue is full (4 waiters parked, \
+         max_waiters=4); the request was refused without a ticket, capacity \
+         or rate token"
     );
 }
 

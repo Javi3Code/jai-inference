@@ -143,6 +143,30 @@
 //! (`None` when the window holds no grant) — or `None` when RPM limiting is
 //! off. Like [`Stats`], a snapshot and not a consistent view.
 //!
+//! # Keyed rate limiting (R1)
+//!
+//! [`KeyedRateLimiter`] maps string keys (a tenant, a model, a caller
+//! identity) to independent [`RateLimiter`] pools built from the same
+//! [`Config`]: exhausting one key's capacity or rate budget never touches
+//! another key's. The key table is **bounded** — never more than
+//! [`KeyedOptions::max_keys`] entries — so a flood of distinct keys cannot
+//! grow memory without limit: on a miss with the table full it evicts one
+//! idle key (least recently used) and inserts the new key; when every entry
+//! is live it refuses immediately with [`AcquireError::Overloaded`] and
+//! allocates nothing. A key is *idle* when it has no active lease, no parked
+//! waiter, and has not been touched for [`KeyedOptions::idle_ttl`];
+//! [`KeyedRateLimiter::evict_idle`] sweeps those keys. Eviction is lazy —
+//! on access and on `evict_idle` — never on a background thread. An evicted
+//! key's budget does not survive: [`KeyedRateLimiter::stats`] is `None` for
+//! an unknown or evicted key, and a later access starts from a fresh
+//! limiter. The table is sharded across a fixed number of interior mutex
+//! shards so unrelated keys do not contend, with zero external dependencies.
+//!
+//! **Identity discipline:** keys must come from an authenticated principal —
+//! a verified credential, tenant id or model id the server itself resolved —
+//! never a raw client-supplied header. A client-chosen key lets one client
+//! mint unlimited keys and walk around the bound.
+//!
 //! # Architecture
 //!
 //! The adapter is **agnostic** — any provider can use it. Concrete providers
@@ -214,12 +238,14 @@
 //! );
 //! ```
 
+mod keyed;
 mod semaphore;
 mod window;
 
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+pub use keyed::{KeyedOptions, KeyedRateLimiter};
 pub use semaphore::Slot;
 
 /// Enforcement mode (R6).
@@ -248,6 +274,7 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<RateLimiter>();
     assert_send_sync::<Slot>();
+    assert_send_sync::<KeyedRateLimiter>();
 };
 
 /// Default length of the requests-per-minute window.
@@ -551,6 +578,11 @@ pub enum ConfigError {
         /// The rejected value.
         value: u16,
     },
+    /// `max_keys` was zero (R1): the keyed table would hold no keys at all.
+    ZeroMaxKeys,
+    /// `idle_ttl` was zero (R1): every key would be idle the instant it was
+    /// created, so the keyed table could never hold a key long enough to use.
+    ZeroIdleTtl,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -584,6 +616,15 @@ impl std::fmt::Display for ConfigError {
                  the enforce fraction is a permille of admissions — \
                  1000 enforces every admission, 0 never enforces"
             ),
+            ConfigError::ZeroMaxKeys => write!(
+                f,
+                "max_keys must be at least 1 (got 0): the keyed table would hold no keys"
+            ),
+            ConfigError::ZeroIdleTtl => write!(
+                f,
+                "idle_ttl must be greater than zero (got 0): every key would be idle \
+                 the instant it was created"
+            ),
         }
     }
 }
@@ -602,28 +643,86 @@ impl std::fmt::Display for ExhaustedError {
 
 impl std::error::Error for ExhaustedError {}
 
+/// Which bound an [`OverloadedError`] refusal came from.
+///
+/// Both kinds refuse at once — no ticket, no capacity, no rate budget — but
+/// the bound that was hit (and the wording that explains it) differs: a
+/// full waiter queue versus a full keyed table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverloadKind {
+    /// The bounded waiter queue (`Config::max_waiters`) is full: the bound
+    /// carried by [`OverloadedError::bound`] is the configured `max_waiters`.
+    WaitQueue,
+    /// A [`KeyedRateLimiter`]'s key table is full of live keys
+    /// (`KeyedOptions::max_keys`): no idle key could be evicted to make
+    /// room, and the bound carried by [`OverloadedError::bound`] is the
+    /// configured `max_keys`.
+    KeyTable,
+}
+
 /// Error returned when a bounded waiter queue is full and a caller that
-/// cannot be admitted immediately is refused at once.
+/// cannot be admitted immediately is refused at once, or when a keyed
+/// table is full of live entries and a new key is refused at once.
 ///
 /// The refusal takes no ticket, no capacity and no rate budget: the caller
 /// is shed before it ever joins the queue. Unreachable while
-/// [`Config::max_waiters`] is `None` (the unbounded default).
+/// [`Config::max_waiters`] is `None` (the unbounded default) for the queue
+/// case; the keyed case ([`KeyedRateLimiter`]) is refused whenever the
+/// table holds `max_keys` live entries.
+///
+/// Build one with [`OverloadedError::wait_queue_full`] or
+/// [`OverloadedError::key_table_full`]; [`OverloadKind`] says which bound
+/// was hit and [`OverloadedError::bound`] carries its configured value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverloadedError {
-    /// The configured `max_waiters` bound — the number of parked waiters
-    /// that filled the queue.
-    pub max_waiters: usize,
+    /// Which bound was hit: the wait queue or the keyed table.
+    pub kind: OverloadKind,
+    /// The configured bound that was hit: `Config::max_waiters` for
+    /// [`OverloadKind::WaitQueue`], `KeyedOptions::max_keys` for
+    /// [`OverloadKind::KeyTable`].
+    pub bound: usize,
+}
+
+impl OverloadedError {
+    /// The bounded waiter queue (`Config::max_waiters`) is full:
+    /// `max_waiters` parked waiters filled the queue and this caller was
+    /// refused at once.
+    pub fn wait_queue_full(max_waiters: usize) -> Self {
+        Self {
+            kind: OverloadKind::WaitQueue,
+            bound: max_waiters,
+        }
+    }
+
+    /// A keyed table (`KeyedOptions::max_keys`) is full of live keys: no
+    /// idle key could be evicted to make room, and the new key was refused
+    /// at once without being allocated.
+    pub fn key_table_full(max_keys: usize) -> Self {
+        Self {
+            kind: OverloadKind::KeyTable,
+            bound: max_keys,
+        }
+    }
 }
 
 impl std::fmt::Display for OverloadedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "rate limiter overloaded: the wait queue is full ({} waiters parked, \
-             max_waiters={}); the request was refused without a ticket, capacity \
-             or rate token",
-            self.max_waiters, self.max_waiters
-        )
+        match self.kind {
+            OverloadKind::WaitQueue => write!(
+                f,
+                "rate limiter overloaded: the wait queue is full ({} waiters parked, \
+                 max_waiters={}); the request was refused without a ticket, capacity \
+                 or rate token",
+                self.bound, self.bound
+            ),
+            OverloadKind::KeyTable => write!(
+                f,
+                "rate limiter overloaded: the key table is full ({} live keys, \
+                 max_keys={}); the request was refused without a ticket, capacity \
+                 or rate token",
+                self.bound, self.bound
+            ),
+        }
     }
 }
 
@@ -636,7 +735,8 @@ pub enum AcquireError {
     /// The configuration can never admit a request (degenerate zero-limit
     /// setup). Unreachable through a validated builder; never a hang.
     Exhausted(ExhaustedError),
-    /// The bounded waiter queue (`Config::max_waiters`) is full: the caller
+    /// The bounded waiter queue (`Config::max_waiters`) is full, or a
+    /// [`KeyedRateLimiter`]'s key table is full of live entries: the caller
     /// is refused at once, with no ticket, capacity or rate budget spent.
     Overloaded(OverloadedError),
     /// A bounded acquire (`try_acquire_for`) gave up before a slot was

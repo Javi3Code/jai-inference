@@ -1496,7 +1496,7 @@ mod tests {
         assert_eq!(exhausted.retry_after, None, "Exhausted carries no hint");
 
         let overloaded = lease_refusal(adapter::AcquireError::Overloaded(
-            adapter::OverloadedError { max_waiters: 4 },
+            adapter::OverloadedError::wait_queue_full(4),
         ));
         assert_eq!(
             overloaded.retry_after,

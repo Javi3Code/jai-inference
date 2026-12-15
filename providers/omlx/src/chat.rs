@@ -838,6 +838,7 @@ mod tests {
             // Consume the request head so the write side stays clean.
             let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
             let mut line = Vec::new();
+            let mut content_length = 0usize;
             loop {
                 line.clear();
                 if reader.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
@@ -846,7 +847,22 @@ mod tests {
                 if line == b"\r\n" || line == b"\n" {
                     break;
                 }
+                // Capture Content-Length so the request body can be drained
+                // below (same pattern as `stub_answer`).
+                if let Some((name, value)) = String::from_utf8_lossy(&line).split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
             }
+            // Drain the request body before answering: closing the socket
+            // with unread bytes in the receive buffer makes the kernel reset
+            // the connection (RST) instead of a clean FIN, and the reset can
+            // land mid-response on a client still reading a large body
+            // ("Connection reset by peer", os error 54). Draining keeps the
+            // close graceful.
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
             let _ = stream.write_all(&response);
             let _ = stream.flush();
         });
