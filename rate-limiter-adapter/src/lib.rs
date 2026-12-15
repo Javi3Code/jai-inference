@@ -121,6 +121,28 @@
 //! snapshot, not a consistent view, and needs no background thread or
 //! metrics dependency.
 //!
+//! # Admission probe (R10)
+//!
+//! [`RateLimiter::admission`] is a read-only orchestration hint: what a
+//! cost-1 [`RateLimiter::try_acquire`] would decide right now —
+//! [`Admission::Ready`], [`Admission::Busy`] (parked waiters or full
+//! capacity) or [`Admission::RateLimited`] (an exhausted rate budget, with
+//! the exact earliest slide edge for a cost-1 grant). It consumes nothing,
+//! allocates nothing and takes the pool lock briefly. It reports the
+//! **enforced** decision: shadow mode and the kill switch are the documented
+//! exception to enforcement and the probe does not reproduce them, and the
+//! per-acquire `enforce_permille` sample is not reproduced either (sampling
+//! consumes the sequence counter, which a probe must not do). `try_acquire()`
+//! remains the authoritative non-blocking reservation.
+//!
+//! # Rate-limit snapshot (R5)
+//!
+//! [`RateLimiter::rate_limit_snapshot`] is the cheap, header-ready view of
+//! the RPM window — [`RateLimitSnapshot`]: limit, window length, remaining
+//! budget (saturating) and the time until the earliest grant leaves it
+//! (`None` when the window holds no grant) — or `None` when RPM limiting is
+//! off. Like [`Stats`], a snapshot and not a consistent view.
+//!
 //! # Architecture
 //!
 //! The adapter is **agnostic** — any provider can use it. Concrete providers
@@ -745,6 +767,47 @@ pub struct Stats {
     pub oldest_wait: Option<Duration>,
 }
 
+/// Admission probe for orchestration (R10/S6): what a cost-1
+/// [`RateLimiter::try_acquire`] would decide right now, under the acquire
+/// paths' precedence.
+///
+/// The probe is read-only — it consumes no ticket, no capacity and no rate
+/// budget — and reports the **enforced** decision: shadow mode and the kill
+/// switch are the documented exception to enforcement and the probe does not
+/// reproduce them (nor the per-acquire `enforce_permille` sample, which
+/// consumes the sequence counter). [`RateLimiter::try_acquire`] remains the
+/// authoritative non-blocking reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// A cost-1 `try_acquire` would be granted right now.
+    Ready,
+    /// Capacity or parked waiters block admission; the release time is
+    /// unknown.
+    Busy,
+    /// Capacity is free and no waiter is parked, but the rate budget blocks
+    /// admission; the duration is when a cost-1 grant becomes admissible
+    /// (the exact earliest slide edge of the window).
+    RateLimited { retry_after: Duration },
+}
+
+/// Rate-limit snapshot for headers (R5/S7): the cheap view of the RPM
+/// window, returned by [`RateLimiter::rate_limit_snapshot`] (`None` when RPM
+/// limiting is off). Like [`Stats`], a snapshot and not a consistent view:
+/// the fields are read under separate window locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitSnapshot {
+    /// The configured RPM limit: the budget of units per window.
+    pub limit: usize,
+    /// The length of the rate window.
+    pub window: Duration,
+    /// Rate budget left: the limit minus the summed weight of the grants
+    /// still inside the window (saturating).
+    pub remaining: usize,
+    /// Time until the earliest grant leaves the window (a new unit frees);
+    /// `None` when the window holds no grant.
+    pub reset_after: Option<Duration>,
+}
+
 /// A rate limiter with bounded concurrency, lazy TTL reclamation, and strict
 /// FIFO admission.
 ///
@@ -931,6 +994,31 @@ impl RateLimiter {
     /// [`Stats`]).
     pub fn stats(&self) -> Stats {
         self.semaphore.stats()
+    }
+
+    /// Admission probe for orchestration (R10/S6): what a cost-1
+    /// [`RateLimiter::try_acquire`] would decide right now, under the
+    /// acquire paths' precedence — parked waiters or full capacity are
+    /// [`Admission::Busy`]; an exhausted rate budget is
+    /// [`Admission::RateLimited`] with the exact earliest slide edge for a
+    /// cost-1 grant; otherwise [`Admission::Ready`].
+    ///
+    /// Read-only: it consumes no ticket, no capacity and no rate budget, and
+    /// takes the pool lock briefly. It reports the **enforced** decision —
+    /// shadow mode and the kill switch are the documented exception to
+    /// enforcement and the probe does not reproduce them — and `try_acquire()`
+    /// remains the authoritative non-blocking reservation.
+    pub fn admission(&self) -> Admission {
+        self.semaphore.admission()
+    }
+
+    /// Rate-limit snapshot for headers (R5/S7): the cheap view of the RPM
+    /// window — limit, window length, remaining budget (saturating) and the
+    /// time until the earliest grant leaves it (`None` when the window holds
+    /// no grant). `None` when RPM limiting is off. A snapshot, not a
+    /// consistent view, like [`Stats`].
+    pub fn rate_limit_snapshot(&self) -> Option<RateLimitSnapshot> {
+        self.semaphore.rate_limit_snapshot()
     }
 }
 

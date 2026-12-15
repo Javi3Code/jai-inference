@@ -17,7 +17,7 @@ live weights plus `c` fit the limit.
 ## Use it
 
 ```rust
-use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
+use jai_inference_rate_limiter_adapter::{Admission, Config, RateLimiter, RateLimitSnapshot};
 use std::time::Duration;
 
 // `build()` panics on degenerate values; `try_build()` returns `ConfigError`.
@@ -64,14 +64,32 @@ let _probe = shadow.acquire().expect("shadow never refuses");
 shadow.set_enforced(false); // every later acquire takes the shadow path
 assert!(!shadow.is_enforced());
 
+// Admission probe (R10): a read-only orchestration hint — what a cost-1
+// `try_acquire` would decide right now. It reports the enforced decision:
+// shadow mode and the kill switch do not flip it, and `try_acquire()`
+// remains the authoritative reservation.
+match rl.admission() {
+    Admission::Ready => {}
+    Admission::Busy => {} // parked waiters or full capacity
+    Admission::RateLimited { retry_after } => {} // budget full; the edge is known
+}
+
+// Rate-limit snapshot (R5): the cheap, header-ready view of the RPM window
+// — limit, window, remaining budget and the time until the earliest grant
+// leaves it. `None` when RPM limiting is off.
+if let Some(snap) = rl.rate_limit_snapshot() {
+    let _ = (snap.limit, snap.window, snap.remaining, snap.reset_after);
+}
+
 let s = rl.stats(); // active, available, waiting, expired_total, rpm_used (summed weight),
                     // rpm_remaining, rpm_limit, admitted_total, shed_total,
                     // timed_out_total, shadow_blocked_total, wait_nanos_total, oldest_wait
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
-`Mode`, `RateLimiter`, `Slot`, `Stats`, `AcquireError`, `AcquireTimeout`,
-`OverloadedError`, `ExhaustedError`, `CostTooLargeError`.
+`Mode`, `RateLimiter`, `Slot`, `Stats`, `Admission`, `RateLimitSnapshot`,
+`AcquireError`, `AcquireTimeout`, `OverloadedError`, `ExhaustedError`,
+`CostTooLargeError`.
 
 ## Errors a caller must handle
 
@@ -120,6 +138,24 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   configuration still surfaces `ExhaustedError` — never `Overloaded`, never a
   hang.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
+- **Admission probe (R10).** `admission()` is a read-only orchestration hint:
+  what a cost-1 `try_acquire` would decide right now, under the acquire paths'
+  precedence — parked waiters or full capacity are `Admission::Busy`; an
+  exhausted rate budget is `Admission::RateLimited { retry_after }` with the
+  exact earliest slide edge for a cost-1 grant; otherwise `Admission::Ready`.
+  It consumes no ticket, no capacity and no rate budget, and takes the pool
+  lock briefly. It reports the **enforced** decision: shadow mode and the kill
+  switch are the documented exception to enforcement and the probe does not
+  reproduce them (nor the per-acquire `enforce_permille` sample, which
+  consumes the sequence counter). `try_acquire()` remains the authoritative
+  non-blocking reservation.
+- **Rate-limit snapshot (R5).** `rate_limit_snapshot()` is the cheap,
+  header-ready view of the RPM window: `RateLimitSnapshot { limit, window,
+  remaining, reset_after }` — `remaining` saturating, `reset_after` the time
+  until the earliest grant leaves the window (`None` when the window holds no
+  grant) — or `None` when RPM limiting is off. Like `stats()`, a snapshot and
+  not a consistent view. Consumers (e.g. `providers/omlx` serve) turn it into
+  the IETF draft-12 `RateLimit-Policy` / `RateLimit` headers.
 - **Shadow mode, the enforce fraction, and the kill switch (R6).** Enforcement
   is a decision: an acquire is enforced when `mode == Mode::Enforce`, the
   runtime kill switch (`set_enforced`/`is_enforced`, initially on) is on, and

@@ -151,8 +151,17 @@ headers and credentials are never logged.
   with an actionable message naming the key.
 - **Backpressure headers**: responses that reached the limiter carry
   `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`);
-  a shed lease refusal also carries `Retry-After: 1`. `/healthz` and `/stats`
-  answer locally, unthrottled and without a slot; `/stats` reports
+  a shed lease refusal also carries `Retry-After: 1`. Whenever the adapter has
+  a RPM policy, every response the proxy emits itself — proxied answers
+  (including the `502` that stands in for a failed proxying) and its own
+  refusals (request hygiene, context cap, `413`/`501`, and the `503` overload
+  refusals) — also carries the IETF draft-12 structured headers
+  `RateLimit-Policy: "omlx-rpm";q=<limit>;w=<window seconds>` and
+  `RateLimit: "omlx-rpm";r=<remaining>;t=<seconds until reset, 0 when the
+  window holds no grant>` (integer seconds, ceil for `t`; ASCII, quoted per
+  Structured Fields). They are absent when RPM limiting is off, and
+  `/healthz` and `/stats` answer locally, unthrottled and without a slot,
+  never carrying them. `/stats` reports
   `requests_served`, `errors`, a bounded recent window
   (`count`, `avg_ttft_ms`, `min_ttft_ms`, `avg_tok_s` over the last 64
   requests), the limiter snapshot — `in_use`, `max_concurrent`, plus the

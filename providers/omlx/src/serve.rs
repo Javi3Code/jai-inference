@@ -22,7 +22,12 @@
 //! request blocked acquiring a lease, 0 when it did not queue) and
 //! `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`) — so an agent can tell
 //! "queued behind you" from "server slow" and adapt instead of timing out
-//! blindly. An optional `max_tokens_per_minute` limit adds token-aware
+//! blindly. Whenever the adapter has a RPM policy, every response the proxy
+//! emits itself — proxied answers (including the 502 that stands in for a
+//! failed proxying) and its own refusals — also carries the IETF draft-12
+//! structured headers `RateLimit-Policy` and `RateLimit` (R5/S8), reporting
+//! the policy and the current budget; they are absent when RPM limiting is
+//! off, and `/healthz` and `/stats` never carry them. An optional `max_tokens_per_minute` limit adds token-aware
 //! admission (the LiteLLM `tpm_limit` pattern): every request reserves its
 //! estimate — body chars/4 plus `max_tokens`, else a documented fallback —
 //! against a sliding one-minute budget before taking a lease, and settles
@@ -97,6 +102,14 @@ token budget, then lease; 0 when it did not queue) and
 `X-Omlx-Limiter-In-Use`
 (in_use/max_concurrent), so a client can tell 'queued behind you' from
 'server slow' and adapt instead of timing out blindly.
+
+Whenever the adapter has a RPM policy, every response this proxy emits
+itself — proxied answers (including the 502 for a failed proxying) and its
+own refusals — also carries the IETF draft-12 structured headers
+`RateLimit-Policy: \"omlx-rpm\";q=<limit>;w=<window seconds>` and
+`RateLimit: \"omlx-rpm\";r=<remaining>;t=<seconds until reset, 0 when the
+window holds no grant>` (integer seconds, ceil for t). They are absent
+when RPM limiting is off; /healthz and /stats never carry them.
 
 The client must use the same path prefix as the upstream base URL.
 ";
@@ -241,11 +254,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         "too many concurrent connections (limit {}); retry shortly",
                         gate.max
                     );
+                    let mut headers = backpressure_headers(0, &stats);
+                    headers.extend(rate_limit_headers(&limiter));
                     let _ = write_json_headers(
                         &mut stream,
                         503,
                         &json!({"error": {"message": message}}),
-                        &backpressure_headers(0, &stats),
+                        &headers,
                     );
                     continue;
                 }
@@ -313,7 +328,12 @@ fn route(
     // answers 400 before any body is read, any lease taken and anything is
     // sent upstream.
     if let Err(message) = validate_request_line(&head.method, &head.path) {
-        let _ = write_json(client, 400, &json!({"error": {"message": message}}));
+        let _ = write_json_headers(
+            client,
+            400,
+            &json!({"error": {"message": message}}),
+            &rate_limit_headers(limiter),
+        );
         return Err(message);
     }
     let bare_path = head.path.split('?').next().unwrap_or("").to_string();
@@ -333,7 +353,12 @@ fn route(
     let body = match read_request_body(&mut reader, &head) {
         Ok(body) => body,
         Err(failure) => {
-            let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
+            let _ = write_json_headers(
+                client,
+                failure.0,
+                &json!({"error": {"message": failure.1}}),
+                &rate_limit_headers(limiter),
+            );
             return Err(failure.1);
         }
     };
@@ -349,7 +374,12 @@ fn route(
             let estimate = context_cap::prompt_estimate(body.as_deref().unwrap_or(&[]));
             if estimate > cap {
                 let message = context_cap::over_cap_message(model, cap, estimate);
-                let _ = write_json(client, 400, &json!({"error": {"message": message}}));
+                let _ = write_json_headers(
+                    client,
+                    400,
+                    &json!({"error": {"message": message}}),
+                    &rate_limit_headers(limiter),
+                );
                 return Err(message);
             }
             if let Some(body) = body.as_deref() {
@@ -389,6 +419,8 @@ fn route(
             if let Some(secs) = refusal.retry_after {
                 headers.push(("Retry-After", secs.to_string()));
             }
+            // The draft-12 rate-limit report rides the refusal too (S8).
+            headers.extend(rate_limit_headers(limiter));
             let _ = write_json_headers(
                 client,
                 503,
@@ -412,12 +444,9 @@ fn route(
         Ok(connection) => connection,
         Err(err) => {
             stats.error();
-            let _ = write_json_headers(
-                client,
-                502,
-                &json!({"error": {"message": err}}),
-                &backpressure_headers(wait_time_ms, stats),
-            );
+            let mut extra = backpressure_headers(wait_time_ms, stats);
+            extra.extend(rate_limit_headers(limiter));
+            let _ = write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
             return Err(format!("upstream request failed: {err}"));
         }
     };
@@ -429,6 +458,9 @@ fn route(
         .to_string();
     let mut extra = backpressure_headers(wait_time_ms, stats);
     extra.extend(passthrough_headers(&upstream.head));
+    // The draft-12 rate-limit report rides the proxied response too (S8): the
+    // snapshot is taken here, after the grant this very request made.
+    extra.extend(rate_limit_headers(limiter));
     http::write_response_head(client, upstream.head.status, &content_type, &extra)
         .map_err(|err| format!("writing the response head: {err}"))?;
 
@@ -1272,6 +1304,55 @@ fn backpressure_headers(wait_time_ms: u64, stats: &ProxyStats) -> Vec<(&'static 
     ]
 }
 
+/// The IETF draft-12 structured rate-limit headers (R5/S8), emitted on
+/// proxied responses and on the proxy's own refusals whenever the adapter
+/// has a RPM policy:
+///
+/// - `RateLimit-Policy: "omlx-rpm";q=<limit>;w=<window seconds>` — the
+///   policy name, the budget of units per window and its length;
+/// - `RateLimit: "omlx-rpm";r=<remaining>;t=<seconds until reset>` — the
+///   budget left and the time until the earliest grant leaves the window
+///   (`t = 0` when the window holds no grant).
+///
+/// Integer seconds, rounded up ([`ceil_seconds`]); the values are ASCII and
+/// quoted per Structured Fields. Empty when RPM limiting is off — then there
+/// is no policy to report. `/healthz` and `/stats` answer locally,
+/// unthrottled, and never carry them.
+fn rate_limit_headers(limiter: &RateLimiter) -> Vec<(&'static str, String)> {
+    let Some(snapshot) = limiter.rate_limit_snapshot() else {
+        return Vec::new();
+    };
+    vec![
+        (
+            "RateLimit-Policy",
+            format!(
+                "\"omlx-rpm\";q={};w={}",
+                snapshot.limit,
+                ceil_seconds(snapshot.window)
+            ),
+        ),
+        (
+            "RateLimit",
+            format!(
+                "\"omlx-rpm\";r={};t={}",
+                snapshot.remaining,
+                snapshot.reset_after.map(ceil_seconds).unwrap_or(0)
+            ),
+        ),
+    ]
+}
+
+/// Integer seconds, rounded up: a partial second still costs a whole one
+/// (the reset edge of a grant recorded a moment ago reports the full window).
+fn ceil_seconds(duration: Duration) -> u64 {
+    let secs = duration.as_secs();
+    if duration.subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs
+    }
+}
+
 /// Write a JSON body with the proxy's own framing: close-delimited.
 fn write_json(
     client: &mut TcpStream,
@@ -1317,6 +1398,7 @@ impl Write for FlushWriter<'_> {
 mod tests {
     use super::*;
     use jai_inference_rate_limiter_adapter as adapter;
+    use std::io::Read;
     use std::time::Duration;
 
     /// Valid configurations only: the builder validates, so a degenerate
@@ -1897,6 +1979,374 @@ mod tests {
         assert!(
             gate.try_enter().is_some(),
             "a freed slot admits the next connection"
+        );
+    }
+
+    // ── S8/S9: the IETF draft-12 rate-limit headers on proxied responses
+    // and on the proxy's own refusals, exact and absent when RPM is off ──
+
+    /// A test `Config` pointed at a stub upstream on `stub_port`: everything
+    /// the route reads except the endpoint is defaults or unused.
+    fn test_config(stub_port: u16) -> Config {
+        Config {
+            base_url: format!("http://127.0.0.1:{stub_port}/v1"),
+            endpoint: crate::config::Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: stub_port,
+                path: "/v1".to_string(),
+            },
+            api_key: None,
+            base_url_source: "test".to_string(),
+            api_key_source: "test".to_string(),
+            config_file: None,
+            model: None,
+            paths: crate::config::Paths::default(),
+            limits: crate::config::Limits::default(),
+            serve: crate::config::ServeConfig::default(),
+        }
+    }
+
+    /// A stub upstream answering the next request with a small JSON body
+    /// (close-delimited), on an ephemeral loopback port. The request head and
+    /// body are consumed so the proxy's write side never fails.
+    fn start_stub_upstream() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+        let port = listener.local_addr().expect("the stub port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                    let mut line = String::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                    let payload = b"{\"ok\":true}";
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(payload);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        port
+    }
+
+    /// A connected client/server stream pair: the test writes the request on
+    /// the client side, `route` runs on the server side.
+    fn client_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the pair binds");
+        let addr = listener.local_addr().expect("the pair addr");
+        let client = TcpStream::connect(addr).expect("the pair connects");
+        let (server, _) = listener.accept().expect("the pair accepts");
+        (client, server)
+    }
+
+    /// Reads a whole response (close-delimited) into status, headers and body.
+    fn read_response(stream: &TcpStream) -> (u16, Vec<(String, String)>, String) {
+        let mut reader = BufReader::new(stream.try_clone().expect("the client clones"));
+        let mut line = String::new();
+        let mut status = 0u16;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut first = true;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+            if trimmed.is_empty() {
+                break;
+            }
+            if first {
+                status = trimmed
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|code| code.parse().ok())
+                    .unwrap_or(0);
+                first = false;
+            } else if let Some((name, value)) = trimmed.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        let mut body = String::new();
+        let _ = reader.read_to_string(&mut body);
+        (status, headers, body)
+    }
+
+    fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// POST one body to the proxy-side stream and read the whole response.
+    fn post_request(client: &mut TcpStream, body: &str) -> (u16, Vec<(String, String)>, String) {
+        let _ = client.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        );
+        let _ = client.flush();
+        read_response(client)
+    }
+
+    /// S8/S9: a proxied response carries the exact draft-12 headers on top of
+    /// the existing backpressure headers: the policy names the adapter's RPM
+    /// policy (q = limit, w = window seconds) and the report carries the
+    /// current remaining budget (r) and the reset edge (t), which the grant
+    /// this very request made already moved.
+    #[test]
+    fn the_proxied_response_carries_the_rate_limit_headers() {
+        let stub_port = start_stub_upstream();
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(2)
+                .slot_ttl(Duration::from_secs(600))
+                .max_requests_per_minute(5)
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        let config = test_config(stub_port);
+        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let (mut client, server) = client_pair();
+        let limiter = Arc::new(limiter);
+        let route_limiter = Arc::clone(&limiter);
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(&mut server, &config, &route_limiter, None, &stats, None)
+        });
+
+        let (status, headers, body) = post_request(&mut client, r#"{"model":"m","messages":[]}"#);
+        assert_eq!(status, 200, "the stub answers through the proxy: {body}");
+        assert_eq!(
+            header_of(&headers, "ratelimit-policy"),
+            Some("\"omlx-rpm\";q=5;w=60"),
+            "the policy states q = limit and w = window seconds"
+        );
+        assert_eq!(
+            header_of(&headers, "ratelimit"),
+            Some("\"omlx-rpm\";r=4;t=60"),
+            "the report carries r = remaining (the grant already spent one) \
+             and t = the reset edge in whole seconds"
+        );
+        // The existing backpressure headers stay.
+        assert!(header_of(&headers, "x-omlx-queue-wait-ms").is_some());
+        assert_eq!(header_of(&headers, "x-omlx-limiter-in-use"), Some("1/2"));
+        assert_eq!(header_of(&headers, "retry-after"), None);
+        assert!(body.contains("{\"ok\":true}"), "the body passes through");
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+    }
+
+    /// S8/S9: the 503 overload refusal keeps `Retry-After: 1` and the
+    /// existing backpressure headers, and adds the exact rate-limit headers:
+    /// the shed spends nothing, so r is the budget the held lease left and t
+    /// is the reset edge of that lease's grant.
+    #[test]
+    fn the_503_overload_refusal_carries_the_rate_limit_headers() {
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(1)
+                .slot_ttl(Duration::from_secs(600))
+                .max_waiters(0)
+                .max_requests_per_minute(3)
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        // The held lease spends one of the 3 units; the second request is
+        // shed at once (bounded queue full) before any upstream is touched.
+        let holder = limiter.acquire().expect("the held lease");
+        let config = test_config(start_stub_upstream());
+        let stats = ProxyStats::new(1, None, Arc::new(limiter.clone()));
+        let (mut client, server) = client_pair();
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(&mut server, &config, &limiter, None, &stats, None)
+        });
+
+        let (status, headers, body) = post_request(&mut client, r#"{"model":"m"}"#);
+        assert_eq!(status, 503, "the shed refusal: {body}");
+        assert_eq!(
+            header_of(&headers, "retry-after"),
+            Some("1"),
+            "the shed keeps Retry-After: 1"
+        );
+        assert_eq!(
+            header_of(&headers, "ratelimit-policy"),
+            Some("\"omlx-rpm\";q=3;w=60")
+        );
+        assert_eq!(
+            header_of(&headers, "ratelimit"),
+            Some("\"omlx-rpm\";r=2;t=60"),
+            "the shed spent nothing: r is the held lease's remainder"
+        );
+        assert!(header_of(&headers, "x-omlx-queue-wait-ms").is_some());
+        assert_eq!(header_of(&headers, "x-omlx-limiter-in-use"), Some("1/1"));
+        assert!(
+            body.contains("rate limiter rejected the request"),
+            "the refusal keeps the overload shape: {body}"
+        );
+        drop(holder);
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect_err("the shed refusal ends the route with an error");
+    }
+
+    /// S8/S9: with RPM off there is no policy to report — the headers are
+    /// absent on a proxied response and on the proxy's own refusals, and the
+    /// builder returns nothing.
+    #[test]
+    fn the_rate_limit_headers_are_absent_when_rpm_is_off() {
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(2)
+                .slot_ttl(Duration::from_secs(600))
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        assert!(
+            rate_limit_headers(&limiter).is_empty(),
+            "no RPM policy: no headers"
+        );
+
+        // A proxied response under a limiter without RPM: no rate-limit
+        // headers, the backpressure headers stay.
+        let stub_port = start_stub_upstream();
+        let config = test_config(stub_port);
+        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let (mut client, server) = client_pair();
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(&mut server, &config, &limiter, None, &stats, None)
+        });
+        let (status, headers, _body) = post_request(&mut client, r#"{"model":"m"}"#);
+        assert_eq!(status, 200);
+        assert_eq!(header_of(&headers, "ratelimit-policy"), None);
+        assert_eq!(header_of(&headers, "ratelimit"), None);
+        assert!(header_of(&headers, "x-omlx-queue-wait-ms").is_some());
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+    }
+
+    /// The proxy's own refusals (request hygiene and context cap) carry the
+    /// headers too whenever the adapter has a RPM policy: a refusal is a
+    /// refusal of the client, and the report describes the policy state.
+    #[test]
+    fn an_own_refusal_carries_the_rate_limit_headers_when_rpm_is_on() {
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(2)
+                .slot_ttl(Duration::from_secs(600))
+                .max_requests_per_minute(4)
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        let config = test_config(start_stub_upstream());
+        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let (mut client, server) = client_pair();
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(&mut server, &config, &limiter, None, &stats, None)
+        });
+        // An invalid request line (lowercase method): refused with 400 before
+        // the body, the lease and the upstream.
+        let _ = client.write_all(b"get /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let _ = client.flush();
+        let (status, headers, body) = read_response(&client);
+        assert_eq!(status, 400, "the bad method is refused: {body}");
+        assert_eq!(
+            header_of(&headers, "ratelimit-policy"),
+            Some("\"omlx-rpm\";q=4;w=60")
+        );
+        assert_eq!(
+            header_of(&headers, "ratelimit"),
+            Some("\"omlx-rpm\";r=4;t=0"),
+            "the window holds no grant: t = 0"
+        );
+        assert!(route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .is_err());
+    }
+
+    /// The header builder reports the snapshot exactly: the policy names the
+    /// limit and the window, the report carries the remaining budget and the
+    /// reset edge in whole seconds (0 when the window holds no grant), and
+    /// the window is always the configured one.
+    #[test]
+    fn rate_limit_headers_report_the_snapshot_exactly() {
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(4)
+                .slot_ttl(Duration::from_secs(600))
+                .max_requests_per_minute(7)
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        // Fresh window: full budget, no grant recorded, nothing frees yet.
+        assert_eq!(
+            rate_limit_headers(&limiter),
+            vec![
+                ("RateLimit-Policy", "\"omlx-rpm\";q=7;w=60".to_string()),
+                ("RateLimit", "\"omlx-rpm\";r=7;t=0".to_string()),
+            ]
+        );
+        // One cost-2 grant: 5 units left, the edge is the grant's slide.
+        let _grant = limiter
+            .try_acquire_cost(std::num::NonZeroU32::new(2).expect("2"))
+            .expect("the grant fits");
+        let headers = rate_limit_headers(&limiter);
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| *name == "RateLimit")
+                .map(|(_, value)| value.as_str()),
+            Some("\"omlx-rpm\";r=5;t=60")
+        );
+    }
+
+    /// Integer seconds, rounded up: a partial second still costs a whole one.
+    #[test]
+    fn ceil_seconds_rounds_up_to_whole_seconds() {
+        assert_eq!(ceil_seconds(Duration::ZERO), 0);
+        assert_eq!(ceil_seconds(Duration::from_nanos(1)), 1);
+        assert_eq!(ceil_seconds(Duration::from_millis(1500)), 2);
+        assert_eq!(ceil_seconds(Duration::from_secs(2)), 2);
+        assert_eq!(
+            ceil_seconds(Duration::from_secs(59) + Duration::from_millis(1)),
+            60
         );
     }
 }

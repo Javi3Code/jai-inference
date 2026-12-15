@@ -998,6 +998,59 @@ impl Pool {
             .count()
     }
 
+    /// R10/S6 admission probe: what a cost-1 `try_acquire` would decide
+    /// right now, under the acquire paths' precedence — parked waiters or
+    /// full capacity mean [`crate::Admission::Busy`]; otherwise an exhausted
+    /// rate budget means [`crate::Admission::RateLimited`] carrying the
+    /// exact earliest slide edge for a cost-1 grant; otherwise
+    /// [`crate::Admission::Ready`].
+    ///
+    /// Read-only: it consumes no ticket, no capacity and no rate budget, and
+    /// it takes the pool lock briefly without reclaiming anything (a zombie
+    /// lease still holds its capacity until an acquire path reclaims it).
+    /// The probe reports the **enforced** decision: shadow mode and the kill
+    /// switch are the documented exception to enforcement and the probe does
+    /// not reproduce them — it answers what enforcement would decide. The
+    /// per-acquire `enforce_permille` sample is not reproduced either: it
+    /// consumes the sequence counter, which a read-only probe must not do.
+    fn admission(&self) -> crate::Admission {
+        let now = Instant::now();
+        let state = Self::lock_state(&self.state);
+        // Precedence, exactly as the acquire paths ask it: a parked waiter
+        // or full capacity blocks admission first; the rate budget is the
+        // last gate before Ready.
+        if !state.queue.is_empty() || state.in_use >= self.max_concurrent {
+            return crate::Admission::Busy;
+        }
+        if let Some(window) = &self.rpm {
+            if let Some(edge) = window.next_admissible_at(now, 1) {
+                return crate::Admission::RateLimited {
+                    retry_after: edge.saturating_duration_since(now),
+                };
+            }
+        }
+        crate::Admission::Ready
+    }
+
+    /// R5/S7 rate-limit snapshot for headers: the cheap view of the RPM
+    /// window — limit, window length, remaining budget (saturating) and the
+    /// time until the earliest grant leaves it (`None` when the window holds
+    /// no grant). `None` when RPM limiting is off. Like [`Self::stats`], a
+    /// snapshot and not a consistent view: the fields are read under
+    /// separate window locks.
+    fn rate_limit_snapshot(&self) -> Option<crate::RateLimitSnapshot> {
+        let window = self.rpm.as_ref()?;
+        let now = Instant::now();
+        let limit = window.limit();
+        let used = window.used(now);
+        Some(crate::RateLimitSnapshot {
+            limit,
+            window: window.window(),
+            remaining: limit.saturating_sub(used),
+            reset_after: window.reset_after(now),
+        })
+    }
+
     /// Point-in-time snapshot of the pool counters. Fields are read one at a
     /// time (pool lock for capacity, window lock under it for RPM), so this
     /// is a snapshot, not a consistent view. Lock order stays state→window.
@@ -1154,6 +1207,17 @@ impl Semaphore {
     /// Snapshot of the pool counters (see [`crate::Stats`]).
     pub fn stats(&self) -> crate::Stats {
         self.pool.stats()
+    }
+
+    /// R10/S6 admission probe (see [`Pool::admission`]): the enforced-path
+    /// decision a cost-1 `try_acquire` would make right now. Read-only.
+    pub fn admission(&self) -> crate::Admission {
+        self.pool.admission()
+    }
+
+    /// R5/S7 rate-limit snapshot for headers (see [`Pool::rate_limit_snapshot`]).
+    pub fn rate_limit_snapshot(&self) -> Option<crate::RateLimitSnapshot> {
+        self.pool.rate_limit_snapshot()
     }
 
     /// R6 runtime kill switch (S8): off sends every later acquire down the

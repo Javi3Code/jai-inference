@@ -148,6 +148,31 @@ impl SlidingWindow {
     pub(crate) fn limit(&self) -> usize {
         self.limit
     }
+
+    /// The configured window length.
+    pub(crate) fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// Time until the earliest grant inside the window leaves it — the
+    /// instant a new unit of budget frees — or `None` when the window holds
+    /// no grant at `now` (prunes first).
+    ///
+    /// Grants leave the window in recording order and the deque is ordered by
+    /// recording instant, so the front entry is the earliest to leave: its
+    /// `recorded_at + window` is the edge, and `window - elapsed` is exactly
+    /// that edge minus `now` without any `Instant` arithmetic that could
+    /// overflow. Pruning guarantees the front's elapsed time is below the
+    /// window, so the subtraction always yields a positive duration; the
+    /// saturating forms keep the pathological hand-built-window case (a zero
+    /// limit or an overflowed instant) from panicking.
+    pub(crate) fn reset_after(&self, now: Instant) -> Option<Duration> {
+        let mut grants = Self::lock(&self.grants);
+        Self::prune_locked(&mut grants, now, self.window);
+        let &(front, _) = grants.front()?;
+        let elapsed = now.saturating_duration_since(front);
+        self.window.checked_sub(elapsed)
+    }
 }
 
 #[cfg(test)]
