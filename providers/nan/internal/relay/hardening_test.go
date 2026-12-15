@@ -157,6 +157,75 @@ func TestRateLimitFallsBackToTheCallerAddressWithoutACredential(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// R12 (phase 3, S5): the per-caller budget key is derived only from the
+// Authorization credential. Client-supplied forwarding and correlation
+// headers never take part in the derivation: two different credentials get
+// independent budgets, and the same credential keeps one budget no matter
+// which forwarding headers accompany it.
+
+func TestForwardingHeadersNeverChangeThePerCallerBudget(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	logger, path := logIn(t)
+	one := 1
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+		cfg.Usage = logger
+	})
+
+	call := func(auth, xff, forwarded, requestID string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		request.Header.Set("Authorization", auth)
+		request.Header.Set("X-Forwarded-For", xff)
+		request.Header.Set("Forwarded", forwarded)
+		request.Header.Set("X-Request-Id", requestID)
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	// ALPHA spends its single-request budget on the first call.
+	if code := call("Bearer ALPHA", "203.0.113.10", "for=203.0.113.11;by=203.0.113.12", "req-aaa").Code; code != http.StatusOK {
+		t.Fatalf("the first call with credential ALPHA is inside the budget, got %d", code)
+	}
+	// The same credential with entirely different forwarding headers must
+	// still meet ALPHA's spent budget: the headers take no part in the key.
+	if code := call("Bearer ALPHA", "198.51.100.7", "for=198.51.100.8", "req-bbb").Code; code != http.StatusTooManyRequests {
+		t.Fatal("a second call with the same credential must share its budget even under different forwarding headers")
+	}
+	// A different credential has its own budget, again under different headers.
+	if code := call("Bearer BETA", "192.0.2.44", "for=192.0.2.45", "req-ccc").Code; code != http.StatusOK {
+		t.Fatal("a different credential has its own bucket: ALPHA's spend must not meter BETA")
+	}
+
+	records := readLog(t, path)
+	if len(records) != 3 {
+		t.Fatalf("got %d records, want 3", len(records))
+	}
+	wantAlpha := "cred:" + fingerprint("Bearer ALPHA")
+	wantBeta := "cred:" + fingerprint("Bearer BETA")
+	if records[0].Caller != wantAlpha || records[1].Caller != wantAlpha {
+		t.Fatalf("the same credential must keep one key across forwarding headers, got %q and %q", records[0].Caller, records[1].Caller)
+	}
+	if records[2].Caller != wantBeta {
+		t.Fatalf("a different credential must get its own key, got %q, want %q", records[2].Caller, wantBeta)
+	}
+	// No forwarding or correlation header value may reach the log: the
+	// derivation reads the Authorization header and nothing else.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the usage log: %v", err)
+	}
+	for _, leaked := range []string{"203.0.113.10", "203.0.113.11", "203.0.113.12", "198.51.100.7", "198.51.100.8", "192.0.2.44", "192.0.2.45", "req-aaa", "req-bbb", "req-ccc"} {
+		if strings.Contains(string(raw), leaked) {
+			t.Fatalf("the forwarding/correlation value %q reached the usage log: the bucket key must come only from the credential", leaked)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // P3-8: a refused request does not spend the caller's rate budget.
 
 // TestACancelledClientFreesItsSlot drives the cancellation path with a context

@@ -123,6 +123,25 @@ carries a `Retry-After` header (whole seconds, at least 1) next to the unchanged
 `429` body, and `/metrics` exposes `nan_proxy_queued_total` for the requests
 that had to wait at least once.
 
+## Caller identity for the per-minute bucket (R12)
+
+The per-caller RPM bucket is keyed on the caller's credential alone:
+`internal/relay/relay.go` (`meteringKey`) hashes the `Authorization` header
+value with SHA-256 and keys the bucket under `cred:<16 hex chars>` — a
+fingerprint that is not reversible to the credential and never appears in
+state, logs or telemetry beyond that fingerprint. No client-supplied
+forwarding or correlation header (`X-Forwarded-For`, `Forwarded`,
+`X-Request-Id`) and no body field takes part in the derivation: two different
+`Authorization` values get independent budgets, and the same credential keeps
+one budget no matter which forwarding headers accompany it. Without an
+`Authorization` header the bucket falls back to the connection's remote
+address (`ip:<host>` from `r.RemoteAddr`, the transport peer — not a
+client-supplied header), so nothing that works today breaks. Pinned by
+`TestForwardingHeadersNeverChangeThePerCallerBudget` in
+`internal/relay/hardening_test.go`. This matches the adapter's identity
+discipline (`rate-limiter-adapter/README.md`): keyed bucket keys must come
+from an authenticated principal, never a raw client header.
+
 ## Applying them today: the relay's local limits override
 
 The relay accepts one optional file that carries exactly the JSON above — the
