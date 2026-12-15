@@ -9,7 +9,10 @@ than `slot_ttl` is a zombie: it is reclaimed lazily on acquire (or by
 `reclaim()`) so the pool never starves, and the pool never exceeds
 `max_concurrent` in enforced mode. A long-running request renews its lease with
 `Slot::extend`. RPM limiting is optional and composed with concurrency: a request
-needs both free capacity and rate budget.
+needs both free capacity and rate budget. The RPM budget is **weighted** (R2):
+`max_requests_per_minute` is a budget of units per window, every grant records
+`(Instant, weight)`, and a grant of cost `c` is admitted only while the summed
+live weights plus `c` fit the limit.
 
 ## Use it
 
@@ -34,6 +37,19 @@ slot.extend(Duration::from_secs(60)); // a request that legitimately runs long
 // ... make the inference request ...
 drop(slot); // returns the slot to the pool
 
+// Weighted cost (R2): `acquire_cost` / `try_acquire_cost` /
+// `try_acquire_for_cost` spend `cost` units of the RPM budget; the plain
+// methods above are exactly cost 1. A cost above the configured limit can
+// never be admitted: it is refused at once with
+// `AcquireError::CostTooLarge` (nothing spent); with RPM limiting off any
+// cost is accepted by capacity alone.
+use std::num::NonZeroU32;
+let heavy = rl.try_acquire_for_cost(Duration::from_secs(2), NonZeroU32::new(3).unwrap());
+if let Ok(slot) = heavy {
+    // ... a request worth 3 units ...
+    drop(slot);
+}
+
 // Shadow mode (R6): every request is admitted immediately — never parked,
 // shed or timed out — while the lease is still tracked and the rate token
 // still recorded. The kill switch flips enforcement at runtime.
@@ -48,14 +64,14 @@ let _probe = shadow.acquire().expect("shadow never refuses");
 shadow.set_enforced(false); // every later acquire takes the shadow path
 assert!(!shadow.is_enforced());
 
-let s = rl.stats(); // active, available, waiting, expired_total, rpm_used, rpm_limit,
-                    // admitted_total, shed_total, timed_out_total, shadow_blocked_total,
-                    // wait_nanos_total, oldest_wait
+let s = rl.stats(); // active, available, waiting, expired_total, rpm_used (summed weight),
+                    // rpm_remaining, rpm_limit, admitted_total, shed_total,
+                    // timed_out_total, shadow_blocked_total, wait_nanos_total, oldest_wait
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 `Mode`, `RateLimiter`, `Slot`, `Stats`, `AcquireError`, `AcquireTimeout`,
-`OverloadedError`, `ExhaustedError`.
+`OverloadedError`, `ExhaustedError`, `CostTooLargeError`.
 
 ## Errors a caller must handle
 
@@ -66,6 +82,7 @@ The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 | `OverloadedError` | inside `AcquireError::Overloaded` | the bounded wait queue (`Config.max_waiters`) is full: refused at once, no ticket, no capacity, no rate token |
 | `AcquireTimeout` | inside `AcquireError::TimedOut` | no slot granted before the deadline; consumes no rate token |
 | `ExhaustedError` | inside `AcquireError::Exhausted` | unreachable through a validated builder |
+| `CostTooLargeError` | inside `AcquireError::CostTooLarge` (blocking cost paths) | the weighted cost exceeds the configured RPM limit: refused at once (never parked, never timed out), no ticket, no capacity, no rate token |
 
 `None` for `max_requests_per_minute` means no rate limit. Use `try_build()` and
 handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
@@ -78,7 +95,23 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
 - **Late drops and renewals are generation-guarded.** A `Slot` dropped or
   extended after its lease was reclaimed is a no-op.
 - **FIFO-fair.** Blocking waiters take capacity strictly in ticket order;
-  `try_acquire` never takes capacity while a waiter is parked.
+  `try_acquire` never takes capacity while a waiter is parked. FIFO holds with
+  weighted costs (R2): a head waiter whose cost does not fit the remaining
+  budget holds the head position and always wakes and admits at a finite slide
+  edge; a waiter behind it never jumps the queue.
+- **Weighted cost per request (R2).** `max_requests_per_minute` is a budget of
+  units per `rate_window`: each grant records `(Instant, weight)` and a grant of
+  cost `c` is admitted only while the summed live weights plus `c` fit the
+  limit (memory stays bounded by the limit — every weight is at least 1). The
+  plain `acquire` / `try_acquire` / `try_acquire_for` are exactly cost 1;
+  `acquire_cost` / `try_acquire_cost` / `try_acquire_for_cost` take a
+  `NonZeroU32`. A cost larger than the configured limit can never be admitted:
+  with RPM limiting on it is refused at once with `AcquireError::CostTooLarge`
+  (never parked, never timed out, nothing spent — shadow mode included);
+  with RPM limiting off any cost is accepted by capacity alone. A refused or
+  timed-out cost acquire spends nothing. `Stats.rpm_used` is the summed weight
+  inside the window (identical to the grant count when every cost is 1) and
+  `Stats.rpm_remaining` the budget left (`None` when RPM limiting is off).
 - **A bounded waiter queue sheds instead of growing.** `Config.max_waiters`
   (`Option<usize>`, default `None` = unbounded) caps the parked queue: a caller
   that cannot be admitted immediately and finds the queue full is refused at

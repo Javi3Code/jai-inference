@@ -1150,12 +1150,15 @@ struct LeaseRefusal {
 
 /// Map the limiter's error contract (S4) to the client-facing refusal:
 /// every variant keeps the existing 503 overload shape (the message); only
-/// `Overloaded` adds `Retry-After: 1` (S9).
+/// `Overloaded` adds `Retry-After: 1` (S9). `CostTooLarge` (R2) is
+/// unreachable here: the proxy acquires with cost 1 against a validated
+/// non-zero limit, so a cost can never exceed it.
 fn lease_refusal(err: jai_inference_rate_limiter_adapter::AcquireError) -> LeaseRefusal {
     let retry_after = match err {
         jai_inference_rate_limiter_adapter::AcquireError::Overloaded(_) => Some(1),
         jai_inference_rate_limiter_adapter::AcquireError::Exhausted(_)
-        | jai_inference_rate_limiter_adapter::AcquireError::TimedOut(_) => None,
+        | jai_inference_rate_limiter_adapter::AcquireError::TimedOut(_)
+        | jai_inference_rate_limiter_adapter::AcquireError::CostTooLarge(_) => None,
     };
     LeaseRefusal {
         message: format!("rate limiter rejected the request: {err}"),

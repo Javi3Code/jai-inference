@@ -31,6 +31,27 @@
 //! each through the signal it registered in the ticket queue, never a storm
 //! and never a wake aimed at the wrong waiter.
 //!
+//! # Weighted cost per request (R2)
+//!
+//! [`Config::max_requests_per_minute`] is a budget of **units** per rate
+//! window, not a count of requests: every grant records `(Instant, weight)`
+//! in the sliding window, and a grant of cost `c` is admitted only while
+//! the summed weights still inside the window plus `c` fit the limit (memory
+//! stays bounded by the limit because every weight is at least 1).
+//! [`RateLimiter::acquire_cost`], [`RateLimiter::try_acquire_cost`] and
+//! [`RateLimiter::try_acquire_for_cost`] acquire weighted slots; the
+//! existing `acquire` / `try_acquire` / `try_acquire_for` are exactly
+//! cost 1. A cost larger than the configured limit can never be admitted:
+//! with RPM limiting on it is refused at once with
+//! [`AcquireError::CostTooLarge`] (never parked, never timed out, nothing
+//! spent — shadow mode included, since the grant could never be recorded);
+//! with RPM limiting off (`None`) any cost is accepted by capacity alone.
+//! A refused or timed-out cost acquire spends nothing. [`Stats::rpm_used`]
+//! is the summed weight inside the window and [`Stats::rpm_remaining`] the
+//! budget left. FIFO fairness holds with costs: a head waiter whose cost
+//! does not fit holds the head position and always wakes and admits at a
+//! finite slide edge.
+//!
 //! # Bounded waiter queue
 //!
 //! [`Config::max_waiters`] caps how many callers may park: with
@@ -135,6 +156,14 @@
 //! // … make the inference request …
 //! drop(slot); // returns the slot to the pool
 //!
+//! // Weighted cost (R2): a grant spends its cost against the RPM budget;
+//! // a cost above the configured limit is refused at once with
+//! // `AcquireError::CostTooLarge`, spending nothing.
+//! let _heavy = rl
+//!     .acquire_cost(std::num::NonZeroU32::new(3).expect("3 is non-zero"))
+//!     .expect("cost 3 fits the 60-unit budget");
+//! drop(_heavy);
+//!
 //! // Shadow mode admits every request immediately while keeping the
 //! // accounting; the kill switch flips enforcement at runtime.
 //! let shadow = RateLimiter::new(
@@ -166,6 +195,7 @@
 mod semaphore;
 mod window;
 
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 pub use semaphore::Slot;
@@ -216,9 +246,16 @@ pub struct Config {
     /// *logical* capacity only — it is not proof the underlying request
     /// stopped (see the crate docs).
     pub slot_ttl: Duration,
-    /// Maximum requests admitted per rate window (exact sliding window).
-    /// `None` disables request-rate limiting (concurrency only). `Some(0)`
-    /// is invalid: a zero limit can never admit a grant.
+    /// Budget of units admitted per rate window (exact sliding window, R2):
+    /// every grant records `(Instant, weight)` and spends its weighted cost
+    /// against the budget — a grant of cost `c` is admitted only while the
+    /// summed weights still inside the window plus `c` fit the limit. The
+    /// cost-1 acquire methods (`acquire` / `try_acquire` /
+    /// `try_acquire_for`) spend exactly one unit. `None` disables
+    /// request-rate limiting (concurrency only) and any cost is then
+    /// accepted; a cost above the limit can never be admitted
+    /// ([`AcquireError::CostTooLarge`]). `Some(0)` is invalid: a zero limit
+    /// can never admit a grant.
     pub max_requests_per_minute: Option<usize>,
     /// Length of the request-rate window. Defaults to one minute. Must be
     /// greater than zero.
@@ -300,9 +337,12 @@ impl Builder {
         self
     }
 
-    /// Maximum requests per rate window (sliding). Must be at least 1;
-    /// zero would never admit a grant, so every acquisition would be
-    /// refused. Leave it unset (`None`) to disable RPM limiting instead.
+    /// Budget of units per rate window (sliding, R2): each grant spends its
+    /// weighted cost against it; the cost-1 acquire methods spend one unit.
+    /// Must be at least 1; zero would never admit a grant, so every
+    /// acquisition would be refused, and a cost above the limit can never be
+    /// admitted ([`AcquireError::CostTooLarge`]). Leave it unset (`None`) to
+    /// disable RPM limiting instead — then any cost is accepted.
     pub fn max_requests_per_minute(mut self, value: usize) -> Self {
         self.max_requests_per_minute = Some(value);
         self
@@ -580,6 +620,13 @@ pub enum AcquireError {
     /// A bounded acquire (`try_acquire_for`) gave up before a slot was
     /// granted; it consumed no rate token.
     TimedOut(AcquireTimeout),
+    /// The requested weighted cost exceeds the configured RPM limit (R2/S3):
+    /// the grant could never be admitted, so it is refused at once — never
+    /// parked, never timed out, nothing spent (no ticket, no capacity, no
+    /// rate token). Unreachable while RPM limiting is off (any cost is then
+    /// accepted) and while the configuration is degenerate (`Exhausted`
+    /// comes first there).
+    CostTooLarge(CostTooLargeError),
 }
 
 impl std::fmt::Display for AcquireError {
@@ -588,6 +635,7 @@ impl std::fmt::Display for AcquireError {
             AcquireError::Exhausted(err) => err.fmt(f),
             AcquireError::Overloaded(err) => err.fmt(f),
             AcquireError::TimedOut(err) => err.fmt(f),
+            AcquireError::CostTooLarge(err) => err.fmt(f),
         }
     }
 }
@@ -609,6 +657,38 @@ impl std::fmt::Display for AcquireTimeout {
 
 impl std::error::Error for AcquireTimeout {}
 
+/// Error returned when a weighted cost acquire requests a cost the
+/// configured RPM limit can never admit ([`AcquireError::CostTooLarge`],
+/// R2/S3).
+///
+/// The refusal is immediate — the caller is never parked and never timed
+/// out — and spends nothing: no ticket, no capacity, no rate token.
+/// Reachable only while RPM limiting is on (`max_requests_per_minute:
+/// Some`, a validated non-zero limit); with RPM limiting off any cost is
+/// accepted by capacity alone, and degenerate configurations surface
+/// [`ExhaustedError`] instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostTooLargeError {
+    /// The rejected cost — the weighted units the request asked for.
+    pub cost: NonZeroU32,
+    /// The configured RPM limit: the budget of units per rate window.
+    pub limit: usize,
+}
+
+impl std::fmt::Display for CostTooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "requested cost {} exceeds the configured rate limit ({} units per \
+             window): the grant could never be admitted and was refused without \
+             a ticket, capacity or rate token",
+            self.cost, self.limit
+        )
+    }
+}
+
+impl std::error::Error for CostTooLargeError {}
+
 /// Point-in-time snapshot of the limiter counters, returned by
 /// [`RateLimiter::stats`].
 ///
@@ -628,9 +708,13 @@ pub struct Stats {
     /// Cumulative count of reclaimed (zombie) leases. A reclaimed lease is
     /// not proof the underlying request stopped.
     pub expired_total: usize,
-    /// Grants currently inside the RPM window; `None` when RPM limiting is
-    /// disabled.
+    /// Summed weight of the grants still inside the RPM window (R2/S4:
+    /// identical to the grant count when every cost is 1); `None` when RPM
+    /// limiting is disabled.
     pub rpm_used: Option<usize>,
+    /// Rate budget left: the configured limit minus [`Self::rpm_used`]
+    /// (saturating, R2/S4); `None` when RPM limiting is disabled.
+    pub rpm_remaining: Option<usize>,
     /// The configured RPM limit; `None` when RPM limiting is disabled.
     pub rpm_limit: Option<usize>,
     /// Cumulative count of successful grants from every acquire path
@@ -724,9 +808,9 @@ impl RateLimiter {
         self.semaphore.is_enforced()
     }
 
-    /// Acquire a slot. Blocks until one is available, in strict ticket
-    /// order (FIFO): this waiter may admit only while it holds the lowest
-    /// outstanding ticket and both capacity and rate budget allow.
+    /// Acquire a slot of cost 1. Blocks until one is available, in strict
+    /// ticket order (FIFO): this waiter may admit only while it holds the
+    /// lowest outstanding ticket and both capacity and rate budget allow.
     ///
     /// With a bounded queue ([`Config::max_waiters`]), a caller that cannot
     /// be admitted immediately and finds the parked queue full is refused
@@ -740,22 +824,56 @@ impl RateLimiter {
     /// immediately instead — never parked, shed or timed out (see the
     /// crate docs).
     pub fn acquire(&self) -> Result<Slot, AcquireError> {
-        self.semaphore.acquire()
+        self.semaphore.acquire(cost_one())
     }
 
-    /// Try to acquire a slot without blocking. Refuses while any waiter is
-    /// parked in [`RateLimiter::acquire`] / [`RateLimiter::try_acquire_for`]
-    /// — it returns `None` ("would block") instead of taking capacity, so
-    /// it can never barge ahead of or starve a parked waiter.
+    /// Acquire a slot of weighted `cost` units (R2/S3). Blocks until the
+    /// grant is admissible — free capacity and a rate budget that fits the
+    /// cost — in strict ticket order (FIFO): this waiter may admit only
+    /// while it holds the lowest outstanding ticket and both capacity and
+    /// the budget fit its cost. A head waiter whose cost does not fit holds
+    /// the head position and always wakes and admits at a finite slide edge
+    /// (no deadlock, no lost wakeup).
+    ///
+    /// A cost larger than the configured RPM limit can never be admitted:
+    /// with RPM limiting on it is refused at once with
+    /// [`AcquireError::CostTooLarge`] — never parked, never timed out, no
+    /// capacity or rate token spent (shadow mode included). With RPM
+    /// limiting off any cost is accepted by capacity alone.
+    pub fn acquire_cost(&self, cost: NonZeroU32) -> Result<Slot, AcquireError> {
+        self.semaphore.acquire(cost)
+    }
+
+    /// Try to acquire a slot of cost 1 without blocking. Refuses while any
+    /// waiter is parked in [`RateLimiter::acquire`] /
+    /// [`RateLimiter::try_acquire_for`] — it returns `None` ("would block")
+    /// instead of taking capacity, so it can never barge ahead of or starve
+    /// a parked waiter.
     ///
     /// The anti-barge rule protects enforced fairness: with enforcement off
     /// (R6 shadow path) there is no fairness left to protect, so an
     /// unenforced acquire is admitted immediately even with waiters parked.
     pub fn try_acquire(&self) -> Option<Slot> {
-        self.semaphore.try_acquire()
+        self.semaphore.try_acquire(cost_one())
     }
 
-    /// Acquire a slot, blocking at most `timeout`, in strict ticket order.
+    /// Try to acquire a slot of weighted `cost` units (R2/S3) without
+    /// blocking. Same anti-barge rule as [`RateLimiter::try_acquire`]: it
+    /// returns `None` ("would block") while any waiter is parked.
+    ///
+    /// A cost larger than the configured RPM limit can never be admitted:
+    /// with RPM limiting on it is refused at once as `None` — never parks,
+    /// spends nothing — exactly like any other non-admissible cost (this
+    /// path reports refusals as `None`; the [`AcquireError::CostTooLarge`]
+    /// detail is carried by [`RateLimiter::acquire_cost`] /
+    /// [`RateLimiter::try_acquire_for_cost`]). With RPM limiting off any
+    /// cost is accepted by capacity alone.
+    pub fn try_acquire_cost(&self, cost: NonZeroU32) -> Option<Slot> {
+        self.semaphore.try_acquire(cost)
+    }
+
+    /// Acquire a slot of cost 1, blocking at most `timeout`, in strict
+    /// ticket order.
     ///
     /// The timeout is measured on the monotonic clock and covers waiting for
     /// BOTH capacity and the rate budget. Giving up returns
@@ -769,7 +887,25 @@ impl RateLimiter {
     /// is admitted immediately regardless of the timeout — an unenforced
     /// acquire never times out.
     pub fn try_acquire_for(&self, timeout: Duration) -> Result<Slot, AcquireError> {
-        self.semaphore.acquire_for(timeout)
+        self.semaphore.acquire_for(timeout, cost_one())
+    }
+
+    /// Acquire a slot of weighted `cost` units (R2/S3), blocking at most
+    /// `timeout`, in strict ticket order.
+    ///
+    /// The timeout covers waiting for BOTH capacity and a rate budget that
+    /// fits the cost. Giving up returns [`AcquireError::TimedOut`] and
+    /// spends nothing (no token, no capacity). A cost larger than the
+    /// configured RPM limit is refused at once with
+    /// [`AcquireError::CostTooLarge`] — never parked, never timed out, no
+    /// capacity or rate token spent. With RPM limiting off any cost is
+    /// accepted by capacity alone.
+    pub fn try_acquire_for_cost(
+        &self,
+        timeout: Duration,
+        cost: NonZeroU32,
+    ) -> Result<Slot, AcquireError> {
+        self.semaphore.acquire_for(timeout, cost)
     }
 
     /// Manually trigger a reclaim cycle. Returns the number of leases
@@ -796,4 +932,10 @@ impl RateLimiter {
     pub fn stats(&self) -> Stats {
         self.semaphore.stats()
     }
+}
+
+/// The cost of the existing cost-1 acquire methods (R2/S3: `acquire`,
+/// `try_acquire` and `try_acquire_for` are exactly cost 1).
+fn cost_one() -> NonZeroU32 {
+    NonZeroU32::new(1).expect("1 is a valid NonZeroU32")
 }

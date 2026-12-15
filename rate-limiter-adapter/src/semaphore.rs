@@ -27,11 +27,15 @@
 //! aimed at the wrong waiter.
 //!
 //! A head waiter blocked *only* by the rate budget holds the head position
-//! (head-of-line): a capacity-ready waiter behind it waits its turn. This
-//! cannot deadlock: the sliding window always frees a grant at a finite,
-//! known instant (`next_free_at`), and every parked waiter computes that
-//! same wake deadline from the same locked state, so the head always wakes
-//! and admits when the budget returns.
+//! (head-of-line): a capacity-ready waiter behind it waits its turn. With
+//! weighted costs (R2) the same rule holds per cost: a head waiter whose
+//! cost does not fit the remaining budget holds the head position and
+//! everything behind it waits — and because every cost is at most the
+//! configured limit and grants leave the window at finite instants
+//! (`next_admissible_at`), the head always wakes and admits. This cannot
+//! deadlock: every parked waiter computes its wake deadline from the same
+//! locked state, so the head always wakes and admits when the budget
+//! returns.
 //!
 //! # Targeted wakeups: no wake is lost
 //!
@@ -97,6 +101,7 @@
 //! the caller's responsibility (see the crate docs).
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -190,6 +195,11 @@ struct Waiter {
     /// waiter registered and admitted immediately (capacity was free) never
     /// parked and contributes zero parked time.
     parked: bool,
+    /// R2 weighted cost: the rate-budget units this waiter spends when it
+    /// admits. Capacity always costs exactly one slot; the cost gates only
+    /// the RPM budget. The pre-cost API (`acquire` / `try_acquire` /
+    /// `try_acquire_for`) registers cost 1.
+    cost: NonZeroU32,
 }
 
 /// State protected by one mutex.
@@ -318,13 +328,18 @@ impl Pool {
     }
 
     /// Register this caller at the tail of the ticket queue; returns its
-    /// ticket and its own signal. Caller holds the lock. Tickets are
-    /// monotonic and handed out under this lock, so queue order is always
-    /// ticket order. The queue entry holds one [`Arc`] to the returned
-    /// [`Condvar`]; the caller parks on it until signalled, and the entry
-    /// (signal included) leaves the queue when the caller admits, times out
-    /// or is refused.
-    fn register_waiter_locked(state: &mut PoolState) -> (u64, Arc<Condvar>, Instant) {
+    /// ticket, its own signal and the instant it began waiting. Caller
+    /// holds the lock. Tickets are monotonic and handed out under this
+    /// lock, so queue order is always ticket order. The queue entry holds
+    /// one [`Arc`] to the returned [`Condvar`]; the caller parks on it
+    /// until signalled, and the entry (signal included) leaves the queue
+    /// when the caller admits, times out or is refused. `cost` is the
+    /// R2 weighted rate budget the waiter spends when it admits (the
+    /// pre-cost API registers cost 1).
+    fn register_waiter_locked(
+        state: &mut PoolState,
+        cost: NonZeroU32,
+    ) -> (u64, Arc<Condvar>, Instant) {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         let cvar = Arc::new(Condvar::new());
@@ -334,6 +349,7 @@ impl Pool {
             cvar: Arc::clone(&cvar),
             started_waiting_at,
             parked: false,
+            cost,
         });
         (ticket, cvar, started_waiting_at)
     }
@@ -362,25 +378,39 @@ impl Pool {
 
     /// Signal exactly the parked waiters that could now proceed — never a
     /// wakeup storm, and never a wake aimed at the wrong waiter. Only the
-    /// head of the queue can ever admit, and admission consumes capacity
-    /// and rate budget in ticket order, so the waiters that could proceed
-    /// are exactly the first `min(queue length, free capacity, remaining
-    /// budget)` entries — each signalled through its own condvar (O(1) per
-    /// waiter, no forwarding). Callers: release, reclaim, admission,
-    /// retirement, and a lazy reclaim inside an acquire loop (which may free
-    /// capacity for the head even when this caller is not the head). Caller
-    /// holds the lock.
+    /// head of the queue can ever admit, and every admission consumes one
+    /// unit of capacity plus the waiter's own R2 weighted cost of rate
+    /// budget, in ticket order: signal the waiters in queue order while
+    /// both still fit, subtracting each one's cost. A waiter whose cost
+    /// does not fit holds the head position (head-of-line) — everything
+    /// behind it waits its turn — and each signalled waiter is O(1), no
+    /// forwarding. With every cost 1 this signals exactly the first
+    /// `min(queue length, free capacity, remaining budget)` entries, as
+    /// before. Callers: release, reclaim, admission, retirement, and a lazy
+    /// reclaim inside an acquire loop (which may free capacity for the head
+    /// even when this caller is not the head). Caller holds the lock.
     fn wake_admissible(&self, state: &PoolState, now: Instant) {
         if state.queue.is_empty() {
             return;
         }
-        let free_capacity = self.max_concurrent.saturating_sub(state.in_use);
-        let budget = match &self.rpm {
+        let mut capacity_left = self.max_concurrent.saturating_sub(state.in_use);
+        let mut budget_left = match &self.rpm {
             Some(window) => window.remaining(now),
             None => usize::MAX,
         };
-        let wakes = state.queue.len().min(free_capacity).min(budget);
-        for waiter in state.queue.iter().take(wakes) {
+        for waiter in state.queue.iter() {
+            if capacity_left == 0 {
+                break;
+            }
+            let cost = waiter.cost.get() as usize;
+            if budget_left < cost {
+                // Head-of-line: this waiter's cost does not fit the budget;
+                // it holds the head position and no waiter behind it can
+                // admit either (strict FIFO).
+                break;
+            }
+            capacity_left -= 1;
+            budget_left -= cost;
             waiter.cvar.notify_one();
         }
     }
@@ -423,6 +453,7 @@ impl Pool {
         &self,
         state: &PoolState,
         now: Instant,
+        cost: NonZeroU32,
     ) -> Option<crate::OverloadedError> {
         let max_waiters = self.max_waiters?;
         if self.never_admits {
@@ -430,7 +461,7 @@ impl Pool {
         }
         let can_admit_now = state.in_use < self.max_concurrent
             && match &self.rpm {
-                Some(window) => window.remaining(now) > 0,
+                Some(window) => window.fits(now, cost.get()),
                 None => true,
             };
         // With a non-empty queue the caller must wait its turn (strict
@@ -505,29 +536,56 @@ impl Pool {
         (n + 1) * p / 1000 > n * p / 1000
     }
 
+    /// R2/S3: whether this weighted cost can never be admitted — RPM
+    /// limiting is on and the cost exceeds the configured limit (the budget
+    /// of units per window). Such a grant is refused at once with
+    /// `CostTooLargeError`: never parked, never timed out, nothing spent.
+    /// Degenerate configurations (`never_admits`: zero concurrency or zero
+    /// RPM limit) are excluded — they keep surfacing `Exhausted` (the
+    /// phase-1 contract), and through a validated builder a zero limit is
+    /// unreachable anyway. RPM limiting off accepts any cost.
+    fn cost_too_large_error(&self, cost: NonZeroU32) -> Option<crate::CostTooLargeError> {
+        if self.never_admits {
+            return None;
+        }
+        let limit = self.rpm.as_ref()?.limit();
+        if u64::from(cost.get()) > limit as u64 {
+            Some(crate::CostTooLargeError { cost, limit })
+        } else {
+            None
+        }
+    }
+
     /// R6 shadow admission (S7): admit immediately — never parks, never
     /// sheds, never times out. The lease is a full lease (TTL deadline,
-    /// generation-guarded drop, lazy reclaim); a rate token is recorded
-    /// while the window has room. Counts `shadow_blocked_total` when the
-    /// enforced decision would have refused at this instant: capacity
-    /// already full, or the RPM window already at its limit — both read
-    /// before the grant, one count per admission.
+    /// generation-guarded drop, lazy reclaim); a weighted rate token is
+    /// recorded while the window has room for the cost (the cost-1 rule is
+    /// unchanged: a token is recorded while a unit of budget is left). Counts
+    /// `shadow_blocked_total` when the enforced decision would have refused
+    /// at this instant: capacity already full, or the RPM window without
+    /// room for the cost — both read before the grant, one count per
+    /// admission.
     ///
     /// Caller holds the lock. This is the documented exception to
     /// `in_use <= max_concurrent`: `in_use` may grow past the limit and
     /// `available` saturates to 0.
-    fn admit_shadow_locked(&self, state: &mut PoolState, now: Instant) -> (usize, u64) {
+    fn admit_shadow_locked(
+        &self,
+        state: &mut PoolState,
+        now: Instant,
+        cost: NonZeroU32,
+    ) -> (usize, u64) {
         let capacity_full = state.in_use >= self.max_concurrent;
         let budget_full = match &self.rpm {
-            Some(window) => window.remaining(now) == 0,
+            Some(window) => !window.fits(now, cost.get()),
             None => false,
         };
         if let Some(window) = &self.rpm {
-            // Still record a token: while the window has room the shadow
-            // request pays for it like any grant; when it is full the
-            // record fails and that refusal is exactly what `budget_full`
-            // counts.
-            let _ = window.try_record(now);
+            // Still record the weighted token: while the window has room
+            // for the cost the shadow request pays for it like any grant;
+            // when it does not, the record fails and that refusal is exactly
+            // what `budget_full` counts.
+            let _ = window.try_record_weighted(now, cost.get());
         }
         if capacity_full || budget_full {
             self.shadow_blocked_total.fetch_add(1, Ordering::Relaxed);
@@ -559,15 +617,23 @@ impl Pool {
     /// The anti-barge rule protects enforced fairness: an unenforced
     /// acquire (R6 shadow path) admits immediately even with waiters
     /// parked — with enforcement off there is no fairness left to protect.
-    fn try_acquire(&self) -> Option<(usize, u64)> {
+    ///
+    /// R2/S3: a cost above the configured limit can never be admitted — it
+    /// is refused at once (`None` on this path, before the enforcement
+    /// decision, so shadow mode refuses it too): no token, no capacity, no
+    /// ticket spent. RPM limiting off accepts any cost.
+    fn try_acquire(&self, cost: NonZeroU32) -> Option<(usize, u64)> {
         let mut state = Self::lock_state(&self.state);
         let now = Instant::now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
+        if self.cost_too_large_error(cost).is_some() {
+            return None;
+        }
         if !self.enforced_decision() {
             // R6: an unenforced decision is admitted immediately (S7) —
             // never parks, never sheds, never times out.
-            return Some(self.admit_shadow_locked(&mut state, now));
+            return Some(self.admit_shadow_locked(&mut state, now, cost));
         }
         if !state.queue.is_empty() {
             // A parked waiter holds claim to the next capacity; taking it
@@ -578,7 +644,7 @@ impl Pool {
             return None;
         }
         if let Some(window) = &self.rpm {
-            if !window.try_record(now) {
+            if !window.try_record_weighted(now, cost.get()) {
                 return None;
             }
         }
@@ -588,16 +654,23 @@ impl Pool {
         Some(lease)
     }
 
-    /// Acquire, blocking until a lease is available, in strict ticket order
-    /// (FIFO). The condvar wait is deadline-aware: even without any
-    /// notification, a lease expiring on its own — or the rate window
-    /// sliding — wakes us within a known bound, so there is no busy
+    /// Acquire, blocking until a lease of `cost` units is available, in
+    /// strict ticket order (FIFO). The condvar wait is deadline-aware: even
+    /// without any notification, a lease expiring on its own — or the rate
+    /// window sliding — wakes us within a known bound, so there is no busy
     /// polling and no starvation. With a bounded queue (`max_waiters`), a
     /// caller that would have to park and finds the queue full is refused
     /// at once with `Overloaded` — no ticket, no capacity, no rate budget.
     /// `Err` is otherwise only `Exhausted` for permanently exhausted
     /// configurations (zero concurrency or zero RPM limit), never a hang.
-    fn acquire_blocking(&self) -> Result<(usize, u64), crate::AcquireError> {
+    ///
+    /// R2/S3: a cost above the configured limit can never be admitted — it
+    /// is refused at once with `CostTooLarge` (before the enforcement
+    /// decision and before the shed check): never parked, never timed out,
+    /// nothing spent. A head waiter whose cost does not fit the remaining
+    /// budget holds the head position (head-of-line) and always wakes and
+    /// admits at a finite slide edge — the composition cannot deadlock.
+    fn acquire_blocking(&self, cost: NonZeroU32) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
         // Reclaim before the queue-bound check so a zombie's freed capacity
         // is visible to it: a shed caller is never refused capacity that
@@ -608,13 +681,20 @@ impl Pool {
         if reclaimed > 0 {
             Self::wake_admissible(self, &state, now);
         }
+        // R2/S3: a cost above the configured limit can never be admitted —
+        // refused at once, before the enforcement decision (shadow mode
+        // refuses it too) and before the shed check: no ticket, no capacity,
+        // no rate token spent.
+        if let Some(err) = self.cost_too_large_error(cost) {
+            return Err(crate::AcquireError::CostTooLarge(err));
+        }
         if !self.enforced_decision() {
             // R6: an unenforced decision is admitted immediately (S7) —
             // before the shed check, so a shadow caller is never shed, and
             // before the ticket registration, so it never parks.
-            return Ok(self.admit_shadow_locked(&mut state, now));
+            return Ok(self.admit_shadow_locked(&mut state, now, cost));
         }
-        if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost) {
             // R7: a caller refused at once by the bounded queue counts as
             // shed; it takes no ticket, capacity or rate budget.
             self.shed_total.fetch_add(1, Ordering::Relaxed);
@@ -624,7 +704,7 @@ impl Pool {
         // waiting counter, in one critical section: an observer that sees
         // `waiting == k` through `stats()` (same lock) is guaranteed to see
         // `k` tickets queued in order.
-        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state);
+        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state, cost);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         loop {
             let now = Instant::now();
@@ -640,7 +720,7 @@ impl Pool {
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
             if is_head && state.in_use < self.max_concurrent {
                 let admissible = match &self.rpm {
-                    Some(window) => window.try_record(now),
+                    Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
                 };
                 if admissible {
@@ -674,8 +754,10 @@ impl Pool {
                     Self::wake_admissible(self, &state, now);
                     return Ok(lease);
                 }
-                // Head blocked only by the rate budget: it holds the head
-                // position (head-of-line). The window always slides (S4: no
+                // Head blocked only by the rate budget (its own cost does
+                // not fit): it holds the head position (head-of-line) and
+                // everything behind it waits its turn. The window always
+                // slides and every cost is at most the limit (S5: no
                 // deadlock) — see the fairness rule in the module docs.
             }
             // Wait until a slot is returned, a lease expires, or the RPM
@@ -683,7 +765,7 @@ impl Pool {
             // could admit someone is paired with a targeted signal
             // (release/reclaim/admit/retirement) or with this bounded park
             // timeout.
-            let wait_until = Self::next_wake(&state, &self.rpm, now);
+            let wait_until = Self::next_wake(&state, &self.rpm, now, cost);
             let timeout = match wait_until {
                 Some(deadline) => deadline.saturating_duration_since(now),
                 // No wake source exists. When this caller is the head, the
@@ -726,7 +808,15 @@ impl Pool {
     ///
     /// A `timeout` so large that `now + timeout` cannot be represented waits
     /// on the pool's own wake sources only (effectively unbounded).
-    fn acquire_for(&self, timeout: Duration) -> Result<(usize, u64), crate::AcquireError> {
+    ///
+    /// R2/S3: a cost above the configured limit can never be admitted — it
+    /// is refused at once with `CostTooLarge`, never parked and never timed
+    /// out, nothing spent. A timed-out cost acquire spends nothing.
+    fn acquire_for(
+        &self,
+        timeout: Duration,
+        cost: NonZeroU32,
+    ) -> Result<(usize, u64), crate::AcquireError> {
         let mut state = Self::lock_state(&self.state);
         // Reclaim before the queue-bound check so a zombie's freed capacity
         // is visible to it (see `acquire_blocking`).
@@ -736,19 +826,26 @@ impl Pool {
         if reclaimed > 0 {
             Self::wake_admissible(self, &state, now);
         }
+        // R2/S3: a cost above the configured limit can never be admitted —
+        // refused at once, before the enforcement decision (shadow mode
+        // refuses it too), before the shed check and before the deadline
+        // logic: never parked, never timed out, nothing spent.
+        if let Some(err) = self.cost_too_large_error(cost) {
+            return Err(crate::AcquireError::CostTooLarge(err));
+        }
         if !self.enforced_decision() {
             // R6: an unenforced decision is admitted immediately (S7) —
             // before the shed check and before the deadline logic, so a
             // shadow caller is never shed and never times out.
-            return Ok(self.admit_shadow_locked(&mut state, now));
+            return Ok(self.admit_shadow_locked(&mut state, now, cost));
         }
-        if let Some(err) = self.shed_if_queue_full_locked(&state, now) {
+        if let Some(err) = self.shed_if_queue_full_locked(&state, now, cost) {
             // R7: a caller refused at once by the bounded queue counts as
             // shed; it takes no ticket, capacity or rate budget.
             self.shed_total.fetch_add(1, Ordering::Relaxed);
             return Err(crate::AcquireError::Overloaded(err));
         }
-        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state);
+        let (ticket, cvar, started_waiting_at) = Self::register_waiter_locked(&mut state, cost);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let caller_deadline = Instant::now().checked_add(timeout);
         loop {
@@ -761,7 +858,7 @@ impl Pool {
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
             if is_head && state.in_use < self.max_concurrent {
                 let admissible = match &self.rpm {
-                    Some(window) => window.try_record(now),
+                    Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
                 };
                 if admissible {
@@ -808,7 +905,7 @@ impl Pool {
                     return Err(crate::AcquireError::TimedOut(crate::AcquireTimeout));
                 }
             }
-            let wait_until = Self::next_wake(&state, &self.rpm, now);
+            let wait_until = Self::next_wake(&state, &self.rpm, now, cost);
             let wake = match (wait_until, caller_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (pool_wake, caller) => pool_wake.or(caller),
@@ -835,13 +932,17 @@ impl Pool {
         }
     }
 
-    /// Earliest instant at which this pool could admit a request: the next
-    /// lease deadline, the RPM window edge, or `None` when no wake source
-    /// exists (permanently exhausted configuration).
+    /// Earliest instant at which this pool could admit a grant of `cost`
+    /// units: the next lease deadline, the earliest instant the RPM window
+    /// fits the cost (`next_admissible_at`), or `None` when no wake source
+    /// exists (permanently exhausted configuration, or the budget already
+    /// fits the cost — a capacity-bound waiter then rechecks on its short
+    /// bounded park).
     fn next_wake(
         state: &PoolState,
         rpm: &Option<crate::window::SlidingWindow>,
         now: Instant,
+        cost: NonZeroU32,
     ) -> Option<Instant> {
         let lease_wait = state
             .active
@@ -849,7 +950,9 @@ impl Pool {
             .flatten()
             .map(|lease| lease.deadline)
             .min();
-        let rpm_wait = rpm.as_ref().and_then(|window| window.next_free_at(now));
+        let rpm_wait = rpm
+            .as_ref()
+            .and_then(|window| window.next_admissible_at(now, cost.get()));
         [lease_wait, rpm_wait].into_iter().flatten().min()
     }
 
@@ -908,9 +1011,19 @@ impl Pool {
             .queue
             .front()
             .map(|waiter| now.saturating_duration_since(waiter.started_waiting_at));
-        let (rpm_used, rpm_limit) = match &self.rpm {
-            Some(window) => (Some(window.used(now)), Some(window.limit())),
-            None => (None, None),
+        let (rpm_used, rpm_remaining, rpm_limit) = match &self.rpm {
+            Some(window) => {
+                // R2/S4: `rpm_used` is the summed weight of the grants still
+                // inside the window (identical to the grant count when every
+                // cost is 1); `rpm_remaining` is the budget left, saturating.
+                let used = window.used(now);
+                (
+                    Some(used),
+                    Some(window.limit().saturating_sub(used)),
+                    Some(window.limit()),
+                )
+            }
+            None => (None, None, None),
         };
         drop(state);
         crate::Stats {
@@ -919,6 +1032,7 @@ impl Pool {
             waiting: self.waiting.load(Ordering::Relaxed),
             expired_total: self.expired_total.load(Ordering::Relaxed),
             rpm_used,
+            rpm_remaining,
             rpm_limit,
             admitted_total: self.admitted_total.load(Ordering::Relaxed),
             shed_total: self.shed_total.load(Ordering::Relaxed),
@@ -980,13 +1094,15 @@ impl Semaphore {
         Self { pool }
     }
 
-    /// Acquire a lease. Blocks until one is available, in strict ticket
-    /// order. With a bounded queue, a caller that would have to park and
-    /// finds the queue full is refused at once with `Overloaded`. `Err` is
-    /// otherwise only `Exhausted` for permanently exhausted configurations
-    /// (zero concurrency or zero RPM limit), never a hang.
-    pub fn acquire(&self) -> Result<Slot, crate::AcquireError> {
-        let (id, generation) = self.pool.acquire_blocking()?;
+    /// Acquire a lease of `cost` units (R2). Blocks until one is available,
+    /// in strict ticket order. With a bounded queue, a caller that would
+    /// have to park and finds the queue full is refused at once with
+    /// `Overloaded`. `Err` is otherwise only `Exhausted` for permanently
+    /// exhausted configurations (zero concurrency or zero RPM limit), never
+    /// a hang — and `CostTooLarge` at once for a cost above the configured
+    /// limit (never parked, nothing spent).
+    pub fn acquire(&self, cost: NonZeroU32) -> Result<Slot, crate::AcquireError> {
+        let (id, generation) = self.pool.acquire_blocking(cost)?;
         Ok(Slot {
             id,
             generation,
@@ -994,12 +1110,17 @@ impl Semaphore {
         })
     }
 
-    /// Acquire a lease, blocking at most `timeout`. Returns `Err(TimedOut)`
-    /// when the budget (capacity and RPM) does not become available in time,
-    /// or `Err(Overloaded)` at once when a bounded queue is full and this
-    /// caller would have to park.
-    pub fn acquire_for(&self, timeout: Duration) -> Result<Slot, crate::AcquireError> {
-        let (id, generation) = self.pool.acquire_for(timeout)?;
+    /// Acquire a lease of `cost` units (R2), blocking at most `timeout`.
+    /// Returns `Err(TimedOut)` when the budget (capacity and RPM) does not
+    /// become available in time, `Err(CostTooLarge)` at once when the cost
+    /// can never fit the configured limit, or `Err(Overloaded)` at once when
+    /// a bounded queue is full and this caller would have to park.
+    pub fn acquire_for(
+        &self,
+        timeout: Duration,
+        cost: NonZeroU32,
+    ) -> Result<Slot, crate::AcquireError> {
+        let (id, generation) = self.pool.acquire_for(timeout, cost)?;
         Ok(Slot {
             id,
             generation,
@@ -1007,10 +1128,12 @@ impl Semaphore {
         })
     }
 
-    /// Try to acquire a lease without blocking. Refuses while any waiter is
-    /// parked (never barges ahead of the ticket queue).
-    pub fn try_acquire(&self) -> Option<Slot> {
-        let (id, generation) = self.pool.try_acquire()?;
+    /// Try to acquire a lease of `cost` units (R2) without blocking. Refuses
+    /// while any waiter is parked (never barges ahead of the ticket queue).
+    /// A cost above the configured limit is refused at once as `None`
+    /// (nothing spent), exactly like any other non-admissible cost.
+    pub fn try_acquire(&self, cost: NonZeroU32) -> Option<Slot> {
+        let (id, generation) = self.pool.try_acquire(cost)?;
         Some(Slot {
             id,
             generation,
@@ -1049,6 +1172,12 @@ impl Semaphore {
 mod regression_specs {
     use super::*;
 
+    /// The cost-1 grant every pre-cost API call uses (R2/S3: `acquire`,
+    /// `try_acquire` and `try_acquire_for` are exactly cost 1).
+    fn cost_one() -> NonZeroU32 {
+        NonZeroU32::new(1).expect("1 is a valid NonZeroU32")
+    }
+
     /// Reclaimed lease ids must return to the free list so `active` stays
     /// bounded by max_concurrent across zombie cycles (verifier blocker).
     #[test]
@@ -1061,17 +1190,20 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
         );
-        let _s1 = sem.try_acquire().unwrap();
-        let _s2 = sem.try_acquire().unwrap();
+        let _s1 = sem.try_acquire(cost_one()).unwrap();
+        let _s2 = sem.try_acquire(cost_one()).unwrap();
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(sem.reclaim_expired(), 2);
         {
             let state = sem.pool.state.lock().unwrap();
             assert_eq!(state.free.len(), 2, "reclaimed ids must be reusable");
         }
-        let _a = sem.try_acquire().expect("capacity after reclaim");
-        let _b = sem.try_acquire().expect("capacity after reclaim");
-        assert!(sem.try_acquire().is_none(), "capacity stays bounded at max");
+        let _a = sem.try_acquire(cost_one()).expect("capacity after reclaim");
+        let _b = sem.try_acquire(cost_one()).expect("capacity after reclaim");
+        assert!(
+            sem.try_acquire(cost_one()).is_none(),
+            "capacity stays bounded at max"
+        );
         let state = sem.pool.state.lock().unwrap();
         assert!(
             state.active.len() <= 2,
@@ -1097,8 +1229,11 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
         );
-        assert!(sem.try_acquire().is_none());
-        assert!(sem.acquire().is_err(), "zero concurrency must not hang");
+        assert!(sem.try_acquire(cost_one()).is_none());
+        assert!(
+            sem.acquire(cost_one()).is_err(),
+            "zero concurrency must not hang"
+        );
 
         let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
         let sem = Semaphore::new(
@@ -1109,8 +1244,8 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
         );
-        assert!(sem.try_acquire().is_none());
-        assert!(sem.acquire().is_err(), "zero RPM must not hang");
+        assert!(sem.try_acquire(cost_one()).is_none());
+        assert!(sem.acquire(cost_one()).is_err(), "zero RPM must not hang");
 
         // A bounded queue never turns a degenerate config into `Overloaded`
         // or a hang: exhaustion comes first, whatever the bound says.
@@ -1124,7 +1259,7 @@ mod regression_specs {
                 1000,
             );
             assert!(matches!(
-                sem.acquire(),
+                sem.acquire(cost_one()),
                 Err(crate::AcquireError::Exhausted(_))
             ));
             let window = crate::window::SlidingWindow::new(0, Duration::from_secs(60));
@@ -1137,7 +1272,7 @@ mod regression_specs {
                 1000,
             );
             assert!(matches!(
-                sem.acquire(),
+                sem.acquire(cost_one()),
                 Err(crate::AcquireError::Exhausted(_))
             ));
         }
