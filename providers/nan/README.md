@@ -21,12 +21,15 @@ curl -s 127.0.0.1:8083/metrics
 The artifact's `limits` object is the only source of numbers: `maxConcurrent`
 (how many requests may be in flight at once), `requestsPerMinute` (the per-caller
 budget, a token bucket refilled continuously), `slotTtlSecs` (the hard ceiling on
-a held slot) and `maxConcurrentPerModel` (an optional per-model subdivision of
-`maxConcurrent`, never extra capacity on top of it). An empty `limits` object
-means that dimension is not metered: this process never substitutes a default,
-and it refuses to start when no gate is in force (a gate with `enforced: false`
-counts as intent without a proxy, also refused). The one number it owns is the
-image budget, which defaults deliberately low (below).
+a held slot), `queueWaitMs` and `maxQueued` (the bounded slot wait — how long a
+request may wait for a full bound and how many requests may wait at once; the
+only dimension with relay-side stated defaults, below), and
+`maxConcurrentPerModel` (an optional per-model subdivision of `maxConcurrent`,
+never extra capacity on top of it). An empty `limits` object means that
+dimension is not metered: this process never substitutes a default for a
+measured number, and it refuses to start when no gate is in force (a gate with
+`enforced: false` counts as intent without a proxy, also refused). The one
+number it owns is the image budget, which defaults deliberately low (below).
 
 While the platform still renders `"limits": {}`, one local override may stand in
 for it: `--limits <file>` names a JSON file carrying exactly the object a gate's
@@ -35,6 +38,7 @@ can be copied without translation:
 
 ```json
 { "maxConcurrent": 7, "requestsPerMinute": 60, "slotTtlSecs": 600,
+  "queueWaitMs": 30000, "maxQueued": 32,
   "maxConcurrentPerModel": { "glm5.3-flash": 3, "mimo-v2.6-flash": 2 } }
 ```
 
@@ -77,12 +81,19 @@ token of the global queue (`maxConcurrent`), so the total in flight never exceed
 it; a request naming a model in the map **also** holds one token of that model's
 own pool; a request for a model absent from the map — or one whose body names no
 readable model — holds only a queue token and falls to the shared global pool.
-A refusal names the bound that refused, never queues (a spent bound answers
-`429` immediately and refunds the caller's rate token); the usage log records
-`concurrency:<model>` when the model's own pool is full and `concurrency` when
-the global queue is. The relay refuses to start when a map value is below 1,
-when `maxConcurrent` is not stated, or when the values sum above `maxConcurrent`.
-The model is read from a bounded 16 KiB peek of the request body.
+A refusal names the bound that refused; a spent bound is waited on first, not
+answered at once by default: a request that finds its model's cap or the global
+queue full waits up to `queueWaitMs` (default `30000`, `0` keeps instant
+refusal) for a slot, and at most `maxQueued` requests may wait at once
+(default `32`, `0` means no queueing — a request arriving when the queue is full
+is refused at once). A negative value in either field is an invalid config,
+refused at startup and at reload like every other stated number. A refusal keeps
+the same `429` shape and adds a `Retry-After` header (whole seconds, at least 1)
+and refunds the caller's rate token; the usage log records `concurrency:<model>`
+when the model's own pool is full and `concurrency` when the global queue is.
+The relay refuses to start when a map value is below 1, when `maxConcurrent` is
+not stated, or when the values sum above `maxConcurrent`. The model is read from
+a bounded 16 KiB peek of the request body.
 
 ## Rate limiting, retries, timeouts
 
@@ -116,8 +127,11 @@ Relay-generated errors keep the `code` that names the exact limit or failure
 (`rate_limit_exceeded`, `concurrency_limit`, `image_budget_exhausted`,
 `credit_budget_exhausted`, `budget_state_unavailable`, `unknown_path`), and the
 `type` follows the status: `429` is `rate_limit_error`, any other `4xx` is
-`invalid_request_error`, and `5xx` is `server_error`. Upstream error bodies are
-passed through untouched. When an upstream read fails **after** the status
+`invalid_request_error`, and `5xx` is `server_error`. Rate and concurrency
+refusals carry a `Retry-After` header: the rate bucket's refill time, or the
+slot-wait window still ahead of the caller (whole seconds, at least 1) for a
+concurrency refusal — instant, queue-full or expired wait alike. Upstream error
+bodies are passed through untouched. When an upstream read fails **after** the status
 headers were already sent, the caller still receives the truncated stream, the
 usage record carries `stream_interrupted: true` and `upstream_error: true`, and
 `/metrics` exposes `nan_proxy_stream_interrupted_total`. Hop-by-hop headers are
@@ -172,9 +186,11 @@ Nothing is cached by this proxy.
 
 `/metrics` exposes one line per fact; every counter is a total since the process
 started: `nan_proxy_requests_total` (requests that reached a served route,
-refusals included), `nan_proxy_rejected_concurrency_total` (every slot held),
-`nan_proxy_rejected_rate_total` (per-caller per-minute budget),
-`nan_proxy_rejected_budget_total` (image budget),
+refusals included), `nan_proxy_rejected_concurrency_total` (every slot held —
+instant, queue-full and expired waits alike), `nan_proxy_queued_total` (requests
+that had to wait for a slot at least once, whether the wait ended in admission,
+a timeout refusal or a client departure), `nan_proxy_rejected_rate_total`
+(per-caller per-minute budget), `nan_proxy_rejected_budget_total` (image budget),
 `nan_proxy_upstream_transport_failures_total` (forwarded attempts the upstream
 never answered), `nan_proxy_upstream_error_responses_total` (forwarded attempts
 answered with `429` or any `5xx`, not `402`/`404`),
@@ -204,8 +220,10 @@ go build -trimpath -o bin/nan-proxy ./cmd/nan-proxy
 ```
 
 The startup line names the gate, the upstream and the limits in force, lists
-`unstated` for any dimension the artifact left empty, states the image budget
-with the state file it uses, and states the retry count and the two timeouts.
+`unstated` for any dimension the artifact left empty, always states the slot-wait
+fields `queueWaitMs` and `maxQueued` (stated defaults included), states the image
+budget with the state file it uses, and states the retry count and the two
+timeouts.
 Two refusals are deliberate: no `--gates` (the limits come from the artifact,
 never a default) and a gate with `enforced: false`. `start.sh` is not a boot
 service: after a machine restart the relay is down until an operator starts it

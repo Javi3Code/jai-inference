@@ -22,6 +22,10 @@ import (
 // Every observation here is an event, never a duration: a request that reached
 // the test upstream is a request the relay is forwarding, so counting arrivals
 // counts in-flight requests without a clock.
+//
+// The refusal tests here state queueWaitMs 0, which keeps the instant refusal
+// they pin (S4 of the slot-queue feature: 0 preserves today's refusal at once);
+// the bounded wait that is the new default is covered in slot_queue_test.go.
 
 // concurrencyBarrier is a test upstream that holds the first `holds` requests it
 // receives until the test releases them, and records how many requests it is
@@ -244,7 +248,7 @@ func livePerModel() map[string]int {
 func TestUnlistedModelAdmitsExactlyMaxConcurrentAndRefusesTheRest(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 8)
 	seven := 7
-	server := serverWith(t, barrier.server, enforcing(gates.Limits{MaxConcurrent: &seven}), nil)
+	server := serverWith(t, barrier.server, enforcing(gates.Limits{MaxConcurrent: &seven, QueueWaitMs: ptr(0)}), nil)
 
 	bodies := make([]string, 8)
 	for i := range bodies {
@@ -302,7 +306,7 @@ func TestUnlistedModelRunsWhilePerModelMapSumsToMaxConcurrent(t *testing.T) {
 func TestUnlistedTrafficSharesTheGlobalQueueWithNamedModels(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 8)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: livePerModel()})
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: livePerModel(), QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	for i := 0; i < 3; i++ {
@@ -339,7 +343,7 @@ func TestUnlistedTrafficSharesTheGlobalQueueWithNamedModels(t *testing.T) {
 func TestGlobalBoundHoldsUnderMixedTraffic(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 7)
 	five := 5
-	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 2, "mimo-v2.6-flash": 1}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 2, "mimo-v2.6-flash": 1}, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	bodies := []string{
@@ -376,7 +380,7 @@ func TestGlobalBoundHoldsUnderMixedTraffic(t *testing.T) {
 func TestUnlistedBurstIsBoundedOnlyByGlobalMaxConcurrent(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 5)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	bodies := make([]string, 5)
@@ -402,7 +406,7 @@ func TestUnlistedBurstIsBoundedOnlyByGlobalMaxConcurrent(t *testing.T) {
 func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 5)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 
@@ -451,7 +455,7 @@ func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 4)
 	three := 3
-	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 
@@ -502,7 +506,7 @@ func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 func TestModelPoolRefusalSpendsNoGlobalToken(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 4)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"glm5.3-flash"}`) // model 1/1, global 1/4
@@ -691,7 +695,7 @@ func TestConcurrencyRefusalRefusesAtOnceAndSpendsNoRateBudget(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 1)
 	one := 1
 	minute := 2
-	gate := enforcing(gates.Limits{MaxConcurrent: &one, RequestsPerMinute: &minute})
+	gate := enforcing(gates.Limits{MaxConcurrent: &one, RequestsPerMinute: &minute, QueueWaitMs: ptr(0)})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 

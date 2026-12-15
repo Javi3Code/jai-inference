@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,7 +240,7 @@ func TestConcurrencyLimitAnswers429WithRetryAfter(t *testing.T) {
 	defer upstream.Close()
 	defer close(blocked)
 
-	server := mustServer(t, upstream, enforcing(gates.Limits{MaxConcurrent: ptr(1)}))
+	server := mustServer(t, upstream, enforcing(gates.Limits{MaxConcurrent: ptr(1), QueueWaitMs: ptr(0)}))
 
 	go server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}")))
 	started.Wait()
@@ -250,8 +251,14 @@ func TestConcurrencyLimitAnswers429WithRetryAfter(t *testing.T) {
 	if recorder.Code != http.StatusTooManyRequests {
 		t.Fatalf("the second request must be refused while the first holds the slot, got %d", recorder.Code)
 	}
-	if recorder.Header().Get("Retry-After") != "" {
-		t.Fatal("a busy slot is a concurrency wait, not a timed one: Retry-After belongs to the rate limit only")
+	// S6 of the slot-queue feature: a concurrency refusal says when to come
+	// back — whole seconds, at least 1 — even under instant refusal.
+	wait := recorder.Header().Get("Retry-After")
+	if wait == "" {
+		t.Fatal("a concurrency refusal must carry Retry-After")
+	}
+	if seconds, err := strconv.Atoi(wait); err != nil || seconds < 1 {
+		t.Fatalf("Retry-After must be an integer number of seconds >= 1, got %q", wait)
 	}
 	var payload struct {
 		Error struct {

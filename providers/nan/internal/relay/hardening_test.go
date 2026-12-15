@@ -226,7 +226,7 @@ func TestARefusedRequestDoesNotConsumeARateToken(t *testing.T) {
 
 	two := 2
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &two, MaxConcurrent: &one}), nil)
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &two, MaxConcurrent: &one, QueueWaitMs: ptr(0)}), nil)
 
 	firstDone := make(chan struct{})
 	go func() {
@@ -545,7 +545,7 @@ func TestResponsesAndUsageRoutesPassThroughAndStayGated(t *testing.T) {
 	defer close(blocked)
 
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{MaxConcurrent: &one}), nil)
+	server := serverWith(t, upstream, enforcing(gates.Limits{MaxConcurrent: &one, QueueWaitMs: ptr(0)}), nil)
 
 	for _, path := range []string{"/v1/responses", "/v1/usage"} {
 		body := []byte(`{"model":"glm5.3","reasoning":{"effort":"high"}}`)
@@ -600,7 +600,7 @@ func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 
 	logger, path := logIn(t)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3": 1}})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3": 1}, QueueWaitMs: ptr(0)})
 	server := serverWith(t, upstream, gate, func(cfg *Config) {
 		cfg.Usage = logger
 	})

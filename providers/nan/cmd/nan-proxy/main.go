@@ -227,6 +227,10 @@ func serveMux(service *relay.Server) *http.ServeMux {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_concurrency_total %d\n", service.Metrics.RejectedBusy.Load())
+		// A request that had to wait for a slot moves its own counter, whether
+		// the wait ended in admission, in a timeout refusal or in a departure:
+		// it never overlaps nan_proxy_rejected_concurrency_total.
+		fmt.Fprintf(w, "nan_proxy_queued_total %d\n", service.Metrics.Queued.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_rate_total %d\n", service.Metrics.RejectedRate.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_budget_total %d\n", service.Metrics.RejectedBudget.Load())
 		// Two distinct facts, two distinct names: the transport counter moves
@@ -324,9 +328,27 @@ func diffLimits(before, after gates.Limits) []string {
 		}
 		changes = append(changes, fmt.Sprintf("%s %s -> %s", name, describeLimitValue(before), describeLimitValue(after)))
 	}
+	addEffective := func(name string, before, after *int, fallback int) {
+		beforeValue, afterValue := fallback, fallback
+		if before != nil {
+			beforeValue = *before
+		}
+		if after != nil {
+			afterValue = *after
+		}
+		if beforeValue == afterValue {
+			return
+		}
+		changes = append(changes, fmt.Sprintf("%s %d -> %d", name, beforeValue, afterValue))
+	}
 	addInt("maxConcurrent", before.MaxConcurrent, after.MaxConcurrent)
 	addInt("requestsPerMinute", before.RequestsPerMinute, after.RequestsPerMinute)
 	addInt("slotTtlSecs", before.SlotTTLSecs, after.SlotTTLSecs)
+	// The queue fields compare the numbers in force, defaults included: a reload
+	// that restates the default as a value is not reported as a change, and a
+	// change away from the default is.
+	addEffective("queueWaitMs", before.QueueWaitMs, after.QueueWaitMs, relay.DefaultQueueWaitMs)
+	addEffective("maxQueued", before.MaxQueued, after.MaxQueued, relay.DefaultMaxQueued)
 	if !samePerModel(before.MaxConcurrentPerModel, after.MaxConcurrentPerModel) {
 		changes = append(changes, fmt.Sprintf("maxConcurrentPerModel %s -> %s", describePerModel(before.MaxConcurrentPerModel), describePerModel(after.MaxConcurrentPerModel)))
 	}
@@ -345,6 +367,24 @@ func describeLimitValue(value *int) string {
 		return "unstated"
 	}
 	return strconv.Itoa(*value)
+}
+
+// queueWaitMsInForce and maxQueuedInForce are the queue numbers in force: the
+// stated value when the limits state one, the relay's stated default when they
+// do not, so the startup and reload lines never show an unstated queue
+// dimension.
+func queueWaitMsInForce(value *int) int {
+	if value == nil {
+		return relay.DefaultQueueWaitMs
+	}
+	return *value
+}
+
+func maxQueuedInForce(value *int) int {
+	if value == nil {
+		return relay.DefaultMaxQueued
+	}
+	return *value
 }
 
 func samePerModel(a, b map[string]int) bool {
@@ -485,6 +525,11 @@ func describeLimits(limits gates.Limits) string {
 	add("maxConcurrent", limits.MaxConcurrent, "")
 	add("requestsPerMinute", limits.RequestsPerMinute, "/min")
 	add("slotTtl", limits.SlotTTLSecs, "s")
+	// The queue fields are always stated, defaults included: they are the one
+	// dimension with a relay-side stated default, and an operator reading the
+	// line must see the wait in force even when the gate states nothing.
+	parts = append(parts, fmt.Sprintf("queueWaitMs %dms", queueWaitMsInForce(limits.QueueWaitMs)))
+	parts = append(parts, fmt.Sprintf("maxQueued %d", maxQueuedInForce(limits.MaxQueued)))
 	if len(limits.MaxConcurrentPerModel) > 0 {
 		// json.Marshal sorts map keys, so the startup line stays deterministic.
 		encoded, _ := json.Marshal(limits.MaxConcurrentPerModel)

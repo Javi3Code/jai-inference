@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -222,5 +223,135 @@ func TestReloadWatcherRunsOnSignalAndStopsWithContext(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the reload watcher must stop when the context is cancelled")
+	}
+}
+
+// TestStartupLineStatesTheQueueFields pins S7 of the slot-queue feature doc on
+// the startup line: queueWaitMs and maxQueued are stated next to the other
+// numbers in a deterministic order — after slotTtl and before the per-model
+// map — with the stated values when the gate states them and the relay's own
+// stated defaults (30000 ms, 32) when it does not.
+func TestStartupLineStatesTheQueueFields(t *testing.T) {
+	t.Run("stated values", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		_ = run([]string{"--gates", artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":60,"slotTtlSecs":300,"queueWaitMs":1500,"maxQueued":5}`), "--listen", "127.0.0.1:99999"}, &out)
+		line := out.String()
+		for _, want := range []string{"queueWaitMs 1500ms", "maxQueued 5"} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("the startup line must state %q, got %q", want, line)
+			}
+		}
+		// The order is deterministic: slotTtl, then the queue fields, then the
+		// per-model map.
+		ttl := strings.Index(line, "slotTtl 300s")
+		queue := strings.Index(line, "queueWaitMs 1500ms")
+		maxQueued := strings.Index(line, "maxQueued 5")
+		if ttl < 0 || queue < 0 || maxQueued < 0 || !(ttl < queue && queue < maxQueued) {
+			t.Fatalf("the queue fields must follow slotTtl in a fixed order, got %q", line)
+		}
+	})
+	t.Run("unstated takes the stated defaults", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		_ = run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+		line := out.String()
+		for _, want := range []string{"queueWaitMs 30000ms", "maxQueued 32"} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("the startup line must state %q for unstated queue fields, got %q", want, line)
+			}
+		}
+	})
+}
+
+// TestReloadLineStatesQueueFieldChanges pins the reload half of S7: a changed
+// queueWaitMs or maxQueued is stated as a change, and an invalid value is
+// refused leaving the current numbers in force.
+func TestReloadLineStatesQueueFieldChanges(t *testing.T) {
+	isolateState(t)
+	upstream := instantUpstream(t)
+	gatesPath := artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":60,"queueWaitMs":1500,"maxQueued":5}`)
+	limitsPath := filepath.Join(t.TempDir(), "limits.json")
+	writeLimits(t, limitsPath, `{"queueWaitMs":1500,"maxQueued":5}`)
+	service, declared := reloadFixture(t, gatesPath, limitsPath, upstream)
+
+	var out bytes.Buffer
+	reloader := &limitsReloader{
+		gatesPath: gatesPath, limitsPath: limitsPath, provider: "nan",
+		declared: declared, service: service, out: &out,
+	}
+
+	writeLimits(t, limitsPath, `{"queueWaitMs":2000,"maxQueued":7}`)
+	reloader.reload()
+	line := out.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("one reload must log exactly one line, got %q", line)
+	}
+	for _, want := range []string{"queueWaitMs 1500 -> 2000", "maxQueued 5 -> 7"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the reload line must state %q, got %q", want, line)
+		}
+	}
+	if !strings.Contains(line, "queueWaitMs 2000ms") || !strings.Contains(line, "maxQueued 7") {
+		t.Fatalf("the reload line must state the numbers in force, got %q", line)
+	}
+
+	// An invalid value is refused, keeping the numbers in force.
+	writeLimits(t, limitsPath, `{"queueWaitMs":-1}`)
+	var refused bytes.Buffer
+	reloader.out = &refused
+	reloader.reload()
+	line = refused.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("one refused reload must log exactly one line, got %q", line)
+	}
+	if !strings.Contains(line, "refused") || !strings.Contains(line, "queueWaitMs") {
+		t.Fatalf("the refusal must be logged as a refusal naming queueWaitMs, got %q", line)
+	}
+	limits := service.Limits()
+	if limits.QueueWaitMs == nil || *limits.QueueWaitMs != 2000 {
+		t.Fatalf("a refused reload must keep queueWaitMs 2000 in force, got %v", limits.QueueWaitMs)
+	}
+	if limits.MaxQueued == nil || *limits.MaxQueued != 7 {
+		t.Fatalf("a refused reload must keep maxQueued 7 in force, got %v", limits.MaxQueued)
+	}
+}
+
+// TestMetricsExposeTheQueuedCounter pins S7's new metric through the mux run()
+// serves: a request that had to wait — even one that ends in refusal — moves
+// nan_proxy_queued_total, and the concurrency refusal counter still counts it.
+func TestMetricsExposeTheQueuedCounter(t *testing.T) {
+	upstream := newBlockingUpstream(t)
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"maxConcurrent":1,"queueWaitMs":100}`), upstream.server)
+
+	held := make(chan *httptest.ResponseRecorder, 1)
+	go func() { held <- send(mux) }()
+	upstream.waitArrival(t)
+
+	// The second request waits the stated 100 ms and expires: sendWithin's own
+	// bound keeps a regression that queues forever from hanging the test.
+	refused := sendWithin(t, mux)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the expired wait must be refused with 429, got %d and %q", refused.Code, refused.Body.String())
+	}
+	if code, _ := openAIError(t, refused.Body.Bytes()); code != "concurrency_limit" {
+		t.Fatalf("the refusal must keep the concurrency_limit code, got %q", code)
+	}
+	if refused.Header().Get("Retry-After") == "" {
+		t.Fatal("a concurrency refusal must carry Retry-After")
+	}
+
+	upstream.unblock()
+	if recorder := <-held; recorder.Code != http.StatusOK {
+		t.Fatalf("the request holding the only slot must finish, got %d", recorder.Code)
+	}
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	for _, want := range []string{"nan_proxy_queued_total 1\n", "nan_proxy_rejected_concurrency_total 1\n"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
+		}
 	}
 }

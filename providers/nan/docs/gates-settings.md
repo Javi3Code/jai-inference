@@ -32,6 +32,8 @@ Replace the empty `"limits": {}` of the `nan-limit` gate with:
   "maxConcurrent": 7,
   "requestsPerMinute": 60,
   "slotTtlSecs": 600,
+  "queueWaitMs": 30000,
+  "maxQueued": 32,
   "maxConcurrentPerModel": {
     "glm5.3-flash": 3,
     "mimo-v2.6-flash": 2,
@@ -44,7 +46,14 @@ Constraint from `internal/gates/gates.go` (`Limits.validate`): a
 `maxConcurrentPerModel` map may only subdivide a stated `maxConcurrent` —
 `maxConcurrent` must be present, every value must be >= 1, and the values must
 not sum above `maxConcurrent`. `Parse` rejects the gate otherwise
-("per-model concurrency sums to N, above maxConcurrent M"). That is why the
+("per-model concurrency sums to N, above maxConcurrent M"). `queueWaitMs` and
+`maxQueued` are judged on a different rule — >= 0, because 0 is a meaningful
+statement (instant refusal, no queueing) — and a negative value is refused at
+startup and at SIGHUP reload exactly like the other numbers. They are also the
+only fields with relay-side stated defaults (`queueWaitMs` 30000, `maxQueued`
+32, from `relay.DefaultQueueWaitMs`/`relay.DefaultMaxQueued`): an unstated field
+keeps that default, so the block above states them explicitly only to make the
+wait visible. That is why the
 block above fits the declared 7 slots instead of copying the API's per-model
 caps verbatim: the NaN API caps each model individually (7 for the frontier
 flash models, 5 for the others, per the official OpenAPI reference), but copying
@@ -93,6 +102,26 @@ widened accordingly, e.g. `{"glm5.3-flash": 5, "mimo-v2.6-flash": 2,
   is bounded by `maxConcurrent` alone. The map reserves nothing, so a burst of
   unlisted traffic can occupy global capacity a named model needs, and a named
   model refused by the global bound says so.
+- `queueWaitMs: 30000` — how long a request that finds its bound full may wait
+  for a slot before the relay answers `429 concurrency_limit`. The user-facing
+  defect this answers: several Pi clients overlapping on `deepseek-v4-flash`
+  (capped at 2) saw the relay's own `429 concurrency_limit` at once and read it
+  as the installation failing; the wait turns that instant refusal into a
+  bounded queue. `0` keeps the old instant refusal.
+- `maxQueued: 32` — how many requests may wait at once. A request arriving
+  when the queue is full is refused at once with the same `429` shape. `0`
+  means no queueing.
+
+The wait only ever blocks the bounds a request needs — its model's cap when the
+model is listed, and the global cap — and nothing is consumed while waiting: a
+waiter blocked by its own model's cap never blocks a waiter for another model
+whose bounds are satisfiable, admission among satisfiable waiters is in arrival
+order, a client that leaves while queued leaves the queue without leaking a
+slot, a rate token or a count, and the slot TTL applies only to admitted
+requests. Every concurrency refusal — instant, queue-full or expired wait —
+carries a `Retry-After` header (whole seconds, at least 1) next to the unchanged
+`429` body, and `/metrics` exposes `nan_proxy_queued_total` for the requests
+that had to wait at least once.
 
 ## Applying them today: the relay's local limits override
 
@@ -141,8 +170,13 @@ What the flag guarantees:
    second line states what the merge produced, e.g.
 
    ```text
-   nan-proxy: limits override /etc/nan-proxy/limits.json in force: ["maxConcurrent 7","requestsPerMinute 60/min","slotTtl 600s","maxConcurrentPerModel {\"deepseek-v4-flash\":2,\"glm5.3-flash\":3,\"mimo-v2.6-flash\":2}"]
+   nan-proxy: limits override /etc/nan-proxy/limits.json in force: ["maxConcurrent 7","requestsPerMinute 60/min","slotTtl 600s","queueWaitMs 30000ms","maxQueued 32","maxConcurrentPerModel {\"deepseek-v4-flash\":2,\"glm5.3-flash\":3,\"mimo-v2.6-flash\":2}"]
    ```
+
+   The queue fields are always stated, stated defaults included: a gate that
+   states no `queueWaitMs`/`maxQueued` shows `queueWaitMs 30000ms` and
+   `maxQueued 32` on both lines, in that fixed order — after `slotTtl`, before
+   the per-model map.
 5. **Reloadable on SIGHUP, no restart.** `kill -HUP <pid>` re-reads the same
    source (the `--limits` file merged over the gate declaration captured at
    startup, or the gates artifact when no `--limits` is passed) and validates it
@@ -269,7 +303,8 @@ manifest change and re-render, in order:
 
 4. Metrics: `curl -s http://127.0.0.1:8083/metrics` lists the counters
    (`nan_proxy_requests_total`, `nan_proxy_rejected_concurrency_total`,
-   `nan_proxy_rejected_rate_total`, ...) at their post-restart values.
+   `nan_proxy_queued_total`, `nan_proxy_rejected_rate_total`, ...) at their
+   post-restart values.
 
 5. One cheap request through the gate, on a zero-credit model:
 

@@ -590,7 +590,7 @@ func TestNoOverrideKeepsTheGatesOwnLimits(t *testing.T) {
 // refuse the second concurrent request instead of serving unmetered traffic.
 func TestValidOverrideMetersAtTheStatedConcurrency(t *testing.T) {
 	upstream := newBlockingUpstream(t)
-	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"maxConcurrent":1}`), upstream.server)
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"maxConcurrent":1,"queueWaitMs":0}`), upstream.server)
 
 	held := make(chan *httptest.ResponseRecorder, 1)
 	go func() { held <- send(mux) }()
@@ -708,7 +708,7 @@ func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
 	upstream := newBlockingUpstream(t)
 	mux := meteringMux(t,
 		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
-		limitsOverrideFile(t, `{"requestsPerMinute":60}`),
+		limitsOverrideFile(t, `{"requestsPerMinute":60,"queueWaitMs":0}`),
 		upstream.server)
 
 	held := make(chan *httptest.ResponseRecorder, 2)

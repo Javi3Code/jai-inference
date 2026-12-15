@@ -231,3 +231,52 @@ func TestParseLimitsRejectsWhatItCannotHonour(t *testing.T) {
 }
 
 func intPtr(value int) *int { return &value }
+
+// TestQueueFieldsAreValidatedAndMerged pins the two queue limits the slot-queue
+// feature adds (S4): 0 is a meaningful statement (instant refusal, no
+// queueing) and is accepted, a negative value is an invalid config, and the
+// fields layer exactly like the existing ones — field by field, validated on
+// the merged numbers.
+func TestQueueFieldsAreValidatedAndMerged(t *testing.T) {
+	for name, tc := range map[string]struct{ raw, want string }{
+		"a negative queueWaitMs": {`{"queueWaitMs":-1}`, "queueWaitMs must be >= 0"},
+		"a negative maxQueued":   {`{"maxQueued":-2}`, "maxQueued must be >= 0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseLimits([]byte(tc.raw), "/tmp/limits.json"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("the refusal must state the rule (%q), got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("stated zeros survive parsing", func(t *testing.T) {
+		limits, err := ParseLimits([]byte(`{"queueWaitMs":0,"maxQueued":0}`), "/tmp/limits.json")
+		if err != nil {
+			t.Fatalf("stated zeros must parse: %v", err)
+		}
+		if limits.QueueWaitMs == nil || *limits.QueueWaitMs != 0 || limits.MaxQueued == nil || *limits.MaxQueued != 0 {
+			t.Fatalf("the stated zeros must survive parsing, got %v / %v", limits.QueueWaitMs, limits.MaxQueued)
+		}
+	})
+
+	t.Run("the fields merge field by field", func(t *testing.T) {
+		gate := Limits{MaxConcurrent: intPtr(5), QueueWaitMs: intPtr(30000), MaxQueued: intPtr(32)}
+		merged, err := gate.Override(Limits{QueueWaitMs: intPtr(1500)}, "/tmp/limits.json")
+		if err != nil {
+			t.Fatalf("a valid override must merge: %v", err)
+		}
+		if merged.QueueWaitMs == nil || *merged.QueueWaitMs != 1500 {
+			t.Fatalf("the stated queueWaitMs must win, got %v", merged.QueueWaitMs)
+		}
+		if merged.MaxQueued == nil || *merged.MaxQueued != 32 {
+			t.Fatalf("the omitted maxQueued must keep the gate's value, got %v", merged.MaxQueued)
+		}
+	})
+
+	t.Run("a negative override is refused on the merged numbers", func(t *testing.T) {
+		gate := Limits{MaxConcurrent: intPtr(5), QueueWaitMs: intPtr(30000)}
+		if _, err := gate.Override(Limits{MaxQueued: intPtr(-1)}, "/tmp/limits.json"); err == nil || !strings.Contains(err.Error(), "maxQueued must be >= 0") {
+			t.Fatalf("a negative override must be refused by the rule, got %v", err)
+		}
+	})
+}

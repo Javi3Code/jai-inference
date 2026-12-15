@@ -35,6 +35,21 @@ type Limits struct {
 	MaxConcurrent     *int `json:"maxConcurrent,omitempty"`
 	RequestsPerMinute *int `json:"requestsPerMinute,omitempty"`
 	SlotTTLSecs       *int `json:"slotTtlSecs,omitempty"`
+	// QueueWaitMs bounds how long a request may wait for a concurrency slot
+	// before the relay answers 429 concurrency_limit: a request that finds its
+	// bound full waits up to this many milliseconds instead of being refused at
+	// once. 0 keeps instant refusal; a negative value is an invalid config.
+	// The manifest may leave it unstated, and an unstated field is still "not
+	// stated" here — the relay applies its own stated default
+	// (relay.DefaultQueueWaitMs) as a behaviour choice, never as a measured
+	// number this package would invent.
+	QueueWaitMs *int `json:"queueWaitMs,omitempty"`
+	// MaxQueued bounds how many requests may wait for a slot at once. 0 means
+	// no queueing (refuse at once); a negative value is an invalid config. A
+	// request arriving when maxQueued requests are already waiting is refused at
+	// once with 429 concurrency_limit. Unstated takes the relay's own stated
+	// default (relay.DefaultMaxQueued), for the same reason QueueWaitMs does.
+	MaxQueued *int `json:"maxQueued,omitempty"`
 	// MaxConcurrentPerModel optionally subdivides MaxConcurrent per model: a
 	// request naming a model in the map takes a slot from that model's own
 	// pool instead of the global one, because upstream meters concurrency per
@@ -188,6 +203,12 @@ func (l Limits) Override(override Limits, source string) (Limits, error) {
 	if override.SlotTTLSecs != nil {
 		merged.SlotTTLSecs = override.SlotTTLSecs
 	}
+	if override.QueueWaitMs != nil {
+		merged.QueueWaitMs = override.QueueWaitMs
+	}
+	if override.MaxQueued != nil {
+		merged.MaxQueued = override.MaxQueued
+	}
 	if override.MaxConcurrentPerModel != nil {
 		merged.MaxConcurrentPerModel = override.MaxConcurrentPerModel
 	}
@@ -260,6 +281,20 @@ func (l Limits) validateNumbers(scope string) error {
 	for model, value := range l.MaxConcurrentPerModel {
 		if value < 1 {
 			return fmt.Errorf("%s per-model concurrency for %s must be >= 1, got %d", scope, model, value)
+		}
+	}
+	// queueWaitMs states a duration and maxQueued a queue size: 0 is a
+	// meaningful statement (instant refusal, no queueing), so their rule is
+	// >= 0 rather than the >= 1 the concurrency numbers carry.
+	for _, field := range []struct {
+		name  string
+		value *int
+	}{
+		{"queueWaitMs", l.QueueWaitMs},
+		{"maxQueued", l.MaxQueued},
+	} {
+		if field.value != nil && *field.value < 0 {
+			return fmt.Errorf("%s limit %s must be >= 0, got %d", scope, field.name, *field.value)
 		}
 	}
 	return nil

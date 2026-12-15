@@ -158,12 +158,46 @@ const (
 	modelPeekBytes = 16 * 1024
 )
 
+const (
+	// DefaultQueueWaitMs is how long a request may wait for a concurrency slot
+	// when the limits state no queueWaitMs: the slot-queue feature's stated
+	// default, a behaviour choice rather than a measured limit. A stated 0 keeps
+	// instant refusal.
+	DefaultQueueWaitMs = 30000
+	// DefaultMaxQueued is how many requests may wait for a slot at once when the
+	// limits state no maxQueued. A stated 0 means no queueing.
+	DefaultMaxQueued = 32
+)
+
+// queueWaitMsInForce is the queue wait in force: the stated value when the
+// limits state one, the stated default when they do not.
+func queueWaitMsInForce(value *int) int {
+	if value == nil {
+		return DefaultQueueWaitMs
+	}
+	return *value
+}
+
+// maxQueuedInForce is the queue cap in force: the stated value when the limits
+// state one, the stated default when they do not.
+func maxQueuedInForce(value *int) int {
+	if value == nil {
+		return DefaultMaxQueued
+	}
+	return *value
+}
+
 // Metrics are the counters a /metrics endpoint exposes.
 type Metrics struct {
 	Requests       atomic.Int64
 	RejectedBusy   atomic.Int64
 	RejectedRate   atomic.Int64
 	RejectedBudget atomic.Int64
+	// Queued counts requests that had to wait for a concurrency slot at least
+	// once: enqueued waiters, whether they were later admitted, timed out or
+	// left. It never overlaps RejectedBusy — a wait that ends in admission is
+	// not a refusal, and a refusal that never waited moves only RejectedBusy.
+	Queued atomic.Int64
 	// UpstreamTransportFailures counts forwarded attempts that never got an
 	// upstream response: the client's Do failed at the transport level
 	// (connection refused, DNS failure, timeout). An answered status is not
@@ -202,6 +236,11 @@ type Server struct {
 	// slotTTL the current lease ceiling for newly admitted requests.
 	slotsMax int
 	slotTTL  time.Duration
+	// queueWaitMs is how long a request may wait for a slot (0 = instant
+	// refusal) and maxQueued how many requests may wait at once (0 = no
+	// queueing): the stated defaults apply when the limits state neither.
+	queueWaitMs int
+	maxQueued   int
 	// perModel caps the models it names inside the global queue. It reserves
 	// nothing: a model absent from it is bounded by the global queue alone.
 	perModel map[string]int
@@ -210,6 +249,12 @@ type Server struct {
 	// cap counts requests already in flight for that model.
 	globalHeld int
 	modelHeld  map[string]int
+
+	// waiters are the requests that found their bounds full and are waiting
+	// for a slot instead of being refused at once, in arrival order. waiterSeq
+	// numbers arrivals so the queue order is explicit.
+	waiters   []*slotWaiter
+	waiterSeq uint64
 
 	// perCaller is swapped atomically when a reload changes
 	// requestsPerMinute; an unchanged rate keeps the same limiter (and its
@@ -284,6 +329,8 @@ func New(cfg Config) (*Server, error) {
 		slotTTL:        slotTTL(limits.SlotTTLSecs),
 		perModel:       clonePerModel(limits.MaxConcurrentPerModel),
 		modelHeld:      make(map[string]int),
+		queueWaitMs:    queueWaitMsInForce(limits.QueueWaitMs),
+		maxQueued:      maxQueuedInForce(limits.MaxQueued),
 		retry:          retry,
 		requestTimeout: cfg.RequestTimeout,
 		warn:           cfg.Warn,
@@ -316,6 +363,21 @@ func validateLimits(limits gates.Limits) error {
 			return fmt.Errorf("limit %s must be >= 1, got %d", field.name, *field.value)
 		}
 	}
+	// queueWaitMs states a duration and maxQueued a queue size: 0 is a
+	// meaningful statement (instant refusal, no queueing), so their rule is
+	// >= 0 rather than the >= 1 the concurrency numbers carry.
+	queueFields := []struct {
+		name  string
+		value *int
+	}{
+		{"queueWaitMs", limits.QueueWaitMs},
+		{"maxQueued", limits.MaxQueued},
+	}
+	for _, field := range queueFields {
+		if field.value != nil && *field.value < 0 {
+			return fmt.Errorf("limit %s must be >= 0, got %d", field.name, *field.value)
+		}
+	}
 	perModel := limits.MaxConcurrentPerModel
 	if len(perModel) > 0 {
 		slotsMax := limitOrZero(limits.MaxConcurrent)
@@ -343,6 +405,8 @@ func cloneLimits(limits gates.Limits) gates.Limits {
 	cloned.MaxConcurrent = cloneInt(limits.MaxConcurrent)
 	cloned.RequestsPerMinute = cloneInt(limits.RequestsPerMinute)
 	cloned.SlotTTLSecs = cloneInt(limits.SlotTTLSecs)
+	cloned.QueueWaitMs = cloneInt(limits.QueueWaitMs)
+	cloned.MaxQueued = cloneInt(limits.MaxQueued)
 	if limits.MaxConcurrentPerModel != nil {
 		cloned.MaxConcurrentPerModel = clonePerModel(limits.MaxConcurrentPerModel)
 	}
@@ -409,9 +473,16 @@ func (s *Server) ApplyLimits(limits gates.Limits) error {
 	s.slotsMax = limitOrZero(limits.MaxConcurrent)
 	s.slotTTL = slotTTL(limits.SlotTTLSecs)
 	s.perModel = clonePerModel(limits.MaxConcurrentPerModel)
+	s.queueWaitMs = queueWaitMsInForce(limits.QueueWaitMs)
+	s.maxQueued = maxQueuedInForce(limits.MaxQueued)
 	if oldRPM != newRPM {
 		s.perCaller.Store(ratelimit.New(newRPM))
 	}
+	// A raised bound may make a queued waiter satisfiable: the wake runs on
+	// every reload exactly as it runs on every release, so no wake is lost.
+	// The new queue fields apply to requests arriving from now on; a waiter
+	// already queued keeps the window it queued with.
+	s.wakeWaitersLocked()
 	return nil
 }
 
@@ -453,20 +524,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		model, r.Body = peekModel(r)
 	}
 
-	release, bound, ok := s.acquireSlot(model)
-	if !ok {
+	result := s.admitSlot(model, r.Context())
+	switch {
+	case result.cancelled:
+		// The caller left while queued: it holds no slot, is never forwarded,
+		// and leaks no count. The rate token Allow consumed is returned — a
+		// departure spends nothing upstream, exactly like a refusal.
+		limiter.Refund(caller)
+		return
+	case result.bound != nil:
 		s.Metrics.RejectedBusy.Add(1)
 		// A refused request must not have spent the caller's rate budget: the
 		// token Allow consumed here is returned, capped at the burst.
 		limiter.Refund(caller)
+		// A concurrency refusal says when to come back: whole seconds, at least
+		// 1, for the wait window still ahead of the caller.
+		if header := concurrencyRetryAfter(result.retryAfterMs); header != "" {
+			w.Header().Set("Retry-After", header)
+		}
 		// The refusal names the bound that refused: a model's own pool reads as
 		// that model (concurrency:<model>), and the global queue reads as the
 		// global bound (concurrency), whoever the request named.
-		s.recordRefusal(r, started, bound.reason, http.StatusTooManyRequests, caller)
-		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", bound.message)
+		s.recordRefusal(r, started, result.bound.reason, http.StatusTooManyRequests, caller)
+		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", result.bound.message)
 		return
 	}
-	defer release()
+	defer result.release()
 
 	// The budget is decided last and before the forward: after the cheap
 	// refusals, but never after the provider has been called.
@@ -520,46 +603,62 @@ type slotBound struct {
 	message string
 }
 
-// acquireSlot takes the concurrency one request needs. There is one physical
-// queue of maxConcurrent tokens, and the per-model map is a cap on the models it
-// names, never a reservation: a model named in the map holds one token of its
-// own pool AND one queue token, while any other model — including one whose body
-// named no readable model — holds one queue token and falls to the shared global
-// pool. The queue token therefore keeps total in flight at or below the whole,
-// and a burst of unlisted traffic can occupy global capacity a named model
-// needs.
+// acquireSlot is the non-blocking admission attempt: it takes the concurrency
+// one request needs when its bounds are satisfiable right now, and refuses at
+// once when they are not. There is one physical queue of maxConcurrent tokens,
+// and the per-model map is a cap on the models it names, never a reservation: a
+// model named in the map holds one token of its own pool AND one queue token,
+// while any other model — including one whose body named no readable model —
+// holds one queue token and falls to the shared global pool. The queue token
+// therefore keeps total in flight at or below the whole, and a burst of
+// unlisted traffic can occupy global capacity a named model needs.
 //
-// Admission is a non-blocking attempt: a spent bound refuses at once instead of
-// queueing behind the requests in flight. The model token is taken first so a
-// refusal by the model's own pool never spends a queue token, and a queue
+// ServeHTTP's bounded path is admitSlot: this attempt first, and the queue the
+// attempt's refusal opened when a bound is full. The model token is taken first
+// so a refusal by the model's own pool never spends a queue token, and a queue
 // refusal hands the model token back. The TTL guarantees every token comes back
 // even if the upstream never finishes, and release is idempotent, so the TTL and
 // the request's own deferred release return the same tokens exactly once.
 func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
+	if bound := s.fullBoundLocked(model); bound != nil {
+		return nil, bound, false
+	}
+	return s.countAdmissionLocked(model), nil, true
+}
 
-	// A named model spends its own cap first; the queue is the second bound
-	// every request must pass, named or not. Checking both before counting
-	// anything means a refusal never spends a token of either pool.
+// fullBoundLocked reports the bound that is full for model, naming the model's
+// own pool before the global queue — a named model spends its own cap first, and
+// the queue is the second bound every request must pass, named or not — or nil
+// when both bounds are satisfiable. Checking both before counting anything means
+// a refusal never spends a token of either pool.
+func (s *Server) fullBoundLocked(model string) *slotBound {
 	if model != "" {
 		if ownLimit, listed := s.perModel[model]; listed && s.modelHeld[model] >= ownLimit {
-			return nil, &slotBound{
+			return &slotBound{
 				reason:  "concurrency:" + model,
 				message: fmt.Sprintf("up to %d concurrent requests for model %s", ownLimit, model),
-			}, false
+			}
 		}
 	}
 	if s.slotsMax > 0 && s.globalHeld >= s.slotsMax {
-		return nil, &slotBound{
+		return &slotBound{
 			reason:  "concurrency",
 			message: fmt.Sprintf("up to %d requests may run at once", s.slotsMax),
-		}, false
+		}
 	}
+	return nil
+}
 
-	// Admitted: count the global token and, when a model was named, the model
-	// in flight. The model count is tracked even while the model is unlisted so
-	// a reload that later lists it counts requests already in flight.
+// countAdmissionLocked counts one admission — the global token and, when a
+// model was named, the model token — and arms the slot TTL for it. The model
+// count is tracked even while the model is unlisted so a reload that later
+// lists it counts requests already in flight. The release it returns is
+// idempotent and wakes the queue, so a request's own deferred release, a TTL
+// expiry and a repeated release return the same tokens exactly once and never
+// lose a wake. It runs under slotsMu.
+func (s *Server) countAdmissionLocked(model string) func() {
 	s.globalHeld++
 	if model != "" {
 		s.modelHeld[model]++
@@ -582,13 +681,155 @@ func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
 					delete(s.modelHeld, model)
 				}
 			}
+			s.wakeWaitersLocked()
 		})
 	}
 	if ttl > 0 {
 		cancel := s.afterTTL(ttl, release)
-		return func() { cancel(); release() }, nil, true
+		return func() { cancel(); release() }
 	}
-	return release, nil, true
+	return release
+}
+
+// slotResult is what one bounded admission attempt produced.
+type slotResult struct {
+	// release is the slot holder's release, set when admitted. It is idempotent
+	// and wakes the queue, so the deferred release and any TTL expiry return the
+	// same tokens exactly once.
+	release func()
+	// bound is the bound that refused, set when refused: instant, queue-full or
+	// expired wait.
+	bound *slotBound
+	// cancelled reports the request's client left while it was queued: it holds
+	// no slot, is never forwarded and leaks no count.
+	cancelled bool
+	// retryAfterMs is the wait window still ahead of the caller at refusal: the
+	// full queueWaitMs of an instant or queue-full refusal, and 0 once the wait
+	// has expired.
+	retryAfterMs int
+}
+
+// admitSlot is the bounded admission path ServeHTTP uses: the non-blocking
+// attempt first, and when a bound is full, a wait bounded by queueWaitMs and
+// capped by maxQueued instead of a refusal at once. A request waits only for the
+// bounds it needs — its model's cap when the model is listed, and the global
+// cap — and nothing is consumed while it waits. Among satisfiable waiters
+// admission is in arrival order, and a waiter blocked only by its own model's
+// cap never blocks a waiter for another model whose bounds are satisfiable.
+//
+// A request arriving when maxQueued requests are already waiting is refused at
+// once, and a stated 0 in either field refuses at once as well. A queued
+// request whose client goes away leaves the queue promptly, holds no slot and is
+// never forwarded. The slot TTL applies only to admitted requests.
+func (s *Server) admitSlot(model string, ctx context.Context) slotResult {
+	release, bound, ok := s.acquireSlot(model)
+	if ok {
+		return slotResult{release: release}
+	}
+
+	s.slotsMu.Lock()
+	queueWaitMs, maxQueued := s.queueWaitMs, s.maxQueued
+	if queueWaitMs <= 0 || maxQueued <= 0 || len(s.waiters) >= maxQueued {
+		// No queueing (the stated zeros), or the queue is full: refuse at once,
+		// with the full window still ahead of the caller.
+		s.slotsMu.Unlock()
+		return slotResult{bound: bound, retryAfterMs: max(queueWaitMs, 0)}
+	}
+	waiter := &slotWaiter{
+		model: model,
+		seq:   s.waiterSeq,
+		state: slotWaiting,
+		bound: bound,
+		ready: make(chan struct{}),
+	}
+	s.waiterSeq++
+	s.waiters = append(s.waiters, waiter)
+	s.slotsMu.Unlock()
+	s.Metrics.Queued.Add(1)
+
+	timer := time.NewTimer(time.Duration(queueWaitMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-waiter.ready:
+		// ready is closed only on admission, under slotsMu, after the state and
+		// the release were set — so the admission is observed here exactly once.
+		return slotResult{release: waiter.release}
+	case <-timer.C:
+		s.slotsMu.Lock()
+		switch waiter.state {
+		case slotWaiting:
+			waiter.state = slotRefused
+			s.removeWaiterLocked(waiter)
+			s.slotsMu.Unlock()
+			return slotResult{bound: waiter.bound}
+		case slotAdmitted:
+			// Admitted a moment before the window closed: the wait served its
+			// purpose, and the request is forwarded.
+			release := waiter.release
+			s.slotsMu.Unlock()
+			return slotResult{release: release}
+		default:
+			// The client left a moment earlier: the cancellation branch owns it.
+			s.slotsMu.Unlock()
+			return slotResult{cancelled: true}
+		}
+	case <-ctx.Done():
+		s.slotsMu.Lock()
+		switch waiter.state {
+		case slotWaiting:
+			waiter.state = slotCancelled
+			s.removeWaiterLocked(waiter)
+			s.slotsMu.Unlock()
+			return slotResult{cancelled: true}
+		case slotAdmitted:
+			release := waiter.release
+			s.slotsMu.Unlock()
+			// Admitted a moment before the client left: hand the slot straight
+			// back so nothing is held for a caller that is gone.
+			release()
+			return slotResult{cancelled: true}
+		default:
+			s.slotsMu.Unlock()
+			return slotResult{cancelled: true}
+		}
+	}
+}
+
+// wakeWaitersLocked admits every waiter whose bounds are now satisfiable, in
+// arrival order, and leaves the rest waiting: a waiter blocked only by its own
+// model's cap never blocks a waiter for another model whose bounds are free.
+// It runs under slotsMu — from a release and from ApplyLimits — so every release
+// and every reload scans the whole queue and no wake is lost.
+func (s *Server) wakeWaitersLocked() {
+	if len(s.waiters) == 0 {
+		return
+	}
+	stillWaiting := s.waiters[:0]
+	for _, waiter := range s.waiters {
+		if waiter.state != slotWaiting {
+			continue
+		}
+		if s.fullBoundLocked(waiter.model) != nil {
+			stillWaiting = append(stillWaiting, waiter)
+			continue
+		}
+		waiter.state = slotAdmitted
+		waiter.release = s.countAdmissionLocked(waiter.model)
+		close(waiter.ready)
+	}
+	s.waiters = stillWaiting
+}
+
+// removeWaiterLocked drops one waiter from the queue, keeping the arrival order
+// of the rest exact. It is a no-op when the waiter already left the queue —
+// admitted by a wake that raced the timeout or the cancellation.
+func (s *Server) removeWaiterLocked(waiter *slotWaiter) {
+	for i, current := range s.waiters {
+		if current == waiter {
+			s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
+			return
+		}
+	}
 }
 
 // hasPerModel reports whether the live map names any model, which is what tells
@@ -597,6 +838,36 @@ func (s *Server) hasPerModel() bool {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
 	return len(s.perModel) > 0
+}
+
+// slotWaitState is where one waiter stands in the queue.
+type slotWaitState int
+
+const (
+	slotWaiting   slotWaitState = iota // in the queue, waiting for a bound to free
+	slotAdmitted                       // a release or a reload handed it the slot
+	slotRefused                        // its wait expired
+	slotCancelled                      // its client left while queued
+)
+
+// slotWaiter is one request waiting for the concurrency bound(s) it needs.
+// Nothing is consumed while it waits: it holds no token, and only an admitted
+// waiter is counted. Every transition of state happens under slotsMu, so the
+// queue order and the counts stay exact.
+type slotWaiter struct {
+	model   string
+	seq     uint64
+	state   slotWaitState
+	bound   *slotBound // the bound that made it wait, carried to a timeout refusal
+	release func()     // set on admission: the release a held request would hold
+	ready   chan struct{}
+}
+
+// queuedWaiters reports how many requests are waiting for a slot right now.
+func (s *Server) queuedWaiters() int {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	return len(s.waiters)
 }
 
 // globalInFlight reports how many requests currently hold a global token.
@@ -1090,6 +1361,19 @@ func retryAfterHeader(wait time.Duration) string {
 		return ""
 	}
 	seconds := int((wait + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return strconv.Itoa(seconds)
+}
+
+// concurrencyRetryAfter renders the Retry-After a concurrency refusal carries:
+// whole seconds, rounded up, at least 1, for the wait window still ahead of the
+// caller — the full queueWaitMs of an instant or queue-full refusal, and the
+// one-second floor once the wait has expired. Unlike the rate refusal's header
+// it is never omitted: every concurrency refusal carries it.
+func concurrencyRetryAfter(waitMs int) string {
+	seconds := (waitMs + 999) / 1000
 	if seconds < 1 {
 		seconds = 1
 	}
