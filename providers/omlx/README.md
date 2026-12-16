@@ -236,7 +236,12 @@ section in `/stats`).
 - **Control loop**: no thread of its own. Every admission and every
   `/stats` scrape triggers a tick, gated by `adaptive.interval_secs`
   (default 5) and a non-blocking claim, so at most one sample runs at a
-  time and the loop never blocks a request. The sampler shells out to the
+  time. The due tick per interval runs the sampler on the triggering
+  thread — it spawns the OS_monitor binary and polls it for up to
+  `SAMPLER_TIMEOUT` (2 s) — so at most one admission or `/stats` scrape
+  per interval can be delayed by up to ~2 s. This cost exists only when
+  the controller is enabled (default off), and an unknown sampler result
+  leaves pressure unknown and the controller inert. The sampler shells out to the
   local OS_monitor app (best-effort: a missing or hung binary yields an
   unknown sample, never zero pressure, and the last good reading is
   cached and marked stale); the binary is never required at build or

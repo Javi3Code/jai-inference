@@ -813,8 +813,12 @@ impl ProxyStats {
 //
 // The control loop has no thread of its own. `ProxyStats` triggers it on
 // every admission and every /stats scrape, gated by `interval_secs` and a
-// non-blocking claim, so at most one sample runs at a time and the loop
-// never blocks a request. The sampler and the clock are injectable (S10):
+// non-blocking claim, so at most one sample runs at a time. The due tick
+// per interval runs the sampler on the triggering thread — spawning the
+// binary and polling it up to SAMPLER_TIMEOUT (2 s) — so at most one
+// admission or /stats scrape per interval can be delayed by up to ~2 s.
+// Opt-in (default off); an unknown sampler result leaves pressure unknown
+// and the controller inert. The sampler and the clock are injectable (S10):
 // tests drive both deterministically and never touch live hardware.
 
 /// One host pressure reading, in the shape the controller scores. Every
@@ -1155,8 +1159,10 @@ impl AdaptiveController {
     /// One control-loop trigger, called on every admission and every /stats
     /// scrape. Gated by the interval and a non-blocking claim: within the
     /// interval, or while another thread is already sampling, the call
-    /// returns without doing anything — the loop never blocks a request.
-    /// A disabled controller is inert (S8).
+    /// returns without doing anything. The due tick per interval runs the
+    /// sampler on the calling thread (up to SAMPLER_TIMEOUT, 2 s), so at
+    /// most one admission or /stats scrape per interval can be delayed by
+    /// up to ~2 s; opt-in, default off. A disabled controller is inert (S8).
     fn tick(&self, stats: &ProxyStats) {
         if !self.config.enabled {
             return;
