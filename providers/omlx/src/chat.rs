@@ -43,6 +43,11 @@ sampling:
         --seed <N>              deterministic sampling seed
         --stop <TEXT>           stop sequence, repeatable
 
+priority (reserved for a future scheduler, carried through inert):
+        --priority <N>          integer 0-9, sent as the `priority` body
+                                field; the proxy forwards it unchanged and
+                                never uses it for scheduling yet
+
 prompt:
     <prompt...>                 words are joined; no prompt reads stdin
     -                           read the prompt from stdin explicitly
@@ -66,6 +71,7 @@ struct Options {
     raw: bool,
     stats: bool,
     prompt: Vec<String>,
+    priority: Option<i64>,
     params: Map<String, Value>,
 }
 
@@ -156,6 +162,13 @@ fn request_body(options: &Options, model: &str, prompt: &str, system: Option<&st
     payload.insert("model".to_string(), Value::String(model.to_string()));
     payload.insert("messages".to_string(), Value::Array(messages));
     payload.insert("stream".to_string(), Value::Bool(options.stream));
+    // The client-supplied scheduling hint (ODD gateway-control-dashboard T3,
+    // S1/S8): reserved for a future scheduler, carried through inert. The
+    // field rides only when the flag is supplied, so an absent flag leaves
+    // the body byte-identical to a request without the option.
+    if let Some(priority) = options.priority {
+        payload.insert("priority".to_string(), json!(priority));
+    }
     for (key, value) in &options.params {
         payload.insert(key.clone(), value.clone());
     }
@@ -195,6 +208,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         raw: false,
         stats: false,
         prompt: Vec::new(),
+        priority: None,
         params: Map::new(),
     };
     let mut stops: Vec<Value> = Vec::new();
@@ -266,6 +280,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--stop" => {
                 let value = take(args, &mut index, arg)?;
                 stops.push(Value::String(value));
+            }
+            "--priority" => {
+                let value = take(args, &mut index, arg)?;
+                options.priority = Some(priority(&value, arg)?);
             }
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -353,6 +371,29 @@ fn number(raw: &str, flag: &str) -> Result<Value, String> {
         return Ok(json!(decimal));
     }
     Err(format!("{flag} expects a number, got {raw:?}"))
+}
+
+/// The documented `--priority` range: a small integer band, reserved for a
+/// future scheduler (ODD gateway-control-dashboard T3, S1/S8). The CLI is the
+/// gate — the proxy forwards the field unchanged and never validates it — so
+/// the range is checked here, at the only place a client-supplied value enters
+/// the wire contract.
+const PRIORITY_MIN: i64 = 0;
+const PRIORITY_MAX: i64 = 9;
+
+/// `--priority` accepts an integer in `PRIORITY_MIN..=PRIORITY_MAX` and
+/// nothing else: a non-integer or an out-of-range value is refused with the
+/// flag's name and the documented range, before any request is built.
+fn priority(raw: &str, flag: &str) -> Result<i64, String> {
+    let value: i64 = raw.parse().map_err(|_| {
+        format!("{flag} expects an integer in {PRIORITY_MIN}-{PRIORITY_MAX}, got {raw:?}")
+    })?;
+    if !(PRIORITY_MIN..=PRIORITY_MAX).contains(&value) {
+        return Err(format!(
+            "{flag} expects an integer in {PRIORITY_MIN}-{PRIORITY_MAX}, got {value}"
+        ));
+    }
+    Ok(value)
 }
 
 /// Print streaming deltas as they arrive; returns the usage object if the
@@ -560,6 +601,8 @@ mod tests {
             "END",
             "--stop",
             "STOP",
+            "--priority",
+            "5",
             "--stats",
             "hola",
             "mundo",
@@ -570,6 +613,7 @@ mod tests {
         assert_eq!(options.system.as_deref(), Some("you are terse"));
         assert_eq!(options.system_file.as_deref(), Some("/tmp/system.md"));
         assert!(options.stats);
+        assert_eq!(options.priority, Some(5));
         assert!(options.stream, "streaming is the default");
         assert!(!options.raw && !options.envelope);
         assert_eq!(
@@ -632,6 +676,7 @@ mod tests {
             "--top-k",
             "--seed",
             "--stop",
+            "--priority",
         ] {
             // At the end of argv: no value at all.
             let err = parse(&args(&[flag])).expect_err("{flag} needs a value");
@@ -649,6 +694,63 @@ mod tests {
         assert_eq!(options.model.as_deref(), Some("fake-small"));
         assert_eq!(options.params["stop"], json!(["END"]));
         // `take` trims every flag value, --stop included.
+    }
+
+    // ------------------------------------------------------ priority flag ---
+    //
+    // S1/T3 (gateway-control-dashboard): `--priority` is the client-supplied
+    // scheduling hint for a future scheduler — carried through inert. The CLI
+    // validates the documented range (0-9); the body carries the field only
+    // when the flag is supplied, so an absent flag leaves the body
+    // byte-identical to a request without the option.
+
+    #[test]
+    fn priority_lands_in_the_body_as_an_integer() {
+        let options = parse(&args(&["--priority", "5", "hola"])).expect("--priority parses");
+        assert_eq!(options.priority, Some(5));
+        let body = request_body(&options, "fake-small", "hola", None);
+        let value: Value = serde_json::from_str(&body).expect("the body is JSON");
+        assert_eq!(value["priority"], json!(5));
+    }
+
+    #[test]
+    fn priority_accepts_every_value_of_the_documented_range() {
+        for value in 0..=9i64 {
+            let options =
+                parse(&args(&["--priority", &value.to_string(), "hola"])).expect("in range");
+            assert_eq!(options.priority, Some(value));
+        }
+    }
+
+    #[test]
+    fn priority_out_of_range_or_not_an_integer_is_refused_naming_the_flag_and_range() {
+        for bad in ["10", "99", "-1", "abc", "1.5"] {
+            let err = parse(&args(&["--priority", bad, "hola"])).expect_err("refused");
+            assert!(err.contains("--priority"), "names the flag: {err}");
+            assert!(err.contains("0-9"), "names the range: {err}");
+        }
+    }
+
+    #[test]
+    fn an_absent_priority_leaves_the_body_byte_identical() {
+        let without = chat_body(&["-m", "fake-small"], "fake-small", "hola", None);
+        let with = chat_body(
+            &["-m", "fake-small", "--priority", "5"],
+            "fake-small",
+            "hola",
+            None,
+        );
+        let without_value: Value = serde_json::from_str(&without).expect("JSON");
+        assert!(
+            without_value.get("priority").is_none(),
+            "no field when the flag is absent"
+        );
+        // The supplied flag adds exactly the field, nothing else changes.
+        let with_value: Value = serde_json::from_str(&with).expect("JSON");
+        assert_eq!(with_value["priority"], json!(5));
+        let mut expected = without_value;
+        expected["priority"] = json!(5);
+        assert_eq!(with_value, expected, "only the priority field is added");
     }
 
     // ---------------------------------------------------------- number() ---

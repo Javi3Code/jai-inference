@@ -13,7 +13,11 @@
 //! history, which keeps the OMLX server's prefix cache intact — the one
 //! exception is the qwen4 context cap, which clamps a capped model's
 //! `max_tokens` to the remaining context and refuses an over-cap prompt
-//! before the lease and the upstream. `--request-log`
+//! before the lease and the upstream. A client-supplied `priority` field
+//! (the reserved scheduling hint, ODD gateway-control-dashboard T3,
+//! S1/S8) is one of the fields carried through: forwarded byte for byte,
+//! never parsed for admission, never used to reorder, shed or time
+//! requests — inert until a future scheduler reads it. `--request-log`
 //! appends one metadata-only JSON line per forwarded request (never bodies,
 //! headers or credentials). `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
@@ -3576,6 +3580,104 @@ mod tests {
             .join()
             .expect("the route thread must not panic")
             .expect("the route succeeds");
+    }
+
+    /// S1/T3 (gateway-control-dashboard): a client-supplied `priority` field
+    /// rides the request body through the proxy byte for byte. The proxy
+    /// accepts it, never parses it for admission, and never reorders, sheds
+    /// or times requests differently because of it: the admission counters a
+    /// prioritized request produces are exactly the ones an unprioritized
+    /// request produces.
+    #[test]
+    fn a_client_supplied_priority_field_is_forwarded_byte_identical_and_inert() {
+        // A stub that captures every request body it receives.
+        let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+        let port = listener.local_addr().expect("the stub port").port();
+        let sink = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let sink = Arc::clone(&sink);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                    let head = match http::read_request_head(&mut reader) {
+                        Ok(head) => head,
+                        Err(_) => return,
+                    };
+                    let length = head
+                        .header("content-length")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    sink.lock().expect("the capture locks").push(body);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let limiter = limiter(2);
+        let config = Arc::new(test_config(port));
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter.clone())));
+
+        // One request without the field, two with different priorities: the
+        // admission outcome must not differ by priority.
+        let plain = r#"{"model":"m","messages":[]}"#;
+        let low = r#"{"model":"m","messages":[],"priority":0}"#;
+        let high = r#"{"model":"m","messages":[],"priority":9}"#;
+        std::thread::scope(|scope| {
+            for body in [plain, low, high] {
+                let (mut client, server) = client_pair();
+                let route_limiter = limiter.clone();
+                let route_config = Arc::clone(&config);
+                let route_stats = Arc::clone(&stats);
+                let handle = scope.spawn(move || {
+                    let mut server = server;
+                    route(
+                        &mut server,
+                        &route_config,
+                        &route_limiter,
+                        None,
+                        &route_stats,
+                        None,
+                        None,
+                    )
+                });
+                let (status, _headers, response) = post_request(&mut client, body);
+                assert_eq!(status, 200, "every request is admitted: {response}");
+                handle
+                    .join()
+                    .expect("the route thread must not panic")
+                    .expect("the route succeeds");
+            }
+        });
+
+        let bodies = captured.lock().expect("the capture locks").clone();
+        assert_eq!(bodies.len(), 3, "the stub saw every request");
+        assert_eq!(bodies[0], plain.as_bytes(), "the plain body passes through");
+        assert_eq!(
+            bodies[1],
+            low.as_bytes(),
+            "priority 0 passes through unchanged"
+        );
+        assert_eq!(
+            bodies[2],
+            high.as_bytes(),
+            "priority 9 passes through unchanged"
+        );
+
+        // Admission is identical with and without the field: the same
+        // counters a plain request produces, three times over.
+        let snap = stats.snapshot();
+        assert_eq!(snap["common"]["requests_total"], json!(3));
+        assert_eq!(snap["requests_served"], json!(3));
+        assert_eq!(snap["limiter"]["admitted_total"], json!(3));
+        assert_eq!(snap["limiter"]["shed_total"], json!(0));
+        assert_eq!(snap["common"]["requests_rejected_total"], json!(0));
     }
 
     /// S8/S9: the 503 overload refusal keeps `Retry-After: 1` and the

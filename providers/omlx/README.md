@@ -70,7 +70,9 @@ Words are joined with spaces; no words reads stdin; a bare `-` reads stdin
 explicitly. Flags: `-m`/`--model`, `-s`/`--system` or `--system-file`,
 `--reasoning-effort`, `--thinking-budget`, `--no-thinking`, `--max-tokens`,
 `--temperature`, `--top-p`, `--top-k`, `--seed` (sampling, passed through),
-`--stop` (repeatable), `--no-stream`, `--json` / `--envelope` (raw upstream JSON
+`--stop` (repeatable), `--priority <N>` (integer `0-9`, reserved for a future
+scheduler — see [Priority field](#priority-field-reserved)), `--no-stream`,
+`--json` / `--envelope` (raw upstream JSON
 / one `{model, text, usage}` object, both implying `--no-stream`), `--stats`
 (token usage and speed on stderr).
 
@@ -142,7 +144,9 @@ headers and credentials are never logged.
   credentials — the client's key never reaches the upstream; responses stream
   byte for byte, SSE cadence preserved; bodies and history are never rewritten,
   so the server's prefix cache stays intact (the one exception is the context
-  cap clamp, which rewrites only `max_tokens` of a capped model's request).
+  cap clamp, which rewrites only `max_tokens` of a capped model's request). A
+  client-supplied `priority` field is forwarded unchanged and inert (see
+  [Priority field](#priority-field-reserved)).
 - **Limits**: concurrency/RPM via `jai-inference-rate-limiter-adapter`, plus
   optional token-aware admission (`max_tokens_per_minute`): a chars/4 estimate
   plus `max_tokens` is reserved against a sliding one-minute budget **before**
@@ -321,6 +325,18 @@ applied uniformly: the models listing shows the effective context and adds a
 `400` and clamps `max_tokens` past the remaining context; `chat` does the same.
 The prompt estimate is the documented **chars/4** heuristic over the serialized
 request body — approximate by design, a guard rail, not a billing number.
+
+## Priority field (reserved)
+
+`omlx-client chat --priority <N>` — an integer in `0-9` (the documented range;
+a non-integer or out-of-range value is refused with the flag's name before any
+request is built) — adds a `priority` field to the JSON request body sent to
+the server. The field is **reserved for a future scheduler** (ODD
+gateway-control-dashboard T3, S1/S8): today it is carried through only. The
+proxy accepts it and forwards it byte for byte — it never parses the field for
+admission, and never reorders, sheds or times requests differently because of
+it. With the flag absent the body carries no `priority` field and the request
+is byte-identical to one without the option (S9 additivity).
 
 ## Configuration
 
