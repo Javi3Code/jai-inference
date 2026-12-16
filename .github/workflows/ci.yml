@@ -4,19 +4,15 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   fast:
     name: Fast gate (scripts/check.sh)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: providers/nan/go.mod
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
       - name: Fast gate
         run: scripts/check.sh
 
@@ -26,14 +22,7 @@ jobs:
     env:
       JAI_ALLOW_HEAVY_CHECKS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: providers/nan/go.mod
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
       # scripts/check.sh itself caps every Rust test invocation at two
       # threads (RAYON_NUM_THREADS=2, TOKIO_WORKER_THREADS=2,
       # --test-threads=1); the opt-in variable only unlocks the mode.
@@ -44,13 +33,13 @@ jobs:
     name: Dependency and vulnerability analysis
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: cargo audit (Rust workspace)
         run: |
           cargo install cargo-audit --locked
           cargo audit
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: providers/nan/go.mod
       - name: go vet and govulncheck (providers/nan)

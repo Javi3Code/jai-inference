@@ -59,8 +59,8 @@ CI runs the same gate: `.github/workflows/ci.yml` executes `scripts/check.sh`
 (fast mode) on every push and pull request, runs `scripts/check.sh --full` with
 `JAI_ALLOW_HEAVY_CHECKS=1` under the same two-thread cap, and a separate job
 runs dependency and vulnerability analysis (`cargo audit`, `go vet ./...`,
-`govulncheck`). Stays local-only: the install verification
-`scripts/check-install.sh`, and full mode on this host (see below).
+`govulncheck`). The install verification `scripts/check-install.sh` stays
+local-only; full mode on this host is covered below.
 
 The gate is reproducible locally: `scripts/check.sh` stops at the first failure
 and prints every step with its exit status.
