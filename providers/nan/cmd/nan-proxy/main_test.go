@@ -253,6 +253,108 @@ func TestMetricsSplitUpstreamFailureContract(t *testing.T) {
 	}
 }
 
+// TestNonLoopbackListenNeedsExplicitOptIn pins the edge guard: a --listen
+// address that is not loopback is refused at startup unless the operator
+// opted in with NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN, mirroring omlx's
+// OMLX_ALLOW_INSECURE_BASE_URL. The address is TEST-NET-1 with an invalid
+// port, so the only refusal the guard can produce is the guard itself: the
+// process never reaches a bind that could succeed or hang.
+func TestNonLoopbackListenNeedsExplicitOptIn(t *testing.T) {
+	const nonLoopback = "192.0.2.1:99999"
+
+	t.Run("refused without the opt-in", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", nonLoopback}, &out)
+		if err == nil || !strings.Contains(err.Error(), "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN") {
+			t.Fatalf("a non-loopback listen must be refused by naming the opt-in, got %v", err)
+		}
+	})
+
+	t.Run("an explicit negative keeps the refusal", func(t *testing.T) {
+		isolateState(t)
+		t.Setenv("NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN", "0")
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", nonLoopback}, &out)
+		if err == nil || !strings.Contains(err.Error(), "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN") {
+			t.Fatalf("NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN=0 must not opt in, got %v", err)
+		}
+	})
+
+	t.Run("an unreadable opt-in value is refused", func(t *testing.T) {
+		isolateState(t)
+		t.Setenv("NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN", "maybe")
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", nonLoopback}, &out)
+		if err == nil || !strings.Contains(err.Error(), "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN") {
+			t.Fatalf("a typo in the opt-in must stop the process by name, got %v", err)
+		}
+	})
+
+	t.Run("accepted with the opt-in", func(t *testing.T) {
+		isolateState(t)
+		t.Setenv("NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN", "1")
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", nonLoopback}, &out)
+		// The guard passed: the only refusal left is the bind itself, on an
+		// address this host does not own.
+		if err == nil || !strings.Contains(err.Error(), "listen on "+nonLoopback) {
+			t.Fatalf("with the opt-in the guard must pass and leave the bind error, got %v", err)
+		}
+	})
+
+	t.Run("loopback needs no opt-in", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+		if err == nil || strings.Contains(err.Error(), "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN") {
+			t.Fatalf("a loopback listen must never be refused by the guard, got %v", err)
+		}
+	})
+}
+
+// TestAdminEndpointsRefuseNonLoopbackClients pins the admin boundary through
+// the composition run() serves: the operator endpoints answer a loopback
+// client and refuse a non-loopback one with 403, so an operator who opted
+// into a non-loopback listen still keeps /healthz and /metrics local. The
+// opt-in is a startup decision; this is the per-request refusal that keeps
+// the admin surface local regardless of it.
+func TestAdminEndpointsRefuseNonLoopbackClients(t *testing.T) {
+	handler := adminGuard(wiringMux(t, instantUpstream(t)))
+	for _, path := range []string{"/healthz", "/metrics"} {
+		recorder := httptest.NewRecorder()
+		// httptest.NewRequest's default remote (192.0.2.1:1234) is exactly
+		// the non-loopback client this must refuse.
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("%s must refuse a non-loopback client with 403, got %d and %q", path, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+// TestAdminEndpointsAnswerLoopbackClients is the control for the guard: a
+// loopback client still reads both operator endpoints through the guarded
+// composition, unchanged.
+func TestAdminEndpointsAnswerLoopbackClients(t *testing.T) {
+	handler := adminGuard(wiringMux(t, instantUpstream(t)))
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.RemoteAddr = "127.0.0.1:54321"
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || strings.TrimSpace(recorder.Body.String()) != `{"ok":true}` {
+		t.Fatalf("/healthz must answer a loopback client with the ok envelope, got %d %q", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	request.RemoteAddr = "[::1]:54321"
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "nan_proxy_requests_total") {
+		t.Fatalf("/metrics must answer a loopback client with the counters, got %d %q", recorder.Code, recorder.Body.String())
+	}
+}
+
 // TestMetricsExposeTheStreamInterruptedCounter pins the /metrics surface of
 // the third upstream-failure fact: a stream that dies after the status
 // headers were sent moves nan_proxy_stream_interrupted_total, and neither of

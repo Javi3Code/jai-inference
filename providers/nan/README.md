@@ -209,6 +209,24 @@ go run ./cmd/nan-proxy --gates "$SANDBOX/gates.json" --listen 127.0.0.1:18083
 curl -s 127.0.0.1:18083/healthz
 ```
 
+## The listen guard: loopback unless the operator opts in
+
+The relay serves `127.0.0.1:8083` by default, and a `--listen` address that is
+not loopback (`localhost`, any `127.0.0.0/8` address, `::1`) is refused at
+startup: a routable listen address exposes the relay — and the caller
+credentials it forwards — to every machine that can reach it, and that has to
+be an explicit decision, never an accident. The opt-in mirrors omlx's
+`OMLX_ALLOW_INSECURE_BASE_URL`:
+
+| Variable | Default |
+| --- | --- |
+| `NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN` | unset: a non-loopback `--listen` is refused. `1`, `true`, `yes` or `on` opts in; `0`, `false`, `no` or `off` keeps the refusal; any other value stops the process |
+
+Even with the opt-in, the admin endpoints `/healthz` and `/metrics` answer
+only a loopback client: a request from a non-loopback remote address gets
+`403`. The guard never weakens the existing startup refusals: no `--gates`,
+or a gate with `enforced: false`, still stops the process.
+
 ## Operations
 
 The relay is a foreground process that must be running **before** the platform
@@ -224,8 +242,9 @@ The startup line names the gate, the upstream and the limits in force, lists
 fields `queueWaitMs` and `maxQueued` (stated defaults included), states the image
 budget with the state file it uses, and states the retry count and the two
 timeouts.
-Two refusals are deliberate: no `--gates` (the limits come from the artifact,
-never a default) and a gate with `enforced: false`. `start.sh` is not a boot
+Three refusals are deliberate: no `--gates` (the limits come from the artifact,
+never a default), a gate with `enforced: false`, and a non-loopback `--listen`
+without `NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN` (above). `start.sh` is not a boot
 service: after a machine restart the relay is down until an operator starts it
 again. Limits live in the artifact, not here: changing a number means editing
 the platform manifest, re-rendering, and restarting the relay — or

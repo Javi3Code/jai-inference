@@ -40,6 +40,12 @@ const (
 	defaultProvider = "nan"
 	sweepInterval   = 10 * time.Minute
 	sweepMaxIdle    = time.Hour
+	// allowNonLoopbackEnv is the explicit opt-in that admits a non-loopback
+	// --listen, named in the codebase's NAN_PROXY_* style and mirroring omlx's
+	// OMLX_ALLOW_INSECURE_BASE_URL: off by default, only an explicit
+	// affirmative value counts, and an unreadable value is refused, never
+	// silently honoured.
+	allowNonLoopbackEnv = "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN"
 )
 
 func main() {
@@ -65,6 +71,11 @@ func run(args []string, stdout io.Writer) error {
 	}
 	if *gatesPath == "" {
 		return errors.New("--gates is required: the limits come from the platform manifest, never from a default")
+	}
+	// The listen policy is checked before anything else binds: a routable
+	// listen address is an explicit operator decision, never an accident.
+	if err := checkListenPolicy(*listen); err != nil {
+		return err
 	}
 
 	doc, err := gates.Load(*gatesPath)
@@ -180,7 +191,7 @@ func run(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrUnset(responseHeaderTimeout), durationOrUnset(requestTimeout))
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine())
 
-	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Addr: *listen, Handler: adminGuard(mux), ReadHeaderTimeout: 10 * time.Second}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", *listen, err)
@@ -213,7 +224,9 @@ func run(args []string, stdout io.Writer) error {
 // serveMux wires the operator endpoints next to the relay. The route
 // prefixes it dispatches come from relay.RoutePrefixes(), derived from the
 // relay's own Paths declaration, so the served paths stay the single source
-// of truth for routing and no route list is kept here twice.
+// of truth for routing and no route list is kept here twice. The operator
+// endpoints it registers are the ones adminGuard keeps loopback-only; the two
+// stay paired through adminPaths.
 func serveMux(service *relay.Server) *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range relay.RoutePrefixes() {
@@ -244,6 +257,107 @@ func serveMux(service *relay.Server) *http.ServeMux {
 		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
 	})
 	return mux
+}
+
+// adminPaths are the operator endpoints serveMux registers next to the relay.
+// adminGuard keeps them loopback-only, so the guard and the registration stay
+// paired by one declaration: a path added here is guarded with it.
+var adminPaths = []string{"/healthz", "/metrics"}
+
+// adminGuard answers the operator endpoints only from a loopback client. The
+// opt-in for a non-loopback listen widens the relay's surface, never the
+// admin endpoints: /healthz and /metrics stay this machine's window, so a
+// request from a non-loopback remote address is refused with 403 instead of
+// reading process state. A loopback-bound listener admits no non-loopback
+// client at all, so the guard is what keeps the admin surface local exactly
+// when the operator opted into a non-loopback listen. It wraps the mux in
+// run(), where the server is assembled; serveMux stays the pure route
+// registration.
+func adminGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAdminPath(r.URL.Path) && !remoteIsLoopback(r.RemoteAddr) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "admin endpoints are loopback-only\n")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAdminPath(path string) bool {
+	for _, admin := range adminPaths {
+		if path == admin {
+			return true
+		}
+	}
+	return false
+}
+
+// remoteIsLoopback reports whether a request's remote address is loopback.
+// An address that cannot be parsed is not loopback: the safe answer is the
+// refusal.
+func remoteIsLoopback(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkListenPolicy refuses a listen address that is not loopback unless the
+// operator explicitly opted in. A relay bound to a routable address serves
+// every machine that can reach it, and the audit's P0-B — protection against
+// accidental remote exposure — is exactly what this prevents. The admin
+// endpoints stay loopback-only under the opt-in too (adminGuard).
+func checkListenPolicy(listen string) error {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("--listen %q is not a host:port address: %w", listen, err)
+	}
+	if isLoopbackHost(host) {
+		return nil
+	}
+	optIn, err := nonLoopbackOptIn()
+	if err != nil {
+		return err
+	}
+	if !optIn {
+		return fmt.Errorf("refusing to listen on %s: a non-loopback listen address exposes the relay beyond this machine; set %s=1 to opt in (accepted: 1, true, yes, on; 0, false, no and off keep the refusal) — /healthz and /metrics stay loopback-only even then", listen, allowNonLoopbackEnv)
+	}
+	return nil
+}
+
+// isLoopbackHost reports whether a listen host is loopback: "localhost", any
+// 127.0.0.0/8 address or ::1, brackets included or not — the same definition
+// omlx's config uses for its own loopback policy.
+func isLoopbackHost(host string) bool {
+	bare := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(bare, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(bare)
+	return ip != nil && ip.IsLoopback()
+}
+
+// nonLoopbackOptIn reads the explicit opt-in. Absent or empty means no
+// override; only an affirmative value (1, true, yes, on, case-insensitive,
+// surrounding whitespace ignored) opts in; 0, false, no and off explicitly
+// turn it off; any other value is a typo and stops the process, never a
+// silent enable.
+func nonLoopbackOptIn() (bool, error) {
+	value := strings.TrimSpace(os.Getenv(allowNonLoopbackEnv))
+	if value == "" {
+		return false, nil
+	}
+	switch strings.ToLower(value) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s=%q is not an accepted opt-in value: the accepted affirmative values are 1, true, yes and on (case-insensitive, surrounding whitespace ignored); 0, false, no and off explicitly turn it off. Any other value is refused instead of silently enabling a non-loopback listen", allowNonLoopbackEnv, value)
 }
 
 // limitsReloader re-reads the limits source the relay was started with and
