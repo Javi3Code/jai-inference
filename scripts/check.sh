@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Local validation gate for jai-inference.
 #
-# Replaces the removed GitHub Actions workflow (.github/workflows/ci.yml):
-# this repository does not use GitHub CI; the same checks run locally here.
+# CI (.github/workflows/ci.yml) runs this same gate on every push and pull
+# request: fast mode, plus --full with JAI_ALLOW_HEAVY_CHECKS=1 (the thread
+# cap below still applies in CI). Running it locally here is identical.
 #
 # Usage:
 #   scripts/check.sh [rust|go|all] [--full]

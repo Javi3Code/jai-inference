@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  fast:
+    name: Fast gate (scripts/check.sh)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: providers/nan/go.mod
+      - uses: Swatinem/rust-cache@v2
+      - name: Fast gate
+        run: scripts/check.sh
+
+  full:
+    name: Full gate with tests (scripts/check.sh --full)
+    runs-on: ubuntu-latest
+    env:
+      JAI_ALLOW_HEAVY_CHECKS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: providers/nan/go.mod
+      - uses: Swatinem/rust-cache@v2
+      # scripts/check.sh itself caps every Rust test invocation at two
+      # threads (RAYON_NUM_THREADS=2, TOKIO_WORKER_THREADS=2,
+      # --test-threads=1); the opt-in variable only unlocks the mode.
+      - name: Full gate
+        run: scripts/check.sh --full
+
+  deps:
+    name: Dependency and vulnerability analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo audit (Rust workspace)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: providers/nan/go.mod
+      - name: go vet and govulncheck (providers/nan)
+        working-directory: providers/nan
+        run: |
+          go vet ./...
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
