@@ -100,6 +100,11 @@ pub struct Limits {
     /// the adapter builder. Values that do not fit a `u16` keep the
     /// default, like the other out-of-range inputs this layer ignores.
     pub enforce_permille: u16,
+    /// The adaptive overload controller (S4/T4): opt-in, default off.
+    /// When disabled the proxy behaves byte-identically to a build
+    /// without the controller — no sampling, no limit adaptation, no
+    /// `adaptive` section in /stats.
+    pub adaptive: AdaptiveConfig,
 }
 
 impl Default for Limits {
@@ -112,7 +117,144 @@ impl Default for Limits {
             max_waiters: None,
             mode: "enforce".to_string(),
             enforce_permille: 1000,
+            adaptive: AdaptiveConfig::default(),
         }
+    }
+}
+
+/// The adaptive overload controller's configuration (S4/T4), layered like
+/// the rest of the limits: `OMLX_LIMITS_JSON` beats the config file's
+/// `limits`, which beats the defaults. Out-of-range values are ignored
+/// (the default kept), the style this layer already uses;
+/// [`AdaptiveConfig::validate`] refuses a degenerate combination at
+/// startup, naming the offending key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdaptiveConfig {
+    /// Opt-in switch. Default `false`: the controller is inert and the
+    /// proxy behaves byte-identically to a build without it.
+    pub enabled: bool,
+    /// Minimum wall time between two control ticks, in seconds.
+    pub interval_secs: u64,
+    /// Floor of the adaptation band, as a percent of the configured limit
+    /// (clamped to at least 1 slot).
+    pub floor_percent: usize,
+    /// Ceiling of the adaptation band, as a percent of the configured limit.
+    pub ceiling_percent: usize,
+    /// EWMA smoothing factor in `(0.0, 1.0]`: the weight of the newest
+    /// score. Higher reacts faster, lower is smoother.
+    pub ewma_alpha: f64,
+    /// EWMA score at or above which the limits multiplicative-decrease.
+    pub high_threshold: f64,
+    /// EWMA score at or below which the limits additive-increase.
+    pub low_threshold: f64,
+    /// EWMA score at or above which a sample counts toward the extreme
+    /// pause. Must be at or above `high_threshold`.
+    pub extreme_threshold: f64,
+    /// Consecutive extreme samples that trigger the pause.
+    pub extreme_samples: u32,
+    /// Additive-increase step, in slots (and RPM units) per tick.
+    pub concurrency_step: usize,
+    /// Multiplicative-decrease factor in `(0.0, 1.0]`: the fraction of the
+    /// current limit kept after a decrease.
+    pub concurrency_decrease_factor: f64,
+    /// The small RPM floor the extreme pause sets (at least 1).
+    pub pause_rpm: usize,
+    /// The OS_monitor app the sampler shells out to. `None` resolves at
+    /// runtime: the `OMLX_OS_MONITOR_BIN` environment override, else the
+    /// local build of the sibling OS_monitor repository. A missing binary
+    /// is never an error: the sampler reports unknown and the controller
+    /// stays inert.
+    pub sampler_bin: Option<String>,
+}
+
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 5,
+            floor_percent: 50,
+            ceiling_percent: 150,
+            ewma_alpha: 0.3,
+            high_threshold: 0.6,
+            low_threshold: 0.25,
+            extreme_threshold: 0.85,
+            extreme_samples: 3,
+            concurrency_step: 1,
+            concurrency_decrease_factor: 0.75,
+            pause_rpm: 1,
+            sampler_bin: None,
+        }
+    }
+}
+
+impl AdaptiveConfig {
+    /// Refuse a degenerate adaptive configuration at startup, naming the
+    /// offending key. Called by `serve` when the controller is enabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.interval_secs == 0 {
+            return Err("adaptive.interval_secs must be at least 1".to_string());
+        }
+        if self.floor_percent == 0 || self.floor_percent > 100 {
+            return Err(format!(
+                "adaptive.floor_percent must be between 1 and 100 (got {})",
+                self.floor_percent
+            ));
+        }
+        if self.ceiling_percent == 0 || self.ceiling_percent > 1000 {
+            return Err(format!(
+                "adaptive.ceiling_percent must be between 1 and 1000 (got {})",
+                self.ceiling_percent
+            ));
+        }
+        if self.floor_percent > self.ceiling_percent {
+            return Err(format!(
+                "adaptive.floor_percent ({}) must not exceed adaptive.ceiling_percent ({})",
+                self.floor_percent, self.ceiling_percent
+            ));
+        }
+        if !(self.ewma_alpha > 0.0 && self.ewma_alpha <= 1.0) {
+            return Err(format!(
+                "adaptive.ewma_alpha must be in (0.0, 1.0] (got {})",
+                self.ewma_alpha
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.low_threshold)
+            || !(0.0..=1.0).contains(&self.high_threshold)
+            || !(0.0..=1.0).contains(&self.extreme_threshold)
+        {
+            return Err(format!(
+                "adaptive thresholds must be in [0.0, 1.0] (low {}, high {}, extreme {})",
+                self.low_threshold, self.high_threshold, self.extreme_threshold
+            ));
+        }
+        if self.low_threshold > self.high_threshold {
+            return Err(format!(
+                "adaptive.low_threshold ({}) must not exceed adaptive.high_threshold ({})",
+                self.low_threshold, self.high_threshold
+            ));
+        }
+        if self.extreme_threshold < self.high_threshold {
+            return Err(format!(
+                "adaptive.extreme_threshold ({}) must be at least adaptive.high_threshold ({})",
+                self.extreme_threshold, self.high_threshold
+            ));
+        }
+        if self.extreme_samples == 0 {
+            return Err("adaptive.extreme_samples must be at least 1".to_string());
+        }
+        if self.concurrency_step == 0 {
+            return Err("adaptive.concurrency_step must be at least 1".to_string());
+        }
+        if !(self.concurrency_decrease_factor > 0.0 && self.concurrency_decrease_factor <= 1.0) {
+            return Err(format!(
+                "adaptive.concurrency_decrease_factor must be in (0.0, 1.0] (got {})",
+                self.concurrency_decrease_factor
+            ));
+        }
+        if self.pause_rpm == 0 {
+            return Err("adaptive.pause_rpm must be at least 1".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -263,6 +405,83 @@ fn apply_limits(limits: &mut Limits, value: &Value) {
     if let Some(permille) = value.get("enforce_permille").and_then(Value::as_u64) {
         if permille <= u16::MAX as u64 {
             limits.enforce_permille = permille as u16;
+        }
+    }
+    // The adaptive controller block (S4/T4), layered like the rest.
+    if let Some(adaptive) = value.get("adaptive") {
+        apply_adaptive(&mut limits.adaptive, adaptive);
+    }
+}
+
+/// Apply one `adaptive` object over the defaults. Out-of-range values are
+/// ignored (the default kept), the style this layer already uses; the
+/// combination is validated by [`AdaptiveConfig::validate`] at startup.
+fn apply_adaptive(adaptive: &mut AdaptiveConfig, value: &Value) {
+    if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+        adaptive.enabled = enabled;
+    }
+    if let Some(secs) = value.get("interval_secs").and_then(Value::as_u64) {
+        if secs >= 1 {
+            adaptive.interval_secs = secs;
+        }
+    }
+    if let Some(percent) = value.get("floor_percent").and_then(Value::as_u64) {
+        if (1..=100).contains(&percent) {
+            adaptive.floor_percent = percent as usize;
+        }
+    }
+    if let Some(percent) = value.get("ceiling_percent").and_then(Value::as_u64) {
+        if (1..=1000).contains(&percent) {
+            adaptive.ceiling_percent = percent as usize;
+        }
+    }
+    if let Some(alpha) = value.get("ewma_alpha").and_then(Value::as_f64) {
+        if alpha > 0.0 && alpha <= 1.0 {
+            adaptive.ewma_alpha = alpha;
+        }
+    }
+    if let Some(threshold) = value.get("high_threshold").and_then(Value::as_f64) {
+        if (0.0..=1.0).contains(&threshold) {
+            adaptive.high_threshold = threshold;
+        }
+    }
+    if let Some(threshold) = value.get("low_threshold").and_then(Value::as_f64) {
+        if (0.0..=1.0).contains(&threshold) {
+            adaptive.low_threshold = threshold;
+        }
+    }
+    if let Some(threshold) = value.get("extreme_threshold").and_then(Value::as_f64) {
+        if (0.0..=1.0).contains(&threshold) {
+            adaptive.extreme_threshold = threshold;
+        }
+    }
+    if let Some(samples) = value.get("extreme_samples").and_then(Value::as_u64) {
+        if samples >= 1 && samples <= u32::MAX as u64 {
+            adaptive.extreme_samples = samples as u32;
+        }
+    }
+    if let Some(step) = value.get("concurrency_step").and_then(Value::as_u64) {
+        if step >= 1 {
+            adaptive.concurrency_step = step as usize;
+        }
+    }
+    if let Some(factor) = value
+        .get("concurrency_decrease_factor")
+        .and_then(Value::as_f64)
+    {
+        if factor > 0.0 && factor <= 1.0 {
+            adaptive.concurrency_decrease_factor = factor;
+        }
+    }
+    if let Some(rpm) = value.get("pause_rpm").and_then(Value::as_u64) {
+        if rpm >= 1 {
+            adaptive.pause_rpm = rpm as usize;
+        }
+    }
+    if let Some(bin) = value.get("sampler_bin").and_then(Value::as_str) {
+        let bin = bin.trim();
+        if !bin.is_empty() {
+            adaptive.sampler_bin = Some(bin.to_string());
         }
     }
 }
@@ -1391,6 +1610,121 @@ mod tests {
         // A zero limit would refuse every connection: ignored, default kept.
         let file = json!({"serve": {"max_connections": 0}});
         assert_eq!(decide_serve(None, Some(&file)).max_connections, None);
+    }
+
+    /// S4/T4: the adaptive controller block layers like the rest of the
+    /// limits (env > file > defaults) and defaults to disabled — byte-
+    /// identical proxy behavior until an operator opts in.
+    #[test]
+    fn adaptive_config_layers_and_defaults_to_disabled() {
+        // Default: disabled, with bounded defaults.
+        let adaptive = AdaptiveConfig::default();
+        assert!(!adaptive.enabled);
+        assert_eq!(adaptive.interval_secs, 5);
+        assert_eq!(adaptive.floor_percent, 50);
+        assert_eq!(adaptive.ceiling_percent, 150);
+        assert!((adaptive.ewma_alpha - 0.3).abs() < f64::EPSILON);
+        assert!((adaptive.high_threshold - 0.6).abs() < f64::EPSILON);
+        assert!((adaptive.low_threshold - 0.25).abs() < f64::EPSILON);
+        assert!((adaptive.extreme_threshold - 0.85).abs() < f64::EPSILON);
+        assert_eq!(adaptive.extreme_samples, 3);
+        assert_eq!(adaptive.concurrency_step, 1);
+        assert!((adaptive.concurrency_decrease_factor - 0.75).abs() < f64::EPSILON);
+        assert_eq!(adaptive.pause_rpm, 1);
+        assert_eq!(adaptive.sampler_bin, None);
+
+        // The config file supplies the block.
+        let file = json!({"limits": {"adaptive": {"enabled": true, "interval_secs": 10, "floor_percent": 60}}});
+        let limits = decide_limits(None, Some(&file));
+        assert!(limits.adaptive.enabled);
+        assert_eq!(limits.adaptive.interval_secs, 10);
+        assert_eq!(limits.adaptive.floor_percent, 60);
+        // Untouched fields keep their defaults.
+        assert_eq!(limits.adaptive.ceiling_percent, 150);
+
+        // Environment wins per field; untouched fields survive from the file.
+        let env = json!({"adaptive": {"enabled": true, "ewma_alpha": 0.5}});
+        let limits = decide_limits(Some(&env), Some(&file));
+        assert!((limits.adaptive.ewma_alpha - 0.5).abs() < f64::EPSILON);
+        assert_eq!(
+            limits.adaptive.interval_secs, 10,
+            "an absent env key keeps the file value"
+        );
+
+        // Out-of-range values are ignored, defaults kept (this layer's style).
+        let file = json!({"limits": {"adaptive": {
+            "interval_secs": 0,
+            "floor_percent": 0,
+            "ceiling_percent": 0,
+            "ewma_alpha": 0.0,
+            "extreme_samples": 0
+        }}});
+        let adaptive = decide_limits(None, Some(&file)).adaptive;
+        assert_eq!(adaptive.interval_secs, 5);
+        assert_eq!(adaptive.floor_percent, 50);
+        assert_eq!(adaptive.ceiling_percent, 150);
+        assert!((adaptive.ewma_alpha - 0.3).abs() < f64::EPSILON);
+        assert_eq!(adaptive.extreme_samples, 3);
+    }
+
+    /// S4/T4: the adaptive block validates like the rest — a degenerate
+    /// configuration is refused with a message naming the offending key.
+    #[test]
+    fn adaptive_validation_names_the_offending_key() {
+        let adaptive = AdaptiveConfig {
+            enabled: true,
+            ..AdaptiveConfig::default()
+        };
+        adaptive.validate().expect("the defaults are valid");
+
+        let adaptive = AdaptiveConfig {
+            floor_percent: 150,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("floor_percent"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            ceiling_percent: 40,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("ceiling_percent"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            low_threshold: 0.9,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("low_threshold"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            extreme_threshold: 0.5,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("extreme_threshold"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            extreme_samples: 0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("extreme_samples"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            concurrency_decrease_factor: 0.0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("concurrency_decrease_factor"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            pause_rpm: 0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("pause_rpm"), "{err}");
     }
 
     #[test]

@@ -159,7 +159,9 @@ headers and credentials are never logged.
   `1000`: the fraction of admissions enforcement applies to, evenly spread)
   and the runtime kill switch (`RateLimiter::set_enforced`, not wired to a
   config key). An unknown `mode` or an out-of-range permille fails startup
-  with an actionable message naming the key.
+  with an actionable message naming the key. The opt-in `adaptive` block
+  (default off) turns on the adaptive overload controller — see
+  [Adaptive overload control](#adaptive-overload-control).
 - **Backpressure headers**: responses that reached the limiter carry
   `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`);
   a shed lease refusal also carries `Retry-After: 1`. Whenever the adapter has
@@ -189,12 +191,70 @@ headers and credentials are never logged.
   `requests_total` (every request that reached the serving surface, refusals
   included), `requests_failed_total` (the `errors` counter) and
   `requests_rejected_total` (limiter `shed_total` + `timed_out_total`).
-  Additive: every pre-existing field keeps its own value.
+  Additive: every pre-existing field keeps its own value. When the
+  adaptive overload controller is enabled, `/stats` also carries an
+  `adaptive` section: `enabled`, `pressure_score` (the EWMA-smoothed
+  score, `null` before the first scored sample), `raw_score`,
+  `effective_max_concurrent`, `effective_max_requests_per_minute`,
+  `paused`, `consecutive_extreme` and `ticks`.
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 `limits` > defaults (`max_concurrent: 16`, no RPM cap, no token cap, `slot_ttl:
 600s` = the read timeout, no waiter-queue bound, `mode: "enforce"`,
-`enforce_permille: 1000`).
+`enforce_permille: 1000`, `adaptive` disabled).
+
+### Adaptive overload control
+
+An opt-in bounded adaptive controller inside the proxy (no new service, no
+new binary, no new thread). Enabled with `limits.adaptive.enabled: true`
+in the config file or `OMLX_LIMITS_JSON`; **default off — byte-identical
+behavior without it** (no sampling, no limit adaptation, no `adaptive`
+section in `/stats`).
+
+- **Signals** (each bounded `[0,1]`, unknown never treated as zero):
+  GPU utilization %, VRAM usage %, memory pressure level/word (from the
+  local `OSMonitorApp --system-stats --json` surface), limiter occupancy
+  (`in_use`/effective `max_concurrent`), queue depth (oldest parked wait)
+  and token throughput (deltas of the cumulative token counters). The
+  score is the weighted average over the signals present; an all-unknown
+  sample is no evidence — the score stays `null` and nothing adapts.
+- **Adaptation**: EWMA-smoothed score (`adaptive.ewma_alpha`); additive
+  increase when the score is at or below `low_threshold`, multiplicative
+  decrease at or above `high_threshold`, hold in between — all clamped to
+  the `floor_percent`..`ceiling_percent` band around the configured
+  limits (defaults 50%..150%, at least 1). The limiter's effective limits
+  are the source of truth; the controller never overwrites an external
+  `set_max_*` call with a stale value.
+- **Extreme-pressure pause**: when the score stays at or above
+  `extreme_threshold` for `extreme_samples` consecutive samples, the
+  controller pauses admissions by flooring the limits (concurrency 1,
+  RPM `pause_rpm`). It deliberately does **not** touch
+  `RateLimiter::set_enforced`: `set_enforced(false)` is the kill switch
+  that disables enforcement (every later acquire takes the shadow path),
+  the opposite of pausing. The pause lifts when the score drops below
+  `high_threshold`, resuming at the floor band.
+- **Control loop**: no thread of its own. Every admission and every
+  `/stats` scrape triggers a tick, gated by `adaptive.interval_secs`
+  (default 5) and a non-blocking claim, so at most one sample runs at a
+  time and the loop never blocks a request. The sampler shells out to the
+  local OS_monitor app (best-effort: a missing or hung binary yields an
+  unknown sample, never zero pressure, and the last good reading is
+  cached and marked stale); the binary is never required at build or
+  test time. Point `adaptive.sampler_bin` (or `OMLX_OS_MONITOR_BIN`) at
+  another build.
+
+| Key (under `limits.adaptive`) | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | opt-in switch |
+| `interval_secs` | `5` | minimum wall time between two control ticks |
+| `floor_percent` / `ceiling_percent` | `50` / `150` | adaptation band around the configured limits (at least 1) |
+| `ewma_alpha` | `0.3` | EWMA weight of the newest score, `(0.0, 1.0]` |
+| `low_threshold` / `high_threshold` / `extreme_threshold` | `0.25` / `0.6` / `0.85` | increase / decrease / pause score thresholds, `[0.0, 1.0]` |
+| `extreme_samples` | `3` | consecutive extreme samples that trigger the pause |
+| `concurrency_step` | `1` | additive-increase step per tick |
+| `concurrency_decrease_factor` | `0.75` | multiplicative-decrease factor, `(0.0, 1.0]` |
+| `pause_rpm` | `1` | the small RPM floor the pause sets |
+| `sampler_bin` | resolved at runtime | the OS_monitor app the sampler shells out to |
 
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.
@@ -226,7 +286,7 @@ fills `model` only if the server answers.
 | `api_key_from` / `api_key` | a `<path>#<json-pointer>` or plain file holding the key / a literal key (not recommended, it gets copied around) |
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
-| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unbounded), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`) |
+| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unbounded), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
 | `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound) |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,

@@ -23,7 +23,10 @@
 //! token totals settled from the per-request usage block
 //! (`tokens.prompt_tokens_total`, `tokens.completion_tokens_total`,
 //! `tokens.reasoning_tokens_total`, `tokens.cached_tokens_total` — what was
-//! actually served, never the reserved budget). Every response that reached the limiter
+//! actually served, never the reserved budget) plus, when the opt-in
+//! adaptive overload controller is enabled, an `adaptive` section (the
+//! EWMA-smoothed pressure score, the effective limits, the pause state).
+//! Every response that reached the limiter
 //! carries backpressure headers — `X-Omlx-Queue-Wait-Ms` (milliseconds the
 //! request blocked acquiring a lease, 0 when it did not queue) and
 //! `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`) — so an agent can tell
@@ -46,13 +49,14 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::config::{self, Config};
+use crate::config::{self, AdaptiveConfig, Config};
 use crate::context_cap;
 use crate::http::{self, Request};
 use jai_inference_rate_limiter_adapter::RateLimiter;
@@ -74,10 +78,20 @@ request is forwarded to the configured base URL with this binary's
 credentials, and streaming answers pass through unchanged. Request
 bodies are forwarded byte for byte — the proxy never rewrites history,
 so the OMLX server's prefix cache stays intact. Concurrency, RPM and
-token limits come from `limits` in the config or OMLX_LIMITS_JSON
+ token limits come from `limits` in the config or OMLX_LIMITS_JSON
 (default: max_concurrent 16, no RPM cap, no token cap, slot_ttl
 600s); a request beyond the limit waits (backpressure) instead of
-failing. An optional max_tokens_per_minute adds token-aware admission:
+failing. An opt-in `adaptive` block in the same limits object turns on
+the adaptive overload controller (default off — byte-identical
+behavior without it): EWMA-smoothed pressure signals (OS_monitor
+GPU/VRAM/memory, limiter occupancy and queue, token throughput) adapt
+the effective concurrency and RPM within a floor/ceiling band around
+the configured limits (additive-increase/multiplicative-decrease), and
+sustained extreme pressure pauses admissions by flooring the limits —
+never by flipping the enforcement kill switch. The control loop has no
+thread of its own: it runs on each admission and each /stats scrape,
+gated by `adaptive.interval_secs`. /stats gains an `adaptive` section
+(pressure score, effective limits, pause state) when it is enabled. An optional max_tokens_per_minute adds token-aware admission:
 every request reserves its estimate (body chars/4 plus max_tokens,
 else a 1024 fallback) against a sliding one-minute budget before
 taking a lease, and settles the real usage when the answer completes,
@@ -215,11 +229,41 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|err| format!("cannot listen on 127.0.0.1:{port}: {err}"))?;
-    let stats = Arc::new(ProxyStats::new(
-        config.limits.max_concurrent,
-        token_budget.clone(),
-        Arc::clone(&limiter),
-    ));
+    // The adaptive overload controller (S4/T4) is opt-in: disabled by
+    // default, the proxy behaves byte-identically to a build without it.
+    // When enabled, a degenerate adaptive configuration is a startup
+    // failure naming the offending key, like the limiter's own validation.
+    let adaptive = if config.limits.adaptive.enabled {
+        config
+            .limits
+            .adaptive
+            .validate()
+            .map_err(|err| format!("cannot start the proxy: {err}"))?;
+        eprintln!(
+            "omlx-client: adaptive overload control enabled (interval {}s, band {}%-{}% of the configured limits)",
+            config.limits.adaptive.interval_secs,
+            config.limits.adaptive.floor_percent,
+            config.limits.adaptive.ceiling_percent
+        );
+        Some(Arc::new(AdaptiveController::new(
+            &config.limits.adaptive,
+            Arc::new(OSMonitorSampler::new(
+                config.limits.adaptive.sampler_bin.clone(),
+            )),
+            Arc::new(SystemClock),
+            Arc::clone(&limiter),
+        )))
+    } else {
+        None
+    };
+    let stats = Arc::new(
+        ProxyStats::new(
+            config.limits.max_concurrent,
+            token_budget.clone(),
+            Arc::clone(&limiter),
+        )
+        .with_adaptive(adaptive.clone()),
+    );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
     // today's unbounded behaviour.
@@ -256,6 +300,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let stats = Arc::clone(&stats);
         let request_log = request_log.clone();
         let token_budget = token_budget.clone();
+        let adaptive = adaptive.clone();
         let mut stream = stream;
         // Connection bound: beyond the limit the proxy answers 503 in its
         // existing overload shape and closes, without spawning a thread.
@@ -289,6 +334,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 request_log.as_deref(),
                 &stats,
                 token_budget.as_deref(),
+                adaptive.as_deref(),
             )
         });
     }
@@ -302,6 +348,7 @@ fn handle(
     request_log: Option<&RequestLog>,
     stats: &ProxyStats,
     token_budget: Option<&TokenBudget>,
+    adaptive: Option<&AdaptiveController>,
 ) {
     if let Err(err) = route(
         &mut client,
@@ -310,6 +357,7 @@ fn handle(
         request_log,
         stats,
         token_budget,
+        adaptive,
     ) {
         eprintln!("omlx-client: {err}");
     }
@@ -322,6 +370,7 @@ fn route(
     request_log: Option<&RequestLog>,
     stats: &ProxyStats,
     token_budget: Option<&TokenBudget>,
+    adaptive: Option<&AdaptiveController>,
 ) -> Result<(), String> {
     // Bound how long a client may take to send its head and body: without
     // this, a slow client holds a thread forever. Unset (the default)
@@ -360,12 +409,25 @@ fn route(
     // Live observability: the same deal as /healthz — local, unthrottled,
     // no lease. Aggregates only; bodies and credentials never appear here.
     if bare_path == "/stats" {
+        // The control loop's second trigger: every /stats scrape runs a
+        // gated tick (interval + non-blocking claim), so an otherwise idle
+        // proxy still adapts as long as something watches /stats.
+        if let Some(controller) = adaptive {
+            controller.tick(stats);
+        }
         return write_json(client, 200, &stats.snapshot());
     }
 
     // Unified telemetry (ODD T5, S7): every request that reaches the serving
     // surface counts toward the common requests_total, refusals included.
     stats.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    // The control loop's first trigger: every admission runs a gated tick
+    // (interval + non-blocking claim) BEFORE the lease, so the controller
+    // acts proactively on the next admission rather than after overload.
+    if let Some(controller) = adaptive {
+        controller.tick(stats);
+    }
 
     let body = match read_request_body(&mut reader, &head) {
         Ok(body) => body,
@@ -587,6 +649,10 @@ struct ProxyStats {
     cumulative_reasoning_tokens: AtomicU64,
     cumulative_cached_tokens: AtomicU64,
     window: Mutex<VecDeque<RequestSample>>,
+    /// The adaptive overload controller (S4/T4), when opted in. `None`
+    /// (the default) keeps the proxy byte-identical to a build without it:
+    /// no sampling, no limit adaptation, no `adaptive` section in /stats.
+    adaptive: Option<Arc<AdaptiveController>>,
 }
 
 impl ProxyStats {
@@ -608,7 +674,16 @@ impl ProxyStats {
             cumulative_reasoning_tokens: AtomicU64::new(0),
             cumulative_cached_tokens: AtomicU64::new(0),
             window: Mutex::new(VecDeque::with_capacity(STATS_WINDOW)),
+            adaptive: None,
         }
+    }
+
+    /// Attach the adaptive overload controller (S4/T4). Additive: the
+    /// snapshot gains an `adaptive` section only when a controller is
+    /// attached; every pre-existing field keeps its own value.
+    fn with_adaptive(mut self, adaptive: Option<Arc<AdaptiveController>>) -> Self {
+        self.adaptive = adaptive;
+        self
     }
 
     fn served(&self) {
@@ -669,7 +744,7 @@ impl ProxyStats {
         // adapter counters. `enforced` reports the runtime kill switch
         // (`RateLimiter::is_enforced`), independent of the configured mode.
         let limiter_stats = self.limiter.stats();
-        json!({
+        let mut value = json!({
             "requests_served": self.requests_served.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
             // The common metric names (unified telemetry, ODD T5/S7): the
@@ -709,7 +784,568 @@ impl ProxyStats {
                 "reasoning_tokens_total": self.cumulative_reasoning_tokens.load(Ordering::Relaxed),
                 "cached_tokens_total": self.cumulative_cached_tokens.load(Ordering::Relaxed),
             },
+        });
+        // The adaptive section (S4/T4): additive, present only when the
+        // controller is opted in. Disabled means byte-identical /stats.
+        if let Some(controller) = &self.adaptive {
+            value["adaptive"] = controller.snapshot_section();
+        }
+        value
+    }
+}
+
+// ── The adaptive overload controller (S4/T4) ─────────────────────────────
+//
+// A bounded, deterministic, explainable online controller living inside the
+// proxy: no new service, no new binary, no new thread. It reads pressure
+// signals (the host sampler, the limiter's own occupancy and queue, the
+// cumulative token throughput), smooths them with an EWMA, and adapts the
+// limiter's effective concurrency and RPM within configurable floor/ceiling
+// bands with additive-increase/multiplicative-decrease.
+//
+// Under sustained extreme pressure it PAUSES admissions by flooring the
+// limits (concurrency 1, RPM the small pause floor). It deliberately does
+// NOT touch `RateLimiter::set_enforced`: verified semantics —
+// `set_enforced(false)` is the kill switch that sends every later acquire
+// down the shadow path (admitted immediately, never parked, shed or timed
+// out), i.e. it DISABLES enforcement, the opposite of pausing. The pause
+// model is the floor band, and the kill switch stays untouched.
+//
+// The control loop has no thread of its own. `ProxyStats` triggers it on
+// every admission and every /stats scrape, gated by `interval_secs` and a
+// non-blocking claim, so at most one sample runs at a time and the loop
+// never blocks a request. The sampler and the clock are injectable (S10):
+// tests drive both deterministically and never touch live hardware.
+
+/// One host pressure reading, in the shape the controller scores. Every
+/// field is optional: `None` means unknown — never zero (the OS_monitor
+/// hard rule). `stale` marks a reading served from the sampler's cache
+/// after a failed call.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PressureSample {
+    gpu_utilization_percent: Option<f64>,
+    vram_used_percent: Option<f64>,
+    memory_pressure_level: Option<u32>,
+    memory_pressure: Option<String>,
+    swap_used_percent: Option<f64>,
+    stale: bool,
+}
+
+impl PressureSample {
+    /// True when the reading carries no host evidence at all: every signal
+    /// unknown. The controller treats it as "no evidence" — never as zero
+    /// pressure, never as high pressure.
+    fn is_unknown(&self) -> bool {
+        self.gpu_utilization_percent.is_none()
+            && self.vram_used_percent.is_none()
+            && self.memory_pressure_level.is_none()
+            && self.memory_pressure.is_none()
+            && self.swap_used_percent.is_none()
+    }
+}
+
+/// The injectable pressure sampler (S10): one host reading per call. The
+/// default implementation shells out to the local OS_monitor JSON binary;
+/// tests supply deterministic fakes. The Swift binary is never required at
+/// build or test time.
+trait PressureSampler: Send + Sync {
+    fn sample(&self) -> PressureSample;
+}
+
+/// The injectable clock (S10): the control loop's only time source, so
+/// tests advance time deterministically. Milliseconds since an arbitrary
+/// epoch; only differences matter.
+trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// The production clock: wall milliseconds since the Unix epoch.
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+/// How long one sampler call may block the control loop before it is
+/// killed. The OS_monitor snapshot prints once and exits immediately; this
+/// only bounds a hung binary.
+const SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The default sampler: shells out to the local OS_monitor app
+/// (`OSMonitorApp --system-stats --json`), parses the one-snapshot JSON
+/// (T1 schema) and returns it. Best-effort by contract: any failure —
+/// missing binary, non-zero exit, timeout, unparseable output, foreign
+/// schema — serves the cached last good reading (marked `stale`) or an
+/// all-unknown sample. Unknown is never zero pressure.
+struct OSMonitorSampler {
+    bin: String,
+    last_good: Mutex<Option<PressureSample>>,
+}
+
+impl OSMonitorSampler {
+    fn new(bin: Option<String>) -> Self {
+        Self {
+            bin: bin.unwrap_or_else(default_osmonitor_bin),
+            last_good: Mutex::new(None),
+        }
+    }
+
+    /// One best-effort run: spawn, bounded wait, parse. `None` on any
+    /// failure — the caller falls back to the cache or unknown.
+    fn run(&self) -> Option<PressureSample> {
+        let mut child = Command::new(&self.bin)
+            .arg("--system-stats")
+            .arg("--json")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        // Bounded wait on the calling thread: poll until the deadline, then
+        // kill. No helper thread, no unbounded block.
+        let deadline = Instant::now() + SAMPLER_TIMEOUT;
+        loop {
+            match child.try_wait().ok()? {
+                Some(status) if status.success() => break,
+                Some(_) => return None,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let mut stdout = child.stdout.take()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut text).ok()?;
+        parse_system_stats_json(&text)
+    }
+}
+
+impl PressureSampler for OSMonitorSampler {
+    fn sample(&self) -> PressureSample {
+        let mut last_good = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        match self.run() {
+            Some(sample) => {
+                *last_good = Some(sample.clone());
+                sample
+            }
+            None => last_good
+                .as_ref()
+                .map(|sample| PressureSample {
+                    stale: true,
+                    ..sample.clone()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Where the OS_monitor app is looked for when the config does not name
+/// one: the `OMLX_OS_MONITOR_BIN` environment override, else the local
+/// build of the sibling OS_monitor repository. A missing binary is not an
+/// error: the sampler reports unknown and the controller stays inert.
+fn default_osmonitor_bin() -> String {
+    std::env::var("OMLX_OS_MONITOR_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            "/Users/javitxy/workspaces/ai_suite/OS_monitor/.build/debug/OSMonitorApp".to_string()
         })
+}
+
+/// Parse one `osmonitor/system-stats` snapshot (T1 schema) into a
+/// [`PressureSample`]. Keys are always present in the schema; a null (or
+/// missing) key stays `None` — unknown, never 0. A foreign schema or junk
+/// is not a reading.
+fn parse_system_stats_json(text: &str) -> Option<PressureSample> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("schema")?.as_str()? != "osmonitor/system-stats" {
+        return None;
+    }
+    let gpu = value.get("gpu");
+    let memory = value.get("memory");
+    let swap = value.get("swap");
+    let number =
+        |value: Option<&serde_json::Value>, key: &str| -> Option<f64> { value?.get(key)?.as_f64() };
+    let swap_used = number(swap, "used_bytes");
+    let swap_total = number(swap, "total_bytes");
+    let swap_used_percent = match (swap_used, swap_total) {
+        (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
+        _ => None,
+    };
+    Some(PressureSample {
+        gpu_utilization_percent: number(gpu, "utilization_percent"),
+        vram_used_percent: number(gpu, "memory_used_percent"),
+        memory_pressure_level: memory
+            .and_then(|memory| memory.get("pressure_level"))
+            .and_then(|level| level.as_u64())
+            .map(|level| level as u32),
+        memory_pressure: memory
+            .and_then(|memory| memory.get("pressure"))
+            .and_then(|pressure| pressure.as_str())
+            .map(str::to_string),
+        swap_used_percent,
+        stale: false,
+    })
+}
+
+/// The bounded [0,1] signals the controller scores, one per input the
+/// design names. `None` = unknown: the signal is excluded from the score
+/// and its weight renormalizes away — unknown never becomes zero pressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PressureSignals {
+    gpu: Option<f64>,
+    vram: Option<f64>,
+    memory: Option<f64>,
+    occupancy: Option<f64>,
+    queue: Option<f64>,
+    throughput: Option<f64>,
+}
+
+/// The weight of each signal in the score, in [`PressureSignals`] field
+/// order (gpu, vram, memory, occupancy, queue, throughput). They sum to
+/// 1.0; when a signal is unknown its weight is redistributed over the
+/// signals present.
+const SIGNAL_WEIGHTS: [f64; 6] = [0.25, 0.2, 0.2, 0.2, 0.1, 0.05];
+
+/// Reference points that map a raw reading onto [0,1]: the oldest parked
+/// waiter at 5 s is full queue pressure; 1000 completion tokens per second
+/// is full throughput pressure.
+const QUEUE_WAIT_REF_MS: f64 = 5_000.0;
+const THROUGHPUT_REF_TOKENS_PER_S: f64 = 1_000.0;
+
+/// Build the bounded signals from one host reading plus the proxy's own
+/// measurements (limiter occupancy, queue depth, token throughput). The
+/// queue is always measurable: an empty queue is a real 0.0, not unknown.
+fn pressure_signals(
+    sample: &PressureSample,
+    in_use: usize,
+    max_concurrent: usize,
+    oldest_wait_ms: Option<u64>,
+    throughput: Option<f64>,
+) -> PressureSignals {
+    let clamp01 = |value: f64| value.clamp(0.0, 1.0);
+    // Memory pressure: the level (0 normal, 1 warn, 2 critical) maps onto
+    // [0,1]; the word carries the signal when the level is null.
+    let memory = match sample.memory_pressure_level {
+        Some(level) => Some(clamp01(level as f64 / 2.0)),
+        None => sample.memory_pressure.as_deref().map(|word| match word {
+            "critical" => 1.0,
+            "warn" => 0.5,
+            _ => 0.0,
+        }),
+    };
+    PressureSignals {
+        gpu: sample
+            .gpu_utilization_percent
+            .map(|percent| clamp01(percent / 100.0)),
+        vram: sample
+            .vram_used_percent
+            .map(|percent| clamp01(percent / 100.0)),
+        memory,
+        occupancy: if max_concurrent == 0 {
+            None
+        } else {
+            Some(clamp01(in_use as f64 / max_concurrent as f64))
+        },
+        queue: Some(clamp01(
+            oldest_wait_ms.map(|ms| ms as f64).unwrap_or(0.0) / QUEUE_WAIT_REF_MS,
+        )),
+        throughput: throughput.map(|rate| clamp01(rate / THROUGHPUT_REF_TOKENS_PER_S)),
+    }
+}
+
+/// The weighted score over the signals present, or `None` when every
+/// signal is unknown — never zero.
+fn pressure_score(signals: &PressureSignals) -> Option<f64> {
+    let values = [
+        signals.gpu,
+        signals.vram,
+        signals.memory,
+        signals.occupancy,
+        signals.queue,
+        signals.throughput,
+    ];
+    let mut weighted = 0.0;
+    let mut weight = 0.0;
+    for (value, slot) in values.iter().zip(SIGNAL_WEIGHTS) {
+        if let Some(value) = value {
+            weighted += slot * value.clamp(0.0, 1.0);
+            weight += slot;
+        }
+    }
+    if weight == 0.0 {
+        None
+    } else {
+        Some(weighted / weight)
+    }
+}
+
+/// The mutable controller state. The effective limits are NOT stored here:
+/// the limiter's `Stats` is the source of truth, so an external `set_max_*`
+/// call is never overwritten by a stale controller value.
+#[derive(Default)]
+struct ControllerState {
+    /// EWMA-smoothed pressure score; `None` until the first scored sample.
+    ewma: Option<f64>,
+    /// The last raw score, for the /stats section.
+    last_raw_score: Option<f64>,
+    /// Consecutive samples at or above the extreme threshold.
+    extreme_count: u32,
+    /// True while admissions are paused at the floor.
+    paused: bool,
+    /// Wall ms of the last control tick (the interval gate).
+    last_run_ms: Option<u64>,
+    /// Control ticks executed (scored samples). An unknown sample is no
+    /// evidence and does not count.
+    ticks: u64,
+    /// Baseline for the token-throughput delta: the cumulative completion
+    /// total and the wall ms it was read at.
+    last_tokens: Option<u64>,
+    last_tokens_ms: Option<u64>,
+}
+
+/// The adaptive overload controller (S4/T4). See the section comment above
+/// for the design contract: EWMA-smoothed bounded signals, AIMD adaptation
+/// within floor/ceiling bands, extreme-pressure pause by flooring the
+/// limits (never the `set_enforced` kill switch), no thread of its own.
+struct AdaptiveController {
+    config: AdaptiveConfig,
+    sampler: Arc<dyn PressureSampler>,
+    clock: Arc<dyn Clock>,
+    limiter: Arc<RateLimiter>,
+    /// The configured limits the bands are built around, read once at
+    /// construction (the limiter is built from the config, so at
+    /// construction the effective limits ARE the configured ones).
+    base_concurrent: usize,
+    base_rpm: Option<usize>,
+    state: Mutex<ControllerState>,
+    /// Non-blocking claim: at most one sample runs at a time; a concurrent
+    /// trigger skips instead of queuing.
+    sampling: AtomicBool,
+}
+
+impl AdaptiveController {
+    fn new(
+        config: &AdaptiveConfig,
+        sampler: Arc<dyn PressureSampler>,
+        clock: Arc<dyn Clock>,
+        limiter: Arc<RateLimiter>,
+    ) -> Self {
+        let stats = limiter.stats();
+        Self {
+            config: config.clone(),
+            sampler,
+            clock,
+            limiter,
+            base_concurrent: stats.max_concurrent,
+            base_rpm: stats.rpm_limit,
+            state: Mutex::new(ControllerState::default()),
+            sampling: AtomicBool::new(false),
+        }
+    }
+
+    /// One control-loop trigger, called on every admission and every /stats
+    /// scrape. Gated by the interval and a non-blocking claim: within the
+    /// interval, or while another thread is already sampling, the call
+    /// returns without doing anything — the loop never blocks a request.
+    /// A disabled controller is inert (S8).
+    fn tick(&self, stats: &ProxyStats) {
+        if !self.config.enabled {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let interval_ms = self.config.interval_secs.saturating_mul(1000);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let due = match state.last_run_ms {
+                None => true,
+                Some(last) => now.saturating_sub(last) >= interval_ms,
+            };
+            if !due {
+                return;
+            }
+            // Claim the interval slot before sampling: a failed or unknown
+            // sample still consumes it, bounding the sampling rate.
+            state.last_run_ms = Some(now);
+        }
+        // At most one sample at a time; a concurrent trigger skips.
+        if self
+            .sampling
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let sample = self.sampler.sample();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.run(&mut state, &sample, stats);
+        }
+        self.sampling.store(false, Ordering::Release);
+    }
+
+    /// One scored control tick: signals → EWMA → adapt. An all-unknown
+    /// sample is no evidence: the score stays null, the EWMA does not move,
+    /// and the limits never change (S10: unknown never fabricates high or
+    /// low pressure).
+    fn run(&self, state: &mut ControllerState, sample: &PressureSample, stats: &ProxyStats) {
+        if sample.is_unknown() {
+            return;
+        }
+        // The limiter's effective limits are the source of truth.
+        let limiter_stats = self.limiter.stats();
+        // Token throughput: the delta of the cumulative completion counter
+        // since the previous scored tick, over the elapsed wall time.
+        let now_ms = state.last_run_ms.unwrap_or(0);
+        let completion = stats.cumulative_completion_tokens.load(Ordering::Relaxed);
+        let throughput = match (state.last_tokens, state.last_tokens_ms) {
+            (Some(last), Some(last_ms)) if now_ms > last_ms => {
+                let delta = completion.saturating_sub(last);
+                Some(delta as f64 / ((now_ms - last_ms) as f64 / 1000.0))
+            }
+            _ => None,
+        };
+        state.last_tokens = Some(completion);
+        state.last_tokens_ms = Some(now_ms);
+
+        let signals = pressure_signals(
+            sample,
+            limiter_stats.active,
+            limiter_stats.max_concurrent,
+            limiter_stats
+                .oldest_wait
+                .map(|wait| wait.as_millis() as u64),
+            throughput,
+        );
+        let Some(raw) = pressure_score(&signals) else {
+            return; // every signal unknown: no evidence
+        };
+        state.last_raw_score = Some(raw);
+        state.ewma = Some(match state.ewma {
+            None => raw,
+            Some(prev) => {
+                let alpha = self.config.ewma_alpha.clamp(0.0, 1.0);
+                alpha * raw + (1.0 - alpha) * prev
+            }
+        });
+        let ewma = state.ewma.expect("just set");
+        state.ticks += 1;
+
+        // Extreme-pressure pause: N consecutive extreme samples floor the
+        // limits. The pause is the floor band, NOT the kill switch.
+        if ewma >= self.config.extreme_threshold {
+            state.extreme_count = state.extreme_count.saturating_add(1);
+            if state.extreme_count >= self.config.extreme_samples && !state.paused {
+                state.paused = true;
+                let rpm = self
+                    .limiter
+                    .stats()
+                    .rpm_limit
+                    .map(|_| self.config.pause_rpm.max(1));
+                self.apply(1, rpm);
+                return;
+            }
+        } else {
+            state.extreme_count = 0;
+        }
+
+        if state.paused {
+            // Stay paused until the pressure drops below the high
+            // threshold, then resume at the floor band.
+            if ewma < self.config.high_threshold {
+                state.paused = false;
+                state.extreme_count = 0;
+                self.apply(self.concurrency_floor(), self.rpm_floor());
+            }
+            return;
+        }
+
+        // AIMD within the configured bands: multiplicative decrease when
+        // the pressure is high, slow additive increase when it is low,
+        // hold in between.
+        let current = self.limiter.stats();
+        let mut concurrency = current.max_concurrent;
+        let mut rpm = current.rpm_limit;
+        if ewma >= self.config.high_threshold {
+            concurrency =
+                ((concurrency as f64 * self.config.concurrency_decrease_factor) as usize).max(1);
+            if let Some(current_rpm) = rpm {
+                rpm = Some(
+                    ((current_rpm as f64 * self.config.concurrency_decrease_factor) as usize)
+                        .max(1),
+                );
+            }
+        } else if ewma <= self.config.low_threshold {
+            concurrency = concurrency.saturating_add(self.config.concurrency_step);
+            if let Some(current_rpm) = rpm {
+                rpm = Some(current_rpm.saturating_add(self.config.concurrency_step));
+            }
+        } else {
+            return; // hold
+        }
+        concurrency = concurrency.clamp(self.concurrency_floor(), self.concurrency_ceiling());
+        if let (Some(current_rpm), Some(floor), Some(ceiling)) =
+            (rpm, self.rpm_floor(), self.rpm_ceiling())
+        {
+            rpm = Some(current_rpm.clamp(floor, ceiling));
+        }
+        self.apply(concurrency, rpm);
+    }
+
+    /// Push the effective limits to the limiter, only when they change. The
+    /// limiter validates (zero is refused, nothing changes); a refused
+    /// value is not retried — the next tick reads the limiter's truth again.
+    fn apply(&self, concurrency: usize, rpm: Option<usize>) {
+        if self.limiter.stats().max_concurrent != concurrency {
+            let _ = self.limiter.set_max_concurrent(concurrency.max(1));
+        }
+        if self.limiter.stats().rpm_limit != rpm {
+            let _ = self.limiter.set_max_requests_per_minute(rpm);
+        }
+    }
+
+    /// The /stats `adaptive` section (additive): the controller's current
+    /// state — enabled, the EWMA-smoothed score, the effective limits, the
+    /// pause state and the tick count.
+    fn snapshot_section(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let limiter_stats = self.limiter.stats();
+        json!({
+            "enabled": true,
+            "pressure_score": state.ewma,
+            "raw_score": state.last_raw_score,
+            "effective_max_concurrent": limiter_stats.max_concurrent,
+            "effective_max_requests_per_minute": limiter_stats.rpm_limit,
+            "paused": state.paused,
+            "consecutive_extreme": state.extreme_count,
+            "ticks": state.ticks,
+        })
+    }
+
+    fn concurrency_floor(&self) -> usize {
+        (self.base_concurrent * self.config.floor_percent / 100).max(1)
+    }
+
+    fn concurrency_ceiling(&self) -> usize {
+        (self.base_concurrent * self.config.ceiling_percent / 100).max(1)
+    }
+
+    fn rpm_floor(&self) -> Option<usize> {
+        self.base_rpm
+            .map(|rpm| (rpm * self.config.floor_percent / 100).max(1))
+    }
+
+    fn rpm_ceiling(&self) -> Option<usize> {
+        self.base_rpm
+            .map(|rpm| (rpm * self.config.ceiling_percent / 100).max(1))
     }
 }
 
@@ -2159,6 +2795,7 @@ mod tests {
                 None,
                 &route_stats,
                 None,
+                None,
             )
         });
 
@@ -2206,6 +2843,7 @@ mod tests {
                 None,
                 &route_stats,
                 Some(&*budget),
+                None,
             )
         });
 
@@ -2253,6 +2891,7 @@ mod tests {
                 &route_limiter,
                 None,
                 &route_stats,
+                None,
                 None,
             )
         });
@@ -2487,7 +3126,15 @@ mod tests {
         let route_limiter = Arc::clone(&limiter);
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
-            route(&mut server, &config, &route_limiter, None, &stats, None)
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &stats,
+                None,
+                None,
+            )
         });
 
         let (status, headers, body) = post_request(&mut client, r#"{"model":"m","messages":[]}"#);
@@ -2537,7 +3184,7 @@ mod tests {
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
-            route(&mut server, &config, &limiter, None, &stats, None)
+            route(&mut server, &config, &limiter, None, &stats, None, None)
         });
 
         let (status, headers, body) = post_request(&mut client, r#"{"model":"m"}"#);
@@ -2594,7 +3241,7 @@ mod tests {
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
-            route(&mut server, &config, &limiter, None, &stats, None)
+            route(&mut server, &config, &limiter, None, &stats, None, None)
         });
         let (status, headers, _body) = post_request(&mut client, r#"{"model":"m"}"#);
         assert_eq!(status, 200);
@@ -2625,7 +3272,7 @@ mod tests {
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
-            route(&mut server, &config, &limiter, None, &stats, None)
+            route(&mut server, &config, &limiter, None, &stats, None, None)
         });
         // An invalid request line (lowercase method): refused with 400 before
         // the body, the lease and the upstream.
@@ -2695,5 +3342,596 @@ mod tests {
             ceil_seconds(Duration::from_secs(59) + Duration::from_millis(1)),
             60
         );
+    }
+
+    // ── S4/T4: the adaptive overload controller ──────────────────────────
+    //
+    // Deterministic by construction: a fake sampler supplies the pressure
+    // readings, a fake clock advances time only when a test says so, and
+    // every assertion reads OBSERVABLE effects — the limiter's effective
+    // limits through `Stats` and the /stats `adaptive` section — never
+    // private controller state.
+
+    /// A deterministic sampler: hands out the queued samples in order and
+    /// repeats the last one; counts every call.
+    #[derive(Default)]
+    struct FakeSampler {
+        samples: Mutex<Vec<PressureSample>>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeSampler {
+        fn new(samples: Vec<PressureSample>) -> Self {
+            Self {
+                samples: Mutex::new(samples),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl PressureSampler for FakeSampler {
+        fn sample(&self) -> PressureSample {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut samples = self.samples.lock().expect("the fake sampler lock");
+            if samples.len() > 1 {
+                samples.remove(0)
+            } else {
+                samples.first().cloned().unwrap_or_default()
+            }
+        }
+    }
+
+    /// A deterministic clock: time moves only when a test advances it.
+    struct FakeClock {
+        now_ms: AtomicU64,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                now_ms: AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, millis: u64) {
+            self.now_ms.fetch_add(millis, Ordering::Relaxed);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A calm reading: every host signal low.
+    fn calm_sample() -> PressureSample {
+        PressureSample {
+            gpu_utilization_percent: Some(5.0),
+            vram_used_percent: Some(10.0),
+            memory_pressure_level: Some(0),
+            memory_pressure: Some("normal".to_string()),
+            swap_used_percent: Some(1.0),
+            stale: false,
+        }
+    }
+
+    /// A high-pressure reading: every host signal high, but not extreme.
+    fn high_pressure_sample() -> PressureSample {
+        PressureSample {
+            gpu_utilization_percent: Some(95.0),
+            vram_used_percent: Some(90.0),
+            memory_pressure_level: Some(2),
+            memory_pressure: Some("critical".to_string()),
+            swap_used_percent: Some(50.0),
+            stale: false,
+        }
+    }
+
+    /// An extreme reading: every host signal at its maximum.
+    fn extreme_sample() -> PressureSample {
+        PressureSample {
+            gpu_utilization_percent: Some(100.0),
+            vram_used_percent: Some(100.0),
+            memory_pressure_level: Some(2),
+            memory_pressure: Some("critical".to_string()),
+            swap_used_percent: Some(100.0),
+            stale: false,
+        }
+    }
+
+    /// A wired controller harness: a real limiter (the observable surface),
+    /// a real `ProxyStats` carrying the /stats `adaptive` section, a fake
+    /// sampler and a fake clock. The controller adapts the limiter's
+    /// effective limits; the tests read them through `Stats` and the
+    /// snapshot.
+    struct ControllerHarness {
+        limiter: Arc<RateLimiter>,
+        stats: Arc<ProxyStats>,
+        controller: Arc<AdaptiveController>,
+        clock: Arc<FakeClock>,
+        sampler: Arc<FakeSampler>,
+    }
+
+    fn controller_harness(
+        max_concurrent: usize,
+        rpm: Option<usize>,
+        samples: Vec<PressureSample>,
+    ) -> ControllerHarness {
+        let mut builder = adapter::Config::builder()
+            .max_concurrent(max_concurrent)
+            .slot_ttl(Duration::from_secs(600));
+        if let Some(rpm) = rpm {
+            builder = builder.max_requests_per_minute(rpm);
+        }
+        let limiter = Arc::new(adapter::RateLimiter::new(
+            builder.try_build().expect("valid test configuration"),
+        ));
+        let sampler = Arc::new(FakeSampler::new(samples));
+        let clock = Arc::new(FakeClock::new());
+        let adaptive = AdaptiveConfig {
+            enabled: true,
+            ..AdaptiveConfig::default()
+        };
+        let controller = Arc::new(AdaptiveController::new(
+            &adaptive,
+            sampler.clone(),
+            clock.clone(),
+            Arc::clone(&limiter),
+        ));
+        let stats = Arc::new(
+            ProxyStats::new(max_concurrent, None, Arc::clone(&limiter))
+                .with_adaptive(Some(Arc::clone(&controller))),
+        );
+        ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler,
+        }
+    }
+
+    /// (a) The score math: every signal bounded [0,1], the score a weighted
+    /// average over the signals present, nulls renormalized away, and an
+    /// all-unknown input yielding no score — never zero.
+    #[test]
+    fn adaptive_pressure_score_averages_the_available_signals() {
+        // Every signal present: gpu 0.8, vram 0.5, memory level 2 -> 1.0,
+        // occupancy 4/8 -> 0.5, queue 0, throughput 0.
+        let signals = pressure_signals(
+            &PressureSample {
+                gpu_utilization_percent: Some(80.0),
+                vram_used_percent: Some(50.0),
+                memory_pressure_level: Some(2),
+                memory_pressure: None,
+                swap_used_percent: None,
+                stale: false,
+            },
+            4,
+            8,
+            Some(0),
+            Some(0.0),
+        );
+        let expected = 0.25 * 0.8 + 0.2 * 0.5 + 0.2 * 1.0 + 0.2 * 0.5;
+        let score = pressure_score(&signals).expect("a score with signals present");
+        assert!((score - expected).abs() < 1e-9, "score was {score}");
+
+        // Nulls: only gpu (0.5), occupancy (2/8 -> 0.25) and the queue
+        // (empty -> 0.0, a measurement, not unknown) are present; the score
+        // renormalizes over their weights.
+        let signals = pressure_signals(
+            &PressureSample {
+                gpu_utilization_percent: Some(50.0),
+                vram_used_percent: None,
+                memory_pressure_level: None,
+                memory_pressure: None,
+                swap_used_percent: None,
+                stale: false,
+            },
+            2,
+            8,
+            None,
+            None,
+        );
+        let expected = (0.25 * 0.5 + 0.2 * 0.25 + 0.1 * 0.0) / (0.25 + 0.2 + 0.1);
+        let score = pressure_score(&signals).expect("a score with signals present");
+        assert!((score - expected).abs() < 1e-9, "score was {score}");
+
+        // Every signal unknown: no score, never zero pressure.
+        let signals = PressureSignals::default();
+        assert!(pressure_score(&signals).is_none());
+
+        // Out-of-range inputs clamp into [0,1] instead of poisoning the score.
+        let signals = pressure_signals(
+            &PressureSample {
+                gpu_utilization_percent: Some(250.0),
+                vram_used_percent: Some(-10.0),
+                memory_pressure_level: Some(9),
+                memory_pressure: None,
+                swap_used_percent: None,
+                stale: false,
+            },
+            99,
+            8,
+            Some(99_999),
+            Some(99_999.0),
+        );
+        let score = pressure_score(&signals).expect("a score with signals present");
+        assert!((0.0..=1.0).contains(&score), "score was {score}");
+    }
+
+    /// (b) Decrease under pressure: a high EWMA multiplicative-decreases
+    /// concurrency and rate, clamped to the configured floor band.
+    #[test]
+    fn adaptive_high_pressure_decreases_the_effective_limits() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler: _sampler,
+        } = controller_harness(8, Some(60), vec![high_pressure_sample()]);
+        // The first tick adapts from the first score: 8 * 0.75 = 6, 60 * 0.75 = 45.
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 6);
+        assert_eq!(limiter.stats().rpm_limit, Some(45));
+        // A second high tick keeps decreasing until the floor band (50% of 8 = 4).
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            4,
+            "clamped to the floor band"
+        );
+        let snap = stats.snapshot();
+        assert_eq!(snap["adaptive"]["effective_max_concurrent"], 4);
+        assert_eq!(snap["adaptive"]["paused"], false);
+    }
+
+    /// (c) Slow increase under calm: a low EWMA additive-increases the
+    /// limits by the configured step, clamped to the ceiling band.
+    #[test]
+    fn adaptive_calm_pressure_increases_the_effective_limits_slowly() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler: _sampler,
+        } = controller_harness(8, Some(60), vec![calm_sample()]);
+        // Start at the floor band: 50% of 8 = 4, and 50% of 60 = 30.
+        limiter.set_max_concurrent(4).expect("the floor is valid");
+        limiter
+            .set_max_requests_per_minute(Some(30))
+            .expect("the floor is valid");
+        // The first tick reads the limiter's effective limits (the source of
+        // truth) and adds one step: 4 -> 5, 30 -> 31.
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 5);
+        assert_eq!(limiter.stats().rpm_limit, Some(31));
+        // Twenty more calm ticks: concurrency caps at the ceiling band
+        // (150% of 8 = 12); rate adds one step per tick (31 + 20 = 51).
+        for _ in 0..20 {
+            clock.advance(5_000);
+            controller.tick(&stats);
+        }
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            12,
+            "capped at the ceiling band"
+        );
+        assert_eq!(limiter.stats().rpm_limit, Some(51));
+    }
+
+    /// (d) Extreme-pressure pause: N consecutive extreme samples floor the
+    /// limits (concurrency 1, RPM the small pause floor) — the pause model,
+    /// NOT the `set_enforced` kill switch — and calm resumes at the floor
+    /// band.
+    #[test]
+    fn adaptive_extreme_pressure_pauses_admissions_at_the_floor() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler: _sampler,
+        } = controller_harness(8, Some(60), vec![extreme_sample()]);
+        // Hold every slot so the occupancy signal reads 8/8: the score is a
+        // true 1.0, extreme on every tick.
+        let mut leases = Vec::new();
+        for _ in 0..8 {
+            leases.push(limiter.acquire().expect("the capacity admits"));
+        }
+        // Ticks 1-2: extreme counts toward the pause, AIMD decreases meanwhile.
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 6);
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 4);
+        // Tick 3: the extreme count reaches extreme_samples (3) -> pause.
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            1,
+            "the pause floors concurrency"
+        );
+        assert_eq!(limiter.stats().rpm_limit, Some(1), "the pause floors RPM");
+        let snap = stats.snapshot();
+        assert_eq!(snap["adaptive"]["paused"], true);
+        // Staying extreme keeps the pause.
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 1);
+        // Calm resumes at the floor band (50% of 8 = 4, 50% of 60 = 30).
+        let ControllerHarness {
+            limiter: limiter2,
+            stats: stats2,
+            controller: controller2,
+            clock: clock2,
+            sampler: _sampler2,
+        } = controller_harness(
+            8,
+            Some(60),
+            vec![
+                extreme_sample(),
+                extreme_sample(),
+                extreme_sample(),
+                calm_sample(),
+            ],
+        );
+        let mut leases2 = Vec::new();
+        for _ in 0..8 {
+            leases2.push(limiter2.acquire().expect("the capacity admits"));
+        }
+        controller2.tick(&stats2); // extreme 1
+        clock2.advance(5_000);
+        controller2.tick(&stats2); // extreme 2
+        clock2.advance(5_000);
+        controller2.tick(&stats2); // extreme 3 -> pause
+        assert_eq!(limiter2.stats().max_concurrent, 1);
+        // The leases drain and the sampler now repeats the calm sample.
+        // The EWMA is sticky: one calm tick is not enough (0.7 * 0.85
+        // still sits above the high threshold), two are — then the pause
+        // lifts at the floor band (50% of 8 = 4, 50% of 60 = 30).
+        drop(leases2);
+        clock2.advance(5_000);
+        controller2.tick(&stats2); // calm 1: the EWMA is still sticky
+        assert_eq!(
+            limiter2.stats().max_concurrent,
+            1,
+            "still paused after one calm tick"
+        );
+        clock2.advance(5_000);
+        controller2.tick(&stats2); // calm 2: the pause lifts
+        assert_eq!(
+            limiter2.stats().max_concurrent,
+            4,
+            "resumed at the floor band"
+        );
+        assert_eq!(limiter2.stats().rpm_limit, Some(30));
+        let snap = stats2.snapshot();
+        assert_eq!(snap["adaptive"]["paused"], false);
+        drop(leases);
+    }
+
+    /// (e) Disabled means no calls to the limiter setters and no sampling:
+    /// the controller never touches the limiter, and /stats carries no
+    /// `adaptive` section (byte-identical behavior when disabled).
+    #[test]
+    fn adaptive_disabled_controller_never_touches_the_limiter() {
+        let limiter = Arc::new(limiter(8));
+        let sampler = Arc::new(FakeSampler::new(vec![extreme_sample()]));
+        let clock = Arc::new(FakeClock::new());
+        let adaptive = AdaptiveConfig::default(); // enabled = false
+        let controller = AdaptiveController::new(
+            &adaptive,
+            sampler.clone(),
+            clock.clone(),
+            Arc::clone(&limiter),
+        );
+        let stats = ProxyStats::new(8, None, Arc::clone(&limiter));
+        controller.tick(&stats);
+        clock.advance(60_000);
+        controller.tick(&stats);
+        assert_eq!(sampler.calls(), 0, "a disabled controller never samples");
+        assert_eq!(limiter.stats().max_concurrent, 8, "no setter was called");
+        assert_eq!(limiter.stats().rpm_limit, None);
+        // S8: with the controller disabled, /stats carries no adaptive section.
+        let snap = stats.snapshot();
+        assert!(snap.get("adaptive").is_none());
+    }
+
+    /// The /stats `adaptive` section reports the controller additively:
+    /// enabled, the smoothed score, the effective limits, the pause state
+    /// and the tick count.
+    #[test]
+    fn the_stats_snapshot_carries_the_adaptive_section_when_enabled() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            ..
+        } = controller_harness(8, Some(60), vec![calm_sample()]);
+        let snap = stats.snapshot();
+        let adaptive = &snap["adaptive"];
+        assert_eq!(adaptive["enabled"], true);
+        assert!(adaptive["pressure_score"].is_null(), "no sample yet");
+        assert_eq!(adaptive["effective_max_concurrent"], 8);
+        assert_eq!(adaptive["effective_max_requests_per_minute"], 60);
+        assert_eq!(adaptive["paused"], false);
+        assert_eq!(adaptive["ticks"], 0);
+        controller.tick(&stats);
+        let snap = stats.snapshot();
+        let score = snap["adaptive"]["pressure_score"]
+            .as_f64()
+            .expect("a score after a tick");
+        assert!((0.0..=1.0).contains(&score), "score was {score}");
+        assert_eq!(snap["adaptive"]["ticks"], 1);
+        // The limiter snapshot keeps its own configured value: the adaptive
+        // section is additive, the `limiter` section reports the configured
+        // limit, the adaptive section the effective one.
+        assert_eq!(snap["limiter"]["max_concurrent"], 8);
+        let _ = limiter;
+    }
+
+    /// (f) Unknown signals never fabricate pressure: an all-unknown sample
+    /// is no evidence — the score stays null, the EWMA does not move, and
+    /// the limits never change (neither high nor low).
+    #[test]
+    fn adaptive_unknown_signals_never_fabricate_pressure() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler: _sampler,
+        } = controller_harness(8, Some(60), vec![PressureSample::default()]);
+        controller.tick(&stats);
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 8, "unknown is not calm");
+        assert_eq!(
+            limiter.stats().rpm_limit,
+            Some(60),
+            "unknown is not pressure"
+        );
+        let snap = stats.snapshot();
+        assert!(snap["adaptive"]["pressure_score"].is_null());
+        assert_eq!(
+            snap["adaptive"]["ticks"], 0,
+            "an unknown tick is not a control tick"
+        );
+    }
+
+    /// The control loop is gated by the interval: within the interval no
+    /// second sample is taken; at the interval the loop runs again.
+    #[test]
+    fn adaptive_control_loop_is_gated_by_the_interval() {
+        let ControllerHarness {
+            stats,
+            controller,
+            clock,
+            sampler,
+            ..
+        } = controller_harness(8, Some(60), vec![calm_sample()]);
+        controller.tick(&stats);
+        assert_eq!(sampler.calls(), 1);
+        // Within the interval: no second sample.
+        clock.advance(4_999);
+        controller.tick(&stats);
+        assert_eq!(sampler.calls(), 1);
+        // Exactly at the interval: the loop runs again.
+        clock.advance(1);
+        controller.tick(&stats);
+        assert_eq!(sampler.calls(), 2);
+    }
+
+    /// The default sampler parses the OS_monitor `osmonitor/system-stats`
+    /// schema (T1): keys present with values, keys present with null
+    /// (unknown, never 0), and the memory-pressure word as the fallback
+    /// when the level is null.
+    #[test]
+    fn adaptive_os_monitor_sampler_parses_the_system_stats_schema() {
+        let json = r#"{"schema":"osmonitor/system-stats","schema_version":1,"source":"system","window":"instant","captured_at":"2026-01-01T00:00:00Z","gpu":{"utilization_percent":42.5,"memory_used_bytes":1024,"memory_total_bytes":2048,"memory_used_percent":50.0},"memory":{"pressure_level":1,"pressure":"warn"},"swap":{"used_bytes":10,"total_bytes":100},"unavailable_reason":null}"#;
+        let sample = parse_system_stats_json(json).expect("the schema parses");
+        assert_eq!(sample.gpu_utilization_percent, Some(42.5));
+        assert_eq!(sample.vram_used_percent, Some(50.0));
+        assert_eq!(sample.memory_pressure_level, Some(1));
+        assert_eq!(sample.memory_pressure.as_deref(), Some("warn"));
+        assert_eq!(sample.swap_used_percent, Some(10.0));
+        assert!(!sample.stale);
+        assert!(!sample.is_unknown());
+
+        // Nulls stay unknown — never zero.
+        let json = r#"{"schema":"osmonitor/system-stats","schema_version":1,"gpu":{"utilization_percent":null,"memory_used_percent":null},"memory":{"pressure_level":null,"pressure":null},"swap":{"used_bytes":0,"total_bytes":0}}"#;
+        let sample = parse_system_stats_json(json).expect("the schema parses");
+        assert!(sample.gpu_utilization_percent.is_none());
+        assert!(sample.vram_used_percent.is_none());
+        assert!(sample.memory_pressure_level.is_none());
+        assert!(sample.memory_pressure.is_none());
+        assert!(sample.is_unknown(), "all-null is unknown, never zero");
+
+        // The pressure word carries the signal when the level is null.
+        let json = r#"{"schema":"osmonitor/system-stats","schema_version":1,"memory":{"pressure_level":null,"pressure":"critical"}}"#;
+        let sample = parse_system_stats_json(json).expect("the schema parses");
+        let signals = pressure_signals(&sample, 0, 8, None, None);
+        assert_eq!(
+            signals.memory,
+            Some(1.0),
+            "critical maps to the top of [0,1]"
+        );
+
+        // A foreign schema or junk is not a reading.
+        assert!(parse_system_stats_json(r#"{"schema":"something-else"}"#).is_none());
+        assert!(parse_system_stats_json("not json").is_none());
+    }
+
+    /// The default sampler is best-effort: a missing binary yields an
+    /// unknown sample (never a panic, never zero pressure), and a failed
+    /// call after a good one serves the cached last good reading, marked
+    /// stale.
+    #[test]
+    fn adaptive_os_monitor_sampler_is_best_effort_and_caches_the_last_good_reading() {
+        // A missing binary: unknown, never zero pressure.
+        let sampler = OSMonitorSampler::new(Some("/nonexistent/OSMonitorApp".to_string()));
+        let sample = sampler.sample();
+        assert!(sample.is_unknown(), "a failed sample is unknown");
+        assert!(!sample.stale);
+
+        // A script that answers once with the schema, then fails: the second
+        // call serves the cached reading, marked stale.
+        let dir = std::env::temp_dir().join(format!(
+            "omlx-sampler-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("the scratch dir creates");
+        let script = dir.join("fake-osmonitor.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             count_file=\"$0.count\"\n\
+             n=$(cat \"$count_file\" 2>/dev/null || echo 0)\n\
+             n=$((n+1))\n\
+             echo $n > \"$count_file\"\n\
+             if [ $n -gt 1 ]; then exit 1; fi\n\
+             echo '{\"schema\":\"osmonitor/system-stats\",\"schema_version\":1,\"gpu\":{\"utilization_percent\":42.0,\"memory_used_percent\":50.0},\"memory\":{\"pressure_level\":1,\"pressure\":\"warn\"},\"swap\":{\"used_bytes\":0,\"total_bytes\":0}}'\n",
+        )
+        .expect("the script writes");
+        // The sampler spawns it: it must be executable.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script)
+                .expect("the script metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).expect("the script is executable");
+        }
+
+        let sampler = OSMonitorSampler::new(Some(script.display().to_string()));
+        let first = sampler.sample();
+        assert_eq!(first.gpu_utilization_percent, Some(42.0));
+        assert!(!first.stale);
+        let second = sampler.sample();
+        assert_eq!(
+            second.gpu_utilization_percent,
+            Some(42.0),
+            "the cached last good reading serves the failure"
+        );
+        assert!(second.stale, "a cached reading is marked stale");
+
+        // Teardown: the scratch directory goes away with the test.
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(dir.join("fake-osmonitor.sh.count"));
+        let _ = std::fs::remove_dir(&dir);
     }
 }
