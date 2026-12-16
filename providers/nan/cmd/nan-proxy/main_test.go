@@ -355,6 +355,173 @@ func TestAdminEndpointsAnswerLoopbackClients(t *testing.T) {
 	}
 }
 
+// TestNonLoopbackOptInValueMatrix pins the opt-in value matrix: only 1,
+// true, yes and on (any case, surrounding whitespace ignored) opt in; 0,
+// false, no and off explicitly keep the refusal; empty is the default off;
+// any other value is a typo and stops the process, never a silent enable.
+func TestNonLoopbackOptInValueMatrix(t *testing.T) {
+	cases := []struct {
+		value string
+		want  bool
+		err   bool
+	}{
+		{"", false, false}, {"1", true, false}, {"true", true, false},
+		{"yes", true, false}, {"on", true, false}, {"TRUE", true, false},
+		{" On ", true, false},
+		{"0", false, false}, {"false", false, false}, {"no", false, false},
+		{"off", false, false}, {"OFF", false, false},
+		{"maybe", false, true}, {"2", false, true}, {"1,2", false, true},
+	}
+	for _, tc := range cases {
+		t.Run("value="+tc.value, func(t *testing.T) {
+			t.Setenv(allowNonLoopbackEnv, tc.value)
+			got, err := nonLoopbackOptIn()
+			if (err != nil) != tc.err {
+				t.Fatalf("value %q: err=%v, want err=%v", tc.value, err, tc.err)
+			}
+			if got != tc.want {
+				t.Fatalf("value %q: got %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestIsLoopbackHostBranches pins every branch of the listen guard's
+// loopback definition: "localhost" in any case, any 127.0.0.0/8 address and
+// ::1 (brackets included or not) are loopback; a wildcard, a routable
+// address, a 127-adjacent non-loopback address, an empty host and a
+// trailing-dot "localhost." are not.
+func TestIsLoopbackHostBranches(t *testing.T) {
+	yes := []string{"localhost", "LOCALHOST", "LocalHost", "127.0.0.1", "127.9.8.7", "127.255.255.254", "::1", "[::1]"}
+	no := []string{"0.0.0.0", "192.0.2.1", "128.0.0.1", "10.0.0.1", "", "localhost."}
+	for _, host := range yes {
+		if !isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range no {
+		if isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = true, want false", host)
+		}
+	}
+}
+
+// TestAdminGuardBoundaries pins the guard through the composition run()
+// serves: both operator endpoints answer a loopback client (IPv4 and IPv6
+// forms) with 200, refuse a non-loopback client, a malformed RemoteAddr and
+// an empty one with 403 carrying the refusal text, and a relay route is not
+// admin-guarded at all.
+func TestAdminGuardBoundaries(t *testing.T) {
+	handler := adminGuard(wiringMux(t, instantUpstream(t)))
+	for _, path := range []string{"/healthz", "/metrics"} {
+		for _, remote := range []string{"127.0.0.1:1", "127.9.8.7:2", "[::1]:3"} {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request.RemoteAddr = remote
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Errorf("%s from %s: got %d, want 200", path, remote, recorder.Code)
+			}
+		}
+		for _, remote := range []string{"192.0.2.1:1", "10.0.0.5:2", "garbage", ""} {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request.RemoteAddr = remote
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusForbidden {
+				t.Errorf("%s from %s: got %d, want 403", path, remote, recorder.Code)
+			}
+			if !strings.Contains(recorder.Body.String(), "loopback-only") {
+				t.Errorf("%s from %s: body %q lacks the refusal text", path, remote, recorder.Body.String())
+			}
+		}
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.RemoteAddr = "192.0.2.1:1"
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code == http.StatusForbidden {
+		t.Error("a relay route must not be admin-guarded")
+	}
+}
+
+// TestGuardOrdering pins the startup refusal order: the --gates refusal
+// precedes the listen guard, a declared-but-not-enforcing gate still stops
+// the process whatever the listen address, an opted-in non-loopback listen
+// passes the guard and leaves only the bind error, and a malformed --listen
+// is refused as a host:port address before any bind.
+func TestGuardOrdering(t *testing.T) {
+	t.Run("no gates beats the listen guard", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		err := run([]string{"--listen", "192.0.2.1:99999"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "--gates is required") {
+			t.Fatalf("got %v, want the --gates refusal first", err)
+		}
+	})
+	t.Run("non-enforcing gate still stops the process", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, false), "--listen", "127.0.0.1:0"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "declared but not enforcing") {
+			t.Fatalf("got %v, want the enforcing refusal", err)
+		}
+		err = run([]string{"--gates", artifact(t, false), "--listen", "192.0.2.1:99999"}, &out)
+		if err == nil {
+			t.Fatal("both refusals wrong: the process must stop")
+		}
+	})
+	t.Run("opt-in yes passes the guard end to end", func(t *testing.T) {
+		isolateState(t)
+		t.Setenv(allowNonLoopbackEnv, "yes")
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", "192.0.2.1:99999"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "listen on 192.0.2.1:99999") {
+			t.Fatalf("got %v, want the guard passed and the bind error left", err)
+		}
+	})
+	t.Run("malformed listen is refused as host:port", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		err := run([]string{"--gates", artifact(t, true), "--listen", "notahostport"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "host:port") {
+			t.Fatalf("got %v, want a host:port refusal", err)
+		}
+	})
+}
+
+// TestAdminRoutesAreRegisteredAndGuarded pins the single source of truth for
+// the operator surface: every route in adminRoutes must be registered by
+// serveMux (a loopback client gets its real answer, never a 404) and must be
+// guarded by adminGuard (a non-loopback client gets 403). Both sides derive
+// from the one table, so a route added to it is registered and guarded
+// together; this test fails the moment either side stops deriving from it — a
+// table route serveMux forgets to register answers 404 to a loopback client,
+// and a table route the guard forgets answers 200 to a non-loopback one.
+func TestAdminRoutesAreRegisteredAndGuarded(t *testing.T) {
+	handler := adminGuard(wiringMux(t, instantUpstream(t)))
+	for _, route := range adminRoutes {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, route.path, nil)
+		request.RemoteAddr = "127.0.0.1:1"
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code == http.StatusNotFound {
+			t.Errorf("%s is in adminRoutes but serveMux does not register it: a loopback client got 404", route.path)
+		}
+		if recorder.Code == http.StatusForbidden {
+			t.Errorf("%s is in adminRoutes but a loopback client is refused: got 403", route.path)
+		}
+
+		recorder = httptest.NewRecorder()
+		request = httptest.NewRequest(http.MethodGet, route.path, nil)
+		request.RemoteAddr = "192.0.2.1:1"
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusForbidden {
+			t.Errorf("%s is in adminRoutes but a non-loopback client is not guarded: got %d", route.path, recorder.Code)
+		}
+	}
+}
+
 // TestMetricsExposeTheStreamInterruptedCounter pins the /metrics surface of
 // the third upstream-failure fact: a stream that dies after the status
 // headers were sent moves nan_proxy_stream_interrupted_total, and neither of

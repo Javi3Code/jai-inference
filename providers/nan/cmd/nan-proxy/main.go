@@ -225,18 +225,46 @@ func run(args []string, stdout io.Writer) error {
 // prefixes it dispatches come from relay.RoutePrefixes(), derived from the
 // relay's own Paths declaration, so the served paths stay the single source
 // of truth for routing and no route list is kept here twice. The operator
-// endpoints it registers are the ones adminGuard keeps loopback-only; the two
-// stay paired through adminPaths.
+// endpoints it registers come from adminRoutes, the same table adminGuard
+// guards: registering an admin route and guarding it are one declaration, so
+// the pairing cannot drift.
 func serveMux(service *relay.Server) *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range relay.RoutePrefixes() {
 		mux.Handle(prefix, service)
 	}
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true}`+"\n")
-	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	for _, route := range adminRoutes {
+		mux.HandleFunc(route.path, route.handler(service))
+	}
+	return mux
+}
+
+// adminRoute is one operator endpoint: the path serveMux registers and the
+// handler it serves, built from the relay the mux serves.
+type adminRoute struct {
+	path    string
+	handler func(service *relay.Server) http.HandlerFunc
+}
+
+// adminRoutes is the SINGLE SOURCE OF TRUTH for the operator surface.
+// serveMux registers exactly these routes and adminGuard keeps exactly this
+// set loopback-only: both derive from this one table, so a route added here
+// is registered and guarded together and a future operator route cannot be
+// silently unguarded under the opt-in. TestAdminRoutesAreRegisteredAndGuarded
+// fails if either side stops deriving from it.
+var adminRoutes = []adminRoute{
+	{"/healthz", func(*relay.Server) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+		}
+	}},
+	{"/metrics", metricsHandler},
+}
+
+// metricsHandler serves the relay's counters as Prometheus text.
+func metricsHandler(service *relay.Server) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
 		fmt.Fprintf(w, "nan_proxy_rejected_concurrency_total %d\n", service.Metrics.RejectedBusy.Load())
@@ -255,14 +283,8 @@ func serveMux(service *relay.Server) *http.ServeMux {
 		// A client departure is not upstream distress: it moves its own
 		// counter and never nan_proxy_stream_interrupted_total.
 		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
-	})
-	return mux
+	}
 }
-
-// adminPaths are the operator endpoints serveMux registers next to the relay.
-// adminGuard keeps them loopback-only, so the guard and the registration stay
-// paired by one declaration: a path added here is guarded with it.
-var adminPaths = []string{"/healthz", "/metrics"}
 
 // adminGuard answers the operator endpoints only from a loopback client. The
 // opt-in for a non-loopback listen widens the relay's surface, never the
@@ -272,7 +294,8 @@ var adminPaths = []string{"/healthz", "/metrics"}
 // client at all, so the guard is what keeps the admin surface local exactly
 // when the operator opted into a non-loopback listen. It wraps the mux in
 // run(), where the server is assembled; serveMux stays the pure route
-// registration.
+// registration. The guarded set is adminRoutes itself — the same table
+// serveMux registers — so the guard and the registration cannot drift.
 func adminGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isAdminPath(r.URL.Path) && !remoteIsLoopback(r.RemoteAddr) {
@@ -286,8 +309,8 @@ func adminGuard(next http.Handler) http.Handler {
 }
 
 func isAdminPath(path string) bool {
-	for _, admin := range adminPaths {
-		if path == admin {
+	for _, route := range adminRoutes {
+		if path == route.path {
 			return true
 		}
 	}
