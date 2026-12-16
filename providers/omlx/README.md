@@ -315,6 +315,37 @@ is renamed or removed.
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.
 
+### Control dashboard
+
+`dashboard/` (workspace member `gateway-dashboard`) is the native GPUI control
+dashboard for the admin surface above (ODD gateway-control-dashboard T4): a
+Rust binary that polls `GET /stats` and drives the `POST /admin/*` endpoints,
+with all UI copy in Spanish (the `/stats` key names stay English — they are a
+wire contract — and are explained in a persistent legend). It is a separate
+binary: it never runs inside the proxy, adds no port, no service and no
+credentials.
+
+Run it against a running proxy (the loopback forwarder on `:8082`):
+
+```sh
+cargo run -p gateway-dashboard                          # default: http://127.0.0.1:8082
+cargo run -p gateway-dashboard -- http://127.0.0.1:9090 # any other loopback base
+```
+
+The base URL must be loopback (`127.0.0.1`/`::1`, any port): non-loopback
+hosts, `https`, userinfo and path prefixes are refused before any socket
+opens, and the client never reads or sends an `Authorization` header.
+`GATEWAY_DASHBOARD_BASE_URL` and `GATEWAY_DASHBOARD_POLL_MS` override the
+defaults (invalid values are ignored, the default stands).
+
+Safety: destructive actions (reset, pause) require an on-screen confirmation
+before the POST; every call shows the server's effective-state response as a
+receipt; an unreachable proxy renders as an explicit "sin conexión" state,
+never as zero pressure. The dashboard is also a reusable GPUI piece — another
+GPUI app can embed `gateway_dashboard::DashboardView` with its own
+`GatewayClient` implementation (the fusion seam documented in
+`dashboard/src/lib.rs`).
+
 ## Context caps
 
 The local qwen4 model advertises a larger window on the server than this module
