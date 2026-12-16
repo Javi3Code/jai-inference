@@ -277,6 +277,37 @@ section in `/stats`).
 | `pause_rpm` | `1` | the small RPM floor the pause sets |
 | `sampler_bin` | none | the OS_monitor app the sampler shells out to; `OMLX_OS_MONITOR_BIN` overrides when unset; with neither, the sampler is unavailable and the controller stays inert |
 
+### Admin control endpoints
+
+An additive, loopback-guarded control surface on the same proxy (ODD
+gateway-control-dashboard T2, S7/S10): no new service, no new port, no
+credentials — the caller's `Authorization` is never read, and the guard is
+the loopback peer itself (`127.0.0.1`/`::1`; the listener binds
+`127.0.0.1`, the guard is the explicit backstop). Every endpoint is `POST`,
+answers locally — no lease, no upstream, never counted in `requests_total` —
+and every response reports the resulting effective state:
+`{"ok": true, "limiter": {...}, "adaptive": {...}}` (the `adaptive` section
+only when the controller is enabled). The `limiter` object carries the same
+field names `/stats` uses, with the limiter's own **effective** limits
+(`max_concurrent`, `rpm_limit` — the source of truth after any setter call),
+plus `in_use`, the admission counters (`admitted_total`, `shed_total`,
+`timed_out_total`, `shadow_blocked_total`, `wait_nanos_total`,
+`oldest_wait_ms`) and `enforced`.
+
+| Endpoint | Body | Effect |
+| --- | --- | --- |
+| `POST /admin/limits` | `{"max_concurrent": <int ≥ 1>, "max_requests_per_minute": <int ≥ 1 \| null>}` — at least one key; `null` RPM disables rate limiting | Sets the effective limits through the adapter's runtime setters. The adapter's own validation is the gate: zero concurrency and `Some(0)` RPM are refused (`400`, nothing changes), and a rejected pair rolls back whole. |
+| `POST /admin/limits/reset` | none | Restores the startup defaults from the config `limits` and clears any adaptive override: the controller's pause flags reset, and its next tick adapts from the restored limits. |
+| `POST /admin/admission/unblock` | optional `{"max_concurrent": <int ≥ 1>}` | "Desatascar la cola": raises the effective concurrency through `set_max_concurrent`, which wakes the parked waiters the new capacity admits. **Not a queue flush** — there is no queue; backpressure is blocking admission. Without a caller-supplied value the target is the configured ceiling: the adaptive band ceiling when the controller is enabled, the configured `max_concurrent` otherwise. |
+| `POST /admin/adaptive/pause` | none | Forces the controller's pause floor (concurrency 1, `pause_rpm`) and holds it until an explicit resume. Never calls `set_enforced` — the kill switch *disables* enforcement, the opposite of pausing. `409` when the controller is disabled. |
+| `POST /admin/adaptive/resume` | none | Clears the pause so the next control tick recomputes the limits from the live evidence; does not touch the limits itself. `409` when the controller is disabled. |
+
+Non-`POST` methods on an admin path are `405`; an unknown `/admin` path is
+`404`; a non-loopback peer is `403`. Errors keep the proxy's error shape
+(`{"error": {"message": ...}}`). `/healthz` and `/stats` are unchanged:
+read endpoints stay read-only and byte-identical (S9), and no config field
+is renamed or removed.
+
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.
 

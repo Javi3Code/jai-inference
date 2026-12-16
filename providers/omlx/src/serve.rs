@@ -49,7 +49,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +141,16 @@ window holds no grant>` (integer seconds, ceil for t). They are absent
 when RPM limiting is off; /healthz and /stats never carry them.
 
 The client must use the same path prefix as the upstream base URL.
+
+Loopback-guarded admin control endpoints (POST, local: no lease, no
+upstream, no credentials, never counted in requests_total):
+/admin/limits sets max_concurrent and/or max_requests_per_minute;
+/admin/limits/reset restores the configured defaults and clears any
+adaptive override; /admin/admission/unblock raises the effective
+concurrency (caller-supplied or the configured ceiling), which wakes
+parked waiters; /admin/adaptive/pause and /admin/adaptive/resume hold
+and release the adaptive controller's floor (enabled controllers only).
+Every response reports the resulting effective state.
 ";
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -428,6 +438,15 @@ fn route(
         return write_json(client, 200, &stats.snapshot());
     }
 
+    // Admin control surface (ODD gateway-control-dashboard T2, S7/S10):
+    // additive, loopback-guarded, local control operations — no lease, no
+    // upstream, no credentials, and it never counts toward the serving
+    // surface `requests_total` (the same deal /healthz and /stats keep).
+    // Every /admin path answers here; none is ever proxied upstream.
+    if bare_path.starts_with("/admin") {
+        return handle_admin(client, &mut reader, &head, config, limiter, stats, adaptive);
+    }
+
     // Unified telemetry (ODD T5, S7): every request that reaches the serving
     // surface counts toward the common requests_total, refusals included.
     stats.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -629,6 +648,261 @@ struct RequestSample {
     tok_s: Option<f64>,
 }
 
+// ── The admin control surface (ODD gateway-control-dashboard T2, S7/S10) ──
+//
+// Additive, loopback-guarded POST endpoints on the existing proxy: set
+// limits, restore defaults, unblock admission, and control the adaptive
+// controller's pause. No new service, no new port, no credentials — the
+// caller's `Authorization` is never read; the guard is the loopback peer
+// itself. Every response reports the resulting effective state through the
+// existing /stats field names (no new state store): the limiter's own
+// `Stats` is the source of truth, read at response time.
+
+/// Dispatch one `/admin` request: guard the peer and the method, read the
+/// body, run the operation, and answer with the effective state (200) or
+/// the proxy's error shape (4xx). Local only: no lease, no upstream, no
+/// serving-surface counter.
+fn handle_admin(
+    client: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    head: &http::RequestHead,
+    config: &Config,
+    limiter: &RateLimiter,
+    stats: &ProxyStats,
+    adaptive: Option<&AdaptiveController>,
+) -> Result<(), String> {
+    // S10: loopback-only. The listener binds 127.0.0.1 today; the guard is
+    // explicit so a future non-loopback bind never exposes the surface.
+    if !client
+        .peer_addr()
+        .map(|addr| peer_is_loopback(&addr))
+        .unwrap_or(false)
+    {
+        let message = "admin endpoints are loopback-only".to_string();
+        let _ = write_json(client, 403, &json!({"error": {"message": message}}));
+        return Err(message);
+    }
+    // The surface is POST-only: a GET on an admin path is a mistake, never
+    // a read endpoint (the read surface stays /healthz and /stats).
+    if head.method != "POST" {
+        let message = format!("admin endpoints accept POST only (got {})", head.method);
+        let _ = write_json(client, 405, &json!({"error": {"message": message}}));
+        return Err(message);
+    }
+    let body = match read_request_body(reader, head) {
+        Ok(body) => body,
+        Err(failure) => {
+            let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
+            return Err(failure.1);
+        }
+    };
+    let value = match parse_admin_body(body.as_deref()) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            let _ = write_json(client, status, &json!({"error": {"message": message}}));
+            return Err(message);
+        }
+    };
+    let path = head.path.split('?').next().unwrap_or("");
+    let result = match path {
+        "/admin/limits" => admin_set_limits(limiter, &value),
+        "/admin/limits/reset" => admin_reset_limits(config, limiter, adaptive),
+        "/admin/admission/unblock" => admin_unblock(config, limiter, adaptive, &value),
+        "/admin/adaptive/pause" => admin_adaptive(adaptive, true),
+        "/admin/adaptive/resume" => admin_adaptive(adaptive, false),
+        _ => {
+            let message = format!("unknown admin endpoint {path}");
+            let _ = write_json(client, 404, &json!({"error": {"message": message}}));
+            return Err(message);
+        }
+    };
+    match result {
+        Ok(()) => write_json(client, 200, &stats.admin_effective_state()),
+        Err((status, message)) => {
+            let _ = write_json(client, status, &json!({"error": {"message": message}}));
+            Err(message)
+        }
+    }
+}
+
+/// True for the loopback peers the admin surface serves: 127.0.0.0/8 and
+/// ::1. The listener binds 127.0.0.1 today; this guard is the explicit
+/// S10 backstop.
+fn peer_is_loopback(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Parse an admin request body: absent or whitespace-only is an empty
+/// object; anything else must be a JSON object.
+fn parse_admin_body(body: Option<&[u8]>) -> Result<serde_json::Value, (u16, String)> {
+    let Some(body) = body else {
+        return Ok(json!({}));
+    };
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|err| (400u16, format!("invalid JSON body: {err}")))?;
+    if !value.is_object() {
+        return Err((400, "the admin body must be a JSON object".to_string()));
+    }
+    Ok(value)
+}
+
+/// Read one optional non-negative integer member of an admin body.
+fn admin_u64_member(
+    value: &serde_json::Value,
+    key: &str,
+    what: &str,
+) -> Result<Option<usize>, (u16, String)> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Err((
+            400,
+            format!("{key} must be a positive integer (null is not accepted)"),
+        )),
+        Some(number) => {
+            let raw = number.as_u64().ok_or((
+                400u16,
+                format!("{key} must be a non-negative integer or null ({what})"),
+            ))?;
+            Ok(Some(
+                usize::try_from(raw).map_err(|_| (400u16, format!("{key} is too large")))?,
+            ))
+        }
+    }
+}
+
+/// `POST /admin/limits` — set max_concurrent and/or
+/// max_requests_per_minute. The adapter's own validation is the gate
+/// (zero concurrency and `Some(0)` RPM are refused, nothing changes); a
+/// rejected call rolls the whole thing back, so a partial pair never
+/// lands. An explicit `null` RPM disables rate limiting (the adapter's
+/// documented `None` semantics).
+fn admin_set_limits(limiter: &RateLimiter, value: &serde_json::Value) -> Result<(), (u16, String)> {
+    let concurrency = admin_u64_member(value, "max_concurrent", "concurrency")?;
+    let rpm = match value.get("max_requests_per_minute") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(number) => Some(Some(
+            number
+                .as_u64()
+                .ok_or((
+                    400u16,
+                    "max_requests_per_minute must be a non-negative integer or null".to_string(),
+                ))?
+                .try_into()
+                .map_err(|_| (400u16, "max_requests_per_minute is too large".to_string()))?,
+        )),
+    };
+    if concurrency.is_none() && rpm.is_none() {
+        return Err((
+            400,
+            "provide max_concurrent and/or max_requests_per_minute".to_string(),
+        ));
+    }
+    // The adapter validates (zero is refused, nothing changes); a rejected
+    // second setter rolls the first back, so the call is all-or-nothing.
+    let previous = limiter.stats().max_concurrent;
+    if let Some(value) = concurrency {
+        limiter
+            .set_max_concurrent(value)
+            .map_err(|err| (400u16, err.to_string()))?;
+    }
+    if let Some(value) = rpm {
+        if let Err(err) = limiter.set_max_requests_per_minute(value) {
+            let _ = limiter.set_max_concurrent(previous);
+            return Err((400u16, err.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /admin/limits/reset` — restore the startup defaults from
+/// `config.limits` (the values the limiter was built from) and clear any
+/// adaptive override: the controller's pause flags reset, and its next
+/// tick adapts from the restored limits (the limiter is the source of
+/// truth, so the restored values are never overwritten by a stale one).
+fn admin_reset_limits(
+    config: &Config,
+    limiter: &RateLimiter,
+    adaptive: Option<&AdaptiveController>,
+) -> Result<(), (u16, String)> {
+    // The configured limits passed startup validation, so the setters
+    // cannot refuse them; the 500 is a defensive backstop, never a path.
+    limiter
+        .set_max_concurrent(config.limits.max_concurrent)
+        .map_err(|err| (500u16, err.to_string()))?;
+    limiter
+        .set_max_requests_per_minute(config.limits.max_requests_per_minute)
+        .map_err(|err| (500u16, err.to_string()))?;
+    if let Some(controller) = adaptive {
+        controller.manual_resume();
+    }
+    Ok(())
+}
+
+/// `POST /admin/admission/unblock` — "desatascar la cola": raise the
+/// effective concurrency through `set_max_concurrent`, which signals the
+/// parked waiters the new capacity admits. There is no queue to flush:
+/// backpressure is blocking admission, and raising the limit is what
+/// releases it. With no caller-supplied value the target is the configured
+/// ceiling — the adaptive band ceiling when the controller is enabled, the
+/// configured `max_concurrent` otherwise.
+fn admin_unblock(
+    config: &Config,
+    limiter: &RateLimiter,
+    adaptive: Option<&AdaptiveController>,
+    value: &serde_json::Value,
+) -> Result<(), (u16, String)> {
+    let ceiling = adaptive
+        .map(|controller| controller.concurrency_ceiling())
+        .unwrap_or(config.limits.max_concurrent);
+    let target = match value.get("max_concurrent") {
+        None | Some(serde_json::Value::Null) => ceiling,
+        Some(number) => {
+            let raw = number.as_u64().ok_or((
+                400u16,
+                "max_concurrent must be a positive integer".to_string(),
+            ))?;
+            let target = usize::try_from(raw)
+                .map_err(|_| (400u16, "max_concurrent is too large".to_string()))?;
+            if target == 0 {
+                return Err((400, "max_concurrent must be at least 1".to_string()));
+            }
+            target
+        }
+    };
+    limiter
+        .set_max_concurrent(target)
+        .map_err(|err| (400u16, err.to_string()))?;
+    Ok(())
+}
+
+/// `POST /admin/adaptive/pause` and `/admin/adaptive/resume` — the
+/// controller's manual pause control. Pause forces the controller's floor
+/// (concurrency 1, the pause RPM) and holds it until an explicit resume:
+/// it never calls `set_enforced` (the kill switch that DISABLES
+/// enforcement — the opposite of pausing). Resume clears the pause so the
+/// next control tick recomputes the limits from the live evidence; it does
+/// not touch the limits itself. Both only mean something with the
+/// controller enabled: without one they refuse with 409.
+fn admin_adaptive(adaptive: Option<&AdaptiveController>, pause: bool) -> Result<(), (u16, String)> {
+    let Some(controller) = adaptive else {
+        return Err((
+            409,
+            "adaptive overload control is not enabled; there is no controller to control"
+                .to_string(),
+        ));
+    };
+    if pause {
+        controller.manual_pause();
+    } else {
+        controller.manual_resume();
+    }
+    Ok(())
+}
+
 /// The live aggregates behind GET /stats: counters plus a bounded recent
 /// window of samples. Everything is in-memory and metadata-only — bodies,
 /// headers and credentials never enter it.
@@ -797,6 +1071,35 @@ impl ProxyStats {
         });
         // The adaptive section (S4/T4): additive, present only when the
         // controller is opted in. Disabled means byte-identical /stats.
+        if let Some(controller) = &self.adaptive {
+            value["adaptive"] = controller.snapshot_section();
+        }
+        value
+    }
+
+    /// The effective state every admin response reports (S10): the same
+    /// field names the `/stats` `limiter` section uses, but carrying the
+    /// limiter's own effective limits — the source of truth after any
+    /// setter call — plus the adaptive section when the controller is
+    /// enabled. No new state store: every value is read from the limiter
+    /// snapshot and the proxy's own counters at response time.
+    fn admin_effective_state(&self) -> serde_json::Value {
+        let limiter_stats = self.limiter.stats();
+        let mut value = json!({
+            "ok": true,
+            "limiter": {
+                "in_use": self.in_use.load(Ordering::Relaxed),
+                "max_concurrent": limiter_stats.max_concurrent,
+                "admitted_total": limiter_stats.admitted_total,
+                "shed_total": limiter_stats.shed_total,
+                "timed_out_total": limiter_stats.timed_out_total,
+                "shadow_blocked_total": limiter_stats.shadow_blocked_total,
+                "wait_nanos_total": limiter_stats.wait_nanos_total,
+                "oldest_wait_ms": limiter_stats.oldest_wait.map(|wait| wait.as_millis() as u64),
+                "enforced": self.limiter.is_enforced(),
+                "rpm_limit": limiter_stats.rpm_limit,
+            },
+        });
         if let Some(controller) = &self.adaptive {
             value["adaptive"] = controller.snapshot_section();
         }
@@ -1133,6 +1436,9 @@ struct ControllerState {
     extreme_count: u32,
     /// True while admissions are paused at the floor.
     paused: bool,
+    /// True while a manual admin pause holds the floor: the control loop
+    /// neither adapts nor lifts it until an explicit resume.
+    manual_paused: bool,
     /// Wall ms of the last control tick (the interval gate).
     last_run_ms: Option<u64>,
     /// Control ticks executed (scored samples). An unknown sample is no
@@ -1248,6 +1554,11 @@ impl AdaptiveController {
     /// and the limits never change (S10: unknown never fabricates high or
     /// low pressure).
     fn run(&self, state: &mut ControllerState, sample: &PressureSample, stats: &ProxyStats) {
+        // A manual admin pause holds the floor until an explicit resume:
+        // the control loop neither adapts nor lifts it on its own.
+        if state.manual_paused {
+            return;
+        }
         if sample.is_unknown() {
             return;
         }
@@ -1408,6 +1719,36 @@ impl AdaptiveController {
 
     fn concurrency_floor(&self) -> usize {
         (self.base_concurrent * self.config.floor_percent / 100).max(1)
+    }
+
+    /// Manual pause (admin surface, ODD gateway-control-dashboard T2):
+    /// force the controller's pause floor — concurrency 1, RPM the pause
+    /// floor — and hold it until an explicit resume. Mirrors the
+    /// extreme-pressure pause exactly, and deliberately never touches
+    /// `set_enforced`: the kill switch DISABLES enforcement (every later
+    /// acquire takes the shadow path), the opposite of pausing.
+    fn manual_pause(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.paused = true;
+        state.manual_paused = true;
+        let rpm = self
+            .limiter
+            .stats()
+            .rpm_limit
+            .map(|_| self.config.pause_rpm.max(1));
+        self.apply(1, rpm);
+    }
+
+    /// Manual resume (admin surface, ODD gateway-control-dashboard T2):
+    /// clear the pause so the next control tick recomputes the limits from
+    /// the live evidence. The limits are not touched here — the
+    /// controller's next tick reads the limiter's effective limits (the
+    /// source of truth) and adapts from there.
+    fn manual_resume(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.paused = false;
+        state.manual_paused = false;
+        state.extreme_count = 0;
     }
 
     fn concurrency_ceiling(&self) -> usize {
@@ -4009,5 +4350,523 @@ mod tests {
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_file(dir.join("fake-osmonitor.sh.count"));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // ── ODD gateway-control-dashboard T2 (S7/S9/S10): the admin control
+    // surface — additive, loopback-guarded POST endpoints on the existing
+    // proxy. Every assertion reads the OBSERVABLE state: the limiter's
+    // effective limits through `Stats`, the /stats snapshot, and the
+    // endpoint responses themselves.
+
+    /// The shapes the admin test helpers hand back: one admin response
+    /// (status, headers, body), the same plus the route's own result, and
+    /// the same plus the route's join handle — the unblock test needs the
+    /// unjoined variant because it must release its held lease before
+    /// joining (the route frame blocks on that lease until it does).
+    type AdminReply = (u16, Vec<(String, String)>, String);
+    type AdminRouteResult = (u16, Vec<(String, String)>, String, Result<(), String>);
+    type AdminRouteHandle = (
+        u16,
+        Vec<(String, String)>,
+        String,
+        std::thread::JoinHandle<Result<(), String>>,
+    );
+
+    /// POST one admin request (path + optional JSON body) on the
+    /// proxy-side stream and read the whole response. A bounded read
+    /// timeout keeps a request that never gets an answer (a proxy path that
+    /// blocks, e.g. before the admin surface exists) from hanging the test.
+    fn admin_request(client: &mut TcpStream, path: &str, body: Option<&str>) -> AdminReply {
+        let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+        let body = body.unwrap_or("");
+        let _ = client.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        );
+        let _ = client.flush();
+        read_response(client)
+    }
+
+    /// Run one `route` frame against a connected client pair and issue one
+    /// admin request, returning the response plus the route's own result.
+    /// The limiter, the stats and the optional controller are the
+    /// observable surface the assertions read.
+    fn admin_route_call(
+        config: Config,
+        limiter: Arc<RateLimiter>,
+        stats: Arc<ProxyStats>,
+        adaptive: Option<Arc<AdaptiveController>>,
+        path: &str,
+        body: Option<&str>,
+    ) -> AdminRouteResult {
+        let (mut client, server) = client_pair();
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                None,
+                adaptive.as_deref(),
+            )
+        });
+        let (status, headers, text) = admin_request(&mut client, path, body);
+        let route_result = handle.join().expect("the route thread must not panic");
+        (status, headers, text, route_result)
+    }
+
+    /// Like `admin_route_call`, but returns the route thread's join handle
+    /// without joining: the caller decides when the route frame may finish
+    /// (the unblock test must release its held lease first, or the route —
+    /// blocked on that lease before the admin surface exists — never ends).
+    fn admin_route_call_unjoined(
+        config: Config,
+        limiter: Arc<RateLimiter>,
+        stats: Arc<ProxyStats>,
+        adaptive: Option<Arc<AdaptiveController>>,
+        path: &str,
+        body: Option<&str>,
+    ) -> AdminRouteHandle {
+        let (mut client, server) = client_pair();
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                None,
+                adaptive.as_deref(),
+            )
+        });
+        let (status, headers, text) = admin_request(&mut client, path, body);
+        (status, headers, text, handle)
+    }
+
+    /// (a) `POST /admin/limits` changes the effective limiter state and the
+    /// response reports it; the read endpoints keep their own shape (S9).
+    #[test]
+    fn admin_limits_sets_the_effective_limits_and_reports_them() {
+        let limiter = Arc::new(limiter(2));
+        let config = test_config(start_stub_upstream());
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let (status, _headers, body, route_result) = admin_route_call(
+            config,
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/limits",
+            Some(r#"{"max_concurrent":4,"max_requests_per_minute":10}"#),
+        );
+        assert_eq!(status, 200, "the limits call is answered: {body}");
+        route_result.expect("the route succeeds");
+        // The effective state moved — the limiter is the source of truth.
+        assert_eq!(limiter.stats().max_concurrent, 4);
+        assert_eq!(limiter.stats().rpm_limit, Some(10));
+        // The response reports the resulting effective state.
+        let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["limiter"]["max_concurrent"], 4);
+        assert_eq!(response["limiter"]["rpm_limit"], 10);
+        assert_eq!(response["limiter"]["in_use"], 0);
+        // S9: /stats is unchanged — it still reports the configured limit.
+        let snap = stats.snapshot();
+        assert_eq!(snap["limiter"]["max_concurrent"], 2);
+        assert!(snap.get("adaptive").is_none());
+    }
+
+    /// (e) Invalid values are rejected without changing state: zero
+    /// concurrency, `Some(0)` RPM, a valid concurrency paired with an
+    /// invalid RPM (the whole call rolls back), an empty object and junk.
+    #[test]
+    fn admin_limits_rejects_invalid_values_without_changing_state() {
+        let limiter = Arc::new(adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(2)
+                .slot_ttl(Duration::from_secs(600))
+                .max_requests_per_minute(30)
+                .try_build()
+                .expect("valid test configuration"),
+        ));
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let call = |body: Option<&str>| {
+            admin_route_call(
+                test_config(start_stub_upstream()),
+                Arc::clone(&limiter),
+                Arc::clone(&stats),
+                None,
+                "/admin/limits",
+                body,
+            )
+        };
+        // Zero concurrency: refused, nothing changes.
+        let (status, _headers, body, route_result) = call(Some(r#"{"max_concurrent":0}"#));
+        assert_eq!(status, 400, "zero concurrency is refused: {body}");
+        assert!(route_result.is_err());
+        assert_eq!(limiter.stats().max_concurrent, 2);
+        assert_eq!(limiter.stats().rpm_limit, Some(30));
+        // Some(0) RPM: refused, nothing changes.
+        let (status, _headers, body, _) = call(Some(r#"{"max_requests_per_minute":0}"#));
+        assert_eq!(status, 400, "Some(0) RPM is refused: {body}");
+        assert_eq!(limiter.stats().rpm_limit, Some(30));
+        // A valid concurrency paired with an invalid RPM: the whole call is
+        // refused and the concurrency change rolls back.
+        let (status, _headers, body, _) =
+            call(Some(r#"{"max_concurrent":8,"max_requests_per_minute":0}"#));
+        assert_eq!(status, 400, "the paired call is refused: {body}");
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            2,
+            "the rejected call left nothing behind"
+        );
+        // Neither key, and junk: refused.
+        assert_eq!(call(Some("{}")).0, 400);
+        assert_eq!(call(Some("not json")).0, 400);
+        assert_eq!(limiter.stats().max_concurrent, 2);
+        assert_eq!(limiter.stats().rpm_limit, Some(30));
+    }
+
+    /// (b) `POST /admin/limits/reset` restores the startup defaults from
+    /// `config.limits` — including clearing an adaptive override.
+    #[test]
+    fn admin_limits_reset_restores_the_configured_defaults() {
+        let limiter = Arc::new(adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(6)
+                .slot_ttl(Duration::from_secs(600))
+                .max_requests_per_minute(30)
+                .try_build()
+                .expect("valid test configuration"),
+        ));
+        let mut config = test_config(start_stub_upstream());
+        config.limits.max_concurrent = 6;
+        config.limits.max_requests_per_minute = Some(30);
+        let stats = Arc::new(ProxyStats::new(6, None, Arc::clone(&limiter)));
+        // An adaptive override drifted the effective limits away.
+        limiter.set_max_concurrent(1).expect("valid");
+        limiter.set_max_requests_per_minute(Some(2)).expect("valid");
+        let (status, _headers, body, route_result) = admin_route_call(
+            config,
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/limits/reset",
+            None,
+        );
+        assert_eq!(status, 200, "the reset is answered: {body}");
+        route_result.expect("the route succeeds");
+        assert_eq!(limiter.stats().max_concurrent, 6, "the configured default");
+        assert_eq!(
+            limiter.stats().rpm_limit,
+            Some(30),
+            "the configured default"
+        );
+        let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["limiter"]["max_concurrent"], 6);
+        assert_eq!(response["limiter"]["rpm_limit"], 30);
+    }
+
+    /// (c) `POST /admin/admission/unblock` raises the concurrency via the
+    /// setter, which wakes the parked waiters — the "desatascar la cola"
+    /// operation. It is NOT a queue flush: there is no queue, backpressure
+    /// is blocking admission.
+    #[test]
+    fn admin_admission_unblock_wakes_a_parked_waiter() {
+        let limiter = Arc::new(limiter(1));
+        let config = test_config(start_stub_upstream());
+        let stats = Arc::new(ProxyStats::new(1, None, Arc::clone(&limiter)));
+        let holder = limiter.acquire().expect("the first lease");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let parked = Arc::clone(&limiter);
+        let waiter = std::thread::spawn(move || {
+            let _lease = parked.acquire().expect("admitted after the unblock");
+            tx.send(()).expect("the wake signal reaches the test");
+        });
+        // Give the waiter a moment to park.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(limiter.stats().waiting, 1, "the waiter is parked");
+        let (status, _headers, body, route_handle) = admin_route_call_unjoined(
+            config,
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/admission/unblock",
+            Some(r#"{"max_concurrent":2}"#),
+        );
+        // Release the held lease whatever the outcome, so the route frame
+        // (blocked on this lease before the admin surface exists) and the
+        // parked waiter always finish — the test never hangs on a missing
+        // endpoint, it fails.
+        drop(holder);
+        let route_result = route_handle
+            .join()
+            .expect("the route thread must not panic");
+        assert_eq!(status, 200, "the unblock is answered: {body}");
+        route_result.expect("the route succeeds");
+        // The parked waiter woke: the setter signalled it.
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the parked waiter wakes");
+        assert_eq!(limiter.stats().max_concurrent, 2);
+        // The response reports in_use/max and the admission counters.
+        let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+        assert_eq!(response["limiter"]["max_concurrent"], 2);
+        assert!(response["limiter"]["in_use"].is_number());
+        assert!(response["limiter"]["admitted_total"].is_number());
+        assert!(response["limiter"]["shed_total"].is_number());
+        assert!(response["limiter"]["timed_out_total"].is_number());
+        waiter.join().expect("the waiter thread must not panic");
+    }
+
+    /// (c) With no caller-supplied value, unblock raises to the configured
+    /// ceiling: the adaptive band ceiling when the controller is enabled,
+    /// the configured `max_concurrent` otherwise.
+    #[test]
+    fn admin_admission_unblock_defaults_to_the_configured_ceiling() {
+        // Without adaptive: the configured limit.
+        let limiter = Arc::new(limiter(4));
+        let mut config = test_config(start_stub_upstream());
+        config.limits.max_concurrent = 4;
+        let stats = Arc::new(ProxyStats::new(4, None, Arc::clone(&limiter)));
+        limiter.set_max_concurrent(1).expect("valid");
+        let (status, _headers, body, route_result) = admin_route_call(
+            config,
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/admission/unblock",
+            None,
+        );
+        assert_eq!(status, 200, "the unblock is answered: {body}");
+        route_result.expect("the route succeeds");
+        assert_eq!(limiter.stats().max_concurrent, 4, "the configured ceiling");
+        let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+        assert_eq!(response["limiter"]["max_concurrent"], 4);
+
+        // With adaptive: the band ceiling (150% of the configured 8 = 12).
+        let ControllerHarness {
+            limiter: limiter2,
+            stats: stats2,
+            controller: controller2,
+            ..
+        } = controller_harness(8, None, vec![calm_sample()]);
+        limiter2.set_max_concurrent(1).expect("valid");
+        let (status, _headers, _body, route_result) = admin_route_call(
+            test_config(start_stub_upstream()),
+            Arc::clone(&limiter2),
+            Arc::clone(&stats2),
+            Some(Arc::clone(&controller2)),
+            "/admin/admission/unblock",
+            None,
+        );
+        assert_eq!(status, 200);
+        route_result.expect("the route succeeds");
+        assert_eq!(
+            limiter2.stats().max_concurrent,
+            12,
+            "the adaptive band ceiling"
+        );
+    }
+
+    /// (d) `POST /admin/adaptive/pause` forces the controller's floor
+    /// (concurrency 1, pause_rpm) WITHOUT calling `set_enforced` — the kill
+    /// switch stays on — and `/admin/adaptive/resume` clears the pause so
+    /// the next tick recomputes. A reset clears the adaptive override too.
+    #[test]
+    fn admin_adaptive_pause_floors_without_the_kill_switch_and_resume_recomputes() {
+        let ControllerHarness {
+            limiter,
+            stats,
+            controller,
+            clock,
+            sampler: _sampler,
+        } = controller_harness(8, Some(60), vec![calm_sample()]);
+        let call = |path: &str| {
+            // The configured defaults the reset endpoint restores: the same
+            // values the harness limiter was built from.
+            let mut config = test_config(start_stub_upstream());
+            config.limits.max_concurrent = 8;
+            config.limits.max_requests_per_minute = Some(60);
+            admin_route_call(
+                config,
+                Arc::clone(&limiter),
+                Arc::clone(&stats),
+                Some(Arc::clone(&controller)),
+                path,
+                None,
+            )
+        };
+        // Pause: the floor band, the kill switch untouched.
+        let (status, _headers, body, route_result) = call("/admin/adaptive/pause");
+        assert_eq!(status, 200, "the pause is answered: {body}");
+        route_result.expect("the route succeeds");
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            1,
+            "the pause floors concurrency"
+        );
+        assert_eq!(limiter.stats().rpm_limit, Some(1), "the pause floors RPM");
+        assert!(limiter.is_enforced(), "pause NEVER flips the kill switch");
+        let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+        assert_eq!(
+            response["adaptive"]["paused"], true,
+            "the response reports the adaptive state"
+        );
+        assert_eq!(stats.snapshot()["adaptive"]["paused"], true);
+        // A manual pause holds: the control loop does not lift it on its own.
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(limiter.stats().max_concurrent, 1, "the manual pause holds");
+        // Resume: the flag clears; the limits stay until the next tick.
+        let (status, _headers, body, route_result) = call("/admin/adaptive/resume");
+        assert_eq!(status, 200, "the resume is answered: {body}");
+        route_result.expect("the route succeeds");
+        assert_eq!(stats.snapshot()["adaptive"]["paused"], false);
+        assert!(limiter.is_enforced());
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            1,
+            "resume does not touch the limits"
+        );
+        // The next tick recomputes from the live evidence (calm: +1 step,
+        // clamped up to the floor band — 50% of the configured 8).
+        clock.advance(5_000);
+        controller.tick(&stats);
+        assert_eq!(
+            limiter.stats().max_concurrent,
+            4,
+            "the loop recomputes to the floor band after resume"
+        );
+        // A reset restores the configured defaults and clears the override.
+        let (status, _headers, _body, route_result) = call("/admin/limits/reset");
+        assert_eq!(status, 200);
+        route_result.expect("the route succeeds");
+        assert_eq!(limiter.stats().max_concurrent, 8);
+        assert_eq!(limiter.stats().rpm_limit, Some(60));
+        assert_eq!(stats.snapshot()["adaptive"]["paused"], false);
+    }
+
+    /// The adaptive endpoints only mean something with the controller
+    /// enabled: without one they refuse (409) and touch nothing.
+    #[test]
+    fn admin_adaptive_endpoints_refuse_when_the_controller_is_disabled() {
+        let limiter = Arc::new(limiter(8));
+        let stats = Arc::new(ProxyStats::new(8, None, Arc::clone(&limiter)));
+        for path in ["/admin/adaptive/pause", "/admin/adaptive/resume"] {
+            let (status, _headers, body, route_result) = admin_route_call(
+                test_config(start_stub_upstream()),
+                Arc::clone(&limiter),
+                Arc::clone(&stats),
+                None,
+                path,
+                None,
+            );
+            assert_eq!(status, 409, "{path} refuses without a controller: {body}");
+            assert!(
+                body.contains("adaptive"),
+                "the refusal names the condition: {body}"
+            );
+            assert!(route_result.is_err());
+        }
+        assert_eq!(limiter.stats().max_concurrent, 8);
+        assert!(limiter.is_enforced());
+    }
+
+    /// The admin surface answers locally and never proxies: a non-POST
+    /// method is 405, an unknown admin path is 404 — neither reaches the
+    /// upstream, and neither changes state.
+    #[test]
+    fn admin_surface_guards_method_and_path() {
+        let limiter = Arc::new(limiter(2));
+        let config = test_config(start_stub_upstream());
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        // GET on an admin path: 405, nothing changes.
+        let (mut client, server) = client_pair();
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                None,
+                None,
+            )
+        });
+        let _ = client.write_all(b"GET /admin/limits HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let _ = client.flush();
+        let (status, _headers, body) = read_response(&client);
+        assert_eq!(status, 405, "GET on an admin path is refused: {body}");
+        assert!(handle
+            .join()
+            .expect("the route thread must not panic")
+            .is_err());
+        assert_eq!(limiter.stats().max_concurrent, 2);
+        // Unknown admin path: 404.
+        let (status, _headers, body, route_result) = admin_route_call(
+            test_config(start_stub_upstream()),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/nope",
+            None,
+        );
+        assert_eq!(status, 404, "an unknown admin path is refused: {body}");
+        assert!(route_result.is_err());
+    }
+
+    /// The S10 loopback guard predicate: 127.0.0.0/8 and ::1 pass; every
+    /// other peer is refused. The listener binds 127.0.0.1 today; this is
+    /// the explicit backstop.
+    #[test]
+    fn the_admin_loopback_guard_accepts_only_loopback_peers() {
+        let loopback = |octets: [u8; 4]| SocketAddr::from((octets, 4321));
+        assert!(peer_is_loopback(&loopback([127, 0, 0, 1])));
+        assert!(peer_is_loopback(&loopback([127, 8, 3, 9])));
+        assert!(!peer_is_loopback(&loopback([192, 168, 1, 7])));
+        assert!(!peer_is_loopback(&loopback([10, 0, 0, 7])));
+        assert!(!peer_is_loopback(&loopback([0, 0, 0, 0])));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4321));
+        assert!(peer_is_loopback(&v6));
+    }
+
+    /// Admin calls are control-plane, not serving-surface: they never count
+    /// toward `requests_total`/`requests_served`, never take a lease and
+    /// never touch the upstream — the same deal /healthz and /stats keep.
+    #[test]
+    fn admin_calls_never_touch_the_serving_surface_counters() {
+        let limiter = Arc::new(limiter(2));
+        let config = test_config(start_stub_upstream());
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let (status, _headers, _body, route_result) = admin_route_call(
+            config,
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            None,
+            "/admin/limits",
+            Some(r#"{"max_concurrent":3}"#),
+        );
+        assert_eq!(status, 200);
+        route_result.expect("the route succeeds");
+        let snap = stats.snapshot();
+        assert_eq!(snap["common"]["requests_total"], 0);
+        assert_eq!(snap["requests_served"], 0);
+        assert_eq!(snap["errors"], 0);
+        assert_eq!(limiter.stats().admitted_total, 0, "no lease was taken");
     }
 }
