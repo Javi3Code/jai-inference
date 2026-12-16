@@ -17,7 +17,9 @@
 //! appends one metadata-only JSON line per forwarded request (never bodies,
 //! headers or credentials). `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
-//! window plus the limiter snapshot. Every response that reached the limiter
+//! window plus the limiter snapshot plus the common metric section (the
+//! unified-telemetry names both proxies share: `requests_total`,
+//! `requests_failed_total`, `requests_rejected_total`). Every response that reached the limiter
 //! carries backpressure headers — `X-Omlx-Queue-Wait-Ms` (milliseconds the
 //! request blocked acquiring a lease, 0 when it did not queue) and
 //! `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`) — so an agent can tell
@@ -93,8 +95,11 @@ request fully read to the first upstream response body byte) and
 tok/s over the last 64 forwarded requests, plus the limiter
 snapshot (in_use/max_concurrent, the adapter counters — admitted,
 shed, timed out, shadow-blocked, wait nanos, oldest wait ms — and
-the kill-switch state) and the token reservation
-(reserved/max_tokens_per_minute). Bodies are never exposed.
+the kill-switch state), the token reservation
+(reserved/max_tokens_per_minute) and the common metric section
+(requests_total, requests_failed_total, requests_rejected_total —
+the unified-telemetry names both proxies share).
+Bodies are never exposed.
 
 Every response that reached the limiter carries two backpressure headers:
 `X-Omlx-Queue-Wait-Ms` (milliseconds the request blocked in admission —
@@ -350,6 +355,10 @@ fn route(
         return write_json(client, 200, &stats.snapshot());
     }
 
+    // Unified telemetry (ODD T5, S7): every request that reaches the serving
+    // surface counts toward the common requests_total, refusals included.
+    stats.requests_total.fetch_add(1, Ordering::Relaxed);
+
     let body = match read_request_body(&mut reader, &head) {
         Ok(body) => body,
         Err(failure) => {
@@ -542,6 +551,11 @@ struct RequestSample {
 struct ProxyStats {
     requests_served: AtomicU64,
     errors: AtomicU64,
+    /// Unified telemetry (ODD gateway-production-readiness T5, S7): every
+    /// request that reaches the serving surface counts here, refusals
+    /// included — the common `requests_total`. `/healthz` and `/stats` answer
+    /// before it, the same deal the nan relay keeps for its admin endpoints.
+    requests_total: AtomicU64,
     /// Requests currently holding or waiting for a lease. The adapter exposes
     /// no occupancy read, so the proxy counts its own frames.
     in_use: AtomicUsize,
@@ -564,6 +578,7 @@ impl ProxyStats {
         Self {
             requests_served: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            requests_total: AtomicU64::new(0),
             in_use: AtomicUsize::new(0),
             max_concurrent,
             limiter,
@@ -617,6 +632,14 @@ impl ProxyStats {
         json!({
             "requests_served": self.requests_served.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
+            // The common metric names (unified telemetry, ODD T5/S7): the
+            // same data the fields above report, under the names both proxies
+            // share. Additive — nothing above is renamed or removed.
+            "common": {
+                "requests_total": self.requests_total.load(Ordering::Relaxed),
+                "requests_failed_total": self.errors.load(Ordering::Relaxed),
+                "requests_rejected_total": limiter_stats.shed_total + limiter_stats.timed_out_total,
+            },
             "window": {
                 "count": count,
                 "avg_ttft_ms": avg_ttft,
@@ -1570,6 +1593,49 @@ mod tests {
         assert_eq!(snap["limiter"]["admitted_total"], 2);
         assert_eq!(snap["limiter"]["shadow_blocked_total"], 1);
         assert_eq!(snap["limiter"]["enforced"], true);
+    }
+
+    /// Unified telemetry (ODD gateway-production-readiness T5, S7): the
+    /// `/stats` snapshot carries the common metric names in a `common`
+    /// section, mapped from the same data the existing fields report.
+    /// Additive: every pre-existing field keeps its own value.
+    #[test]
+    fn the_stats_snapshot_carries_the_common_metric_names() {
+        let stats = proxy_stats(4, None);
+        stats.error();
+        let snap = stats.snapshot();
+        let common = &snap["common"];
+        assert!(
+            !common.is_null(),
+            "the /stats snapshot must carry the common metric section"
+        );
+        assert_eq!(common["requests_total"], 0);
+        assert_eq!(common["requests_failed_total"], 1);
+        assert_eq!(common["requests_rejected_total"], 0);
+        // Additive: the existing fields still report the same data.
+        assert_eq!(snap["errors"], 1);
+        assert_eq!(snap["requests_served"], 0);
+    }
+
+    /// The common rejected count follows the limiter's own shed and timeout
+    /// counters: a shed lease refusal is a proxy refusal, not an upstream
+    /// failure.
+    #[test]
+    fn the_common_rejected_count_follows_the_limiter_sheds() {
+        let limiter = Arc::new(adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(1)
+                .slot_ttl(Duration::from_secs(600))
+                .max_waiters(0)
+                .try_build()
+                .expect("valid test configuration"),
+        ));
+        let stats = ProxyStats::new(1, None, Arc::clone(&limiter));
+        let _holder = acquire_lease(&limiter).expect("first lease");
+        let _refusal = acquire_lease(&limiter).expect_err("the second lease must be shed");
+        let snap = stats.snapshot();
+        assert_eq!(snap["common"]["requests_rejected_total"], 1);
+        assert_eq!(snap["limiter"]["shed_total"], 1);
     }
 
     #[test]

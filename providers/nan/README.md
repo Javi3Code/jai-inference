@@ -198,6 +198,14 @@ answered with `429` or any `5xx`, not `402`/`404`),
 sent with a live request context) and `nan_proxy_stream_client_left_total`
 (stream ended because the caller left before the body did).
 
+The common metric names (unified telemetry, ODD T5) are exposed next to them,
+mapped from the same counters: `requests_total` (= `nan_proxy_requests_total`),
+`requests_failed_total` (the three refusal counters plus the two upstream
+failure counters) and `requests_rejected_total` (the three refusal counters).
+Every existing name keeps its own line; nothing is renamed. Token totals and
+request duration are not in the common set: this proxy keeps no cumulative
+token or duration counter — per-request values live in the usage log.
+
 ## Running it in a sandbox
 
 Never point this at your live installation or at the real API while developing:

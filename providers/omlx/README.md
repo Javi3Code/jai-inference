@@ -167,7 +167,12 @@ headers and credentials are never logged.
   requests), the limiter snapshot — `in_use`, `max_concurrent`, plus the
   adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
   `shadow_blocked_total`, `wait_nanos_total`, `oldest_wait_ms` and
-  `enforced` (the kill-switch state) — and the token reservation.
+  `enforced` (the kill-switch state) — and the token reservation. The
+  `common` section carries the unified-telemetry names both proxies share:
+  `requests_total` (every request that reached the serving surface, refusals
+  included), `requests_failed_total` (the `errors` counter) and
+  `requests_rejected_total` (limiter `shed_total` + `timed_out_total`).
+  Additive: every pre-existing field keeps its own value.
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 `limits` > defaults (`max_concurrent: 16`, no RPM cap, no token cap, `slot_ttl:

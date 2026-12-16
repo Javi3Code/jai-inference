@@ -283,6 +283,18 @@ func metricsHandler(service *relay.Server) http.HandlerFunc {
 		// A client departure is not upstream distress: it moves its own
 		// counter and never nan_proxy_stream_interrupted_total.
 		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
+		// The common metric names (unified telemetry, ODD T5/S7): the same
+		// data as the counters above, under the names both proxies share.
+		// Additive — every existing name keeps its own line. The mapping is
+		// documented in this README and in the nan-master skill.
+		fmt.Fprintf(w, "requests_total %d\n", service.Metrics.Requests.Load())
+		// Failed = every refusal plus every upstream failure. The upstream
+		// counters count forwarded attempts, so a retried request can move
+		// this line more than once; the documented caveat says so.
+		fmt.Fprintf(w, "requests_failed_total %d\n", service.Metrics.RejectedBusy.Load()+service.Metrics.RejectedRate.Load()+service.Metrics.RejectedBudget.Load()+service.Metrics.UpstreamTransportFailures.Load()+service.Metrics.UpstreamErrorResponses.Load())
+		// Rejected = the proxy's own refusals before forwarding: rate,
+		// concurrency and budget alike.
+		fmt.Fprintf(w, "requests_rejected_total %d\n", service.Metrics.RejectedBusy.Load()+service.Metrics.RejectedRate.Load()+service.Metrics.RejectedBudget.Load())
 	}
 }
 

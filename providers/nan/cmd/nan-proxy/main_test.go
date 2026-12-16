@@ -253,6 +253,87 @@ func TestMetricsSplitUpstreamFailureContract(t *testing.T) {
 	}
 }
 
+// metricValue reads one metric line from a Prometheus body and returns its
+// value as a string. The match is line-anchored on the name, so a common name
+// never matches a longer nan_proxy_* name that ends with it.
+func metricValue(t *testing.T, body, name string) string {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		if rest, ok := strings.CutPrefix(line, name+" "); ok {
+			return rest
+		}
+	}
+	t.Fatalf("/metrics must expose %q, got:\n%s", name, body)
+	return ""
+}
+
+// TestMetricsExposeTheCommonMetricNames pins the unified-telemetry contract
+// (ODD gateway-production-readiness T5, S7): /metrics exposes the common
+// metric names next to the nan_proxy_* counters, mapped from the same data.
+// Additive: every existing name keeps its own line.
+func TestMetricsExposeTheCommonMetricNames(t *testing.T) {
+	t.Run("served and upstream-failed requests", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream"}}`))
+		}))
+		defer upstream.Close()
+
+		mux := wiringMux(t, upstream)
+		for i := 0; i < 2; i++ {
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+			if recorder.Code != http.StatusInternalServerError {
+				t.Fatalf("the 500 must pass through, got %d", recorder.Code)
+			}
+		}
+
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		body := recorder.Body.String()
+		if got := metricValue(t, body, "requests_total"); got != "2" {
+			t.Fatalf("requests_total must be 2, got %q", got)
+		}
+		if got := metricValue(t, body, "requests_failed_total"); got != "2" {
+			t.Fatalf("requests_failed_total must be 2, got %q", got)
+		}
+		if got := metricValue(t, body, "requests_rejected_total"); got != "0" {
+			t.Fatalf("requests_rejected_total must be 0, got %q", got)
+		}
+		// Additive: the existing counter keeps its own line.
+		if got := metricValue(t, body, "nan_proxy_requests_total"); got != "2" {
+			t.Fatalf("nan_proxy_requests_total must still be exposed, got %q", got)
+		}
+	})
+
+	t.Run("a rate refusal counts as rejected and failed", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer upstream.Close()
+
+		// One request per minute: the second is refused by the rate budget.
+		mux := meteringMux(t, artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":1,"slotTtlSecs":300}`), "", upstream)
+		for i := 0; i < 2; i++ {
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		}
+
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		body := recorder.Body.String()
+		if got := metricValue(t, body, "requests_total"); got != "2" {
+			t.Fatalf("requests_total must be 2, got %q", got)
+		}
+		if got := metricValue(t, body, "requests_rejected_total"); got != "1" {
+			t.Fatalf("requests_rejected_total must be 1, got %q", got)
+		}
+		if got := metricValue(t, body, "requests_failed_total"); got != "1" {
+			t.Fatalf("requests_failed_total must be 1, got %q", got)
+		}
+	})
+}
+
 // TestNonLoopbackListenNeedsExplicitOptIn pins the edge guard: a --listen
 // address that is not loopback is refused at startup unless the operator
 // opted in with NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN, mirroring omlx's
