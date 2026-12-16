@@ -18,6 +18,7 @@
 //! guarantee it wakes and admits — the composition cannot deadlock.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,11 @@ use std::time::{Duration, Instant};
 /// deque order is also expiry order).
 pub(crate) struct SlidingWindow {
     grants: Mutex<VecDeque<(Instant, u32)>>,
-    limit: usize,
+    /// S4 runtime limit: the budget of units per window, changeable at
+    /// runtime via [`SlidingWindow::set_limit`]. Atomic so a limit change
+    /// is visible to every reader immediately; the grants themselves stay
+    /// behind the mutex below.
+    limit: AtomicUsize,
     window: Duration,
 }
 
@@ -41,9 +46,20 @@ impl SlidingWindow {
     pub(crate) fn new(limit: usize, window: Duration) -> Self {
         Self {
             grants: Mutex::new(VecDeque::with_capacity(limit)),
-            limit,
+            limit: AtomicUsize::new(limit),
             window,
         }
+    }
+
+    /// S4 runtime limit setter: change the admission limit (units of weight
+    /// per window) at runtime. The grants already inside the window are
+    /// kept: a lowered limit simply makes the window full for further
+    /// grants until they slide out (`remaining` saturates to 0), and a
+    /// raised limit admits immediately. `limit` must be at least 1 — the
+    /// pool's setters reject `Some(0)` before reaching here, exactly like
+    /// the builder.
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
     }
 
     /// Acquire the grants lock, recovering the guard even if the mutex
@@ -82,7 +98,7 @@ impl SlidingWindow {
     pub(crate) fn try_record_weighted(&self, now: Instant, cost: u32) -> bool {
         let mut grants = Self::lock(&self.grants);
         Self::prune_locked(&mut grants, now, self.window);
-        if Self::used_locked(&grants) + cost as usize > self.limit {
+        if Self::used_locked(&grants) + cost as usize > self.limit.load(Ordering::Relaxed) {
             return false;
         }
         grants.push_back((now, cost));
@@ -104,7 +120,7 @@ impl SlidingWindow {
         let mut grants = Self::lock(&self.grants);
         Self::prune_locked(&mut grants, now, self.window);
         let used = Self::used_locked(&grants);
-        let remaining = self.limit.saturating_sub(used);
+        let remaining = self.limit.load(Ordering::Relaxed).saturating_sub(used);
         if remaining >= cost as usize {
             return None; // a grant of `cost` fits right now
         }
@@ -125,7 +141,9 @@ impl SlidingWindow {
     pub(crate) fn remaining(&self, now: Instant) -> usize {
         let mut grants = Self::lock(&self.grants);
         Self::prune_locked(&mut grants, now, self.window);
-        self.limit.saturating_sub(Self::used_locked(&grants))
+        self.limit
+            .load(Ordering::Relaxed)
+            .saturating_sub(Self::used_locked(&grants))
     }
 
     /// Whether a grant of `cost` units fits the budget at `now` (prunes
@@ -144,9 +162,11 @@ impl SlidingWindow {
         Self::used_locked(&grants)
     }
 
-    /// The configured admission limit (units of weight per window).
+    /// The effective admission limit (units of weight per window): the
+    /// configured bound or the value a runtime [`SlidingWindow::set_limit`]
+    /// set.
     pub(crate) fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
     }
 
     /// The configured window length.

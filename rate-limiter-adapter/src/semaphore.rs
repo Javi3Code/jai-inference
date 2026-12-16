@@ -116,7 +116,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// R8/S3: the tier index of the shared (unclassified) tier. Named class
-/// `i` (declaration order) is tier `1 + i`; `Pool::tier_reserved` and
+/// `i` (declaration order) is tier `1 + i`; `PoolState::tier_reserved` and
 /// `PoolState::tier_in_use` are indexed by these.
 const TIER_SHARED: usize = 0;
 
@@ -234,12 +234,24 @@ struct PoolState {
     active: Vec<Option<Lease>>,
     /// Number of active leases (invariant: `<= max_concurrent`).
     in_use: usize,
-    /// R8/S3: active leases per tier, indexed like `Pool::tier_reserved`
+    /// R8/S3: active leases per tier, indexed like `PoolState::tier_reserved`
     /// (`0` = shared, `1 + i` = named class `i`). `in_use` is the total;
     /// every admission increments its tier's counter for the lease
     /// lifetime and every release (drop or reclaim) decrements it exactly
     /// once, so `in_use == tier_in_use.sum()` always holds.
     tier_in_use: Vec<usize>,
+    /// R8/S3 + S4: reserved slots per tier — index `0` is the shared
+    /// (unclassified) tier's reserve (`max_concurrent.saturating_sub(sum
+    /// of the class reserves)`), index `1 + i` is named class `i`'s reserve
+    /// (`floor(max_concurrent * reserved_permille / 1000)`). Recomputed
+    /// from the effective limit whenever [`Pool::set_max_concurrent`]
+    /// changes it (S4), so the class rule always follows the limit.
+    tier_reserved: Vec<usize>,
+    /// S4 runtime RPM window: `None` when RPM limiting is off (the
+    /// configured default, or a runtime `set_max_requests_per_minute(None)`).
+    /// Guarded by the same pool lock as everything else; the window's own
+    /// limit is atomic inside it, so a limit change is visible immediately.
+    rpm: Option<crate::window::SlidingWindow>,
     /// Monotonic lease generation; invalidates stale `Slot` keys.
     next_generation: u64,
     /// Parked waiters (ticket + own signal) in arrival order. Tickets are
@@ -262,6 +274,27 @@ fn deadline_after(now: Instant, ttl: Duration) -> Instant {
     })
 }
 
+/// R8/S3 + S4: reserved slots per tier for an effective `max_concurrent`
+/// and the class permille shares: `floor(max_concurrent * permille / 1000)`
+/// per class (u128 intermediate, saturating back to usize: no overflow for
+/// any hand-built config either), and the shared tier keeps whatever the
+/// named classes did not reserve. Used at construction and recomputed by
+/// [`Pool::set_max_concurrent`] so the class rule always follows the
+/// effective limit.
+fn compute_tier_reserved(max_concurrent: usize, class_permille: &[u16]) -> Vec<usize> {
+    let class_reserved: Vec<usize> = class_permille
+        .iter()
+        .map(|&permille| {
+            let shares = u128::from(permille) * (max_concurrent as u128) / 1000;
+            usize::try_from(shares).unwrap_or(usize::MAX)
+        })
+        .collect();
+    let reserved_sum: usize = class_reserved.iter().sum();
+    std::iter::once(max_concurrent.saturating_sub(reserved_sum))
+        .chain(class_reserved)
+        .collect()
+}
+
 /// Internal state shared between the semaphore and all slots.
 ///
 /// The pool holds no self-reference: the `Arc<Pool>` owned by the
@@ -270,26 +303,36 @@ fn deadline_after(now: Instant, ttl: Duration) -> Instant {
 /// exists.
 struct Pool {
     state: Mutex<PoolState>,
-    max_concurrent: usize,
+    /// S4 effective concurrency limit: the configured `max_concurrent` or
+    /// the value [`Pool::set_max_concurrent`] set. Atomic because
+    /// [`Pool::stats`] reads it outside the pool lock; every admission
+    /// decision reads it under the lock, so a change takes effect
+    /// atomically with respect to admissions.
+    max_concurrent: AtomicUsize,
     slot_ttl: Duration,
-    rpm: Option<crate::window::SlidingWindow>,
+    /// S4: the configured rate-window length, kept to build a fresh window
+    /// when `set_max_requests_per_minute(Some(_))` enables RPM limiting at
+    /// runtime on a limiter configured without it.
+    rate_window: Duration,
     /// Bound on the parked waiter queue (`None`: unbounded).
     max_waiters: Option<usize>,
     /// True when this pool can never admit a request (zero concurrency or
     /// zero RPM limit): such a configuration surfaces exhaustion instead
-    /// of parking or shedding, whatever `max_waiters` says.
-    never_admits: bool,
+    /// of parking or shedding, whatever `max_waiters` says. The S4 runtime
+    /// setters reject zero values, so a successful setter call can only
+    /// clear a hand-built degenerate config — never create one. Atomic so
+    /// the setters can update it through `&self` under the pool lock.
+    never_admits: AtomicBool,
     /// R6 enforcement mode: `Shadow` never enforces; every acquire takes
     /// the shadow path (`admit_shadow_locked`).
     mode: crate::Mode,
     /// R6 enforce fraction in permille (`0..=1000`), validated by the
     /// builder; the deterministic sample consumes the sequence counter.
     enforce_permille: u16,
-    /// R8/S3: reserved slots per tier — index `0` is the shared
-    /// (unclassified) tier's reserve (`max_concurrent.saturating_sub(sum
-    /// of the class reserves)`), index `1 + i` is named class `i`'s reserve
-    /// (`floor(max_concurrent * reserved_permille / 1000)`).
-    tier_reserved: Vec<usize>,
+    /// R8/S3 + S4: the class permille shares in declaration order; the
+    /// tier reserves are recomputed from these whenever the effective
+    /// `max_concurrent` changes (see `PoolState::tier_reserved`).
+    class_permille: Vec<u16>,
     /// R8/S5: the named class names, in declaration order; tier `1 + i` is
     /// class `i`.
     class_names: Vec<String>,
@@ -321,10 +364,15 @@ struct Pool {
 }
 
 impl Pool {
+    // S4 added `rate_window` (the runtime RPM setter builds a fresh window
+    // when enabling RPM limiting on a limiter configured without it); the
+    // constructor stays a flat parameter list rather than a new struct.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_concurrent: usize,
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
+        rate_window: Duration,
         max_waiters: Option<usize>,
         mode: crate::Mode,
         enforce_permille: u16,
@@ -332,22 +380,11 @@ impl Pool {
     ) -> Self {
         let never_admits =
             max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
-        // R8/S3: reserved shares. `floor(max_concurrent * permille / 1000)`
-        // per class (u128 intermediate, saturating back to usize: no
-        // overflow for any hand-built config either), and the shared tier
-        // keeps whatever the named classes did not reserve.
-        let class_reserved: Vec<usize> = classes
-            .iter()
-            .map(|spec| {
-                let shares = u128::from(spec.reserved_permille) * (max_concurrent as u128) / 1000;
-                usize::try_from(shares).unwrap_or(usize::MAX)
-            })
-            .collect();
-        let reserved_sum: usize = class_reserved.iter().sum();
-        let tier_reserved: Vec<usize> =
-            std::iter::once(max_concurrent.saturating_sub(reserved_sum))
-                .chain(class_reserved)
-                .collect();
+        // R8/S3: reserved shares from the configured limit (S4: recomputed
+        // from the effective limit whenever `set_max_concurrent` changes
+        // it).
+        let class_permille: Vec<u16> = classes.iter().map(|spec| spec.reserved_permille).collect();
+        let tier_reserved = compute_tier_reserved(max_concurrent, &class_permille);
         let tier_count = tier_reserved.len();
         let class_names = classes.iter().map(|spec| spec.name.clone()).collect();
         Self {
@@ -356,18 +393,20 @@ impl Pool {
                 active: Vec::new(),
                 in_use: 0,
                 tier_in_use: vec![0; tier_count],
+                tier_reserved,
                 next_generation: 0,
                 queue: VecDeque::new(),
                 next_ticket: 0,
+                rpm,
             }),
-            max_concurrent,
+            max_concurrent: AtomicUsize::new(max_concurrent),
             slot_ttl,
-            rpm,
+            rate_window,
             max_waiters,
-            never_admits,
+            never_admits: AtomicBool::new(never_admits),
             mode,
             enforce_permille,
-            tier_reserved,
+            class_permille,
             class_names,
             enforced: AtomicBool::new(true),
             sequence: AtomicU64::new(0),
@@ -460,7 +499,7 @@ impl Pool {
     /// single-tier configs behave exactly as before. Caller holds the lock.
     fn class_rule_holds(&self, state: &PoolState, tier: usize) -> bool {
         let mut unused_reserved_others = 0usize;
-        for (k, &reserved_k) in self.tier_reserved.iter().enumerate() {
+        for (k, &reserved_k) in state.tier_reserved.iter().enumerate() {
             if k == tier {
                 continue;
             }
@@ -471,7 +510,7 @@ impl Pool {
             .in_use
             .saturating_add(1)
             .saturating_add(unused_reserved_others)
-            <= self.max_concurrent
+            <= self.max_concurrent.load(Ordering::Relaxed)
     }
 
     /// R8/S5 fairness: whether every waiter queued ahead of `ticket` is
@@ -511,8 +550,11 @@ impl Pool {
         if state.queue.is_empty() {
             return;
         }
-        let mut capacity_left = self.max_concurrent.saturating_sub(state.in_use);
-        let mut budget_left = match &self.rpm {
+        let mut capacity_left = self
+            .max_concurrent
+            .load(Ordering::Relaxed)
+            .saturating_sub(state.in_use);
+        let mut budget_left = match &state.rpm {
             Some(window) => window.remaining(now),
             None => usize::MAX,
         };
@@ -584,14 +626,14 @@ impl Pool {
         tier: usize,
     ) -> Option<crate::OverloadedError> {
         let max_waiters = self.max_waiters?;
-        if self.never_admits {
+        if self.never_admits.load(Ordering::Relaxed) {
             return None;
         }
         // R8/S4: the class rule is part of "can admit now" — a caller the
         // class rule refuses would have to park like any other.
-        let can_admit_now = state.in_use < self.max_concurrent
+        let can_admit_now = state.in_use < self.max_concurrent.load(Ordering::Relaxed)
             && self.class_rule_holds(state, tier)
-            && match &self.rpm {
+            && match &state.rpm {
                 Some(window) => window.fits(now, cost.get()),
                 None => true,
             };
@@ -687,11 +729,15 @@ impl Pool {
     /// RPM limit) are excluded — they keep surfacing `Exhausted` (the
     /// phase-1 contract), and through a validated builder a zero limit is
     /// unreachable anyway. RPM limiting off accepts any cost.
-    fn cost_too_large_error(&self, cost: NonZeroU32) -> Option<crate::CostTooLargeError> {
-        if self.never_admits {
+    fn cost_too_large_error(
+        &self,
+        state: &PoolState,
+        cost: NonZeroU32,
+    ) -> Option<crate::CostTooLargeError> {
+        if self.never_admits.load(Ordering::Relaxed) {
             return None;
         }
-        let limit = self.rpm.as_ref()?.limit();
+        let limit = state.rpm.as_ref()?.limit();
         if u64::from(cost.get()) > limit as u64 {
             Some(crate::CostTooLargeError { cost, limit })
         } else {
@@ -721,14 +767,14 @@ impl Pool {
         cost: NonZeroU32,
         tier: usize,
     ) -> (usize, u64) {
-        let capacity_full = state.in_use >= self.max_concurrent;
+        let capacity_full = state.in_use >= self.max_concurrent.load(Ordering::Relaxed);
         // R8/S5: the enforced decision includes the class rule.
         let class_refused = !self.class_rule_holds(state, tier);
-        let budget_full = match &self.rpm {
+        let budget_full = match &state.rpm {
             Some(window) => !window.fits(now, cost.get()),
             None => false,
         };
-        if let Some(window) = &self.rpm {
+        if let Some(window) = &state.rpm {
             // Still record the weighted token: while the window has room
             // for the cost the shadow request pays for it like any grant;
             // when it does not, the record fails and that refusal is exactly
@@ -757,6 +803,86 @@ impl Pool {
         self.enforced.load(Ordering::Relaxed)
     }
 
+    /// S4 runtime concurrency limit setter: change the effective
+    /// `max_concurrent` at runtime. Rejects `0` with
+    /// [`crate::ConfigError::ZeroMaxConcurrent`] (the builder's rule) and
+    /// changes nothing on rejection.
+    ///
+    /// Lowering never orphans in-flight leases: they keep full lease
+    /// semantics (generation-guarded drop, [`Slot::extend`], TTL reclaim)
+    /// and `in_use` stays consistent — the pool simply stops admitting new
+    /// leases until `in_use` falls below the new limit, and `available`
+    /// saturates to 0. Raising signals exactly the parked waiters the new
+    /// capacity admits (no lost wake). Class reserves (R8/S3) are
+    /// recomputed from the effective limit, and a hand-built degenerate
+    /// config can be healed here.
+    fn set_max_concurrent(&self, value: usize) -> Result<(), crate::ConfigError> {
+        if value == 0 {
+            return Err(crate::ConfigError::ZeroMaxConcurrent);
+        }
+        let mut state = Self::lock_state(&self.state);
+        self.max_concurrent.store(value, Ordering::Relaxed);
+        // R8/S3: the class reserves follow the effective limit.
+        state.tier_reserved = compute_tier_reserved(value, &self.class_permille);
+        // The setter rejects zero values, so this can only clear a
+        // hand-built degenerate config (a zero RPM limit).
+        self.never_admits.store(
+            state.rpm.as_ref().is_some_and(|window| window.limit() == 0),
+            Ordering::Relaxed,
+        );
+        // Raising the limit frees capacity for parked waiters: signal
+        // exactly those that could now proceed. Lowering signals nobody —
+        // in-flight leases are untouched and no new admission fits.
+        let now = Instant::now();
+        Self::wake_admissible(self, &state, now);
+        Ok(())
+    }
+
+    /// S4 runtime RPM limit setter: change the effective RPM limit at
+    /// runtime, or disable RPM limiting entirely with `None`. Rejects
+    /// `Some(0)` ([`crate::ConfigError::ZeroMaxRequestsPerMinute`]) and an
+    /// absurd limit ([`crate::ConfigError::MaxRequestsPerMinuteTooLarge`],
+    /// the builder's rule), changing nothing on rejection.
+    ///
+    /// The grants already inside the window are kept: a lowered limit
+    /// makes the window full for further grants until they slide out
+    /// (`remaining` saturates to 0), a raised one admits immediately and
+    /// signals the parked waiters the new budget admits. `None` → `Some`
+    /// enables RPM limiting with a fresh window; `Some` → `None` disables
+    /// it (any cost is then accepted by capacity alone).
+    fn set_max_requests_per_minute(&self, value: Option<usize>) -> Result<(), crate::ConfigError> {
+        if let Some(limit) = value {
+            if limit == 0 {
+                return Err(crate::ConfigError::ZeroMaxRequestsPerMinute);
+            }
+            let max = crate::max_window_capacity();
+            if limit > max {
+                return Err(crate::ConfigError::MaxRequestsPerMinuteTooLarge { value: limit, max });
+            }
+        }
+        let mut state = Self::lock_state(&self.state);
+        match (&mut state.rpm, value) {
+            (Some(window), Some(limit)) => window.set_limit(limit),
+            (None, Some(limit)) => {
+                state.rpm = Some(crate::window::SlidingWindow::new(limit, self.rate_window));
+            }
+            (Some(_), None) => state.rpm = None,
+            (None, None) => {}
+        }
+        // The setter rejects zero values, so this can only clear a
+        // hand-built degenerate config.
+        self.never_admits.store(
+            self.max_concurrent.load(Ordering::Relaxed) == 0
+                || state.rpm.as_ref().is_some_and(|window| window.limit() == 0),
+            Ordering::Relaxed,
+        );
+        // A raised budget may admit parked waiters now; a lowered one
+        // simply stops further grants until the window slides.
+        let now = Instant::now();
+        Self::wake_admissible(self, &state, now);
+        Ok(())
+    }
+
     /// Try to acquire without blocking. Refuses while any waiter is parked:
     /// this path may never barge ahead of the ticket queue (S4 fairness),
     /// so it returns `None` ("would block") instead of taking capacity from
@@ -775,7 +901,7 @@ impl Pool {
         let now = Instant::now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
-        if self.cost_too_large_error(cost).is_some() {
+        if self.cost_too_large_error(&state, cost).is_some() {
             return None;
         }
         if !self.enforced_decision() {
@@ -788,7 +914,7 @@ impl Pool {
             // here would starve the queue.
             return None;
         }
-        if state.in_use >= self.max_concurrent {
+        if state.in_use >= self.max_concurrent.load(Ordering::Relaxed) {
             return None;
         }
         // R8/S4: the class rule — a grant must leave every other tier's
@@ -796,7 +922,7 @@ impl Pool {
         if !self.class_rule_holds(&state, tier) {
             return None;
         }
-        if let Some(window) = &self.rpm {
+        if let Some(window) = &state.rpm {
             if !window.try_record_weighted(now, cost.get()) {
                 return None;
             }
@@ -842,7 +968,7 @@ impl Pool {
         // refused at once, before the enforcement decision (shadow mode
         // refuses it too) and before the shed check: no ticket, no capacity,
         // no rate token spent.
-        if let Some(err) = self.cost_too_large_error(cost) {
+        if let Some(err) = self.cost_too_large_error(&state, cost) {
             return Err(crate::AcquireError::CostTooLarge(err));
         }
         if !self.enforced_decision() {
@@ -880,13 +1006,13 @@ impl Pool {
             // waiter blocked by total capacity or by the rate budget still
             // holds the head position.
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
-            let position_ok = if self.tier_reserved.len() <= 1 {
+            let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
                 self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
             };
-            if position_ok && state.in_use < self.max_concurrent {
-                let admissible = match &self.rpm {
+            if position_ok && state.in_use < self.max_concurrent.load(Ordering::Relaxed) {
+                let admissible = match &state.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
                 };
@@ -932,7 +1058,7 @@ impl Pool {
             // could admit someone is paired with a targeted signal
             // (release/reclaim/admit/retirement) or with this bounded park
             // timeout.
-            let wait_until = Self::next_wake(&state, &self.rpm, now, cost);
+            let wait_until = Self::next_wake(&state, now, cost);
             let timeout = match wait_until {
                 Some(deadline) => deadline.saturating_duration_since(now),
                 // No wake source exists. When this caller is the head, the
@@ -998,7 +1124,7 @@ impl Pool {
         // refused at once, before the enforcement decision (shadow mode
         // refuses it too), before the shed check and before the deadline
         // logic: never parked, never timed out, nothing spent.
-        if let Some(err) = self.cost_too_large_error(cost) {
+        if let Some(err) = self.cost_too_large_error(&state, cost) {
             return Err(crate::AcquireError::CostTooLarge(err));
         }
         if !self.enforced_decision() {
@@ -1029,13 +1155,13 @@ impl Pool {
             // a waiter blocked by total capacity or by the rate budget
             // still holds the head position.
             let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
-            let position_ok = if self.tier_reserved.len() <= 1 {
+            let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
                 self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
             };
-            if position_ok && state.in_use < self.max_concurrent {
-                let admissible = match &self.rpm {
+            if position_ok && state.in_use < self.max_concurrent.load(Ordering::Relaxed) {
+                let admissible = match &state.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
                 };
@@ -1083,7 +1209,7 @@ impl Pool {
                     return Err(crate::AcquireError::TimedOut(crate::AcquireTimeout));
                 }
             }
-            let wait_until = Self::next_wake(&state, &self.rpm, now, cost);
+            let wait_until = Self::next_wake(&state, now, cost);
             let wake = match (wait_until, caller_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (pool_wake, caller) => pool_wake.or(caller),
@@ -1116,19 +1242,15 @@ impl Pool {
     /// exists (permanently exhausted configuration, or the budget already
     /// fits the cost — a capacity-bound waiter then rechecks on its short
     /// bounded park).
-    fn next_wake(
-        state: &PoolState,
-        rpm: &Option<crate::window::SlidingWindow>,
-        now: Instant,
-        cost: NonZeroU32,
-    ) -> Option<Instant> {
+    fn next_wake(state: &PoolState, now: Instant, cost: NonZeroU32) -> Option<Instant> {
         let lease_wait = state
             .active
             .iter()
             .flatten()
             .map(|lease| lease.deadline)
             .min();
-        let rpm_wait = rpm
+        let rpm_wait = state
+            .rpm
             .as_ref()
             .and_then(|window| window.next_admissible_at(now, cost.get()));
         [lease_wait, rpm_wait].into_iter().flatten().min()
@@ -1197,10 +1319,10 @@ impl Pool {
         // Precedence, exactly as the acquire paths ask it: a parked waiter
         // or full capacity blocks admission first; the rate budget is the
         // last gate before Ready.
-        if !state.queue.is_empty() || state.in_use >= self.max_concurrent {
+        if !state.queue.is_empty() || state.in_use >= self.max_concurrent.load(Ordering::Relaxed) {
             return crate::Admission::Busy;
         }
-        if let Some(window) = &self.rpm {
+        if let Some(window) = &state.rpm {
             if let Some(edge) = window.next_admissible_at(now, 1) {
                 return crate::Admission::RateLimited {
                     retry_after: edge.saturating_duration_since(now),
@@ -1214,10 +1336,13 @@ impl Pool {
     /// window — limit, window length, remaining budget (saturating) and the
     /// time until the earliest grant leaves it (`None` when the window holds
     /// no grant). `None` when RPM limiting is off. Like [`Self::stats`], a
-    /// snapshot and not a consistent view: the fields are read under
-    /// separate window locks.
+    /// snapshot and not a consistent view: the fields are read under the
+    /// pool lock and the window lock.
     fn rate_limit_snapshot(&self) -> Option<crate::RateLimitSnapshot> {
-        let window = self.rpm.as_ref()?;
+        // S4: the window can be replaced at runtime (enable/disable), so
+        // the pool lock guards the read; lock order stays state→window.
+        let state = Self::lock_state(&self.state);
+        let window = state.rpm.as_ref()?;
         let now = Instant::now();
         let limit = window.limit();
         let used = window.used(now);
@@ -1242,7 +1367,7 @@ impl Pool {
             .queue
             .front()
             .map(|waiter| now.saturating_duration_since(waiter.started_waiting_at));
-        let (rpm_used, rpm_remaining, rpm_limit) = match &self.rpm {
+        let (rpm_used, rpm_remaining, rpm_limit) = match &state.rpm {
             Some(window) => {
                 // R2/S4: `rpm_used` is the summed weight of the grants still
                 // inside the window (identical to the grant count when every
@@ -1256,10 +1381,12 @@ impl Pool {
             }
             None => (None, None, None),
         };
+        let max_concurrent = self.max_concurrent.load(Ordering::Relaxed);
         drop(state);
         crate::Stats {
             active,
-            available: self.max_concurrent.saturating_sub(active),
+            max_concurrent,
+            available: max_concurrent.saturating_sub(active),
             waiting: self.waiting.load(Ordering::Relaxed),
             expired_total: self.expired_total.load(Ordering::Relaxed),
             rpm_used,
@@ -1282,7 +1409,10 @@ impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = Self::lock_state(&self.state);
         f.debug_struct("Pool")
-            .field("max_concurrent", &self.max_concurrent)
+            .field(
+                "max_concurrent",
+                &self.max_concurrent.load(Ordering::Relaxed),
+            )
             .field("slot_ttl", &self.slot_ttl)
             .field("mode", &self.mode)
             .field("enforce_permille", &self.enforce_permille)
@@ -1307,10 +1437,13 @@ pub struct Semaphore {
 }
 
 impl Semaphore {
+    // S4 added `rate_window` (see `Pool::new`); flat parameter list kept.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         max_concurrent: usize,
         slot_ttl: Duration,
         rpm: Option<crate::window::SlidingWindow>,
+        rate_window: Duration,
         max_waiters: Option<usize>,
         mode: crate::Mode,
         enforce_permille: u16,
@@ -1320,6 +1453,7 @@ impl Semaphore {
             max_concurrent,
             slot_ttl,
             rpm,
+            rate_window,
             max_waiters,
             mode,
             enforce_permille,
@@ -1459,6 +1593,19 @@ impl Semaphore {
     pub fn is_enforced(&self) -> bool {
         self.pool.is_enforced()
     }
+
+    /// S4 runtime concurrency limit setter (see [`Pool::set_max_concurrent`]).
+    pub fn set_max_concurrent(&self, value: usize) -> Result<(), crate::ConfigError> {
+        self.pool.set_max_concurrent(value)
+    }
+
+    /// S4 runtime RPM limit setter (see [`Pool::set_max_requests_per_minute`]).
+    pub fn set_max_requests_per_minute(
+        &self,
+        value: Option<usize>,
+    ) -> Result<(), crate::ConfigError> {
+        self.pool.set_max_requests_per_minute(value)
+    }
 }
 
 #[cfg(test)]
@@ -1479,6 +1626,7 @@ mod regression_specs {
             2,
             Duration::from_millis(20),
             None,
+            Duration::from_secs(60),
             None,
             crate::Mode::Enforce,
             1000,
@@ -1519,6 +1667,7 @@ mod regression_specs {
             0,
             Duration::from_secs(30),
             None,
+            Duration::from_secs(60),
             None,
             crate::Mode::Enforce,
             1000,
@@ -1535,6 +1684,7 @@ mod regression_specs {
             5,
             Duration::from_secs(30),
             Some(window),
+            Duration::from_secs(60),
             None,
             crate::Mode::Enforce,
             1000,
@@ -1550,6 +1700,7 @@ mod regression_specs {
                 0,
                 Duration::from_secs(30),
                 None,
+                Duration::from_secs(60),
                 bound,
                 crate::Mode::Enforce,
                 1000,
@@ -1564,6 +1715,7 @@ mod regression_specs {
                 5,
                 Duration::from_secs(30),
                 Some(window),
+                Duration::from_secs(60),
                 bound,
                 crate::Mode::Enforce,
                 1000,

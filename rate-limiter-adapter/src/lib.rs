@@ -151,6 +151,23 @@
 //! **Documented exception:** `in_use <= max_concurrent` holds in enforced
 //! mode. Shadow admissions may exceed it, and `available` saturates to 0.
 //!
+//! # Runtime limit setters (S4)
+//!
+//! [`RateLimiter::set_max_concurrent`] and
+//! [`RateLimiter::set_max_requests_per_minute`] change the effective
+//! concurrency and RPM limits at runtime — the adaptive-control surface
+//! next to the [`RateLimiter::set_enforced`] kill switch. Both validate
+//! like the builder (zero concurrency, zero RPM and an absurd RPM are
+//! rejected with [`ConfigError`], changing nothing) and take effect for
+//! every later acquire. Lowering the concurrency limit never orphans
+//! in-flight leases: they keep full lease semantics (drop, [`Slot::extend`],
+//! TTL reclaim, generation guard) and the pool simply stops admitting new
+//! leases until `in_use` falls below the new limit. Raising either limit
+//! signals exactly the parked waiters the new budget admits. Class reserves
+//! (R8) are recomputed from the effective limit. [`Stats::max_concurrent`]
+//! and the existing [`Stats::rpm_limit`] /
+//! [`RateLimiter::rate_limit_snapshot`] report the effective limits.
+//!
 //! A head waiter blocked *only* by the rate budget holds the head position
 //! (head-of-line): a capacity-ready waiter behind it waits its turn. This
 //! cannot deadlock — the sliding window always frees a grant at a finite,
@@ -177,11 +194,11 @@
 //! # Observability
 //!
 //! [`RateLimiter::stats`] returns a plain `Copy` snapshot of the pool
-//! counters (active, available, waiting, expired leases, RPM usage, plus the
-//! R7 cumulative totals — admitted, shed, timed out — the saturating sum of
-//! parked wait time, and the head parked waiter's age). It is a cheap
-//! snapshot, not a consistent view, and needs no background thread or
-//! metrics dependency.
+//! counters (active, available, waiting, expired leases, RPM usage, the
+//! effective limits, plus the R7 cumulative totals — admitted, shed, timed
+//! out — the saturating sum of parked wait time, and the head parked
+//! waiter's age). It is a cheap snapshot, not a consistent view, and needs
+//! no background thread or metrics dependency.
 //!
 //! # Admission probe (R10)
 //!
@@ -622,7 +639,7 @@ impl Default for Builder {
 /// Largest `max_requests_per_minute` whose window `VecDeque<Instant>`
 /// allocation is guaranteed to fit the platform allocator: capacity bytes
 /// (`capacity * size_of::<Instant>()`) must fit `isize`.
-fn max_window_capacity() -> usize {
+pub(crate) fn max_window_capacity() -> usize {
     isize::MAX as usize / std::mem::size_of::<Instant>()
 }
 
@@ -1026,6 +1043,11 @@ pub struct Stats {
     pub active: usize,
     /// Capacity still free (`max_concurrent - active`, saturating).
     pub available: usize,
+    /// The effective concurrency limit (S4): the configured
+    /// [`Config::max_concurrent`], or the value a runtime
+    /// [`RateLimiter::set_max_concurrent`] set. Like every other field, a
+    /// point-in-time read.
+    pub max_concurrent: usize,
     /// Callers currently blocked inside a blocking acquire
     /// (`acquire` / `try_acquire_for`).
     pub waiting: usize,
@@ -1145,6 +1167,7 @@ impl RateLimiter {
                 config.max_concurrent,
                 config.slot_ttl,
                 rpm,
+                config.rate_window,
                 config.max_waiters,
                 config.mode,
                 config.enforce_permille,
@@ -1184,6 +1207,42 @@ impl RateLimiter {
     /// decision of any particular acquire.
     pub fn is_enforced(&self) -> bool {
         self.semaphore.is_enforced()
+    }
+
+    /// Runtime concurrency limit setter (S4): change the effective
+    /// [`Config::max_concurrent`] at runtime — the adaptive-control surface
+    /// next to the [`RateLimiter::set_enforced`] kill switch.
+    ///
+    /// Validation mirrors the builder: `0` is rejected with
+    /// [`ConfigError::ZeroMaxConcurrent`] and nothing changes. Lowering the
+    /// limit never orphans in-flight leases — they keep full lease semantics
+    /// (generation-guarded drop, [`Slot::extend`], TTL reclaim) and the
+    /// pool simply stops admitting new leases until `in_use` falls below
+    /// the new limit (`available` saturates to 0). Raising it signals
+    /// exactly the parked waiters the new capacity admits. Priority-class
+    /// reserves (R8) are recomputed from the effective limit. The effective
+    /// limit is observable through [`Stats::max_concurrent`].
+    pub fn set_max_concurrent(&self, value: usize) -> Result<(), ConfigError> {
+        self.semaphore.set_max_concurrent(value)
+    }
+
+    /// Runtime RPM limit setter (S4): change the effective
+    /// [`Config::max_requests_per_minute`] at runtime, or disable RPM
+    /// limiting entirely with `None` — the adaptive-control surface next to
+    /// the [`RateLimiter::set_enforced`] kill switch.
+    ///
+    /// Validation mirrors the builder: `Some(0)` is rejected with
+    /// [`ConfigError::ZeroMaxRequestsPerMinute`] and an absurd limit with
+    /// [`ConfigError::MaxRequestsPerMinuteTooLarge`]; nothing changes on
+    /// rejection. The grants already inside the window are kept: a lowered
+    /// limit makes the window full for further grants until they slide out,
+    /// a raised one admits immediately and signals the parked waiters the
+    /// new budget admits. `None` → `Some` enables RPM limiting with a fresh
+    /// window; `Some` → `None` disables it (any cost is then accepted by
+    /// capacity alone). The effective limit is observable through
+    /// [`Stats::rpm_limit`] and [`RateLimiter::rate_limit_snapshot`].
+    pub fn set_max_requests_per_minute(&self, value: Option<usize>) -> Result<(), ConfigError> {
+        self.semaphore.set_max_requests_per_minute(value)
     }
 
     /// Acquire a slot of cost 1. Blocks until one is available, in strict
