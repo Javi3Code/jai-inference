@@ -196,7 +196,11 @@ headers and credentials are never logged.
   `adaptive` section: `enabled`, `pressure_score` (the EWMA-smoothed
   score, `null` before the first scored sample), `raw_score`,
   `effective_max_concurrent`, `effective_max_requests_per_minute`,
-  `paused`, `consecutive_extreme` and `ticks`.
+  `paused`, `consecutive_extreme`, `ticks`, plus the sampler health
+  fields `sampler_bin` (the resolved pathname, `null` when unconfigured),
+  `sampler_status` (`ok`/`stale`/`unavailable`), `sampler_readings`
+  (fresh readings carrying host evidence; 0 = never) and `sampler_stale`
+  (the most recent sample was a cached replay).
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 `limits` > defaults (`max_concurrent: 16`, no RPM cap, no token cap, `slot_ttl:
@@ -241,12 +245,24 @@ section in `/stats`).
   `SAMPLER_TIMEOUT` (2 s) — so at most one admission or `/stats` scrape
   per interval can be delayed by up to ~2 s. This cost exists only when
   the controller is enabled (default off), and an unknown sampler result
-  leaves pressure unknown and the controller inert. The sampler shells out to the
-  local OS_monitor app (best-effort: a missing or hung binary yields an
-  unknown sample, never zero pressure, and the last good reading is
-  cached and marked stale); the binary is never required at build or
-  test time. Point `adaptive.sampler_bin` (or `OMLX_OS_MONITOR_BIN`) at
-  another build.
+  leaves pressure unknown and the controller inert. The sampler shells
+  out to the OS_monitor app named by `adaptive.sampler_bin`, else
+  `OMLX_OS_MONITOR_BIN` — there is no machine-specific default: with
+  neither set the sampler is unavailable (every sample unknown, the
+  controller inert, `/stats` reports `sampler_status: "unavailable"` and
+  startup warns), never zero pressure and never a startup error.
+  Best-effort: a missing or hung binary yields an unknown sample, never
+  zero pressure, and the last good reading is cached and marked stale;
+  the binary is never required at build or test time.
+- **Sampler health** (`/stats` `adaptive` section, additive): `sampler_bin`
+  the resolved pathname (`null` when neither `adaptive.sampler_bin` nor
+  `OMLX_OS_MONITOR_BIN` names one), `sampler_status` — `ok` (the most
+  recent sample was fresh), `stale` (the most recent call failed and the
+  cached last good reading served), `unavailable` (no fresh reading
+  carrying host evidence has ever been produced) — `sampler_readings`
+  (fresh readings observed; 0 = the sampler never produced a usable
+  reading) and `sampler_stale` (whether the most recent sample was a
+  cached replay).
 
 | Key (under `limits.adaptive`) | Default | Meaning |
 | --- | --- | --- |
@@ -259,7 +275,7 @@ section in `/stats`).
 | `concurrency_step` | `1` | additive-increase step per tick |
 | `concurrency_decrease_factor` | `0.75` | multiplicative-decrease factor, `(0.0, 1.0]` |
 | `pause_rpm` | `1` | the small RPM floor the pause sets |
-| `sampler_bin` | resolved at runtime | the OS_monitor app the sampler shells out to |
+| `sampler_bin` | none | the OS_monitor app the sampler shells out to; `OMLX_OS_MONITOR_BIN` overrides when unset; with neither, the sampler is unavailable and the controller stays inert |
 
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.

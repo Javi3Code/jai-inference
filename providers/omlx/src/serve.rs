@@ -25,7 +25,8 @@
 //! `tokens.reasoning_tokens_total`, `tokens.cached_tokens_total` — what was
 //! actually served, never the reserved budget) plus, when the opt-in
 //! adaptive overload controller is enabled, an `adaptive` section (the
-//! EWMA-smoothed pressure score, the effective limits, the pause state).
+//! EWMA-smoothed pressure score, the effective limits, the pause state and
+//! the sampler health).
 //! Every response that reached the limiter
 //! carries backpressure headers — `X-Omlx-Queue-Wait-Ms` (milliseconds the
 //! request blocked acquiring a lease, 0 when it did not queue) and
@@ -91,7 +92,8 @@ sustained extreme pressure pauses admissions by flooring the limits —
 never by flipping the enforcement kill switch. The control loop has no
 thread of its own: it runs on each admission and each /stats scrape,
 gated by `adaptive.interval_secs`. /stats gains an `adaptive` section
-(pressure score, effective limits, pause state) when it is enabled. An optional max_tokens_per_minute adds token-aware admission:
+(pressure score, effective limits, pause state, sampler health) when it is
+enabled. An optional max_tokens_per_minute adds token-aware admission:
 every request reserves its estimate (body chars/4 plus max_tokens,
 else a 1024 fallback) against a sliding one-minute budget before
 taking a lease, and settles the real usage when the answer completes,
@@ -245,11 +247,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
             config.limits.adaptive.floor_percent,
             config.limits.adaptive.ceiling_percent
         );
+        // The sampler binary is explicit or absent (advisory R1-002): no
+        // machine-specific default. An absent binary is not a startup
+        // error — the sampler reports unknown and the controller stays
+        // inert, which the startup line and /stats both make visible.
+        let sampler_bin = resolve_sampler_bin(config.limits.adaptive.sampler_bin.clone());
+        if sampler_bin.is_none() {
+            eprintln!(
+                "omlx-client: adaptive overload control has no sampler binary (set adaptive.sampler_bin or OMLX_OS_MONITOR_BIN); the controller stays inert until one is configured"
+            );
+        }
         Some(Arc::new(AdaptiveController::new(
             &config.limits.adaptive,
-            Arc::new(OSMonitorSampler::new(
-                config.limits.adaptive.sampler_bin.clone(),
-            )),
+            Arc::new(OSMonitorSampler::new(sampler_bin)),
             Arc::new(SystemClock),
             Arc::clone(&limiter),
         )))
@@ -854,6 +864,14 @@ impl PressureSample {
 /// build or test time.
 trait PressureSampler: Send + Sync {
     fn sample(&self) -> PressureSample;
+
+    /// The resolved binary pathname this sampler shells out to, when it
+    /// has one. The /stats `adaptive` section reports it so an operator can
+    /// tell "no sampler configured" from "sampler configured but failing".
+    /// The default is `None` — the deterministic test fakes have no binary.
+    fn bin(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// The injectable clock (S10): the control loop's only time source, so
@@ -880,29 +898,35 @@ impl Clock for SystemClock {
 /// only bounds a hung binary.
 const SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The default sampler: shells out to the local OS_monitor app
+/// The default sampler: shells out to the OS_monitor app
 /// (`OSMonitorApp --system-stats --json`), parses the one-snapshot JSON
 /// (T1 schema) and returns it. Best-effort by contract: any failure —
-/// missing binary, non-zero exit, timeout, unparseable output, foreign
-/// schema — serves the cached last good reading (marked `stale`) or an
-/// all-unknown sample. Unknown is never zero pressure.
+/// no binary configured, missing binary, non-zero exit, timeout,
+/// unparseable output, foreign schema — serves the cached last good
+/// reading (marked `stale`) or an all-unknown sample. Unknown is never
+/// zero pressure.
 struct OSMonitorSampler {
-    bin: String,
+    /// The resolved binary pathname, or `None` when neither
+    /// `adaptive.sampler_bin` nor `OMLX_OS_MONITOR_BIN` names one (advisory
+    /// R1-002: no machine-specific default). `None` never spawns: every
+    /// sample is unknown and the controller stays inert.
+    bin: Option<String>,
     last_good: Mutex<Option<PressureSample>>,
 }
 
 impl OSMonitorSampler {
     fn new(bin: Option<String>) -> Self {
         Self {
-            bin: bin.unwrap_or_else(default_osmonitor_bin),
+            bin,
             last_good: Mutex::new(None),
         }
     }
 
     /// One best-effort run: spawn, bounded wait, parse. `None` on any
-    /// failure — the caller falls back to the cache or unknown.
+    /// failure — including no configured binary — the caller falls back to
+    /// the cache or unknown.
     fn run(&self) -> Option<PressureSample> {
-        let mut child = Command::new(&self.bin)
+        let mut child = Command::new(self.bin.as_deref()?)
             .arg("--system-stats")
             .arg("--json")
             .stdout(std::process::Stdio::piped())
@@ -932,6 +956,10 @@ impl OSMonitorSampler {
 }
 
 impl PressureSampler for OSMonitorSampler {
+    fn bin(&self) -> Option<&str> {
+        self.bin.as_deref()
+    }
+
     fn sample(&self) -> PressureSample {
         let mut last_good = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
         match self.run() {
@@ -950,18 +978,18 @@ impl PressureSampler for OSMonitorSampler {
     }
 }
 
-/// Where the OS_monitor app is looked for when the config does not name
-/// one: the `OMLX_OS_MONITOR_BIN` environment override, else the local
-/// build of the sibling OS_monitor repository. A missing binary is not an
-/// error: the sampler reports unknown and the controller stays inert.
-fn default_osmonitor_bin() -> String {
-    std::env::var("OMLX_OS_MONITOR_BIN")
-        .ok()
+/// Resolve the sampler binary: the configured `adaptive.sampler_bin`
+/// first, else the `OMLX_OS_MONITOR_BIN` environment override. There is
+/// deliberately no machine-specific default (advisory R1-002): with
+/// neither set the sampler is unavailable — every sample is unknown and
+/// the controller stays inert, never zero pressure and never a startup
+/// error. The /stats `adaptive` section reports the resolved pathname
+/// (or `null`) together with the sampler health.
+fn resolve_sampler_bin(configured: Option<String>) -> Option<String> {
+    configured
+        .or_else(|| std::env::var("OMLX_OS_MONITOR_BIN").ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            "/Users/javitxy/workspaces/ai_suite/OS_monitor/.build/debug/OSMonitorApp".to_string()
-        })
 }
 
 /// Parse one `osmonitor/system-stats` snapshot (T1 schema) into a
@@ -1114,6 +1142,15 @@ struct ControllerState {
     /// total and the wall ms it was read at.
     last_tokens: Option<u64>,
     last_tokens_ms: Option<u64>,
+    /// Fresh (non-cached) sampler readings observed so far (advisory
+    /// R4-002): a reading is a fresh sample carrying at least one host
+    /// signal. 0 means the sampler has never produced a usable reading —
+    /// no binary configured, every call failed, or every parse all-unknown.
+    /// The /stats sampler-health fields report it.
+    sampler_readings: u64,
+    /// True when the most recent observed sample was a cached replay — the
+    /// most recent sampler call failed and the last good reading served it.
+    sampler_stale: bool,
 }
 
 /// The adaptive overload controller (S4/T4). See the section comment above
@@ -1193,6 +1230,14 @@ impl AdaptiveController {
         let sample = self.sampler.sample();
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Sampler health (advisory R4-002): a reading is a fresh sample
+            // carrying host evidence. A failed call with no cache (the
+            // unknown default) and an all-unknown parse both count as no
+            // reading — the controller experiences no evidence either way.
+            state.sampler_stale = sample.stale;
+            if !sample.stale && !sample.is_unknown() {
+                state.sampler_readings += 1;
+            }
             self.run(&mut state, &sample, stats);
         }
         self.sampling.store(false, Ordering::Release);
@@ -1320,10 +1365,19 @@ impl AdaptiveController {
 
     /// The /stats `adaptive` section (additive): the controller's current
     /// state — enabled, the EWMA-smoothed score, the effective limits, the
-    /// pause state and the tick count.
+    /// pause state, the tick count and the sampler health (advisory
+    /// R4-002: whether the sampler ever produced a reading and its current
+    /// state, so an inert controller is never silent).
     fn snapshot_section(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let limiter_stats = self.limiter.stats();
+        let sampler_status = if state.sampler_readings == 0 {
+            "unavailable"
+        } else if state.sampler_stale {
+            "stale"
+        } else {
+            "ok"
+        };
         json!({
             "enabled": true,
             "pressure_score": state.ewma,
@@ -1333,6 +1387,22 @@ impl AdaptiveController {
             "paused": state.paused,
             "consecutive_extreme": state.extreme_count,
             "ticks": state.ticks,
+            // Sampler health (advisory R4-002), additive after the
+            // pre-existing fields: `sampler_bin` the resolved pathname
+            // (`null` when neither `adaptive.sampler_bin` nor
+            // `OMLX_OS_MONITOR_BIN` names one — advisory R1-002 removed
+            // the machine-specific default), `sampler_status` the
+            // operator-facing summary (`unavailable` = no fresh reading
+            // ever produced, `stale` = the most recent call failed and the
+            // cached last good reading served, `ok` = the most recent
+            // sample was fresh), `sampler_readings` the count of fresh
+            // (non-cached) samples carrying host evidence observed and
+            // `sampler_stale` whether the most recent sample was a cached
+            // replay.
+            "sampler_bin": self.sampler.bin(),
+            "sampler_status": sampler_status,
+            "sampler_readings": state.sampler_readings,
+            "sampler_stale": state.sampler_stale,
         })
     }
 
