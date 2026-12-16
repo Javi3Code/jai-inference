@@ -19,7 +19,11 @@
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
 //! window plus the limiter snapshot plus the common metric section (the
 //! unified-telemetry names both proxies share: `requests_total`,
-//! `requests_failed_total`, `requests_rejected_total`). Every response that reached the limiter
+//! `requests_failed_total`, `requests_rejected_total`) plus the cumulative
+//! token totals settled from the per-request usage block
+//! (`tokens.prompt_tokens_total`, `tokens.completion_tokens_total`,
+//! `tokens.reasoning_tokens_total`, `tokens.cached_tokens_total` — what was
+//! actually served, never the reserved budget). Every response that reached the limiter
 //! carries backpressure headers — `X-Omlx-Queue-Wait-Ms` (milliseconds the
 //! request blocked acquiring a lease, 0 when it did not queue) and
 //! `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`) — so an agent can tell
@@ -96,7 +100,11 @@ tok/s over the last 64 forwarded requests, plus the limiter
 snapshot (in_use/max_concurrent, the adapter counters — admitted,
 shed, timed out, shadow-blocked, wait nanos, oldest wait ms — and
 the kill-switch state), the token reservation
-(reserved/max_tokens_per_minute) and the common metric section
+(reserved/max_tokens_per_minute), the cumulative token totals
+(prompt_tokens_total, completion_tokens_total,
+reasoning_tokens_total, cached_tokens_total — the tokens actually
+served, accumulated from the settled per-request usage block) and
+the common metric section
 (requests_total, requests_failed_total, requests_rejected_total —
 the unified-telemetry names both proxies share).
 Bodies are never exposed.
@@ -515,9 +523,13 @@ fn route(
     // block when parseable from the bounded tail, else the ~4-bytes-per-token
     // heuristic over the response body (documented approximation).
     admission.settle(match usage {
-        Some((_, completion)) => completion,
+        Some(usage) => usage.completion_tokens,
         None => heuristic_tokens(body_bytes),
     });
+    // Cumulative token accounting (S3): the settled usage — the same block
+    // the request log row records — accumulates into the /stats counters at
+    // the exact point the reservation settles.
+    stats.record_usage(usage);
     stats.served();
     if let Some(ttft) = ttft_ms {
         stats.record(RequestSample {
@@ -566,6 +578,14 @@ struct ProxyStats {
     limiter: Arc<RateLimiter>,
     /// The token budget behind /stats' `tokens` section, when enabled.
     token_budget: Option<Arc<TokenBudget>>,
+    /// Cumulative token totals (S3): what was actually served and settled,
+    /// accumulated from the per-request usage block the proxy parses for the
+    /// request log. They only move when the upstream usage block was
+    /// parseable — the heuristic fallback has no usage to count.
+    cumulative_prompt_tokens: AtomicU64,
+    cumulative_completion_tokens: AtomicU64,
+    cumulative_reasoning_tokens: AtomicU64,
+    cumulative_cached_tokens: AtomicU64,
     window: Mutex<VecDeque<RequestSample>>,
 }
 
@@ -583,6 +603,10 @@ impl ProxyStats {
             max_concurrent,
             limiter,
             token_budget,
+            cumulative_prompt_tokens: AtomicU64::new(0),
+            cumulative_completion_tokens: AtomicU64::new(0),
+            cumulative_reasoning_tokens: AtomicU64::new(0),
+            cumulative_cached_tokens: AtomicU64::new(0),
             window: Mutex::new(VecDeque::with_capacity(STATS_WINDOW)),
         }
     }
@@ -593,6 +617,22 @@ impl ProxyStats {
 
     fn error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulate one settled request's usage into the cumulative token
+    /// counters (S3): the same usage the request log row records, settled at
+    /// the same point. A request without a parseable usage block counts
+    /// nothing — the heuristic fallback has no usage to count.
+    fn record_usage(&self, usage: Option<Usage>) {
+        let Some(usage) = usage else { return };
+        self.cumulative_prompt_tokens
+            .fetch_add(usage.prompt_tokens, Ordering::Relaxed);
+        self.cumulative_completion_tokens
+            .fetch_add(usage.completion_tokens, Ordering::Relaxed);
+        self.cumulative_reasoning_tokens
+            .fetch_add(usage.reasoning_tokens, Ordering::Relaxed);
+        self.cumulative_cached_tokens
+            .fetch_add(usage.cached_tokens, Ordering::Relaxed);
     }
 
     fn record(&self, sample: RequestSample) {
@@ -660,6 +700,14 @@ impl ProxyStats {
             "tokens": {
                 "reserved": self.token_budget.as_ref().map_or(json!(0u64), |budget| json!(budget.reserved())),
                 "max_tokens_per_minute": self.token_budget.as_ref().map_or(serde_json::Value::Null, |budget| json!(budget.max_tokens_per_minute)),
+                // Cumulative token totals (S3): what was actually served,
+                // accumulated from the settled per-request usage block —
+                // never the reserved budget. Additive: the reservation
+                // fields above keep their own values.
+                "prompt_tokens_total": self.cumulative_prompt_tokens.load(Ordering::Relaxed),
+                "completion_tokens_total": self.cumulative_completion_tokens.load(Ordering::Relaxed),
+                "reasoning_tokens_total": self.cumulative_reasoning_tokens.load(Ordering::Relaxed),
+                "cached_tokens_total": self.cumulative_cached_tokens.load(Ordering::Relaxed),
             },
         })
     }
@@ -1004,13 +1052,13 @@ impl Drop for InUseGuard<'_> {
 /// first body byte to the last body byte; a single-chunk answer has no
 /// measurable rate, so the sample carries None.
 fn tok_s_of(
-    usage: Option<(u64, u64)>,
+    usage: Option<Usage>,
     body_bytes: u64,
     first_chunk: Option<Instant>,
     last_chunk: Option<Instant>,
 ) -> Option<f64> {
     let tokens = match usage {
-        Some((_, completion)) => completion,
+        Some(usage) => usage.completion_tokens,
         None => heuristic_tokens(body_bytes),
     };
     if tokens == 0 {
@@ -1071,7 +1119,7 @@ fn request_log_row(
     model: Option<&str>,
     status: u16,
     wait_time_ms: u64,
-    usage: Option<(u64, u64)>,
+    usage: Option<Usage>,
 ) -> String {
     let mut row = serde_json::Map::new();
     row.insert("ts".to_string(), json!(utc_rfc3339(SystemTime::now())));
@@ -1080,9 +1128,12 @@ fn request_log_row(
     if let Some(model) = model {
         row.insert("model".to_string(), json!(model));
     }
-    if let Some((prompt, completion)) = usage {
-        row.insert("prompt_tokens".to_string(), json!(prompt));
-        row.insert("completion_tokens".to_string(), json!(completion));
+    if let Some(usage) = usage {
+        row.insert("prompt_tokens".to_string(), json!(usage.prompt_tokens));
+        row.insert(
+            "completion_tokens".to_string(),
+            json!(usage.completion_tokens),
+        );
     }
     format!("{}\n", serde_json::Value::Object(row))
 }
@@ -1094,10 +1145,22 @@ fn model_of(body: Option<&[u8]>) -> Option<String> {
     value.get("model")?.as_str().map(str::to_string)
 }
 
+/// The per-request usage block the proxy extracts from the response tail:
+/// the two totals the request log records, plus the reasoning and cached
+/// breakdowns the cumulative counters accumulate (S3). The breakdowns are
+/// optional — a usage block without them counts zero there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Usage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    cached_tokens: u64,
+}
+
 /// Best-effort usage extraction from the tail of a response stream: finds a
 /// `"usage"` key and parses the object that follows it, without buffering the
 /// stream. The usage block rides the final chunk, so a tail is enough.
-fn usage_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
+fn usage_from_tail(tail: &[u8]) -> Option<Usage> {
     let text = String::from_utf8_lossy(tail);
     let mut search_from = 0;
     while let Some(rel) = text[search_from..].find("\"usage\"") {
@@ -1112,7 +1175,7 @@ fn usage_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
 
 /// Parse the JSON object that follows a `"usage"` key, scanning braces while
 /// respecting strings and escapes.
-fn usage_after_key(text: &str) -> Option<(u64, u64)> {
+fn usage_after_key(text: &str) -> Option<Usage> {
     let open = text.find('{')?;
     let bytes = text.as_bytes();
     let mut depth = 0usize;
@@ -1147,7 +1210,24 @@ fn usage_after_key(text: &str) -> Option<(u64, u64)> {
     let value: serde_json::Value = serde_json::from_str(&text[open..end]).ok()?;
     let prompt = value.get("prompt_tokens")?.as_u64()?;
     let completion = value.get("completion_tokens")?.as_u64()?;
-    Some((prompt, completion))
+    // The breakdowns are optional: a usage block without them counts zero
+    // there, never null — the counters are plain integers.
+    let cached = value
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(|count| count.as_u64())
+        .unwrap_or(0);
+    let reasoning = value
+        .get("completion_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(|count| count.as_u64())
+        .unwrap_or(0);
+    Some(Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        reasoning_tokens: reasoning,
+        cached_tokens: cached,
+    })
 }
 
 /// Current time as UTC RFC3339 (`2026-02-10T12:34:56Z`), computed from the
@@ -1651,10 +1731,26 @@ mod tests {
     fn extracts_usage_from_the_stream_tail() {
         // A streamed answer: the usage event rides the final chunk, before [DONE].
         let tail = b"data: {\"choices\": []}\n\ndata: {\"choices\": [], \"usage\": {\"prompt_tokens\": 14, \"completion_tokens\": 8, \"prompt_tokens_details\": {\"cached_tokens\": 12}}}\n\ndata: [DONE]\n\n";
-        assert_eq!(usage_from_tail(tail), Some((14, 8)));
+        assert_eq!(
+            usage_from_tail(tail),
+            Some(Usage {
+                prompt_tokens: 14,
+                completion_tokens: 8,
+                reasoning_tokens: 0,
+                cached_tokens: 12,
+            })
+        );
         // Strings with braces and escapes must not fool the brace scanner.
         let tricky = b"{\"usage\": {\"note\": \"} { \\\"\", \"prompt_tokens\": 3, \"completion_tokens\": 4}}";
-        assert_eq!(usage_from_tail(tricky), Some((3, 4)));
+        assert_eq!(
+            usage_from_tail(tricky),
+            Some(Usage {
+                prompt_tokens: 3,
+                completion_tokens: 4,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            })
+        );
         // No usage anywhere: nothing to report.
         assert_eq!(usage_from_tail(b"data: {\"choices\": []}\n\n"), None);
     }
@@ -1671,7 +1767,17 @@ mod tests {
 
     #[test]
     fn the_log_row_carries_no_body_content() {
-        let line = request_log_row(Some("fake-small"), 200, 12, Some((14, 8)));
+        let line = request_log_row(
+            Some("fake-small"),
+            200,
+            12,
+            Some(Usage {
+                prompt_tokens: 14,
+                completion_tokens: 8,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            }),
+        );
         let row: serde_json::Value = serde_json::from_str(&line).expect("one valid JSON line");
         assert_eq!(row["status"], 200);
         assert_eq!(row["model"], "fake-small");
@@ -1759,13 +1865,37 @@ mod tests {
         let first = Instant::now();
         let last = first + Duration::from_millis(200);
         // Usage block: completion tokens over the generation wall time.
-        let rate = tok_s_of(Some((14, 100)), 400, Some(first), Some(last)).expect("measurable");
+        let rate = tok_s_of(
+            Some(Usage {
+                prompt_tokens: 14,
+                completion_tokens: 100,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            }),
+            400,
+            Some(first),
+            Some(last),
+        )
+        .expect("measurable");
         assert!((rate - 500.0).abs() < 0.01, "rate was {rate}");
         // No usage: ~4 bytes per token over the body, documented as approximate.
         let rate = tok_s_of(None, 800, Some(first), Some(last)).expect("measurable");
         assert!((rate - 1000.0).abs() < 0.01, "rate was {rate}");
         // A single-chunk answer has no measurable generation time.
-        assert_eq!(tok_s_of(Some((1, 5)), 20, Some(first), Some(first)), None);
+        assert_eq!(
+            tok_s_of(
+                Some(Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 5,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                }),
+                20,
+                Some(first),
+                Some(first)
+            ),
+            None
+        );
         assert_eq!(tok_s_of(None, 20, None, None), None);
     }
 
@@ -1998,6 +2128,150 @@ mod tests {
         assert_eq!(snap["tokens"]["reserved"], 0);
     }
 
+    /// S3: cumulative token accounting — the usage a served request settles
+    /// accumulates into the /stats `tokens` counters, counting what was
+    /// actually served (the parsed usage block, including the reasoning and
+    /// cached breakdowns), consistent with the request-log row semantics.
+    /// S8: every pre-existing field keeps its own value.
+    #[test]
+    fn a_served_request_accumulates_its_usage_into_the_stats_counters() {
+        let payload = b"{\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":12},\"completion_tokens_details\":{\"reasoning_tokens\":3}}}";
+        let stub_port = start_stub_upstream_with_payload(payload);
+        let config = test_config(stub_port);
+        let limiter = adapter::RateLimiter::new(
+            adapter::Config::builder()
+                .max_concurrent(2)
+                .slot_ttl(Duration::from_secs(600))
+                .try_build()
+                .expect("valid test configuration"),
+        );
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter.clone())));
+        let (mut client, server) = client_pair();
+        let limiter = Arc::new(limiter);
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                None,
+            )
+        });
+
+        let (status, _headers, body) = post_request(&mut client, r#"{"model":"m","messages":[]}"#);
+        assert_eq!(status, 200, "the stub answers through the proxy: {body}");
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+
+        let snap = stats.snapshot();
+        let tokens = &snap["tokens"];
+        assert_eq!(tokens["prompt_tokens_total"], 14);
+        assert_eq!(tokens["completion_tokens_total"], 8);
+        assert_eq!(tokens["reasoning_tokens_total"], 3);
+        assert_eq!(tokens["cached_tokens_total"], 12);
+        // S8: the existing fields keep their own values.
+        assert_eq!(tokens["reserved"], 0);
+        assert!(tokens["max_tokens_per_minute"].is_null());
+        assert_eq!(snap["requests_served"], 1);
+        assert_eq!(snap["errors"], 0);
+    }
+
+    /// S3: the cumulative counters count what was actually served/settled —
+    /// the parsed usage block — not the reserved budget: with a token budget
+    /// enabled the settled reservation charges the prompt estimate plus the
+    /// completion, while the counters charge the usage's own prompt total.
+    #[test]
+    fn the_cumulative_counters_count_served_usage_not_reserved_budget() {
+        let payload = b"{\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":8}}";
+        let stub_port = start_stub_upstream_with_payload(payload);
+        let config = test_config(stub_port);
+        let budget = Arc::new(TokenBudget::new(10_000));
+        let stats = Arc::new(proxy_stats(2, Some(Arc::clone(&budget))));
+        let (mut client, server) = client_pair();
+        let limiter = Arc::new(limiter(2));
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                Some(&*budget),
+            )
+        });
+
+        let body = r#"{"model":"m","messages":[]}"#;
+        let (status, _headers, body_text) = post_request(&mut client, body);
+        assert_eq!(
+            status, 200,
+            "the stub answers through the proxy: {body_text}"
+        );
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+
+        let snap = stats.snapshot();
+        let tokens = &snap["tokens"];
+        // The settled reservation charges the chars/4 prompt estimate plus
+        // the real completion; the counters charge the parsed usage.
+        let estimate = heuristic_tokens(body.len() as u64);
+        assert_eq!(tokens["reserved"], estimate + 8);
+        assert_eq!(tokens["prompt_tokens_total"], 14);
+        assert_eq!(tokens["completion_tokens_total"], 8);
+        // No reasoning/cached breakdowns in the usage block: zero, never null.
+        assert_eq!(tokens["reasoning_tokens_total"], 0);
+        assert_eq!(tokens["cached_tokens_total"], 0);
+    }
+
+    /// S3: a served request whose upstream sent no usage block counts
+    /// nothing cumulative — the heuristic fallback has no usage to count,
+    /// exactly like the request-log row that omits the token keys.
+    #[test]
+    fn a_served_request_without_a_usage_block_counts_nothing_cumulative() {
+        let stub_port = start_stub_upstream();
+        let config = test_config(stub_port);
+        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter(2))));
+        let (mut client, server) = client_pair();
+        let limiter = Arc::new(limiter(2));
+        let route_limiter = Arc::clone(&limiter);
+        let route_stats = Arc::clone(&stats);
+        let route_handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                None,
+                &route_stats,
+                None,
+            )
+        });
+        let (status, _headers, body) = post_request(&mut client, r#"{"model":"m"}"#);
+        assert_eq!(status, 200, "the stub answers through the proxy: {body}");
+        route_handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+
+        let snap = stats.snapshot();
+        let tokens = &snap["tokens"];
+        assert_eq!(tokens["prompt_tokens_total"], 0);
+        assert_eq!(tokens["completion_tokens_total"], 0);
+        assert_eq!(tokens["reasoning_tokens_total"], 0);
+        assert_eq!(tokens["cached_tokens_total"], 0);
+        assert_eq!(snap["requests_served"], 1);
+    }
+
     /// The connection bound refuses deterministically: beyond the limit a
     /// connection gets no slot (None), and a dropped guard frees one slot
     /// for the next connection. No sleeps involved.
@@ -2077,6 +2351,13 @@ mod tests {
     /// (close-delimited), on an ephemeral loopback port. The request head and
     /// body are consumed so the proxy's write side never fails.
     fn start_stub_upstream() -> u16 {
+        start_stub_upstream_with_payload(b"{\"ok\":true}")
+    }
+
+    /// Like `start_stub_upstream`, answering with a fixed `payload` instead
+    /// of the default `{"ok":true}` body — for the tests that need the
+    /// upstream to carry a usage block.
+    fn start_stub_upstream_with_payload(payload: &'static [u8]) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
         let port = listener.local_addr().expect("the stub port").port();
         std::thread::spawn(move || {
@@ -2103,7 +2384,6 @@ mod tests {
                     }
                     let mut body = vec![0u8; content_length];
                     let _ = reader.read_exact(&mut body);
-                    let payload = b"{\"ok\":true}";
                     let _ = stream.write_all(
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\

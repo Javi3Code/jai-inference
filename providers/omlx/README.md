@@ -178,7 +178,13 @@ headers and credentials are never logged.
   requests), the limiter snapshot — `in_use`, `max_concurrent`, plus the
   adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
   `shadow_blocked_total`, `wait_nanos_total`, `oldest_wait_ms` and
-  `enforced` (the kill-switch state) — and the token reservation. The
+  `enforced` (the kill-switch state) — and the token reservation
+  (`reserved`, `max_tokens_per_minute`) plus the cumulative token totals
+  `prompt_tokens_total`, `completion_tokens_total`, `reasoning_tokens_total`
+  and `cached_tokens_total`: what was actually served, accumulated from the
+  settled per-request usage block (never the reserved budget; a request whose
+  upstream sent no usage block counts nothing). Additive: the reservation
+  fields keep their own values. The
   `common` section carries the unified-telemetry names both proxies share:
   `requests_total` (every request that reached the serving surface, refusals
   included), `requests_failed_total` (the `errors` counter) and
