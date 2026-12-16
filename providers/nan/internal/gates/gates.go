@@ -87,6 +87,25 @@ type Gate struct {
 // enforcing: a gate exists to meter, and opting out is explicit.
 func (g Gate) Enforcing() bool { return g.Enforced == nil || *g.Enforced }
 
+// Capabilities reports the capability flags these limits state: one flag per
+// metering dimension, true when the artifact states a number for it and false
+// when it left the dimension unstated — an unstated dimension is unmetered,
+// and this package never substitutes a default for a measured number. The two
+// queue dimensions are always true: the relay states a default for them
+// (DefaultQueueWaitMs, DefaultMaxQueued), so a slot wait is in force even
+// when the artifact is silent. The image budget is owned by the relay, not by
+// the gate, so it is not a flag here; the caller reports it separately.
+func (l Limits) Capabilities() map[string]bool {
+	return map[string]bool{
+		"maxConcurrent":         l.MaxConcurrent != nil,
+		"requestsPerMinute":     l.RequestsPerMinute != nil,
+		"slotTtlSecs":           l.SlotTTLSecs != nil,
+		"queueWaitMs":           true,
+		"maxQueued":             true,
+		"maxConcurrentPerModel": len(l.MaxConcurrentPerModel) > 0,
+	}
+}
+
 // Document is the rendered artifact.
 type Document struct {
 	Schema        string `json:"schema"`

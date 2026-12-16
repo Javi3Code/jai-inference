@@ -1,7 +1,7 @@
 //! omlx — a lightweight client for a local OMLX (MLX) model server.
 //!
 //! One binary, no runtime: `models`, `chat`, `stats`, `config`, `doctor`,
-//! `e2e`, `setup`, `serve`. It talks to the OMLX server on the server's own
+//! `e2e`, `capabilities`, `setup`, `serve`. It talks to the OMLX server on the server's own
 //! host, port and `/v1` path; `serve` additionally opens a port of its own, a
 //! minimal rate-limited forwarding proxy (ADR 0002).
 
@@ -36,6 +36,7 @@ usage:
     omlx-client doctor [--json]
     omlx-client e2e [--profile quick|full] [--model ID] [--json] [--require-server]
                     [--admission-tokens N]
+    omlx-client capabilities [--json]
     omlx-client serve [--port N] [--request-log PATH]
     omlx-client setup [--model ID] [--yes] [--dry-run]
     omlx-client --version | --help
@@ -81,6 +82,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "config" => config_cmd::run(rest),
         "doctor" => doctor::run(rest),
         "e2e" => e2e::run(rest),
+        "capabilities" => e2e::run_capabilities(rest),
         "serve" => serve::run(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");

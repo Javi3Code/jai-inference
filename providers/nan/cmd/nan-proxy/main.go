@@ -168,7 +168,7 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	mux := serveMux(service)
+	mux := serveMux(service, operatorContext{gate: gate, budget: limits})
 	reloader := &limitsReloader{
 		gatesPath:  *gatesPath,
 		limitsPath: *limitsPath,
@@ -228,22 +228,34 @@ func run(args []string, stdout io.Writer) error {
 // endpoints it registers come from adminRoutes, the same table adminGuard
 // guards: registering an admin route and guarding it are one declaration, so
 // the pairing cannot drift.
-func serveMux(service *relay.Server) *http.ServeMux {
+func serveMux(service *relay.Server, op operatorContext) *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range relay.RoutePrefixes() {
 		mux.Handle(prefix, service)
 	}
 	for _, route := range adminRoutes {
-		mux.HandleFunc(route.path, route.handler(service))
+		mux.HandleFunc(route.path, route.handler(service, op))
 	}
 	return mux
 }
 
+// operatorContext carries the gate-derived facts the operator endpoints
+// report beyond the relay's live state: the gate the relay enforces and the
+// image budget in force. Built once in run() from the resolved gate and the
+// resolved budget, and static for the process's lifetime. The limits
+// themselves are read live from the service, so a SIGHUP reload shows up in
+// /capabilities without a restart.
+type operatorContext struct {
+	gate   gates.Gate
+	budget budget.Limits
+}
+
 // adminRoute is one operator endpoint: the path serveMux registers and the
-// handler it serves, built from the relay the mux serves.
+// handler it serves, built from the relay the mux serves and the gate-derived
+// operator context.
 type adminRoute struct {
 	path    string
-	handler func(service *relay.Server) http.HandlerFunc
+	handler func(service *relay.Server, op operatorContext) http.HandlerFunc
 }
 
 // adminRoutes is the SINGLE SOURCE OF TRUTH for the operator surface.
@@ -253,17 +265,74 @@ type adminRoute struct {
 // silently unguarded under the opt-in. TestAdminRoutesAreRegisteredAndGuarded
 // fails if either side stops deriving from it.
 var adminRoutes = []adminRoute{
-	{"/healthz", func(*relay.Server) http.HandlerFunc {
+	{"/healthz", func(*relay.Server, operatorContext) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`+"\n")
 		}
 	}},
 	{"/metrics", metricsHandler},
+	{"/capabilities", capabilitiesHandler},
+}
+
+// capabilitiesHandler serves the gate-derived capability flags the relay
+// enforces, so a caller can ask "what can you do?" without guessing (ODD
+// gateway-production-readiness T7, S9). It is read-only and loopback-only:
+// it derives from adminRoutes, so adminGuard keeps it local exactly like
+// /healthz and /metrics.
+func capabilitiesHandler(service *relay.Server, op operatorContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(capabilitiesReport(service, op))
+	}
+}
+
+// capabilitiesReport is the /capabilities answer: the gate the relay
+// enforces, its provider models, the routes served, the limits in force
+// (null for a dimension the artifact left unstated), the capability flags
+// derived from them, and the image budget the relay owns. Nothing here
+// carries a credential: the gates artifact holds none, and the caller's
+// Authorization header is never read.
+func capabilitiesReport(service *relay.Server, op operatorContext) map[string]any {
+	limits := service.Limits()
+	flags := limits.Capabilities()
+	// The image budget is the one number the relay owns rather than the gate,
+	// so it is reported as a capability of its own.
+	flags["imageBudget"] = true
+	perModel := any(nil)
+	if len(limits.MaxConcurrentPerModel) > 0 {
+		perModel = limits.MaxConcurrentPerModel
+	}
+	return map[string]any{
+		"gate": map[string]any{
+			"id":       op.gate.ID,
+			"kind":     op.gate.Kind,
+			"enforced": op.gate.Enforcing(),
+			"upstream": op.gate.Upstream,
+		},
+		"provider": map[string]any{
+			"id":     op.gate.Provider.ID,
+			"models": op.gate.Provider.Models,
+		},
+		"routes": relay.Paths,
+		"limits": map[string]any{
+			"maxConcurrent":         limits.MaxConcurrent,
+			"requestsPerMinute":     limits.RequestsPerMinute,
+			"slotTtlSecs":           limits.SlotTTLSecs,
+			"queueWaitMs":           queueWaitMsInForce(limits.QueueWaitMs),
+			"maxQueued":             maxQueuedInForce(limits.MaxQueued),
+			"maxConcurrentPerModel": perModel,
+		},
+		"capabilities": flags,
+		"imageBudget": map[string]any{
+			"imagesPerMonth": op.budget.ImagesPerMonth,
+			"creditsPerDay":  op.budget.CreditsPerDay,
+		},
+	}
 }
 
 // metricsHandler serves the relay's counters as Prometheus text.
-func metricsHandler(service *relay.Server) http.HandlerFunc {
+func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "nan_proxy_requests_total %d\n", service.Metrics.Requests.Load())
@@ -300,13 +369,13 @@ func metricsHandler(service *relay.Server) http.HandlerFunc {
 
 // adminGuard answers the operator endpoints only from a loopback client. The
 // opt-in for a non-loopback listen widens the relay's surface, never the
-// admin endpoints: /healthz and /metrics stay this machine's window, so a
-// request from a non-loopback remote address is refused with 403 instead of
-// reading process state. A loopback-bound listener admits no non-loopback
-// client at all, so the guard is what keeps the admin surface local exactly
-// when the operator opted into a non-loopback listen. It wraps the mux in
-// run(), where the server is assembled; serveMux stays the pure route
-// registration. The guarded set is adminRoutes itself — the same table
+// admin endpoints: /healthz, /metrics and /capabilities stay this machine's
+// window, so a request from a non-loopback remote address is refused with 403
+// instead of reading process state. A loopback-bound listener admits no
+// non-loopback client at all, so the guard is what keeps the admin surface
+// local exactly when the operator opted into a non-loopback listen. It wraps
+// the mux in run(), where the server is assembled; serveMux stays the pure
+// route registration. The guarded set is adminRoutes itself — the same table
 // serveMux registers — so the guard and the registration cannot drift.
 func adminGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +428,7 @@ func checkListenPolicy(listen string) error {
 		return err
 	}
 	if !optIn {
-		return fmt.Errorf("refusing to listen on %s: a non-loopback listen address exposes the relay beyond this machine; set %s=1 to opt in (accepted: 1, true, yes, on; 0, false, no and off keep the refusal) — /healthz and /metrics stay loopback-only even then", listen, allowNonLoopbackEnv)
+		return fmt.Errorf("refusing to listen on %s: a non-loopback listen address exposes the relay beyond this machine; set %s=1 to opt in (accepted: 1, true, yes, on; 0, false, no and off keep the refusal) — /healthz, /metrics and /capabilities stay loopback-only even then", listen, allowNonLoopbackEnv)
 	}
 	return nil
 }

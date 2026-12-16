@@ -57,6 +57,7 @@ forwarder, not a second server: it loads no models.
 | `omlx-client setup [--model ID] [--yes] [--dry-run]` | set the default model in the config |
 | `omlx-client doctor [--json]` | check config, key, server, model, endpoints, proxy (when configured), Pi wiring |
 | `omlx-client e2e [--profile quick\|full] [--model ID] [--admission-tokens N] [--json] [--require-server]` | the read-only probe harness: proves the local server works, never starts one |
+| `omlx-client capabilities [--json]` | what the local stack supports: the registered models and which optional capabilities (embeddings, vision, audio) have a model; read-only |
 | `omlx-client serve [--port N] [--request-log PATH]` | the rate-limited forwarding proxy (port 8082 by default) |
 | `omlx-client --version` / `--help` | version / usage |
 
@@ -118,6 +119,16 @@ a model to find out.
 | `1` | a probe failed, the configuration did not resolve, or no server with `--require-server` |
 | `2` | no server listening (`--require-server` upgrades it to `1`) |
 | `3` | more than one `omlx-server` process; no flag can suppress it |
+
+### capabilities
+
+The read-only capability probe: reads the model list once and reports which
+optional capabilities (`embeddings`, `vision`, `audio`) have a registered
+model, naming the model that would serve it. Same needles as the `e2e`
+capability probes, so the two never disagree. `--json` prints
+`{"ok", "base_url", "models", "capabilities": {embeddings|vision|audio:
+{"supported", "model"}}}`. Never starts a server, never loads a model, never
+prints the key; exit `0` on success, `1` on any error.
 
 ### serve
 

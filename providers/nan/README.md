@@ -206,6 +206,31 @@ Every existing name keeps its own line; nothing is renamed. Token totals and
 request duration are not in the common set: this proxy keeps no cumulative
 token or duration counter — per-request values live in the usage log.
 
+## Capabilities
+
+`GET /capabilities` is the read-only capability probe: it answers a loopback
+client with the gate-derived flags the relay enforces, so a caller can ask
+"what can you do?" without guessing. It derives from the same `adminRoutes`
+table as `/healthz` and `/metrics`, so it is registered and guarded together.
+The answer is one JSON object:
+
+- `gate`: the gate the relay enforces — `id`, `kind`, `enforced`, `upstream`.
+- `provider`: the gate's provider — `id` and its `models`.
+- `routes`: every route the relay serves (the relay's own `Paths` declaration).
+- `limits`: the numbers in force — `maxConcurrent`, `requestsPerMinute`,
+  `slotTtlSecs`, `queueWaitMs`, `maxQueued`, `maxConcurrentPerModel`; `null`
+  for a dimension the artifact left unstated, the stated defaults for the
+  queue dimensions.
+- `capabilities`: one boolean per metering dimension — `true` when the
+  artifact states a number for it; `queueWaitMs`, `maxQueued` and
+  `imageBudget` are always `true` (the relay states defaults for the queue
+  dimensions and owns the image budget).
+- `imageBudget`: `imagesPerMonth` and `creditsPerDay` in force.
+
+Nothing here carries a credential: the gates artifact holds none, and the
+caller's `Authorization` header is never read. Limits come only from the
+artifact, as everywhere else.
+
 ## Running it in a sandbox
 
 Never point this at your live installation or at the real API while developing:
@@ -230,9 +255,10 @@ be an explicit decision, never an accident. The opt-in mirrors omlx's
 | --- | --- |
 | `NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN` | unset: a non-loopback `--listen` is refused. `1`, `true`, `yes` or `on` opts in; `0`, `false`, `no` or `off` keeps the refusal; any other value stops the process |
 
-Even with the opt-in, the admin endpoints `/healthz` and `/metrics` answer
-only a loopback client: a request from a non-loopback remote address gets
-`403`. The guard never weakens the existing startup refusals: no `--gates`,
+Even with the opt-in, the admin endpoints `/healthz`, `/metrics` and
+`/capabilities` answer only a loopback client: a request from a non-loopback
+remote address gets `403`. The guard never weakens the existing startup
+refusals: no `--gates`,
 or a gate with `enforced: false`, still stops the process.
 
 ## Operations

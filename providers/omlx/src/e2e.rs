@@ -1,4 +1,7 @@
-//! `omlx-client e2e`: the read-only probe harness for the local OMLX.
+//! `omlx-client e2e`: the read-only probe harness for the local OMLX, and
+//! the home of the `capabilities` probe surface (ODD T7, S9): the capability
+//! needles the harness reports live here, and `omlx-client capabilities`
+//! reuses them to answer "what does the local stack support?" offline.
 //!
 //! The harness only observes: it never starts, stops or reloads a server and
 //! it never prints the API key. Exit codes are a contract (spec S2): `0` all
@@ -53,6 +56,91 @@ Exit codes:
     3   more than one omlx-server process, naming each pid and its port;
         no flag can suppress this
 ";
+
+/// `omlx-client capabilities`: the read-only capability probe (ODD
+/// gateway-production-readiness T7, S9). It reports what the local stack
+/// supports — the registered models and which optional capabilities
+/// (embeddings, vision, audio) have a model that would serve them — by
+/// reading the model list once and applying the same needles the e2e
+/// capability probes use, so the two surfaces never disagree. It never
+/// starts, stops or reloads a server, never loads a model and never prints
+/// the key.
+pub fn run_capabilities(args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                print!("{CAPABILITIES_USAGE}");
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} for `omlx-client capabilities`\n{CAPABILITIES_USAGE}"
+                ))
+            }
+        }
+        index += 1;
+    }
+
+    let config = config::resolve()?;
+    let entries = catalog::fetch(&config)?;
+    let ids = model_ids(&entries);
+    let payload = json!({
+        "ok": true,
+        "base_url": config.base_url,
+        "models": ids,
+        "capabilities": capability_report(&ids)["capabilities"].clone(),
+    });
+
+    if as_json {
+        println!("{payload}");
+    } else {
+        println!("base   {}", config.base_url);
+        println!("models {}", ids.join(", "));
+        for &kind in &CAPABILITIES {
+            let entry = &payload["capabilities"][kind];
+            match (
+                entry["supported"].as_bool().unwrap_or(false),
+                entry["model"].as_str(),
+            ) {
+                (true, Some(model)) => println!("{kind:<11} supported  {model}"),
+                _ => println!("{kind:<11} not registered"),
+            }
+        }
+    }
+    Ok(())
+}
+
+const CAPABILITIES_USAGE: &str = "\
+usage: omlx-client capabilities [--json]
+
+Reports what the local stack supports: the registered models and which
+optional capabilities (embeddings, vision, audio) have a model that would
+serve them. Read-only: it reads the model list once and never starts, stops
+or reloads a server, never loads a model and never prints the key.
+
+flags:
+        --json      print the single result object instead of lines
+    -h, --help
+";
+
+/// Pure report builder: one entry per optional capability, each naming the
+/// registered model that would serve it or saying there is none. The same
+/// needles as the e2e capability probes (`capability_matches`), so the probe
+/// surface and the e2e harness never disagree about what is registered.
+fn capability_report(ids: &[String]) -> Value {
+    let mut capabilities = serde_json::Map::new();
+    for &kind in &CAPABILITIES {
+        let model = ids.iter().find(|id| capability_matches(kind, id));
+        capabilities.insert(
+            kind.to_string(),
+            json!({"supported": model.is_some(), "model": model}),
+        );
+    }
+    json!({"capabilities": capabilities})
+}
 
 /// Probe slots, in the order the spec names them (S4).
 const PROBES: [&str; 6] = ["health", "models", "chat", "stream", "tools", "admission"];
@@ -1741,6 +1829,70 @@ mod tests {
             let missing = capability_probe(kind, &[]);
             assert_eq!(missing.status, "skip");
             assert_eq!(missing.reason, format!("no {kind} model registered"));
+        }
+    }
+
+    #[test]
+    fn capability_report_names_the_registered_models_per_capability() {
+        let ids = vec![
+            "fake-small".to_string(),
+            "fake-embed".to_string(),
+            "fake-tts".to_string(),
+        ];
+        let report = capability_report(&ids);
+        let caps = report
+            .get("capabilities")
+            .and_then(Value::as_object)
+            .expect("capabilities object");
+        // One entry per optional capability, no more and no less.
+        assert_eq!(caps.len(), CAPABILITIES.len());
+        let embeddings = caps.get("embeddings").expect("embeddings entry");
+        assert_eq!(embeddings["supported"], json!(true));
+        assert_eq!(embeddings["model"], json!("fake-embed"));
+        let audio = caps.get("audio").expect("audio entry");
+        assert_eq!(audio["supported"], json!(true));
+        assert_eq!(audio["model"], json!("fake-tts"));
+        // Nothing registered is an honest false with a null model.
+        let vision = caps.get("vision").expect("vision entry");
+        assert_eq!(vision["supported"], json!(false));
+        assert_eq!(vision["model"], json!(null));
+    }
+
+    #[test]
+    fn capability_report_agrees_with_the_probe_verdicts() {
+        // The report and the e2e capability probes must never disagree:
+        // the same needles mark the same model for the same capability.
+        let ids = vec![
+            "fake-small".to_string(),
+            "fake-embed".to_string(),
+            "fake-vision".to_string(),
+            "fake-tts".to_string(),
+        ];
+        let report = capability_report(&ids);
+        let caps = report["capabilities"]
+            .as_object()
+            .expect("capabilities object");
+        for &kind in &CAPABILITIES {
+            let entry = caps.get(kind).unwrap_or_else(|| panic!("{kind} entry"));
+            let expected = ids.iter().find(|id| capability_matches(kind, id)).cloned();
+            assert_eq!(
+                entry["supported"],
+                json!(expected.is_some()),
+                "{kind} support must match capability_matches"
+            );
+            assert_eq!(entry["model"], json!(expected), "{kind} model must match");
+        }
+    }
+
+    #[test]
+    fn capability_report_with_no_models_is_honest() {
+        let report = capability_report(&[]);
+        let caps = report["capabilities"]
+            .as_object()
+            .expect("capabilities object");
+        for kind in CAPABILITIES {
+            assert_eq!(caps[kind]["supported"], json!(false), "{kind}");
+            assert_eq!(caps[kind]["model"], json!(null), "{kind}");
         }
     }
 

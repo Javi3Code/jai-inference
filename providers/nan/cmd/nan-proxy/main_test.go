@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -100,7 +101,9 @@ func meteringMux(t *testing.T, artifactPath, limitsPath string, upstream *httpte
 	if err != nil {
 		t.Fatalf("build relay: %v", err)
 	}
-	return serveMux(service)
+	// The same budget numbers the guard was opened with: the operator context
+	// reports what run() would report for this fixture.
+	return serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}})
 }
 
 // TestEveryDeclaredRouteReachesTheRelay dispatches every path the relay
@@ -647,6 +650,167 @@ func TestMetricsExposeTheStreamInterruptedCounter(t *testing.T) {
 			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
 		}
 	}
+}
+
+// TestCapabilitiesEndpointReportsTheGatesOwnNumbers pins the capability
+// probe (ODD gateway-production-readiness T7, S9): /capabilities answers a
+// loopback client with the gate-derived flags the relay enforces — which
+// metering dimensions the artifact states, the numbers in force, the routes
+// served and the image budget — so a caller can ask "what can you do?"
+// without guessing. The numbers asserted are the fixture's own: the artifact
+// states maxConcurrent 5 / requestsPerMinute 60 / slotTtlSecs 300 and the
+// metering fixture states a 1000/1000 image budget.
+func TestCapabilitiesEndpointReportsTheGatesOwnNumbers(t *testing.T) {
+	mux := wiringMux(t, instantUpstream(t))
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/capabilities", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/capabilities must answer a loopback client with 200, got %d and %q", recorder.Code, recorder.Body.String())
+	}
+	report := decodeCapabilities(t, recorder.Body.Bytes())
+	if report.Gate.ID != "nan-limit" || report.Gate.Kind != "rate-limit" || !report.Gate.Enforced || report.Gate.Upstream != "nan" {
+		t.Fatalf("the report must name the gate the relay enforces, got %+v", report.Gate)
+	}
+	if report.Provider.ID != "nan" || len(report.Provider.Models) != 1 || report.Provider.Models[0] != "glm5.3" {
+		t.Fatalf("the report must name the gate's provider models, got %+v", report.Provider)
+	}
+	for _, path := range relay.Paths {
+		if !slices.Contains(report.Routes, path) {
+			t.Fatalf("routes must include the served route %s, got %v", path, report.Routes)
+		}
+	}
+	// The limits in force are the artifact's own numbers, and the queue
+	// dimensions carry the relay's stated defaults even when unstated.
+	for name, want := range map[string]float64{
+		"maxConcurrent":     5,
+		"requestsPerMinute": 60,
+		"slotTtlSecs":       300,
+		"queueWaitMs":       30000,
+		"maxQueued":         32,
+	} {
+		if got, ok := report.Limits[name].(float64); !ok || got != want {
+			t.Fatalf("limits.%s must be %v, got %v", name, want, report.Limits[name])
+		}
+	}
+	// The capability flags: stated dimensions metered, unstated not.
+	for _, name := range []string{"maxConcurrent", "requestsPerMinute", "slotTtlSecs", "queueWaitMs", "maxQueued", "imageBudget"} {
+		if !report.Capabilities[name] {
+			t.Fatalf("capabilities.%s must be true, got %v", name, report.Capabilities[name])
+		}
+	}
+	if report.Capabilities["maxConcurrentPerModel"] {
+		t.Fatal("an unstated per-model map is not metered: capabilities.maxConcurrentPerModel must be false")
+	}
+	if report.ImageBudget.ImagesPerMonth != 1000 || report.ImageBudget.CreditsPerDay != 1000 {
+		t.Fatalf("the report must state the image budget in force, got %+v", report.ImageBudget)
+	}
+}
+
+// TestCapabilitiesFlagsUnstatedDimensionsFalse is the other side of the same
+// contract: an empty limits object meters nothing, so every gate-derived flag
+// is false and the unstated numbers are null — never a default substituted
+// for a measured number. The queue dimensions stay true with their stated
+// defaults: they are the one dimension with a relay-side default.
+func TestCapabilitiesFlagsUnstatedDimensionsFalse(t *testing.T) {
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), "", instantUpstream(t))
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/capabilities", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/capabilities must answer, got %d and %q", recorder.Code, recorder.Body.String())
+	}
+	report := decodeCapabilities(t, recorder.Body.Bytes())
+	for _, name := range []string{"maxConcurrent", "requestsPerMinute", "slotTtlSecs", "maxConcurrentPerModel"} {
+		if report.Capabilities[name] {
+			t.Fatalf("capabilities.%s must be false for an unstated dimension", name)
+		}
+		if report.Limits[name] != nil {
+			t.Fatalf("limits.%s must be null for an unstated dimension, got %v", name, report.Limits[name])
+		}
+	}
+	if !report.Capabilities["queueWaitMs"] || report.Limits["queueWaitMs"] != float64(30000) {
+		t.Fatalf("queueWaitMs is always in force at its stated default, got %v", report.Limits["queueWaitMs"])
+	}
+}
+
+// TestCapabilitiesEndpointIsLoopbackOnly pins the admin boundary for the new
+// operator endpoint: it derives from adminRoutes, so adminGuard keeps it
+// loopback-only exactly like /healthz and /metrics.
+func TestCapabilitiesEndpointIsLoopbackOnly(t *testing.T) {
+	handler := adminGuard(wiringMux(t, instantUpstream(t)))
+	recorder := httptest.NewRecorder()
+	// httptest.NewRequest's default remote (192.0.2.1:1234) is non-loopback.
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/capabilities", nil))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("/capabilities must refuse a non-loopback client with 403, got %d and %q", recorder.Code, recorder.Body.String())
+	}
+}
+
+// TestCapabilityFlagsNameTheMeteredDimensions pins the gates-package flag
+// derivation the endpoint reports: one flag per metering dimension, true when
+// the artifact states a number, false when it left the dimension unstated.
+// The queue dimensions are always true (relay-side stated defaults); the
+// image budget is not a gate dimension and is not in this map.
+func TestCapabilityFlagsNameTheMeteredDimensions(t *testing.T) {
+	stated := gates.Limits{
+		MaxConcurrent:         ptrInt(5),
+		RequestsPerMinute:     ptrInt(60),
+		SlotTTLSecs:           ptrInt(300),
+		MaxConcurrentPerModel: map[string]int{"glm5.3": 2},
+	}
+	for name, want := range stated.Capabilities() {
+		if !want {
+			t.Fatalf("a stated dimension must report its flag true: %s", name)
+		}
+	}
+	for name, want := range (gates.Limits{}).Capabilities() {
+		switch name {
+		case "queueWaitMs", "maxQueued":
+			if !want {
+				t.Fatalf("%s is always in force at its stated default", name)
+			}
+		default:
+			if want {
+				t.Fatalf("an unstated dimension must report its flag false: %s", name)
+			}
+		}
+	}
+	if _, ok := (gates.Limits{}).Capabilities()["imageBudget"]; ok {
+		t.Fatal("the image budget is relay-owned, not a gate dimension: Capabilities must not name it")
+	}
+}
+
+func ptrInt(value int) *int { return &value }
+
+// capabilitiesAnswer is the /capabilities answer shape the tests decode.
+type capabilitiesAnswer struct {
+	Gate struct {
+		ID       string `json:"id"`
+		Kind     string `json:"kind"`
+		Enforced bool   `json:"enforced"`
+		Upstream string `json:"upstream"`
+	} `json:"gate"`
+	Provider struct {
+		ID     string   `json:"id"`
+		Models []string `json:"models"`
+	} `json:"provider"`
+	Routes       []string          `json:"routes"`
+	Limits       map[string]any    `json:"limits"`
+	Capabilities map[string]bool   `json:"capabilities"`
+	ImageBudget  imageBudgetReport `json:"imageBudget"`
+}
+
+type imageBudgetReport struct {
+	ImagesPerMonth int `json:"imagesPerMonth"`
+	CreditsPerDay  int `json:"creditsPerDay"`
+}
+
+func decodeCapabilities(t *testing.T, body []byte) capabilitiesAnswer {
+	t.Helper()
+	var report capabilitiesAnswer
+	if err := json.Unmarshal(body, &report); err != nil {
+		t.Fatalf("/capabilities must answer the documented JSON object, got %q: %v", body, err)
+	}
+	return report
 }
 
 func TestRefusesToServeWithoutAGatePath(t *testing.T) {
