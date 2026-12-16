@@ -11,6 +11,7 @@ components that sit in front of an inference provider and meter what reaches it.
 | [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
+| [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
 
 ## Quick start
 
