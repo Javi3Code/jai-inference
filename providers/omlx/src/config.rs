@@ -159,11 +159,12 @@ pub struct AdaptiveConfig {
     pub concurrency_decrease_factor: f64,
     /// The small RPM floor the extreme pause sets (at least 1).
     pub pause_rpm: usize,
-    /// The OS_monitor app the sampler shells out to. `None` resolves at
-    /// runtime: the `OMLX_OS_MONITOR_BIN` environment override, else the
-    /// local build of the sibling OS_monitor repository. A missing binary
-    /// is never an error: the sampler reports unknown and the controller
-    /// stays inert.
+    /// The OS_monitor app the sampler shells out to: this config key
+    /// first, then the `OMLX_OS_MONITOR_BIN` environment override. There
+    /// is no machine-specific default; with neither set the sampler is
+    /// unavailable — every sample unknown, the controller inert — and
+    /// startup warns. The README documents the `/stats` sampler health
+    /// fields.
     pub sampler_bin: Option<String>,
 }
 
