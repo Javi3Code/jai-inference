@@ -1255,3 +1255,23 @@ func TestExactMatchWinsOverTheNormalizedLookup(t *testing.T) {
 	}
 	barrier.unblock()
 }
+
+// TestEmptyLimitsServeUnlimitedConcurrency pins the hazard the startup guard
+// (T2) refuses: a relay built with a rate-limit gate that states no limits
+// admits every concurrent request — slotsMax 0 is no bound at all, and the
+// unlisted share derives from no maxConcurrent to clamp. The relay itself
+// stays additive; the guard lives at startup, where the operator can see it
+// and name the fix.
+func TestEmptyLimitsServeUnlimitedConcurrency(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 3)
+	server := serverWith(t, barrier.server, enforcing(gates.Limits{}), nil)
+
+	hold(t, server, barrier, `{"model":"glm5.3"}`)
+	hold(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
+	hold(t, server, barrier, `{"model":"some-other-unlisted-model"}`)
+
+	barrier.unblock()
+	if peak := barrier.heldPeak(); peak != 3 {
+		t.Fatalf("empty limits must admit every request at once, peak in flight %d", peak)
+	}
+}

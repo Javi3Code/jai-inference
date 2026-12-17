@@ -87,8 +87,11 @@
 #                          wiring stays and the install still succeeds
 #     NAN_PROXY_RETRIES, NAN_PROXY_RESPONSE_HEADER_TIMEOUT,
 #     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_BUDGET_STATE,
-#     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; the proxy's own
-#                          defaults apply when unset
+#     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; NAN_PROXY_USAGE_LOG
+#                          unset takes the default
+#                          ~/Library/Logs/nan-proxy-usage.jsonl, so the installed
+#                          job records per-request status codes; the other knobs'
+#                          proxy defaults apply when unset
 #
 # Pi wiring: the relay is only used once Pi talks to it, and a plain install
 # leaves models.json pointing at the metered upstream. --wire-pi rewrites
@@ -787,6 +790,16 @@ fi
 
 # ------------------------------------------------------- resilience knobs ---
 
+# The usage log is on by default (T3): the installed job records one JSONL
+# line per proxied request — status codes included — beside the relay's own
+# log, so a 502 diagnosis has evidence before any handling change. An
+# operator-set NAN_PROXY_USAGE_LOG wins; unset takes the default path below.
+# The relay opens the file 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES
+# (default 64 MiB); no credential is read or written into it.
+if [ -z "${NAN_PROXY_USAGE_LOG:-}" ]; then
+    NAN_PROXY_USAGE_LOG="$HOME/Library/Logs/nan-proxy-usage.jsonl"
+fi
+
 ENV_XML=""
 FORWARDED=""
 for name in $PASS_THROUGH; do
@@ -1084,6 +1097,7 @@ if [ -n "$LIMITS" ]; then
 else
     say "  limits:            only from $GATES_TARGET"
 fi
+say "  usage log:         $NAN_PROXY_USAGE_LOG (per-request status codes; the relay opens it 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES, default 64 MiB)"
 say ""
 say "install: to rotate the limits, re-render the artifact in jai_full_agent"
 say "  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>"

@@ -891,6 +891,66 @@ func TestRefusesToForwardToItself(t *testing.T) {
 	}
 }
 
+// TestRefusesARateLimitGateWithEmptyLimits pins the startup guard (T2): a
+// rate-limit gate that states no limits and runs without a --limits override
+// would serve unlimited concurrency — slotsMax 0 admits every request — so
+// the process refuses with a named, actionable error instead of silently
+// serving unmetered traffic.
+func TestRefusesARateLimitGateWithEmptyLimits(t *testing.T) {
+	isolateState(t)
+	var out bytes.Buffer
+	// The invalid listen keeps run from blocking; the guard fires before any
+	// of that, so the refusal is the guard's, not the listener's.
+	err := run([]string{"--gates", artifactWithLimits(t, `{}`), "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil {
+		t.Fatal("a rate-limit gate with empty limits must refuse startup: it would serve unlimited concurrency")
+	}
+	for _, want := range []string{"nan-limit", "empty limits", "--limits", "manifest artifact"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal must name %q so the operator can act on it, got %q", want, err)
+		}
+	}
+}
+
+// TestAcceptsARateLimitGateWithEmptyLimitsWhenOverrideSupplied: an explicit
+// --limits override states the numbers, so the guard stays out of the way —
+// the override always wins over the empty artifact.
+func TestAcceptsARateLimitGateWithEmptyLimitsWhenOverrideSupplied(t *testing.T) {
+	isolateState(t)
+	var out bytes.Buffer
+	// The invalid listen keeps run from blocking: the point is that the guard
+	// did not fire and the startup line states the override in force.
+	err := run([]string{"--gates", artifactWithLimits(t, `{}`), "--limits", limitsOverrideFile(t, `{"maxConcurrent":7}`), "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil || strings.Contains(err.Error(), "empty limits") {
+		t.Fatalf("a valid override must win over the empty-limits guard, got %v", err)
+	}
+	if !strings.Contains(out.String(), "limits override") {
+		t.Fatalf("the startup line must state the override in force, got %q", out.String())
+	}
+}
+
+// TestNonRateGateWithEmptyLimitsStarts: the guard is additive — a gate that
+// is not a rate-limit kind states no limits and still starts exactly as
+// before.
+func TestNonRateGateWithEmptyLimitsStarts(t *testing.T) {
+	isolateState(t)
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-audit","kind":"audit","upstream":"nan","enforced":true,"upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{},"provider":{"id":"nan","baseUrl":"http://127.0.0.1:8083/v1","models":["glm5.3"]}}]}`
+	path := filepath.Join(t.TempDir(), "gates.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	var out bytes.Buffer
+	// The invalid listen keeps run from blocking: the point is that the guard
+	// did not fire and the startup line states the gate.
+	err := run([]string{"--gates", path, "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil || strings.Contains(err.Error(), "empty limits") {
+		t.Fatalf("a non-rate-limit gate with empty limits must not meet the guard, got %v", err)
+	}
+	if !strings.Contains(out.String(), "nan-audit") {
+		t.Fatalf("the startup line must state the gate, got %q", out.String())
+	}
+}
+
 // TestStartupLineStatesTheImageBudget makes the two limits visible to the
 // operator, defaults included: a budget nobody can read off the startup line is
 // a budget nobody checks.

@@ -148,6 +148,15 @@ func run(args []string, stdout io.Writer) error {
 		return fmt.Errorf("upstream %s is this relay's own listener %s: set the gate's upstreamBaseUrl to the provider", target.Host, *listen)
 	}
 
+	// The startup guard (T2): a rate-limit gate with empty limits and no local
+	// override would serve unlimited concurrency — slotsMax 0 admits every
+	// request — the unmetered traffic this process exists to refuse. The guard
+	// is additive: a gate that is not a rate-limit kind starts as before, and
+	// an explicit --limits override states the numbers and wins.
+	if *limitsPath == "" && gates.IsRateLimitKind(gate.Kind) && gate.Limits.Empty() {
+		return fmt.Errorf("gate %s is a %s gate with empty limits: the relay would serve unlimited concurrency; pass --limits <file> with the numbers, or render limits into the manifest artifact", gate.ID, gate.Kind)
+	}
+
 	// The image budget is resolved before anything binds: an unusable limit or a
 	// damaged counter must stop the process, never be papered over with a default
 	// nobody chose.

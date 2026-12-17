@@ -399,3 +399,50 @@ func TestPerModelNameCollisionsAreRefused(t *testing.T) {
 		}
 	})
 }
+
+// TestIsRateLimitKind: the startup guard (T2) fires on the gate kinds that
+// meter traffic. "rate-limit" is the kind the platform renders; "concurrency"
+// is the same contract under the other name. Anything else — including an
+// empty kind — is not a rate-limit kind and stays out of the guard's way.
+func TestIsRateLimitKind(t *testing.T) {
+	for _, kind := range []string{"rate-limit", "concurrency"} {
+		if !IsRateLimitKind(kind) {
+			t.Errorf("kind %q is a rate-limit kind: the guard must fire on it", kind)
+		}
+	}
+	for _, kind := range []string{"", "budget", "audit", "Rate-Limit", "rate_limit"} {
+		if IsRateLimitKind(kind) {
+			t.Errorf("kind %q is not a rate-limit kind: the guard must not fire on it", kind)
+		}
+	}
+}
+
+// TestLimitsEmpty: Empty reports whether the limits object states nothing at
+// all — the shape the startup guard refuses on a rate-limit gate. Every
+// stated field, including the queue dimensions and an empty-but-present
+// per-model map's absence, makes the object non-empty; the zero value and an
+// explicitly empty per-model map are empty.
+func TestLimitsEmpty(t *testing.T) {
+	if !(Limits{}).Empty() {
+		t.Error("the zero Limits must be empty")
+	}
+	if !(Limits{MaxConcurrentPerModel: map[string]int{}}).Empty() {
+		t.Error("an empty per-model map states nothing: the limits are still empty")
+	}
+	one := 1
+	zero := 0
+	cases := map[string]func() Limits{
+		"maxConcurrent":         func() Limits { return Limits{MaxConcurrent: &one} },
+		"requestsPerMinute":     func() Limits { return Limits{RequestsPerMinute: &one} },
+		"slotTtlSecs":           func() Limits { return Limits{SlotTTLSecs: &one} },
+		"queueWaitMs":           func() Limits { return Limits{QueueWaitMs: &zero} },
+		"maxQueued":             func() Limits { return Limits{MaxQueued: &zero} },
+		"maxConcurrentUnlisted": func() Limits { return Limits{MaxConcurrentUnlisted: &one} },
+		"maxConcurrentPerModel": func() Limits { return Limits{MaxConcurrentPerModel: map[string]int{"glm5.3": one}} },
+	}
+	for name, build := range cases {
+		if build().Empty() {
+			t.Errorf("limits stating %s are not empty", name)
+		}
+	}
+}

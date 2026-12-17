@@ -65,6 +65,13 @@ Both launch paths carry the override: `scripts/start.sh` accepts `--limits
 <file>` and copies it beside the gates artifact. The override never edits the
 artifact, never replaces the gate, and never carries a credential or an address.
 
+The startup guard refuses the empty-artifact case the override exists for: a
+rate-limit gate (`kind` `rate-limit` or `concurrency`) with an empty `limits`
+object and no `--limits` override stops the process with a named error — the
+relay would otherwise serve unlimited concurrency (`slotsMax` 0 admits every
+request). The guard is additive: a gate that is not a rate-limit kind starts as
+before, and an explicit valid override always wins.
+
 ## Routes
 
 | Route | Served |
@@ -471,6 +478,13 @@ Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
 prints the plan without writing; `--listen` changes the address; `--no-build`
 reuses `bin/nan-proxy`; `--pi-only` does only the Pi step.
+
+The installed job records the usage log by default: `NAN_PROXY_USAGE_LOG`
+takes `~/Library/Logs/nan-proxy-usage.jsonl` when the environment does not set
+it, so per-request status codes are on disk for diagnosis — the evidence the
+relay's own stdout log does not carry. The relay opens the file 0600 and
+rotates it at `NAN_PROXY_USAGE_LOG_MAX_BYTES` (default 64 MiB); setting
+`NAN_PROXY_USAGE_LOG` at install time points the job elsewhere.
 
 After editing the installed limits copy, reload the running job in place with
 `kill -HUP <pid>`. Wire Gentle Shell / Pi: the nan provider's base URL is

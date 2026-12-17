@@ -99,6 +99,30 @@ type Gate struct {
 // enforcing: a gate exists to meter, and opting out is explicit.
 func (g Gate) Enforcing() bool { return g.Enforced == nil || *g.Enforced }
 
+// IsRateLimitKind reports whether a gate kind meters traffic: "rate-limit" is
+// the kind the platform renders, "concurrency" is the same contract under the
+// other name. Anything else — including an empty kind — is not a rate-limit
+// kind. The startup guard (T2) fires on these kinds when the gate states no
+// limits and no local override supplies them.
+func IsRateLimitKind(kind string) bool {
+	return kind == "rate-limit" || kind == "concurrency"
+}
+
+// Empty reports whether the limits object states nothing at all: every field
+// unstated and no per-model map. An explicitly empty per-model map states
+// nothing and stays empty. This is the shape the startup guard refuses on a
+// rate-limit gate: with no numbers the relay would serve unlimited
+// concurrency, which is the unmetered traffic this package exists to prevent.
+func (l Limits) Empty() bool {
+	return l.MaxConcurrent == nil &&
+		l.RequestsPerMinute == nil &&
+		l.SlotTTLSecs == nil &&
+		l.QueueWaitMs == nil &&
+		l.MaxQueued == nil &&
+		l.MaxConcurrentUnlisted == nil &&
+		len(l.MaxConcurrentPerModel) == 0
+}
+
 // Capabilities reports the capability flags these limits state: one flag per
 // metering dimension, true when the artifact states a number for it and false
 // when it left the dimension unstated — an unstated dimension is unmetered,
