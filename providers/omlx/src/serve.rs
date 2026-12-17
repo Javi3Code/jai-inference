@@ -2338,17 +2338,20 @@ fn usage_after_key(text: &str) -> Option<Usage> {
     })
 }
 
-/// Current time as UTC RFC3339 (`2026-02-10T12:34:56Z`), computed from the
-/// epoch without spawning `date`.
+/// Current time as UTC RFC3339 with microsecond precision
+/// (`2026-02-10T12:34:56.123456Z`), computed from the epoch without spawning
+/// `date`. The fraction is fixed-width (6 digits, always present): two
+/// identical requests in the same second emit different log bytes, so a
+/// consumer that dedupes by line hash (`omlx-proxy:<FNV-1a64(line)>`) never
+/// drops a row (audit #2).
 fn utc_rfc3339(now: SystemTime) -> String {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = epoch.as_secs();
+    let micros = epoch.subsec_micros();
     let (year, month, day) = civil_from_days((secs / 86400) as i64);
     let rem = secs % 86400;
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{micros:06}Z",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
@@ -2828,11 +2831,57 @@ mod tests {
 
     #[test]
     fn formats_utc_rfc3339_from_the_epoch() {
-        assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        // The fraction is fixed-width microseconds (audit #2): the shape is
+        // always `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+        assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000000Z");
         let new_year = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00:00Z
-        assert_eq!(utc_rfc3339(new_year), "2025-01-01T00:00:00Z");
+        assert_eq!(utc_rfc3339(new_year), "2025-01-01T00:00:00.000000Z");
         let leap_day = UNIX_EPOCH + Duration::from_secs(1_709_164_800); // 2024-02-29
-        assert_eq!(utc_rfc3339(leap_day), "2024-02-29T00:00:00Z");
+        assert_eq!(utc_rfc3339(leap_day), "2024-02-29T00:00:00.000000Z");
+    }
+
+    #[test]
+    fn the_request_log_ts_has_microseconds_and_same_second_rows_differ() {
+        // Audit #2: the consumer dedupes the request log by line hash
+        // (`omlx-proxy:<FNV-1a64(line)>`), so two identical requests in the
+        // same second must produce different bytes — a byte-identical second
+        // row is silently dropped and the usage totals undercount.
+        let base = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00:00Z
+        let early = utc_rfc3339(base + Duration::from_micros(123_456));
+        let late = utc_rfc3339(base + Duration::from_micros(654_321));
+        assert_ne!(early, late, "same-second timestamps must differ");
+        // The ISO-8601/RFC3339 shape stays: `Z` suffix, fixed 6-digit fraction.
+        assert_eq!(early, "2025-01-01T00:00:00.123456Z");
+        assert_eq!(late, "2025-01-01T00:00:00.654321Z");
+        // Two identical requests logged in the same second differ in bytes.
+        let usage = Usage {
+            prompt_tokens: 14,
+            completion_tokens: 8,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        };
+        let first = request_log_row(Some("fake-small"), 200, 12, Some(usage));
+        let second = request_log_row(Some("fake-small"), 200, 12, Some(usage));
+        assert_ne!(
+            first, second,
+            "identical same-second rows must not be byte-identical"
+        );
+        // Every other key keeps its name and value (S5 additive).
+        let row_first: serde_json::Value =
+            serde_json::from_str(&first).expect("one valid JSON line");
+        let row_second: serde_json::Value =
+            serde_json::from_str(&second).expect("one valid JSON line");
+        for key in [
+            "status",
+            "model",
+            "wait_time_ms",
+            "usage_seen",
+            "prompt_tokens",
+            "completion_tokens",
+        ] {
+            assert_eq!(row_first[key], row_second[key], "{key} must be unchanged");
+        }
+        assert!(row_first["ts"].as_str().unwrap().ends_with('Z'));
     }
 
     #[test]

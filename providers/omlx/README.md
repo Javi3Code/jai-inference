@@ -140,7 +140,10 @@ beats `8082`. `--request-log PATH` appends one JSON line per forwarded request
 (a `usage/v1` record: `ts`, `model`, `status`, `wait_time_ms`, `usage_seen`,
 `prompt_tokens`/`completion_tokens` and the optional `cached_tokens`/
 `reasoning_tokens` when the upstream usage block is parseable — the token keys
-stay absent, never zero, when it is not); without the flag the durable default
+stay absent, never zero, when it is not). `ts` is UTC RFC3339 with fixed
+microsecond precision (`2026-02-10T12:34:56.123456Z`), so two identical
+requests in the same second emit different lines — a consumer that dedupes by
+line hash never drops a row. Without the flag the durable default
 `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists without
 configuration. Bodies, headers and credentials are never logged.
 
