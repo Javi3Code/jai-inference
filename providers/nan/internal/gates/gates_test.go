@@ -280,3 +280,122 @@ func TestQueueFieldsAreValidatedAndMerged(t *testing.T) {
 		}
 	})
 }
+
+// TestMaxConcurrentUnlistedIsAdditiveAndValidated pins the new additive key of
+// the strict unlisted-model policy (S2a/S4): absent is unstated, a stated value
+// merges field by field like every other number, and a stated value below 1 —
+// including an explicit 0, which would stall every unlisted model — is refused
+// by name. There is no sentinel: 0 is refused, not reinterpreted.
+func TestMaxConcurrentUnlistedIsAdditiveAndValidated(t *testing.T) {
+	t.Run("an explicit zero is refused by name", func(t *testing.T) {
+		_, err := ParseLimits([]byte(`{"maxConcurrent":5,"maxConcurrentUnlisted":0}`), "/tmp/limits.json")
+		if err == nil || !strings.Contains(err.Error(), "maxConcurrentUnlisted must be >= 1") {
+			t.Fatalf("a zero unlisted cap must be refused by name, got %v", err)
+		}
+	})
+	t.Run("a negative value is refused by name", func(t *testing.T) {
+		_, err := ParseLimits([]byte(`{"maxConcurrentUnlisted":-2}`), "/tmp/limits.json")
+		if err == nil || !strings.Contains(err.Error(), "maxConcurrentUnlisted must be >= 1") {
+			t.Fatalf("a negative unlisted cap must be refused by name, got %v", err)
+		}
+	})
+	t.Run("a stated value merges field by field", func(t *testing.T) {
+		gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentUnlisted: intPtr(3)}
+		merged, err := gate.Override(Limits{MaxConcurrentUnlisted: intPtr(1)}, "/tmp/limits.json")
+		if err != nil {
+			t.Fatalf("a valid override must merge: %v", err)
+		}
+		if merged.MaxConcurrentUnlisted == nil || *merged.MaxConcurrentUnlisted != 1 {
+			t.Fatalf("the stated value must win, got %v", merged.MaxConcurrentUnlisted)
+		}
+		if merged.MaxConcurrent == nil || *merged.MaxConcurrent != 5 {
+			t.Fatalf("the omitted field must keep the gate's value, got %v", merged.MaxConcurrent)
+		}
+	})
+	t.Run("an omitted value keeps the gate's", func(t *testing.T) {
+		gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentUnlisted: intPtr(3)}
+		merged, err := gate.Override(Limits{RequestsPerMinute: intPtr(10)}, "/tmp/limits.json")
+		if err != nil {
+			t.Fatalf("a valid override must merge: %v", err)
+		}
+		if merged.MaxConcurrentUnlisted == nil || *merged.MaxConcurrentUnlisted != 3 {
+			t.Fatalf("the omitted value must keep the gate's, got %v", merged.MaxConcurrentUnlisted)
+		}
+	})
+	t.Run("an artifact stating the key parses", func(t *testing.T) {
+		gateJSON := `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":7,"maxConcurrentUnlisted":2},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
+		doc, err := Parse(artifact(t, gateJSON))
+		if err != nil {
+			t.Fatalf("a stated maxConcurrentUnlisted must parse: %v", err)
+		}
+		gate, err := doc.Enforcing("nan")
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if gate.Limits.MaxConcurrentUnlisted == nil || *gate.Limits.MaxConcurrentUnlisted != 2 {
+			t.Fatalf("the stated value must survive parsing, got %v", gate.Limits.MaxConcurrentUnlisted)
+		}
+	})
+}
+
+// TestNormalizeModelName pins the documented normalization the per-model lookup
+// falls back to after an exact match: lowercase, trim, strip the provider
+// prefix, and strip the known draft/version suffixes (draft, preview, latest,
+// a date-like -YYYYMMDD, and a -v<digits> version marker). Strings only: it
+// never invents or fetches model identities.
+func TestNormalizeModelName(t *testing.T) {
+	cases := map[string]string{
+		"deepseek-v4-pro":                "deepseek-v4-pro",
+		"DeepSeek-V4-Pro":                "deepseek-v4-pro",
+		"  deepseek-v4-pro  ":            "deepseek-v4-pro",
+		"nan/deepseek-v4-pro":            "deepseek-v4-pro",
+		"NAN/DeepSeek-V4-Flash":          "deepseek-v4-flash",
+		"deepseek-v4-flash-draft":        "deepseek-v4-flash",
+		"glm5.3-flash-preview":           "glm5.3-flash",
+		"mimo-v2.6-flash-latest":         "mimo-v2.6-flash",
+		"deepseek-v4-pro-20250605":       "deepseek-v4-pro",
+		"deepseek-v4-flash-v2":           "deepseek-v4-flash",
+		"deepseek-v4-pro-draft-20250605": "deepseek-v4-pro",
+		// A trailing segment that is not a known marker stays: the relay never
+		// guesses model identities.
+		"glm5.3-flash-2":   "glm5.3-flash-2",
+		"deepseek-v4-pro2": "deepseek-v4-pro2",
+		"unlisted-model":   "unlisted-model",
+	}
+	for name, want := range cases {
+		if got := NormalizeModelName(name); got != want {
+			t.Fatalf("NormalizeModelName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestPerModelNameCollisionsAreRefused: two distinct keys that normalize to the
+// same model name would have to share one pool, so the map is refused with a
+// named error instead of silently merged — in the override file and in a
+// rendered artifact alike.
+func TestPerModelNameCollisionsAreRefused(t *testing.T) {
+	cases := map[string]struct{ raw, want string }{
+		"a case-insensitive collision": {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"GLM5.3-FLASH":1}}`, "both normalize to"},
+		"a provider-prefix collision":  {`{"maxConcurrent":5,"maxConcurrentPerModel":{"deepseek-v4-flash":2,"nan/deepseek-v4-flash":1}}`, "both normalize to"},
+		"a draft-suffix collision":     {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"glm5.3-flash-draft":1}}`, "both normalize to"},
+		"a date-suffix collision":      {`{"maxConcurrent":5,"maxConcurrentPerModel":{"deepseek-v4-pro":2,"deepseek-v4-pro-20250605":1}}`, "both normalize to"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseLimits([]byte(tc.raw), "/tmp/limits.json")
+			if err == nil {
+				t.Fatalf("%s must be rejected", name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("the refusal must name the collision (%q), got %q", tc.want, err.Error())
+			}
+		})
+	}
+
+	t.Run("a rendered artifact is refused too", func(t *testing.T) {
+		gateJSON := `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"GLM5.3-FLASH":1}},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
+		if _, err := Parse(artifact(t, gateJSON)); err == nil || !strings.Contains(err.Error(), "both normalize to") {
+			t.Fatalf("a rendered artifact with colliding keys must be refused, got %v", err)
+		}
+	})
+}

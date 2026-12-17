@@ -14,10 +14,11 @@ import (
 // The invariant these tests pin: maxConcurrent is a hard bound on what the relay
 // forwards upstream, and the per-model map is a CAP on the models it names, not
 // a reservation. A request for a named model holds one token of its own pool AND
-// one global queue token; a request for any other model holds the global queue
-// token alone and falls to the shared global pool. The global queue therefore
-// stays the single hard bound: total in flight never exceeds maxConcurrent, and a
-// burst of unlisted traffic can occupy global capacity a named model needs.
+// one global queue token; a request for any other model — an unlisted one —
+// holds the global queue token AND spends the bounded unlisted share
+// (maxConcurrentUnlisted, default min(maxConcurrent, 2)), so a burst of
+// unlisted traffic can never occupy global capacity a named model needs. The
+// global queue stays the hard total: in flight never exceeds maxConcurrent.
 //
 // Every observation here is an event, never a duration: a request that reached
 // the test upstream is a request the relay is forwarding, so counting arrivals
@@ -237,15 +238,18 @@ func runConcurrent(t *testing.T, server *Server, barrier *concurrencyBarrier, bo
 }
 
 // livePerModel is the per-model map in force on the running relay: the values sum
-// to exactly maxConcurrent 7, which caps the three named models and leaves every
-// unlisted model to the shared global pool.
+// to exactly maxConcurrent 7, which caps the three named models; every unlisted
+// model falls to its bounded unlisted share, not the whole global pool.
 func livePerModel() map[string]int {
 	return map[string]int{"glm5.3-flash": 3, "mimo-v2.6-flash": 2, "deepseek-v4-flash": 2}
 }
 
-// TestUnlistedModelAdmitsExactlyMaxConcurrentAndRefusesTheRest is S7's first
-// case: 8 concurrent requests to an unlisted model admit exactly 7 and refuse 1.
-func TestUnlistedModelAdmitsExactlyMaxConcurrentAndRefusesTheRest(t *testing.T) {
+// TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest is S7's first case
+// under the strict policy (S2a): 8 concurrent requests to an unlisted model
+// admit exactly the stated default share (2) and refuse the rest — an unlisted
+// burst never fills the whole global pool. The global tokens the share left are
+// still there for named traffic, proven below.
+func TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 8)
 	seven := 7
 	server := serverWith(t, barrier.server, enforcing(gates.Limits{MaxConcurrent: &seven, QueueWaitMs: ptr(0)}), nil)
@@ -256,17 +260,22 @@ func TestUnlistedModelAdmitsExactlyMaxConcurrentAndRefusesTheRest(t *testing.T) 
 	}
 	admitted, refused := runConcurrent(t, server, barrier, bodies)
 
-	if admitted != 7 {
-		t.Fatalf("eight concurrent requests against 7 global tokens must forward exactly 7, got %d", admitted)
+	if admitted != 2 {
+		t.Fatalf("eight concurrent requests against the unlisted share 2 must forward exactly 2, got %d", admitted)
 	}
-	if len(refused) != 1 || refused[0] != http.StatusTooManyRequests {
-		t.Fatalf("the eighth request must be refused with 429, got %v", refused)
+	if len(refused) != 6 {
+		t.Fatalf("the six requests above the unlisted share must be refused, got %v", refused)
 	}
-	if peak := barrier.heldPeak(); peak != 7 {
-		t.Fatalf("the relay forwarded %d requests upstream at once, want 7", peak)
+	for _, code := range refused {
+		if code != http.StatusTooManyRequests {
+			t.Fatalf("a refused request answers 429, got %d", code)
+		}
 	}
-	if busy := server.Metrics.RejectedBusy.Load(); busy != 1 {
-		t.Fatalf("the refusal must be counted once as a concurrency refusal, got %d", busy)
+	if peak := barrier.heldPeak(); peak != 2 {
+		t.Fatalf("the relay forwarded %d requests upstream at once, want the share 2", peak)
+	}
+	if busy := server.Metrics.RejectedBusy.Load(); busy != 6 {
+		t.Fatalf("the refusals must be counted once each as concurrency refusals, got %d", busy)
 	}
 }
 
@@ -373,11 +382,13 @@ func TestGlobalBoundHoldsUnderMixedTraffic(t *testing.T) {
 	}
 }
 
-// TestUnlistedBurstIsBoundedOnlyByGlobalMaxConcurrent is S13: an unlisted burst
-// is capped by maxConcurrent alone. With maxConcurrent 4 and a named model
-// capped at 3, five concurrent unlisted requests admit 4 and refuse 1: the map
-// reserves nothing away from them.
-func TestUnlistedBurstIsBoundedOnlyByGlobalMaxConcurrent(t *testing.T) {
+// TestUnlistedBurstIsBoundedByItsShareNotTheGlobalGate is S13 under the strict
+// policy (S2a): an unlisted burst is capped by the unlisted share, not by
+// maxConcurrent alone. With maxConcurrent 4 and a named model capped at 3,
+// five concurrent unlisted requests admit 2 (the stated default share) and
+// refuse 3: the map reserves nothing away from them, but neither does the
+// global pool fall to them.
+func TestUnlistedBurstIsBoundedByItsShareNotTheGlobalGate(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 5)
 	four := 4
 	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
@@ -389,14 +400,14 @@ func TestUnlistedBurstIsBoundedOnlyByGlobalMaxConcurrent(t *testing.T) {
 	}
 	admitted, refused := runConcurrent(t, server, barrier, bodies)
 
-	if admitted != 4 {
-		t.Fatalf("unlisted traffic is bounded by maxConcurrent 4 alone, forwarded %d at once", admitted)
+	if admitted != 2 {
+		t.Fatalf("unlisted traffic is bounded by the unlisted share 2, forwarded %d at once", admitted)
 	}
-	if len(refused) != 1 || refused[0] != http.StatusTooManyRequests {
-		t.Fatalf("the fifth request must be refused with 429, got %v", refused)
+	if len(refused) != 3 || refused[0] != http.StatusTooManyRequests {
+		t.Fatalf("the three requests above the share must be refused with 429, got %v", refused)
 	}
-	if peak := barrier.heldPeak(); peak != 4 {
-		t.Fatalf("the relay forwarded %d unlisted requests upstream at once, want 4", peak)
+	if peak := barrier.heldPeak(); peak != 2 {
+		t.Fatalf("the relay forwarded %d unlisted requests upstream at once, want 2", peak)
 	}
 }
 

@@ -24,6 +24,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"sort"
+	"strings"
 )
 
 // Schema is the only artifact version this relay understands.
@@ -57,6 +60,15 @@ type Limits struct {
 	// must be >= 1, MaxConcurrent must be stated, and the values must not sum
 	// above it. An absent map means today's single global pool.
 	MaxConcurrentPerModel map[string]int `json:"maxConcurrentPerModel,omitempty"`
+	// MaxConcurrentUnlisted caps the in-flight count of every model the
+	// per-model map does not name — the strict policy for unlisted traffic:
+	// an unlisted model never falls into an unlimited shared pool. The bound
+	// is per unlisted model name. When the limits state no value, the relay
+	// applies its own stated default (relay.DefaultMaxConcurrentUnlisted,
+	// clamped to MaxConcurrent) — a behaviour choice, never a measured number
+	// this package would invent. A stated value must be >= 1: an explicit 0 is
+	// refused by name, because a zero cap would stall every unlisted model.
+	MaxConcurrentUnlisted *int `json:"maxConcurrentUnlisted,omitempty"`
 }
 
 // Gate meters one upstream through one local proxy.
@@ -231,6 +243,9 @@ func (l Limits) Override(override Limits, source string) (Limits, error) {
 	if override.MaxConcurrentPerModel != nil {
 		merged.MaxConcurrentPerModel = override.MaxConcurrentPerModel
 	}
+	if override.MaxConcurrentUnlisted != nil {
+		merged.MaxConcurrentUnlisted = override.MaxConcurrentUnlisted
+	}
 	if err := merged.validate("limits override " + source); err != nil {
 		return Limits{}, err
 	}
@@ -289,9 +304,10 @@ func (l Limits) validate(scope string) error {
 // merged numbers instead.
 func (l Limits) validateNumbers(scope string) error {
 	for name, value := range map[string]*int{
-		"maxConcurrent":     l.MaxConcurrent,
-		"requestsPerMinute": l.RequestsPerMinute,
-		"slotTtlSecs":       l.SlotTTLSecs,
+		"maxConcurrent":         l.MaxConcurrent,
+		"requestsPerMinute":     l.RequestsPerMinute,
+		"slotTtlSecs":           l.SlotTTLSecs,
+		"maxConcurrentUnlisted": l.MaxConcurrentUnlisted,
 	} {
 		if value != nil && *value < 1 {
 			return fmt.Errorf("%s limit %s must be >= 1, got %d", scope, name, *value)
@@ -315,6 +331,65 @@ func (l Limits) validateNumbers(scope string) error {
 		if field.value != nil && *field.value < 0 {
 			return fmt.Errorf("%s limit %s must be >= 0, got %d", scope, field.name, *field.value)
 		}
+	}
+	// The normalization collision rule is a property of the map alone, so it
+	// runs here too: a partial override is judged on the map it states.
+	if err := PerModelNameCollisions(l.MaxConcurrentPerModel); err != nil {
+		return fmt.Errorf("%s %w", scope, err)
+	}
+	return nil
+}
+
+// modelDateSuffix and modelVersionSuffix are the known trailing version
+// markers NormalizeModelName strips: a date-like -YYYYMMDD and a -v<digits>
+// version segment. They are a documented, fixed set — the relay never guesses
+// model identities or fetches a vendor catalog.
+var (
+	modelDateSuffix    = regexp.MustCompile(`-\d{8}$`)
+	modelVersionSuffix = regexp.MustCompile(`-v\d{1,3}$`)
+)
+
+// NormalizeModelName is the documented normalization the per-model lookup falls
+// back to after an exact match: lowercase, trim, strip the provider prefix
+// ("nan/"), and strip the known draft/version suffixes (-draft, -preview,
+// -latest, a date-like -YYYYMMDD, and a -v<digits> version marker), repeatedly
+// so "x-draft-20250605" normalizes like "x". It normalizes strings only: it
+// never invents or fetches model identities, and a trailing segment that is not
+// a known marker stays.
+func NormalizeModelName(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	normalized = strings.TrimPrefix(normalized, "nan/")
+	for {
+		stripped := normalized
+		for _, marker := range []string{"-draft", "-preview", "-latest"} {
+			stripped = strings.TrimSuffix(stripped, marker)
+		}
+		stripped = modelDateSuffix.ReplaceAllString(stripped, "")
+		stripped = modelVersionSuffix.ReplaceAllString(stripped, "")
+		if stripped == normalized {
+			return normalized
+		}
+		normalized = stripped
+	}
+}
+
+// PerModelNameCollisions reports two distinct per-model keys that normalize to
+// the same model name: the relay would have to pick one pool for both, so the
+// map is refused with a named error instead of silently merged. Keys are
+// visited in sorted order, so the report is deterministic.
+func PerModelNameCollisions(perModel map[string]int) error {
+	models := make([]string, 0, len(perModel))
+	for model := range perModel {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	seen := make(map[string]string, len(perModel))
+	for _, model := range models {
+		normalized := NormalizeModelName(model)
+		if other, dup := seen[normalized]; dup {
+			return fmt.Errorf("per-model concurrency keys %q and %q both normalize to %q: name them distinctly", other, model, normalized)
+		}
+		seen[normalized] = model
 	}
 	return nil
 }

@@ -1093,3 +1093,165 @@ func TestAMultipartPromptIsNotReadAsACount(t *testing.T) {
 		t.Fatalf("a prompt containing \"n\":3 was read as a count: debited %d images, want 1", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// The strict unlisted-model policy (S2a, T1): an unlisted model never falls
+// into an unlimited shared pool. Its in-flight count is capped to a documented
+// share of maxConcurrent — the stated maxConcurrentUnlisted when the limits
+// state one, the stated default (DefaultMaxConcurrentUnlisted) clamped to
+// maxConcurrent when they do not — and the bound is per unlisted model name.
+// The global queue stays the hard total and refuses first when it is full.
+
+// TestUnlistedModelIsBoundedByTheStatedDefault pins the strict policy's core:
+// with maxConcurrent 7 and no maxConcurrentUnlisted, an unlisted model's
+// in-flight count is capped at the stated default 2 — not the whole global
+// pool — while a named model keeps running on its own pool.
+func TestUnlistedModelIsBoundedByTheStatedDefault(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 3)
+	seven := 7
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": 2}, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
+	hold(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
+
+	refused := expectRefused(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the third unlisted request must be refused, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for unlisted models") {
+		t.Fatalf("the refusal must name the unlisted bound, got %s", refused.Body.String())
+	}
+	if !strings.Contains(refused.Body.String(), "concurrency_limit") {
+		t.Fatalf("the refusal must keep the concurrency_limit code, got %s", refused.Body.String())
+	}
+	// The unlisted bound refused, not the global one: a named model still runs.
+	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`)
+	barrier.unblock()
+}
+
+// TestUnlistedBoundIsPerModelName: the share is per unlisted model name, not
+// one shared pool — a second unlisted model still runs while the first has
+// spent its share.
+func TestUnlistedBoundIsPerModelName(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 3)
+	four := 4
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"unlisted-a"}`)
+	hold(t, server, barrier, `{"model":"unlisted-a"}`)
+
+	refused := expectRefused(t, server, barrier, `{"model":"unlisted-a"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the third request for the same unlisted model must be refused, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for unlisted models") {
+		t.Fatalf("the refusal must name the unlisted bound, got %s", refused.Body.String())
+	}
+
+	// A different unlisted model has its own share and the global queue has
+	// room: it is admitted.
+	hold(t, server, barrier, `{"model":"unlisted-b"}`)
+	barrier.unblock()
+}
+
+// TestGlobalBoundRefusesBeforeTheUnlistedBound pins the bound order: the global
+// queue is the second bound every request passes, named or not, and it refuses
+// first when it is full — the unlisted share is the last bound a request
+// passes, and only when the global queue has room.
+func TestGlobalBoundRefusesBeforeTheUnlistedBound(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 2)
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"unlisted-a"}`)
+	hold(t, server, barrier, `{"model":"unlisted-b"}`) // the global queue is now full
+
+	refused := expectRefused(t, server, barrier, `{"model":"unlisted-a"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the full global queue must refuse, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 2 requests may run at once") {
+		t.Fatalf("the global bound must refuse first, got %s", refused.Body.String())
+	}
+	barrier.unblock()
+}
+
+// TestStatedMaxConcurrentUnlistedReplacesTheDefault: an explicit value is the
+// cap in force, bounded by nothing but the global queue.
+func TestStatedMaxConcurrentUnlistedReplacesTheDefault(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 1)
+	five := 5
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentUnlisted: &one, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"gemma4"}`)
+
+	refused := expectRefused(t, server, barrier, `{"model":"gemma4"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second unlisted request must be refused under a stated cap of 1, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for unlisted models") {
+		t.Fatalf("the refusal must state the stated cap, got %s", refused.Body.String())
+	}
+	barrier.unblock()
+}
+
+// TestModelAliasHitsThePerModelCap pins the normalization lookup: exact match
+// first, then the documented normalization (case, provider prefix, draft and
+// date markers) so an alias or suffixed request hits the pool it names instead
+// of falling to the unlisted share.
+func TestModelAliasHitsThePerModelCap(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 1)
+	four := 4
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": one}, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`) // the pool's one token
+
+	for _, alias := range []string{
+		"DeepSeek-V4-Flash",          // case-insensitive
+		"nan/deepseek-v4-flash",      // provider prefix
+		"deepseek-v4-flash-draft",    // draft marker
+		"deepseek-v4-flash-20250605", // date marker
+	} {
+		refused := expectRefused(t, server, barrier, `{"model":"`+alias+`"}`)
+		if refused.Code != http.StatusTooManyRequests {
+			t.Fatalf("the alias %q must hit the named pool, got %d", alias, refused.Code)
+		}
+		if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash") {
+			t.Fatalf("the alias %q must be refused by the pool it names, got %s", alias, refused.Body.String())
+		}
+	}
+	barrier.unblock()
+}
+
+// TestExactMatchWinsOverTheNormalizedLookup: a request naming a key exactly is
+// served by that key's own pool even when the key's normalization differs from
+// its spelling — the exact match is consulted first and the refusal names the
+// key as written, never its normalization.
+func TestExactMatchWinsOverTheNormalizedLookup(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 1)
+	four := 4
+	one := 1
+	// The key itself carries a marker: it normalizes to "deepseek-v4-flash",
+	// but a request naming the key exactly must hit the key, not the
+	// normalization of it.
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash-draft": one}, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	hold(t, server, barrier, `{"model":"deepseek-v4-flash-draft"}`)
+
+	refused := expectRefused(t, server, barrier, `{"model":"deepseek-v4-flash-draft"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the second exact request must be refused by the key's pool, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash-draft") {
+		t.Fatalf("the exact key must name itself, got %s", refused.Body.String())
+	}
+	barrier.unblock()
+}

@@ -1261,25 +1261,46 @@ func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
 }
 
 // TestOverrideCanExplicitlyReplaceThePerModelLimits: an override that states an
-// empty maxConcurrentPerModel is a deliberate replacement, so the model returns
-// to the global pool. Absent and empty are different statements.
+// empty maxConcurrentPerModel is a deliberate replacement, so the model leaves
+// its named pool and falls to the bounded unlisted share — not the whole global
+// pool. Absent and empty are different statements: the refusal names the
+// unlisted bound, which is what proves the map was cleared (the gate's own pool
+// for glm5.3 was also 2, but it would refuse with the model's name).
+// queueWaitMs 0 keeps the refusal at once — the bounded wait is covered by the
+// slot-queue tests, not here.
 func TestOverrideCanExplicitlyReplaceThePerModelLimits(t *testing.T) {
 	upstream := newBlockingUpstream(t)
 	mux := meteringMux(t,
 		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
-		limitsOverrideFile(t, `{"maxConcurrentPerModel":{}}`),
+		limitsOverrideFile(t, `{"maxConcurrentPerModel":{},"queueWaitMs":0}`),
 		upstream.server)
 
-	held := make(chan *httptest.ResponseRecorder, 3)
-	for i := 0; i < 3; i++ {
+	// The unlisted share is min(maxConcurrent 5, default 2) = 2: the first two
+	// requests are admitted and held by the upstream.
+	held := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < 2; i++ {
 		go func() { held <- send(mux) }()
 		upstream.waitArrival(t)
 	}
 
+	// The third finds the share spent and is refused with the unlisted bound's
+	// message — never the model's pool, which the cleared map no longer names.
+	refused := sendWithin(t, mux)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the third request must be refused by the unlisted share, got %d and %q", refused.Code, refused.Body.String())
+	}
+	code, message := openAIError(t, refused.Body.Bytes())
+	if code != "concurrency_limit" {
+		t.Fatalf("the refusal must name the concurrency limit, got %q", code)
+	}
+	if !strings.Contains(message, "up to 2 concurrent requests for unlisted models") {
+		t.Fatalf("the refusal must name the unlisted bound, got %q", message)
+	}
+
 	upstream.unblock()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		if recorder := <-held; recorder.Code != http.StatusOK {
-			t.Fatalf("request %d must be admitted by the global five-slot pool, got %d and %q", i+1, recorder.Code, recorder.Body.String())
+			t.Fatalf("admitted request %d must finish, got %d and %q", i+1, recorder.Code, recorder.Body.String())
 		}
 	}
 }

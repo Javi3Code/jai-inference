@@ -395,6 +395,9 @@ func capabilitiesReport(service *relay.Server, op operatorContext) map[string]an
 			"queueWaitMs":           queueWaitMsInForce(limits.QueueWaitMs),
 			"maxQueued":             maxQueuedInForce(limits.MaxQueued),
 			"maxConcurrentPerModel": perModel,
+			// The unlisted bound is a relay-side number like the queue defaults:
+			// the share in force, or 0 when no bound is in force.
+			"maxConcurrentUnlisted": relay.UnlistedCapInForce(limits),
 		},
 		"capabilities": flags,
 		"imageBudget": map[string]any{
@@ -652,6 +655,14 @@ func diffLimits(before, after gates.Limits) []string {
 	// change away from the default is.
 	addEffective("queueWaitMs", before.QueueWaitMs, after.QueueWaitMs, relay.DefaultQueueWaitMs)
 	addEffective("maxQueued", before.MaxQueued, after.MaxQueued, relay.DefaultMaxQueued)
+	// The unlisted bound compares the number in force — the stated value, the
+	// stated default clamped to maxConcurrent, or none when no global gate is
+	// stated — so a reload that changes maxConcurrent is reported through the
+	// share it moves.
+	beforeCap, afterCap := relay.UnlistedCapInForce(before), relay.UnlistedCapInForce(after)
+	if beforeCap != afterCap {
+		changes = append(changes, fmt.Sprintf("maxConcurrentUnlisted %s -> %s", describeUnlistedCap(beforeCap), describeUnlistedCap(afterCap)))
+	}
 	if !samePerModel(before.MaxConcurrentPerModel, after.MaxConcurrentPerModel) {
 		changes = append(changes, fmt.Sprintf("maxConcurrentPerModel %s -> %s", describePerModel(before.MaxConcurrentPerModel), describePerModel(after.MaxConcurrentPerModel)))
 	}
@@ -670,6 +681,16 @@ func describeLimitValue(value *int) string {
 		return "unstated"
 	}
 	return strconv.Itoa(*value)
+}
+
+// describeUnlistedCap states the unlisted bound in force: its number, or
+// "none" when no bound is in force (no maxConcurrent stated to derive a share
+// from and no value stated).
+func describeUnlistedCap(cap int) string {
+	if cap > 0 {
+		return strconv.Itoa(cap)
+	}
+	return "none"
 }
 
 // queueWaitMsInForce and maxQueuedInForce are the queue numbers in force: the
@@ -838,6 +859,10 @@ func describeLimits(limits gates.Limits) string {
 		encoded, _ := json.Marshal(limits.MaxConcurrentPerModel)
 		parts = append(parts, "maxConcurrentPerModel "+string(encoded))
 	}
+	// The unlisted bound is a relay-side number like the queue defaults: an
+	// operator reading the line must see the share in force even when the
+	// gate states nothing.
+	parts = append(parts, "maxConcurrentUnlisted "+describeUnlistedCap(relay.UnlistedCapInForce(limits)))
 	encoded, _ := json.Marshal(parts)
 	return string(encoded)
 }
