@@ -303,12 +303,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None
     };
     let stats = Arc::new(
-        ProxyStats::new(
-            config.limits.max_concurrent,
-            token_budget.clone(),
-            Arc::clone(&limiter),
-        )
-        .with_adaptive(adaptive.clone()),
+        ProxyStats::new(token_budget.clone(), Arc::clone(&limiter)).with_adaptive(adaptive.clone()),
     );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -943,10 +938,12 @@ struct ProxyStats {
     /// Requests currently holding or waiting for a lease. The adapter exposes
     /// no occupancy read, so the proxy counts its own frames.
     in_use: AtomicUsize,
-    max_concurrent: usize,
     /// The limiter behind the `/stats` limiter snapshot (R7/R6 counters:
     /// admitted, shed, timed out, shadow-blocked, wait nanoseconds, head
-    /// waiter age, kill-switch state). Read at snapshot time.
+    /// waiter age, kill-switch state). Read at snapshot time — including the
+    /// LIVE effective `max_concurrent`/`rpm_limit` (S3/audit #3), the same
+    /// source the admin responses use, so a runtime setter (`/admin/limits`,
+    /// adaptive adaptation) is reflected immediately.
     limiter: Arc<RateLimiter>,
     /// The token budget behind /stats' `tokens` section, when enabled.
     token_budget: Option<Arc<TokenBudget>>,
@@ -966,17 +963,12 @@ struct ProxyStats {
 }
 
 impl ProxyStats {
-    fn new(
-        max_concurrent: usize,
-        token_budget: Option<Arc<TokenBudget>>,
-        limiter: Arc<RateLimiter>,
-    ) -> Self {
+    fn new(token_budget: Option<Arc<TokenBudget>>, limiter: Arc<RateLimiter>) -> Self {
         Self {
             requests_served: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             in_use: AtomicUsize::new(0),
-            max_concurrent,
             limiter,
             token_budget,
             cumulative_prompt_tokens: AtomicU64::new(0),
@@ -1073,7 +1065,13 @@ impl ProxyStats {
             },
             "limiter": {
                 "in_use": self.in_use.load(Ordering::Relaxed),
-                "max_concurrent": self.max_concurrent,
+                // S3 (audit #3): the LIVE effective concurrency from the
+                // limiter snapshot — the same source the admin responses
+                // use — not a value captured at construction. A runtime
+                // setter (/admin/limits, adaptive adaptation) shows up here
+                // immediately; the configured value stays in the startup
+                // config, never in this key.
+                "max_concurrent": limiter_stats.max_concurrent,
                 "admitted_total": limiter_stats.admitted_total,
                 "shed_total": limiter_stats.shed_total,
                 "timed_out_total": limiter_stats.timed_out_total,
@@ -1081,6 +1079,9 @@ impl ProxyStats {
                 "wait_nanos_total": limiter_stats.wait_nanos_total,
                 "oldest_wait_ms": limiter_stats.oldest_wait.map(|wait| wait.as_millis() as u64),
                 "enforced": self.limiter.is_enforced(),
+                // Additive (S5): the effective RPM cap, the key the admin
+                // responses already carry; null when RPM limiting is off.
+                "rpm_limit": limiter_stats.rpm_limit,
             },
             "tokens": {
                 "reserved": self.token_budget.as_ref().map_or(json!(0u64), |budget| json!(budget.reserved())),
@@ -2510,10 +2511,13 @@ fn backpressure_headers(wait_time_ms: u64, stats: &ProxyStats) -> Vec<(&'static 
         ("X-Omlx-Queue-Wait-Ms", wait_time_ms.to_string()),
         (
             "X-Omlx-Limiter-In-Use",
+            // S3 (audit #3): the LIVE effective max from the limiter
+            // snapshot — the same in_use/max pair /stats reports — not a
+            // value captured at construction.
             format!(
                 "{}/{}",
                 stats.in_use.load(Ordering::Relaxed),
-                stats.max_concurrent
+                stats.limiter.stats().max_concurrent
             ),
         ),
     ]
@@ -2630,11 +2634,7 @@ mod tests {
 
     /// A `ProxyStats` wired to a small test limiter, for snapshot tests.
     fn proxy_stats(max_concurrent: usize, token_budget: Option<Arc<TokenBudget>>) -> ProxyStats {
-        ProxyStats::new(
-            max_concurrent,
-            token_budget,
-            Arc::new(limiter(max_concurrent)),
-        )
+        ProxyStats::new(token_budget, Arc::new(limiter(max_concurrent)))
     }
 
     /// A misconfigured (zero-capacity) limiter must surface as an error the
@@ -2764,7 +2764,7 @@ mod tests {
                 .try_build()
                 .expect("valid test configuration"),
         ));
-        let stats = ProxyStats::new(1, None, Arc::clone(&limiter));
+        let stats = ProxyStats::new(None, Arc::clone(&limiter));
         let snap = stats.snapshot();
         let l = &snap["limiter"];
         assert_eq!(l["in_use"], 0);
@@ -2821,7 +2821,7 @@ mod tests {
                 .try_build()
                 .expect("valid test configuration"),
         ));
-        let stats = ProxyStats::new(1, None, Arc::clone(&limiter));
+        let stats = ProxyStats::new(None, Arc::clone(&limiter));
         let _holder = acquire_lease(&limiter).expect("first lease");
         let _refusal = acquire_lease(&limiter).expect_err("the second lease must be shed");
         let snap = stats.snapshot();
@@ -3079,6 +3079,58 @@ mod tests {
             backpressure_headers(0, &proxy_stats(16, None))[0],
             ("X-Omlx-Queue-Wait-Ms", "0".to_string())
         );
+    }
+
+    /// S3 (audit #3): `/stats` reports the limiter's LIVE effective
+    /// concurrency — the same source the admin responses use — not a value
+    /// captured at construction. After the runtime setters (what
+    /// `/admin/limits` and the adaptive controller call), the snapshot must
+    /// reflect the new limits, and the additive `rpm_limit` key must carry
+    /// the effective RPM cap.
+    #[test]
+    fn stats_reports_the_live_effective_limits_not_the_configured_ones() {
+        let limiter = Arc::new(limiter(4));
+        let stats = ProxyStats::new(None, Arc::clone(&limiter));
+        // Baseline: the configured value, no RPM cap yet.
+        let snap = stats.snapshot();
+        assert_eq!(snap["limiter"]["max_concurrent"], 4);
+        assert_eq!(snap["limiter"]["rpm_limit"], serde_json::Value::Null);
+        // What /admin/limits and adaptive adaptation do at runtime.
+        limiter.set_max_concurrent(9).expect("raise concurrency");
+        limiter
+            .set_max_requests_per_minute(Some(120))
+            .expect("set rpm limit");
+        let snap = stats.snapshot();
+        assert_eq!(
+            snap["limiter"]["max_concurrent"], 9,
+            "live effective concurrency, not the configured 4"
+        );
+        assert_eq!(snap["limiter"]["rpm_limit"], 120);
+        // S5: every pre-existing key keeps its name and semantics.
+        assert_eq!(snap["limiter"]["in_use"], 0);
+        assert_eq!(snap["limiter"]["admitted_total"], 0);
+        assert_eq!(snap["limiter"]["shed_total"], 0);
+        assert_eq!(snap["limiter"]["timed_out_total"], 0);
+        assert_eq!(snap["limiter"]["shadow_blocked_total"], 0);
+        assert_eq!(snap["limiter"]["wait_nanos_total"], 0);
+        assert!(snap["limiter"]["oldest_wait_ms"].is_null());
+        assert_eq!(snap["limiter"]["enforced"], true);
+    }
+
+    /// S3 (audit #3): the `X-Omlx-Limiter-In-Use` header carries the same
+    /// live in_use/max pair as `/stats`, not the stale configured max.
+    #[test]
+    fn the_in_use_header_carries_the_live_concurrency() {
+        let limiter = Arc::new(limiter(4));
+        let stats = ProxyStats::new(None, Arc::clone(&limiter));
+        stats.in_use.fetch_add(2, Ordering::Relaxed);
+        limiter.set_max_concurrent(8).expect("raise concurrency");
+        let headers = backpressure_headers(0, &stats);
+        let in_use = headers
+            .iter()
+            .find(|(key, _)| *key == "X-Omlx-Limiter-In-Use")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(in_use, Some("2/8"), "live max, the same pair as /stats");
     }
 
     #[test]
@@ -3385,7 +3437,7 @@ mod tests {
                 .try_build()
                 .expect("valid test configuration"),
         );
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter.clone())));
+        let stats = Arc::new(ProxyStats::new(None, Arc::new(limiter.clone())));
         let (mut client, server) = client_pair();
         let limiter = Arc::new(limiter);
         let route_limiter = Arc::clone(&limiter);
@@ -3482,7 +3534,7 @@ mod tests {
     fn a_served_request_without_a_usage_block_counts_nothing_cumulative() {
         let stub_port = start_stub_upstream();
         let config = test_config(stub_port);
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter(2))));
+        let stats = Arc::new(ProxyStats::new(None, Arc::new(limiter(2))));
         let (mut client, server) = client_pair();
         let limiter = Arc::new(limiter(2));
         let route_limiter = Arc::clone(&limiter);
@@ -3724,7 +3776,7 @@ mod tests {
                 .expect("valid test configuration"),
         );
         let config = test_config(stub_port);
-        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let stats = ProxyStats::new(None, Arc::new(limiter.clone()));
         let (mut client, server) = client_pair();
         let limiter = Arc::new(limiter);
         let route_limiter = Arc::clone(&limiter);
@@ -3805,7 +3857,7 @@ mod tests {
 
         let limiter = limiter(2);
         let config = Arc::new(test_config(port));
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::new(limiter.clone())));
+        let stats = Arc::new(ProxyStats::new(None, Arc::new(limiter.clone())));
 
         // One request without the field, two with different priorities: the
         // admission outcome must not differ by priority.
@@ -3882,7 +3934,7 @@ mod tests {
         // shed at once (bounded queue full) before any upstream is touched.
         let holder = limiter.acquire().expect("the held lease");
         let config = test_config(start_stub_upstream());
-        let stats = ProxyStats::new(1, None, Arc::new(limiter.clone()));
+        let stats = ProxyStats::new(None, Arc::new(limiter.clone()));
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
@@ -3939,7 +3991,7 @@ mod tests {
         // headers, the backpressure headers stay.
         let stub_port = start_stub_upstream();
         let config = test_config(stub_port);
-        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let stats = ProxyStats::new(None, Arc::new(limiter.clone()));
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
@@ -3970,7 +4022,7 @@ mod tests {
                 .expect("valid test configuration"),
         );
         let config = test_config(start_stub_upstream());
-        let stats = ProxyStats::new(2, None, Arc::new(limiter.clone()));
+        let stats = ProxyStats::new(None, Arc::new(limiter.clone()));
         let (mut client, server) = client_pair();
         let route_handle = std::thread::spawn(move || {
             let mut server = server;
@@ -4186,7 +4238,7 @@ mod tests {
             Arc::clone(&limiter),
         ));
         let stats = Arc::new(
-            ProxyStats::new(max_concurrent, None, Arc::clone(&limiter))
+            ProxyStats::new(None, Arc::clone(&limiter))
                 .with_adaptive(Some(Arc::clone(&controller))),
         );
         ControllerHarness {
@@ -4437,7 +4489,7 @@ mod tests {
             clock.clone(),
             Arc::clone(&limiter),
         );
-        let stats = ProxyStats::new(8, None, Arc::clone(&limiter));
+        let stats = ProxyStats::new(None, Arc::clone(&limiter));
         controller.tick(&stats);
         clock.advance(60_000);
         controller.tick(&stats);
@@ -4475,10 +4527,14 @@ mod tests {
             .expect("a score after a tick");
         assert!((0.0..=1.0).contains(&score), "score was {score}");
         assert_eq!(snap["adaptive"]["ticks"], 1);
-        // The limiter snapshot keeps its own configured value: the adaptive
-        // section is additive, the `limiter` section reports the configured
-        // limit, the adaptive section the effective one.
-        assert_eq!(snap["limiter"]["max_concurrent"], 8);
+        // S3 (audit #3): the limiter section reports the LIVE effective
+        // limit — the same value the adaptive section reports once the
+        // controller adapted it (the additive increase moved 8 -> 9 here).
+        assert_eq!(snap["limiter"]["max_concurrent"], 9);
+        assert_eq!(
+            snap["limiter"]["max_concurrent"],
+            snap["adaptive"]["effective_max_concurrent"]
+        );
         let _ = limiter;
     }
 
@@ -4746,7 +4802,7 @@ mod tests {
     fn admin_limits_sets_the_effective_limits_and_reports_them() {
         let limiter = Arc::new(limiter(2));
         let config = test_config(start_stub_upstream());
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         let (status, _headers, body, route_result) = admin_route_call(
             config,
             Arc::clone(&limiter),
@@ -4766,9 +4822,11 @@ mod tests {
         assert_eq!(response["limiter"]["max_concurrent"], 4);
         assert_eq!(response["limiter"]["rpm_limit"], 10);
         assert_eq!(response["limiter"]["in_use"], 0);
-        // S9: /stats is unchanged — it still reports the configured limit.
+        // S3 (audit #3): /stats reports the LIVE effective limits — the
+        // same source as the admin response — not the configured ones.
         let snap = stats.snapshot();
-        assert_eq!(snap["limiter"]["max_concurrent"], 2);
+        assert_eq!(snap["limiter"]["max_concurrent"], 4);
+        assert_eq!(snap["limiter"]["rpm_limit"], 10);
         assert!(snap.get("adaptive").is_none());
     }
 
@@ -4785,7 +4843,7 @@ mod tests {
                 .try_build()
                 .expect("valid test configuration"),
         ));
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         let call = |body: Option<&str>| {
             admin_route_call(
                 test_config(start_stub_upstream()),
@@ -4838,7 +4896,7 @@ mod tests {
         let mut config = test_config(start_stub_upstream());
         config.limits.max_concurrent = 6;
         config.limits.max_requests_per_minute = Some(30);
-        let stats = Arc::new(ProxyStats::new(6, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         // An adaptive override drifted the effective limits away.
         limiter.set_max_concurrent(1).expect("valid");
         limiter.set_max_requests_per_minute(Some(2)).expect("valid");
@@ -4872,7 +4930,7 @@ mod tests {
     fn admin_admission_unblock_wakes_a_parked_waiter() {
         let limiter = Arc::new(limiter(1));
         let config = test_config(start_stub_upstream());
-        let stats = Arc::new(ProxyStats::new(1, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         let holder = limiter.acquire().expect("the first lease");
         let (tx, rx) = std::sync::mpsc::channel();
         let parked = Arc::clone(&limiter);
@@ -4924,7 +4982,7 @@ mod tests {
         let limiter = Arc::new(limiter(4));
         let mut config = test_config(start_stub_upstream());
         config.limits.max_concurrent = 4;
-        let stats = Arc::new(ProxyStats::new(4, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         limiter.set_max_concurrent(1).expect("valid");
         let (status, _headers, body, route_result) = admin_route_call(
             config,
@@ -5048,7 +5106,7 @@ mod tests {
     #[test]
     fn admin_adaptive_endpoints_refuse_when_the_controller_is_disabled() {
         let limiter = Arc::new(limiter(8));
-        let stats = Arc::new(ProxyStats::new(8, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         for path in ["/admin/adaptive/pause", "/admin/adaptive/resume"] {
             let (status, _headers, body, route_result) = admin_route_call(
                 test_config(start_stub_upstream()),
@@ -5076,7 +5134,7 @@ mod tests {
     fn admin_surface_guards_method_and_path() {
         let limiter = Arc::new(limiter(2));
         let config = test_config(start_stub_upstream());
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         // GET on an admin path: 405, nothing changes.
         let (mut client, server) = client_pair();
         let route_limiter = Arc::clone(&limiter);
@@ -5137,7 +5195,7 @@ mod tests {
     fn admin_calls_never_touch_the_serving_surface_counters() {
         let limiter = Arc::new(limiter(2));
         let config = test_config(start_stub_upstream());
-        let stats = Arc::new(ProxyStats::new(2, None, Arc::clone(&limiter)));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
         let (status, _headers, _body, route_result) = admin_route_call(
             config,
             Arc::clone(&limiter),

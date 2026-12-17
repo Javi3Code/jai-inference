@@ -174,7 +174,10 @@ configuration. Bodies, headers and credentials are never logged.
   (default off) turns on the adaptive overload controller — see
   [Adaptive overload control](#adaptive-overload-control).
 - **Backpressure headers**: responses that reached the limiter carry
-  `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use` (`in_use/max_concurrent`);
+  `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use`
+  (`in_use/max_concurrent`, the **live effective** `max_concurrent` from the
+  limiter snapshot — the same pair `/stats` reports, so a runtime setter is
+  reflected immediately);
   a shed lease refusal also carries `Retry-After: 1`. Whenever the adapter has
   a RPM policy, every response the proxy emits itself — proxied answers
   (including the `502` that stands in for a failed proxying) and its own
@@ -188,8 +191,13 @@ configuration. Bodies, headers and credentials are never logged.
   never carrying them. `/stats` reports
   `requests_served`, `errors`, a bounded recent window
   (`count`, `avg_ttft_ms`, `min_ttft_ms`, `avg_tok_s` over the last 64
-  requests), the limiter snapshot — `in_use`, `max_concurrent`, plus the
-  adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
+  requests), the limiter snapshot — `in_use`, `max_concurrent` (the **live
+  effective** concurrency from the limiter snapshot, the single source of
+  truth: after `POST /admin/limits`, `POST /admin/admission/unblock` or
+  adaptive adaptation it reports the new limit, never the startup-configured
+  one; the configured value lives in the config `limits` block), `rpm_limit`
+  (the effective RPM cap, additive; `null` when RPM limiting is off), plus
+  the adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
   `shadow_blocked_total`, `wait_nanos_total`, `oldest_wait_ms` and
   `enforced` (the kill-switch state) — and the token reservation
   (`reserved`, `max_tokens_per_minute`) plus the cumulative token totals
@@ -300,7 +308,9 @@ and every response reports the resulting effective state:
 `{"ok": true, "limiter": {...}, "adaptive": {...}}` (the `adaptive` section
 only when the controller is enabled). The `limiter` object carries the same
 field names `/stats` uses, with the limiter's own **effective** limits
-(`max_concurrent`, `rpm_limit` — the source of truth after any setter call),
+(`max_concurrent`, `rpm_limit` — the source of truth after any setter call;
+since the audit #3 fix `/stats` reports the same live effective values, so
+the two surfaces never diverge),
 plus `in_use`, the admission counters (`admitted_total`, `shed_total`,
 `timed_out_total`, `shadow_blocked_total`, `wait_nanos_total`,
 `oldest_wait_ms`) and `enforced`.
@@ -348,7 +358,10 @@ defaults (invalid values are ignored, the default stands).
 Safety: destructive actions (reset, pause) require an on-screen confirmation
 before the POST; every call shows the server's effective-state response as a
 receipt; an unreachable proxy renders as an explicit "sin conexión" state,
-never as zero pressure. The dashboard is also a reusable GPUI piece — another
+never as zero pressure. Pressure math reads the LIVE `/stats`
+`limiter.max_concurrent` (the effective value, audit #3 fix) — never the
+startup config — when dividing `in_use` by the max. The dashboard is also a
+reusable GPUI piece — another
 GPUI app can embed `gateway_dashboard::DashboardView` with its own
 `GatewayClient` implementation (the fusion seam documented in
 `dashboard/src/lib.rs`).
