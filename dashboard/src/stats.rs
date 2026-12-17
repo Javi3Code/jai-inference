@@ -36,9 +36,15 @@ pub struct Snapshot {
     pub pressure_source: PressureSource,
     // limiter section
     pub in_use: Option<u64>,
-    /// The CONFIGURED concurrency from `/stats` (advisory L7-1: the
-    /// effective value lives in the adaptive section or admin responses).
+    /// The LIVE effective concurrency from `/stats` (audit #3): the same
+    /// source the admin responses use — after a runtime setter
+    /// (`/admin/limits`, adaptive adaptation) it reports the new limit,
+    /// never the startup-configured one.
     pub max_concurrent: Option<u64>,
+    /// The effective RPM cap from `/stats` (additive since audit #3; the
+    /// key the admin responses already carry). `None` when RPM limiting
+    /// is off (`null`) or the key is missing — never a fabricated zero.
+    pub rpm_limit: Option<u64>,
     pub shed_total: Option<u64>,
     pub timed_out_total: Option<u64>,
     pub oldest_wait_ms: Option<u64>,
@@ -79,6 +85,7 @@ impl Snapshot {
             pressure_source: PressureSource::Unknown,
             in_use: None,
             max_concurrent: None,
+            rpm_limit: None,
             shed_total: None,
             timed_out_total: None,
             oldest_wait_ms: None,
@@ -204,6 +211,7 @@ pub fn parse_stats(raw: &str) -> Result<Snapshot, String> {
         pressure_source,
         in_use,
         max_concurrent,
+        rpm_limit: u64_at(limiter, "rpm_limit"),
         shed_total: u64_at(limiter, "shed_total"),
         timed_out_total: u64_at(limiter, "timed_out_total"),
         oldest_wait_ms: u64_at(limiter, "oldest_wait_ms"),
@@ -460,6 +468,63 @@ mod tests {
         let snap = parse_stats(missing_max).expect("must parse");
         assert_eq!(snap.max_concurrent, None);
         assert_eq!(snap.pressure, None);
+    }
+
+    /// S3 (audit #3): `/stats.limiter.max_concurrent` is now the LIVE
+    /// effective concurrency (the same source the admin responses use), so
+    /// the mapper must treat it as effective — the occupancy fallback
+    /// divides `in_use` by it — and must map the additive `rpm_limit`.
+    #[test]
+    fn live_limits_map_effective_max_and_rpm_limit() {
+        let raw = r#"{
+          "requests_served": 0, "errors": 0,
+          "common": {"requests_total": 0, "requests_failed_total": 0, "requests_rejected_total": 0},
+          "window": {"count": 0, "avg_ttft_ms": null, "min_ttft_ms": null, "avg_tok_s": null},
+          "limiter": {"in_use": 3, "max_concurrent": 9, "rpm_limit": 120,
+            "admitted_total": 0, "shed_total": 0, "timed_out_total": 0,
+            "shadow_blocked_total": 0, "wait_nanos_total": 0,
+            "oldest_wait_ms": null, "enforced": true},
+          "tokens": {"reserved": 0, "max_tokens_per_minute": null, "prompt_tokens_total": 0,
+            "completion_tokens_total": 0, "reasoning_tokens_total": 0, "cached_tokens_total": 0}
+        }"#;
+        let snap = parse_stats(raw).expect("stats with live limits must parse");
+        assert_eq!(
+            snap.max_concurrent,
+            Some(9),
+            "the live effective max, not a configured value"
+        );
+        assert_eq!(snap.rpm_limit, Some(120));
+        // Occupancy/pressure divides by the LIVE max: 3/9.
+        assert_eq!(snap.pressure, Some(3.0 / 9.0));
+        assert_eq!(snap.pressure_source, PressureSource::LimiterOccupancy);
+    }
+
+    /// S3/S5: `rpm_limit` is additive — `null` (RPM off) or a missing key
+    /// maps to `None`, never a fabricated zero.
+    #[test]
+    fn rpm_limit_null_or_missing_is_none_never_zero() {
+        let base = r#"{
+          "requests_served": 0, "errors": 0,
+          "common": {"requests_total": 0, "requests_failed_total": 0, "requests_rejected_total": 0},
+          "window": {"count": 0, "avg_ttft_ms": null, "min_ttft_ms": null, "avg_tok_s": null},
+          "limiter": {"in_use": 1, "max_concurrent": 8, %RPM%,
+            "admitted_total": 0, "shed_total": 0, "timed_out_total": 0,
+            "shadow_blocked_total": 0, "wait_nanos_total": 0,
+            "oldest_wait_ms": null, "enforced": true},
+          "tokens": {"reserved": 0, "max_tokens_per_minute": null, "prompt_tokens_total": 0,
+            "completion_tokens_total": 0, "reasoning_tokens_total": 0, "cached_tokens_total": 0}
+        }"#;
+        let null_rpm = base.replace("%RPM%", r#""rpm_limit": null"#);
+        let snap = parse_stats(&null_rpm).expect("null rpm_limit must parse");
+        assert_eq!(snap.rpm_limit, None, "RPM off (null) is unknown, not 0");
+        let missing_rpm = base.replace("%RPM%,", "");
+        let snap = parse_stats(&missing_rpm).expect("missing rpm_limit must parse");
+        assert_eq!(
+            snap.rpm_limit, None,
+            "a missing rpm_limit key is unknown, not 0"
+        );
+        // The honest no-reading snapshot carries None too.
+        assert_eq!(Snapshot::unavailable("x").rpm_limit, None);
     }
 
     #[test]

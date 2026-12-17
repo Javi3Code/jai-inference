@@ -196,7 +196,7 @@ impl DashboardView {
             {
                 self.maxc = self.settings.concurrency.clamp(value);
             }
-            if let Some(value) = self.snapshot.effective_rpm {
+            if let Some(value) = self.snapshot.effective_rpm.or(self.snapshot.rpm_limit) {
                 self.rpm = self.settings.rpm.clamp(value);
             }
         }
@@ -344,7 +344,8 @@ impl DashboardView {
         let current = self
             .snapshot
             .effective_rpm
-            .or_else(|| self.receipt.as_ref().and_then(|r| r.rpm_limit));
+            .or_else(|| self.receipt.as_ref().and_then(|r| r.rpm_limit))
+            .or(self.snapshot.rpm_limit);
         actions::consequence_preview_rpm(self.rpm, current)
     }
 
@@ -362,6 +363,7 @@ impl DashboardView {
             .as_ref()
             .and_then(|r| r.rpm_limit.or(r.effective_rpm))
             .or(self.snapshot.effective_rpm)
+            .or(self.snapshot.rpm_limit)
     }
 }
 
