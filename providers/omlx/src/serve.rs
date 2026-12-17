@@ -19,7 +19,9 @@
 //! never parsed for admission, never used to reorder, shed or time
 //! requests — inert until a future scheduler reads it. `--request-log`
 //! appends one metadata-only JSON line per forwarded request (never bodies,
-//! headers or credentials). `GET /stats` answers locally, unthrottled and
+//! headers or credentials); without the flag the durable default
+//! `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists
+//! without configuration. `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
 //! window plus the limiter snapshot plus the common metric section (the
 //! unified-telemetry names both proxies share: `requests_total`,
@@ -54,6 +56,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,11 +74,16 @@ usage: omlx-client serve [--port N] [--request-log PATH]
 
     --port <N>           port to listen on (default: 8082, config serve.port);
                          1-65535, not 0
-    --request-log <PATH> append one JSON line per forwarded request: ts, model,
-                         status, wait_time_ms, and prompt/completion tokens when
-                         the upstream usage block is parseable. Bodies, headers
-                         and credentials are never logged; a failed append warns
-                         once on stderr and never breaks serving.
+    --request-log <PATH> append one JSON line per forwarded request (a
+                         usage/v1 record): ts, model, status, wait_time_ms,
+                         prompt/completion tokens, cached_tokens and
+                         reasoning_tokens when the upstream usage block is
+                         parseable, plus usage_seen (false when no usage
+                         block was seen — the token keys then stay absent,
+                         never zero). Default: ~/.omlx/omlx-requests.jsonl.
+                         Bodies, headers and credentials are never logged; a
+                         failed append warns once on stderr and never breaks
+                         serving.
     -h, --help
 
 Sits between an OpenAI-compatible client and the OMLX server: every
@@ -232,7 +240,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .max_tokens_per_minute
         .map(|max| Arc::new(TokenBudget::new(max)));
     // The request log is best effort: a path that cannot be opened warns and
-    // disables the log, it never keeps the proxy from serving.
+    // disables the log, it never keeps the proxy from serving. Without
+    // `--request-log` the durable default applies (S2b): the usage/v1 source
+    // exists at ~/.omlx/omlx-requests.jsonl without configuration.
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let request_log_path = resolve_request_log_path(request_log_path.as_deref(), home.as_deref());
+    // The parent directory is created at runtime only, when logging is
+    // enabled — never at build or test time. Best effort: a failure surfaces
+    // as the open warning below, never a startup error.
+    if let Some(path) = &request_log_path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let request_log = match &request_log_path {
         Some(path) => match RequestLog::open(path) {
             Ok(log) => Some(Arc::new(log)),
@@ -2136,6 +2158,20 @@ fn heuristic_tokens(body_bytes: u64) -> u64 {
     body_bytes / 4
 }
 
+/// The durable default request-log file name (S2b): the usage/v1 source
+/// exists at `~/.omlx/omlx-requests.jsonl` without configuration.
+const DEFAULT_REQUEST_LOG_FILE: &str = "omlx-requests.jsonl";
+
+/// The request-log path in effect: the explicit `--request-log` value wins
+/// (S4: the flag keeps working unchanged); otherwise the durable default
+/// under `~/.omlx` (S2b). `None` when neither is available — no flag and no
+/// `HOME` — so the log stays opt-in and no path is ever fabricated.
+fn resolve_request_log_path(explicit: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".omlx").join(DEFAULT_REQUEST_LOG_FILE)))
+}
+
 /// The append-only JSONL request log: one line per forwarded request. Bodies,
 /// headers and credentials never enter it; an append failure warns once on
 /// stderr and never breaks serving.
@@ -2145,12 +2181,12 @@ struct RequestLog {
 }
 
 impl RequestLog {
-    fn open(path: &str) -> Result<Self, String> {
+    fn open(path: &Path) -> Result<Self, String> {
         let file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(path)
-            .map_err(|err| format!("cannot open the request log {path}: {err}"))?;
+            .map_err(|err| format!("cannot open the request log {}: {err}", path.display()))?;
         Ok(Self {
             file: Mutex::new(file),
             warned: AtomicBool::new(false),
@@ -2171,7 +2207,12 @@ impl RequestLog {
 }
 
 /// One request-log row: ts (UTC RFC3339), status, wait_time_ms always; model
-/// and the usage tokens only when they could be obtained cheaply.
+/// and the usage tokens only when they could be obtained cheaply. The row is
+/// a `usage/v1` record (provider-contract §5): `usage_seen` is the honesty
+/// flag — false when the upstream carried no usage block, in which case the
+/// token keys stay absent, never zero-invented (S3). The optional breakdowns
+/// (`cached_tokens`, `reasoning_tokens`) are emitted only when the upstream
+/// reported them; a 0 breakdown is indistinguishable from not reported.
 fn request_log_row(
     model: Option<&str>,
     status: u16,
@@ -2185,12 +2226,22 @@ fn request_log_row(
     if let Some(model) = model {
         row.insert("model".to_string(), json!(model));
     }
+    row.insert("usage_seen".to_string(), json!(usage.is_some()));
     if let Some(usage) = usage {
         row.insert("prompt_tokens".to_string(), json!(usage.prompt_tokens));
         row.insert(
             "completion_tokens".to_string(),
             json!(usage.completion_tokens),
         );
+        if usage.cached_tokens > 0 {
+            row.insert("cached_tokens".to_string(), json!(usage.cached_tokens));
+        }
+        if usage.reasoning_tokens > 0 {
+            row.insert(
+                "reasoning_tokens".to_string(),
+                json!(usage.reasoning_tokens),
+            );
+        }
     }
     format!("{}\n", serde_json::Value::Object(row))
 }
@@ -2846,6 +2897,89 @@ mod tests {
         let bare: serde_json::Value = serde_json::from_str(&request_log_row(None, 502, 0, None))
             .expect("one valid JSON line");
         assert!(bare.get("model").is_none() && bare.get("prompt_tokens").is_none());
+    }
+
+    #[test]
+    fn the_log_row_carries_the_usage_v1_breakdowns_and_honesty_flag() {
+        // usage/v1 (provider-contract §5, T2): a row whose upstream usage
+        // block parsed carries all four token kinds plus usage_seen=true.
+        let line = request_log_row(
+            Some("fake-small"),
+            200,
+            12,
+            Some(Usage {
+                prompt_tokens: 1240,
+                completion_tokens: 312,
+                reasoning_tokens: 96,
+                cached_tokens: 512,
+            }),
+        );
+        let row: serde_json::Value = serde_json::from_str(&line).expect("one valid JSON line");
+        // The pre-existing keys keep their names and semantics (S4).
+        assert_eq!(row["status"], 200);
+        assert_eq!(row["model"], "fake-small");
+        assert_eq!(row["wait_time_ms"], 12);
+        assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(row["prompt_tokens"], 1240);
+        assert_eq!(row["completion_tokens"], 312);
+        // The additive usage/v1 keys.
+        assert_eq!(row["cached_tokens"], 512);
+        assert_eq!(row["reasoning_tokens"], 96);
+        assert_eq!(row["usage_seen"], true);
+    }
+
+    #[test]
+    fn the_log_row_never_zero_invents_tokens_without_a_usage_block() {
+        // No usage block: usage_seen=false and every token key stays absent
+        // — never a fabricated 0 (S3).
+        let bare: serde_json::Value = serde_json::from_str(&request_log_row(None, 502, 0, None))
+            .expect("one valid JSON line");
+        assert_eq!(bare["usage_seen"], false);
+        for key in [
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+        ] {
+            assert!(bare.get(key).is_none(), "{key} must stay absent, never 0");
+        }
+        // A usage block without breakdowns: the optional keys stay absent
+        // too — a 0 breakdown is indistinguishable from not reported.
+        let partial: serde_json::Value = serde_json::from_str(&request_log_row(
+            Some("fake-small"),
+            200,
+            3,
+            Some(Usage {
+                prompt_tokens: 14,
+                completion_tokens: 8,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            }),
+        ))
+        .expect("one valid JSON line");
+        assert_eq!(partial["usage_seen"], true);
+        assert_eq!(partial["prompt_tokens"], 14);
+        assert_eq!(partial["completion_tokens"], 8);
+        assert!(partial.get("cached_tokens").is_none());
+        assert!(partial.get("reasoning_tokens").is_none());
+    }
+
+    #[test]
+    fn the_request_log_defaults_under_omlx_and_the_flag_overrides_it() {
+        // S2b: without --request-log the durable default resolves under
+        // ~/.omlx, so the usage/v1 source exists without configuration.
+        assert_eq!(
+            resolve_request_log_path(None, Some(Path::new("/fake/home"))),
+            Some(PathBuf::from("/fake/home/.omlx/omlx-requests.jsonl"))
+        );
+        // The explicit flag keeps working and wins over the default (S4).
+        assert_eq!(
+            resolve_request_log_path(Some("/tmp/custom.jsonl"), Some(Path::new("/fake/home"))),
+            Some(PathBuf::from("/tmp/custom.jsonl"))
+        );
+        // No flag and no HOME: the log stays opt-in (None), never a
+        // fabricated path.
+        assert_eq!(resolve_request_log_path(None, None), None);
     }
 
     #[test]

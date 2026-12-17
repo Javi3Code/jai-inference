@@ -137,8 +137,12 @@ prints the key; exit `0` on success, `1` on any error.
 A forwarding proxy in front of the OMLX server: forwarding + limits + `/healthz`
 + `/stats`, nothing else. `--port` beats `serve.port` in the config chain, which
 beats `8082`. `--request-log PATH` appends one JSON line per forwarded request
-(`ts`, `model`, `status`, `wait_time_ms`, token counts when parseable); bodies,
-headers and credentials are never logged.
+(a `usage/v1` record: `ts`, `model`, `status`, `wait_time_ms`, `usage_seen`,
+`prompt_tokens`/`completion_tokens` and the optional `cached_tokens`/
+`reasoning_tokens` when the upstream usage block is parseable — the token keys
+stay absent, never zero, when it is not); without the flag the durable default
+`~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists without
+configuration. Bodies, headers and credentials are never logged.
 
 - **Forwarding**: requests go to the configured base URL with this binary's own
   credentials — the client's key never reaches the upstream; responses stream
