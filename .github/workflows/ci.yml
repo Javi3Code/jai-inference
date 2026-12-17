@@ -33,18 +33,14 @@ jobs:
     name: Dependency and vulnerability analysis
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: ./.github/actions/setup
       - name: cargo audit (Rust workspace)
         run: |
           cargo install cargo-audit --locked
           cargo audit
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: providers/nan/go.mod
       - name: go vet and govulncheck (providers/nan)
         working-directory: providers/nan
         run: |
           go vet ./...
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$(go env GOPATH)/bin/govulncheck" ./...

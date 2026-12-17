@@ -1669,14 +1669,19 @@ fn pressure_signals(
 ) -> PressureSignals {
     let clamp01 = |value: f64| value.clamp(0.0, 1.0);
     // Memory pressure: the level (0 normal, 1 warn, 2 critical) maps onto
-    // [0,1]; the word carries the signal when the level is null.
+    // [0,1]; the word carries the signal when the level is null. A word
+    // outside the known set is unknown — None, never a fabricated 0.0
+    // (audit L2: unknown never zero).
     let memory = match sample.memory_pressure_level {
         Some(level) => Some(clamp01(level as f64 / 2.0)),
-        None => sample.memory_pressure.as_deref().map(|word| match word {
-            "critical" => 1.0,
-            "warn" => 0.5,
-            _ => 0.0,
-        }),
+        None => sample
+            .memory_pressure
+            .as_deref()
+            .and_then(|word| match word {
+                "critical" => Some(1.0),
+                "warn" => Some(0.5),
+                _ => None,
+            }),
     };
     PressureSignals {
         gpu: sample
@@ -5019,6 +5024,84 @@ mod tests {
         // A foreign schema or junk is not a reading.
         assert!(parse_system_stats_json(r#"{"schema":"something-else"}"#).is_none());
         assert!(parse_system_stats_json("not json").is_none());
+    }
+
+    /// (audit L2, "unknown never zero") The memory-pressure word carries the
+    /// signal only when it names a known level. A foreign word is unknown —
+    /// the memory signal stays `None` and its weight renormalizes away —
+    /// never a fabricated `0.0` that would read as low pressure. The known
+    /// words keep their documented values.
+    #[test]
+    fn adaptive_unknown_pressure_word_is_unknown_never_zero() {
+        let sample_with = |word: Option<&str>| PressureSample {
+            memory_pressure: word.map(str::to_string),
+            ..PressureSample::default()
+        };
+
+        // The known words keep their documented values.
+        let signals = pressure_signals(
+            &sample_with(Some("critical")),
+            0,
+            0,
+            None,
+            None,
+            5_000.0,
+            1_000.0,
+        );
+        assert_eq!(
+            signals.memory,
+            Some(1.0),
+            "critical maps to the top of [0,1]"
+        );
+        let signals = pressure_signals(
+            &sample_with(Some("warn")),
+            0,
+            0,
+            None,
+            None,
+            5_000.0,
+            1_000.0,
+        );
+        assert_eq!(
+            signals.memory,
+            Some(0.5),
+            "warn maps to the middle of [0,1]"
+        );
+
+        // An unknown word is unknown: None, never a fabricated 0.0.
+        let signals = pressure_signals(
+            &sample_with(Some("purple")),
+            0,
+            0,
+            None,
+            None,
+            5_000.0,
+            1_000.0,
+        );
+        assert_eq!(
+            signals.memory, None,
+            "an unknown pressure word is unknown, never zero pressure"
+        );
+
+        // An unknown word renormalizes away exactly like an absent one: the
+        // score does not move (with max_concurrent 0 the occupancy is
+        // unknown too; the queue's 0.0 is a measurement, not unknown).
+        let weights = AdaptiveConfig::default().signal_weights;
+        let unknown = pressure_signals(
+            &sample_with(Some("purple")),
+            0,
+            0,
+            None,
+            None,
+            5_000.0,
+            1_000.0,
+        );
+        let absent = pressure_signals(&sample_with(None), 0, 0, None, None, 5_000.0, 1_000.0);
+        assert_eq!(
+            pressure_score(&unknown, weights),
+            pressure_score(&absent, weights),
+            "an unknown word must not move the score"
+        );
     }
 
     /// The default sampler is best-effort: a missing binary yields an

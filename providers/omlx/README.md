@@ -233,47 +233,32 @@ section in `/stats`).
   and token throughput (deltas of the cumulative token counters). The
   score is the weighted average over the signals present; an all-unknown
   sample is no evidence — the score stays `null` and nothing adapts.
-- **Adaptation**: EWMA-smoothed score (`adaptive.ewma_alpha`); additive
-  increase when the score is at or below `low_threshold`, multiplicative
-  decrease at or above `high_threshold`, hold in between — all clamped to
-  the `floor_percent`..`ceiling_percent` band around the configured
-  limits (defaults 50%..150%, at least 1). The limiter's effective limits
-  are the source of truth; the controller never overwrites an external
+- **Adaptation**: EWMA-smoothed score; additive increase at or below
+  `low_threshold`, multiplicative decrease at or above `high_threshold`,
+  hold in between — all clamped to the `floor_percent`..`ceiling_percent`
+  band around the configured limits. The limiter's effective limits are
+  the source of truth: the controller never overwrites an external
   `set_max_*` call with a stale value.
-- **Extreme-pressure pause**: when the score stays at or above
-  `extreme_threshold` for `extreme_samples` consecutive samples, the
-  controller pauses admissions by flooring the limits (concurrency 1,
-  RPM `pause_rpm`). It deliberately does **not** touch
-  `RateLimiter::set_enforced`: `set_enforced(false)` is the kill switch
-  that disables enforcement (every later acquire takes the shadow path),
-  the opposite of pausing. The pause lifts when the score drops below
-  `high_threshold`, resuming at the floor band.
-- **Control loop**: no thread of its own. Every admission and every
-  `/stats` scrape triggers a tick, gated by `adaptive.interval_secs`
-  (default 5) and a non-blocking claim, so at most one sample runs at a
-  time. The due tick per interval runs the sampler on the triggering
-  thread — it spawns the OS_monitor binary and polls it for up to
-  `adaptive.sampler_timeout_secs` (default 2 s) — so at most one admission or `/stats` scrape
-  per interval can be delayed by up to ~2 s. This cost exists only when
-  the controller is enabled (default off), and an unknown sampler result
-  leaves pressure unknown and the controller inert. The sampler shells
-  out to the OS_monitor app named by `adaptive.sampler_bin`, else
-  `OMLX_OS_MONITOR_BIN` — there is no machine-specific default: with
-  neither set the sampler is unavailable (every sample unknown, the
-  controller inert, `/stats` reports `sampler_status: "unavailable"` and
-  startup warns), never zero pressure and never a startup error.
-  Best-effort: a missing or hung binary yields an unknown sample, never
-  zero pressure, and the last good reading is cached and marked stale;
-  the binary is never required at build or test time.
-- **Sampler health** (`/stats` `adaptive` section, additive): `sampler_bin`
-  the resolved pathname (`null` when neither `adaptive.sampler_bin` nor
-  `OMLX_OS_MONITOR_BIN` names one), `sampler_status` — `ok` (the most
-  recent sample was fresh), `stale` (the most recent call failed and the
-  cached last good reading served), `unavailable` (no fresh reading
-  carrying host evidence has ever been produced) — `sampler_readings`
-  (fresh readings observed; 0 = the sampler never produced a usable
-  reading) and `sampler_stale` (whether the most recent sample was a
-  cached replay).
+- **Extreme-pressure pause**: at or above `extreme_threshold` for
+  `extreme_samples` consecutive samples, admissions pause by flooring the
+  limits (concurrency 1, RPM `pause_rpm`); the pause lifts when the score
+  drops below `high_threshold`, resuming at the floor band. It deliberately
+  does **not** touch `RateLimiter::set_enforced`: `set_enforced(false)` is
+  the kill switch that disables enforcement (every later acquire takes the
+  shadow path), the opposite of pausing.
+- **Control loop**: no thread of its own — every admission and every
+  `/stats` scrape triggers a tick (gated by `interval_secs`, non-blocking
+  claim, at most one sample at a time), and the due tick runs the sampler
+  on the triggering thread, so at most one admission or `/stats` scrape per
+  interval can be delayed by up to `sampler_timeout_secs`. This cost exists
+  only when the controller is enabled, and an unknown sampler result leaves
+  pressure unknown and the controller inert. Best-effort: a missing or hung
+  binary yields an unknown sample — never zero pressure, never a startup
+  error — and the last good reading is cached and marked stale; with
+  neither `adaptive.sampler_bin` nor `OMLX_OS_MONITOR_BIN` set the sampler
+  is unavailable (every sample unknown, the controller inert, `/stats`
+  reports `sampler_status: "unavailable"` and startup warns). The binary is
+  never required at build or test time.
 
 | Key (under `limits.adaptive`) | Default | Meaning |
 | --- | --- | --- |
@@ -292,7 +277,8 @@ section in `/stats`).
 | `queue_wait_ref_ms` | `5000` | the oldest parked waiter (ms) that maps onto full queue pressure |
 | `throughput_ref_tokens_per_s` | `1000` | the completion tokens per second that maps onto full throughput pressure |
 
-A set-but-invalid value on any of the four tunables (`sampler_timeout_secs`,
+Set every tunable under `limits.adaptive` (or `OMLX_LIMITS_JSON`): a
+set-but-invalid value on any of the four tunables (`sampler_timeout_secs`,
 `signal_weights`, `queue_wait_ref_ms`, `throughput_ref_tokens_per_s`) is
 refused at startup with an error naming the key, never silently defaulted;
 the pre-existing keys keep the layer's historical style (an out-of-range
