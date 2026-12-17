@@ -17,15 +17,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -60,6 +64,25 @@ const (
 	sweepMaxIdleEnv  = "NAN_PROXY_SWEEP_MAX_IDLE"
 	captureLimitEnv  = "NAN_PROXY_CAPTURE_LIMIT"
 	usageLogMaxEnv   = "NAN_PROXY_USAGE_LOG_MAX_BYTES"
+	// The loop-guard family (T3, S2/S3/S4/S6): NAN_LOOP_GUARD_* configures the
+	// optional loop detector. Disabled by default — an unconfigured relay is
+	// byte-identical to a build without it. A value that is set but invalid
+	// stops the process with a message naming the variable, never a silent
+	// fallback (audit #8 discipline).
+	loopGuardEnabledEnv      = "NAN_LOOP_GUARD_ENABLED"
+	loopGuardProviderEnv     = "NAN_LOOP_GUARD_PROVIDER"
+	loopGuardInjectPromptEnv = "NAN_LOOP_GUARD_INJECT_PROMPT"
+	loopGuardRepeatEnv       = "NAN_LOOP_GUARD_REPEAT_SIGNATURE"
+	loopGuardRepeatThreshEnv = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD"
+	loopGuardRepeatStopEnv   = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER"
+	loopGuardBurnEnv         = "NAN_LOOP_GUARD_BURN_RATE"
+	loopGuardBurnWindowEnv   = "NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS"
+	loopGuardBurnMaxEnv      = "NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN"
+	loopGuardBurnStopEnv     = "NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER"
+	loopGuardNoProgressEnv   = "NAN_LOOP_GUARD_NO_PROGRESS"
+	loopGuardNoProgTurnEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"
+	loopGuardNoProgToolEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN"
+	loopGuardNoProgStopEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
 )
 
 func main() {
@@ -188,6 +211,14 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 
+	// The loop guard (T3) is opt-in: disabled by default, the relay behaves
+	// byte-identically to a build without it. A set-but-invalid NAN_LOOP_GUARD_*
+	// value stops the process here, before anything binds, naming the variable.
+	loopGuard, err := loopGuardFromEnv()
+	if err != nil {
+		return err
+	}
+
 	service, err := relay.New(relay.Config{
 		Gate:                  gate,
 		Upstream:              target,
@@ -201,7 +232,7 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	mux := serveMux(service, operatorContext{gate: gate, budget: limits})
+	mux := serveMux(service, operatorContext{gate: gate, budget: limits, loopGuard: loopGuard})
 	reloader := &limitsReloader{
 		gatesPath:  *gatesPath,
 		limitsPath: *limitsPath,
@@ -223,6 +254,11 @@ func run(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
 	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrUnset(responseHeaderTimeout), durationOrUnset(requestTimeout))
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine(sweepInterval, sweepMaxIdle))
+	if loopGuard != nil {
+		// The same fact omlx states when its guard enables: the provider key and
+		// the composed detector count. Disabled states nothing at all.
+		fmt.Fprintf(stdout, "nan-proxy: loop guard enabled (provider %s, %d detector(s))\n", loopGuard.provider, len(loopGuard.detectors))
+	}
 
 	server := &http.Server{Addr: *listen, Handler: adminGuard(mux), ReadHeaderTimeout: 10 * time.Second}
 	listener, err := net.Listen("tcp", *listen)
@@ -264,7 +300,7 @@ func run(args []string, stdout io.Writer) error {
 func serveMux(service *relay.Server, op operatorContext) *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range relay.RoutePrefixes() {
-		mux.Handle(prefix, service)
+		mux.Handle(prefix, withLoopGuard(service, op.loopGuard))
 	}
 	for _, route := range adminRoutes {
 		mux.HandleFunc(route.path, route.handler(service, op))
@@ -281,6 +317,10 @@ func serveMux(service *relay.Server, op operatorContext) *http.ServeMux {
 type operatorContext struct {
 	gate   gates.Gate
 	budget budget.Limits
+	// loopGuard is the resolved loop-guard state (T3): nil (the default)
+	// disables it entirely — no evaluation, no header, no metrics, and the
+	// relay routes stay the relay itself.
+	loopGuard *loopGuardState
 }
 
 // adminRoute is one operator endpoint: the path serveMux registers and the
@@ -397,6 +437,18 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		// Rejected = the proxy's own refusals before forwarding: rate,
 		// concurrency and budget alike.
 		fmt.Fprintf(w, "requests_rejected_total %d\n", service.Metrics.RejectedBusy.Load()+service.Metrics.RejectedRate.Load()+service.Metrics.RejectedBudget.Load())
+		// The loop-guard family (T3): additive, present only when the guard is
+		// enabled. The last_action fact travels as the per-action counters —
+		// the Prometheus text format carries numbers, not strings, so the
+		// counter of the most recent verdict moved last.
+		if op.loopGuard != nil {
+			evaluations, observe, inject, stop := op.loopGuard.metrics()
+			fmt.Fprintf(w, "nan_proxy_loop_guard_enabled 1\n")
+			fmt.Fprintf(w, "nan_proxy_loop_guard_evaluations_total %d\n", evaluations)
+			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"observe\"} %d\n", observe)
+			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"inject\"} %d\n", inject)
+			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"stop\"} %d\n", stop)
+		}
 	}
 }
 
@@ -882,4 +934,611 @@ func usageLogMaxBytes() (int64, error) {
 		return 0, fmt.Errorf("%s=%q is not a positive integer: a stated cap is a limit, never a guess; unset keeps the package default (%d bytes)", usageLogMaxEnv, value, telemetry.DefaultMaxBytes)
 	}
 	return bytes, nil
+}
+
+// ── The loop guard (T3, S2/S3/S4/S6) ───────────────────────────────────────
+//
+// The nan proxy embeds the loop-guard action contract the omlx proxy already
+// speaks — the same wire contract, header names included, so a caller needs no
+// provider-specific logic. The detectors are a Go mirror of the loop-guard
+// crate's pure detectors (this proxy is Go; the crate is Rust): signals in, a
+// verdict out, the first non-Observe verdict wins, composition over
+// inheritance. No new service, no new thread: every evaluation runs on the
+// serving goroutine, before the relay's admission, so a stop refuses without
+// a slot and without the upstream.
+//
+// The signals come only from data the proxy already has — the request line
+// and an optional client-declared tool-signature header, the proxy-observed
+// turn/tool counters and the documented body-size/4 token estimate taken from
+// the request's Content-Length (the body is never read or rewritten here).
+// Conversation contents are never parsed; unknown fields stay unknown, never 0.
+
+// loopGuardHeader is the wire contract both proxies share: the additive
+// response header carrying the guard's action ("inject" on a proxied answer,
+// "stop" on a refusal). The break prompt never rides the wire — it lives in
+// the proxy's config and the client adapter carries its own copy.
+const loopGuardHeader = "X-Omlx-Loop-Guard"
+
+// loopGuardSignatureHeader is the client-declared tool signature, the same
+// header omlx reads: when present it is the signature the detectors compare;
+// without it the request line (METHOD path) is the only non-conversation
+// signature the proxy can see.
+const loopGuardSignatureHeader = "X-Omlx-Tool-Signature"
+
+// defaultLoopGuardInjectPrompt is the break prompt the Inject action names
+// (S3): identical to omlx's DEFAULT_LOOP_GUARD_INJECT_PROMPT, so both proxies
+// speak one contract. The operator may replace it with
+// NAN_LOOP_GUARD_INJECT_PROMPT.
+const defaultLoopGuardInjectPrompt = "Detecté un bucle: repites la misma herramienta sin progreso. Cambia de estrategia o resume."
+
+// loopGuardHistoryBound is the bounded signal history the detectors evaluate
+// against: the most recent signals, oldest first. The bound keeps the memory
+// flat regardless of how long the relay runs (the same bound omlx carries).
+const loopGuardHistoryBound = 64
+
+// The action names a verdict carries, as the metric label and the wire header
+// value spell them.
+const (
+	loopActionObserve = "observe"
+	loopActionInject  = "inject"
+	loopActionStop    = "stop"
+)
+
+// loopSignal is one observation of agent/tool activity, the mirror of the
+// loop-guard crate's Signal: every field the proxy cannot know is nil
+// (unknown ≠ 0), and the timestamp is the caller-injected monotonic elapsed
+// time — the detectors never read a clock of their own.
+type loopSignal struct {
+	signature *uint64
+	turnIndex uint64
+	toolCount uint64
+	tokensIn  *uint64
+	timestamp time.Duration
+}
+
+// loopVerdict is a detector's answer for one signal: the action it requests,
+// the detector that produced it and, for a stop, the human-readable reason.
+type loopVerdict struct {
+	action   string
+	reason   string
+	detector string
+}
+
+// loopDetector is the pure detector contract: signals in, verdict out. The
+// composition is ordered — the first non-Observe verdict wins — and no
+// detector reads anything but the signals it is given.
+type loopDetector interface {
+	name() string
+	evaluate(signal loopSignal, history []loopSignal) loopVerdict
+}
+
+// repeatSignatureDetector fires when the same tool signature repeats N
+// consecutive times. An unknown signature breaks the run, and a current
+// signal with an unknown signature never fires.
+type repeatSignatureDetector struct {
+	threshold uint64
+	stopAfter *uint64
+}
+
+func (d repeatSignatureDetector) name() string { return "repeat-signature" }
+
+func (d repeatSignatureDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
+	if signal.signature == nil {
+		return loopVerdict{action: loopActionObserve}
+	}
+	count := uint64(1)
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].signature == nil || *history[i].signature != *signal.signature {
+			break
+		}
+		count++
+	}
+	if d.stopAfter != nil && count >= *d.stopAfter {
+		return loopVerdict{
+			action:   loopActionStop,
+			reason:   fmt.Sprintf("%d identical tool signatures in a row (stop threshold %d)", count, *d.stopAfter),
+			detector: d.name(),
+		}
+	}
+	if count >= d.threshold {
+		return loopVerdict{action: loopActionInject, detector: d.name()}
+	}
+	return loopVerdict{action: loopActionObserve}
+}
+
+// burnRateDetector fires when input tokens accumulate past a threshold within
+// a window without a new tool signature. Signals with unknown tokens_in
+// contribute nothing — missing tokens are never treated as zero burn.
+type burnRateDetector struct {
+	window      time.Duration
+	maxTokensIn uint64
+	stopAfter   *uint64
+}
+
+func (d burnRateDetector) name() string { return "burn-rate" }
+
+func (d burnRateDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
+	if signal.signature == nil {
+		return loopVerdict{action: loopActionObserve}
+	}
+	var sum uint64
+	if signal.tokensIn != nil {
+		sum = saturatingAddU64(sum, *signal.tokensIn)
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		past := history[i]
+		if saturatingSubDuration(signal.timestamp, past.timestamp) > d.window {
+			break
+		}
+		if past.signature == nil || *past.signature != *signal.signature {
+			// A different (or unknown) signature is progress: reset.
+			break
+		}
+		if past.tokensIn != nil {
+			sum = saturatingAddU64(sum, *past.tokensIn)
+		}
+	}
+	if d.stopAfter != nil && sum >= *d.stopAfter {
+		return loopVerdict{
+			action:   loopActionStop,
+			reason:   fmt.Sprintf("%d input tokens burned in window without a new signature (stop threshold %d)", sum, *d.stopAfter),
+			detector: d.name(),
+		}
+	}
+	if sum >= d.maxTokensIn {
+		return loopVerdict{action: loopActionInject, detector: d.name()}
+	}
+	return loopVerdict{action: loopActionObserve}
+}
+
+// noProgressDetector fires when turn/tool counts grow past a limit while the
+// tool signature stays unchanged. The measured span runs from the first
+// signal of the current signature run to the current signal; a signature
+// change resets the spans, and without a baseline the detector stays observe.
+type noProgressDetector struct {
+	maxTurnSpan uint64
+	maxToolSpan uint64
+	stopAfter   *uint64
+}
+
+func (d noProgressDetector) name() string { return "no-progress" }
+
+func (d noProgressDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
+	if signal.signature == nil || len(history) == 0 {
+		return loopVerdict{action: loopActionObserve}
+	}
+	runStart := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].signature == nil || *history[i].signature != *signal.signature {
+			runStart = i + 1
+			break
+		}
+	}
+	if runStart >= len(history) {
+		// The current signature has no earlier occurrence: no baseline.
+		return loopVerdict{action: loopActionObserve}
+	}
+	base := history[runStart]
+	turnSpan := saturatingSubU64(signal.turnIndex, base.turnIndex)
+	toolSpan := saturatingSubU64(signal.toolCount, base.toolCount)
+	if turnSpan < d.maxTurnSpan && toolSpan < d.maxToolSpan {
+		return loopVerdict{action: loopActionObserve}
+	}
+	observed := max(turnSpan, toolSpan)
+	if d.stopAfter != nil && observed >= *d.stopAfter {
+		return loopVerdict{
+			action:   loopActionStop,
+			reason:   fmt.Sprintf("no signature change across %d turns / %d tool calls (stop threshold %d)", turnSpan, toolSpan, *d.stopAfter),
+			detector: d.name(),
+		}
+	}
+	return loopVerdict{action: loopActionInject, detector: d.name()}
+}
+
+// loopGuardState is the loop-guard runtime state: the composed policy, the
+// bounded signal history and the observability counters behind the /metrics
+// family. Opt-in — operatorContext holds nil (the default) and the relay
+// behaves byte-identically to a build without it.
+type loopGuardState struct {
+	provider     string
+	detectors    []loopDetector
+	injectPrompt string
+	start        time.Time
+
+	// mu guards everything below: the history, the proxy-observed counters and
+	// the verdict counters. Evaluation itself is pure and runs outside the lock
+	// on the snapshot the caller took, the same shape omlx carries.
+	mu          sync.Mutex
+	history     []loopSignal
+	turns       uint64
+	tools       uint64
+	evaluations uint64
+	observes    uint64
+	injects     uint64
+	stops       uint64
+}
+
+// buildSignal builds the signal for one served request from data the proxy
+// already has (S5): the tool-signature hash — the client-declared
+// X-Omlx-Tool-Signature header when present, else the request line
+// (METHOD path); the proxy-observed turn and tool counters; the documented
+// body-size/4 estimate as tokens_in, taken from the request's Content-Length
+// without reading the body (unknown stays unknown, never 0); and the
+// caller-injected monotonic timestamp.
+func (g *loopGuardState) buildSignal(r *http.Request) loopSignal {
+	declared := strings.TrimSpace(r.Header.Get(loopGuardSignatureHeader))
+	// The signature text is the declared tool call when there is one, else the
+	// request line — the only non-conversation signature the proxy can see.
+	signatureText := r.Method + " " + r.URL.Path
+	if declared != "" {
+		signatureText = declared
+	}
+	signature := hashLoopSignature(signatureText)
+	g.mu.Lock()
+	g.turns++
+	turnIndex := g.turns
+	toolCount := g.tools
+	if declared != "" {
+		g.tools++
+		toolCount = g.tools
+	}
+	g.mu.Unlock()
+
+	signal := loopSignal{
+		signature: &signature,
+		turnIndex: turnIndex,
+		toolCount: toolCount,
+		timestamp: time.Since(g.start),
+	}
+	if r.ContentLength > 0 {
+		tokens := uint64(r.ContentLength) / 4
+		signal.tokensIn = &tokens
+	}
+	return signal
+}
+
+// historySnapshot returns the chronological history of recent signals
+// (excluding the current one), for the policy evaluation.
+func (g *loopGuardState) historySnapshot() []loopSignal {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.history)
+}
+
+// evaluate runs the composed policy: the detectors in fixed order, the first
+// non-Observe verdict wins, and with none firing the verdict is Observe.
+func (g *loopGuardState) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
+	for _, detector := range g.detectors {
+		if verdict := detector.evaluate(signal, history); verdict.action != loopActionObserve {
+			return verdict
+		}
+	}
+	return loopVerdict{action: loopActionObserve}
+}
+
+// record stores one evaluated request: the signal joins the bounded history,
+// the evaluation count advances, and the verdict's action moves its counter.
+func (g *loopGuardState) record(signal loopSignal, verdict loopVerdict) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.history) == loopGuardHistoryBound {
+		copy(g.history, g.history[1:])
+		g.history[loopGuardHistoryBound-1] = signal
+	} else {
+		g.history = append(g.history, signal)
+	}
+	g.evaluations++
+	switch verdict.action {
+	case loopActionInject:
+		g.injects++
+	case loopActionStop:
+		g.stops++
+	default:
+		g.observes++
+	}
+}
+
+// metrics reports the /metrics family: the evaluation count and the one
+// counter per action.
+func (g *loopGuardState) metrics() (evaluations, observe, inject, stop uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.evaluations, g.observes, g.injects, g.stops
+}
+
+// loopGuardFromEnv resolves the NAN_LOOP_GUARD_* configuration and builds the
+// guard state, or nil when the guard is disabled (the default) — the additive
+// contract: nothing is evaluated and nothing changes until the operator opts
+// in. Every value that is set but invalid is refused with an error naming the
+// variable, never silently defaulted (audit #8 discipline), and the refusal
+// happens whatever the enabled switch says: a typo is a typo even on a
+// disabled guard.
+func loopGuardFromEnv() (*loopGuardState, error) {
+	enabled, err := loopGuardBoolEnv(loopGuardEnabledEnv)
+	if err != nil {
+		return nil, err
+	}
+	provider := os.Getenv(loopGuardProviderEnv)
+	if provider == "" {
+		provider = "nan"
+	}
+	injectPrompt := os.Getenv(loopGuardInjectPromptEnv)
+	if injectPrompt == "" {
+		injectPrompt = defaultLoopGuardInjectPrompt
+	}
+
+	var detectors []loopDetector
+
+	// The repeat-signature detector: the selector selects it, the parameters
+	// carry its thresholds at omlx's defaults (3, no stop).
+	repeatSelected, err := loopGuardBoolEnv(loopGuardRepeatEnv)
+	if err != nil {
+		return nil, err
+	}
+	threshold, thresholdSet, err := loopGuardUintEnv(loopGuardRepeatThreshEnv)
+	if err != nil {
+		return nil, err
+	}
+	repeatStop, repeatStopSet, err := loopGuardUintEnv(loopGuardRepeatStopEnv)
+	if err != nil {
+		return nil, err
+	}
+	if thresholdSet && !repeatSelected {
+		return nil, loopGuardOrphanParam(loopGuardRepeatThreshEnv, loopGuardRepeatEnv)
+	}
+	if repeatStopSet && !repeatSelected {
+		return nil, loopGuardOrphanParam(loopGuardRepeatStopEnv, loopGuardRepeatEnv)
+	}
+	if repeatSelected {
+		resolved := uint64(3)
+		if thresholdSet {
+			resolved = threshold
+		}
+		if resolved < 2 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= 2: a repeat threshold below 2 can never distinguish a run from a single call", loopGuardRepeatThreshEnv, resolved)
+		}
+		var stopAfter *uint64
+		if repeatStopSet {
+			if repeatStop < resolved {
+				return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= %s=%d: a stop threshold below the firing threshold can never be reached first", loopGuardRepeatStopEnv, repeatStop, loopGuardRepeatThreshEnv, resolved)
+			}
+			stopAfter = &repeatStop
+		}
+		detectors = append(detectors, repeatSignatureDetector{threshold: resolved, stopAfter: stopAfter})
+	}
+
+	// The burn-rate detector: the selector selects it, the parameters carry the
+	// window and the token threshold at omlx's defaults (60s, 100000, no stop).
+	burnSelected, err := loopGuardBoolEnv(loopGuardBurnEnv)
+	if err != nil {
+		return nil, err
+	}
+	window, windowSet, err := loopGuardUintEnv(loopGuardBurnWindowEnv)
+	if err != nil {
+		return nil, err
+	}
+	maxTokens, maxTokensSet, err := loopGuardUintEnv(loopGuardBurnMaxEnv)
+	if err != nil {
+		return nil, err
+	}
+	burnStop, burnStopSet, err := loopGuardUintEnv(loopGuardBurnStopEnv)
+	if err != nil {
+		return nil, err
+	}
+	if windowSet && !burnSelected {
+		return nil, loopGuardOrphanParam(loopGuardBurnWindowEnv, loopGuardBurnEnv)
+	}
+	if maxTokensSet && !burnSelected {
+		return nil, loopGuardOrphanParam(loopGuardBurnMaxEnv, loopGuardBurnEnv)
+	}
+	if burnStopSet && !burnSelected {
+		return nil, loopGuardOrphanParam(loopGuardBurnStopEnv, loopGuardBurnEnv)
+	}
+	if burnSelected {
+		resolvedWindow := uint64(60)
+		if windowSet {
+			resolvedWindow = window
+		}
+		if resolvedWindow == 0 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be > 0: a zero window would admit nothing", loopGuardBurnWindowEnv, resolvedWindow)
+		}
+		resolvedMax := uint64(100000)
+		if maxTokensSet {
+			resolvedMax = maxTokens
+		}
+		if resolvedMax == 0 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be > 0: a zero token threshold would fire on unknown burn", loopGuardBurnMaxEnv, resolvedMax)
+		}
+		var stopAfter *uint64
+		if burnStopSet {
+			if burnStop < resolvedMax {
+				return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= %s=%d: a stop threshold below the firing threshold can never be reached first", loopGuardBurnStopEnv, burnStop, loopGuardBurnMaxEnv, resolvedMax)
+			}
+			stopAfter = &burnStop
+		}
+		detectors = append(detectors, burnRateDetector{window: time.Duration(resolvedWindow) * time.Second, maxTokensIn: resolvedMax, stopAfter: stopAfter})
+	}
+
+	// The no-progress detector: the selector selects it, the parameters carry
+	// the span limits at omlx's defaults (50 turns, 100 tool calls, no stop).
+	noProgressSelected, err := loopGuardBoolEnv(loopGuardNoProgressEnv)
+	if err != nil {
+		return nil, err
+	}
+	turnSpan, turnSpanSet, err := loopGuardUintEnv(loopGuardNoProgTurnEnv)
+	if err != nil {
+		return nil, err
+	}
+	toolSpan, toolSpanSet, err := loopGuardUintEnv(loopGuardNoProgToolEnv)
+	if err != nil {
+		return nil, err
+	}
+	noProgressStop, noProgressStopSet, err := loopGuardUintEnv(loopGuardNoProgStopEnv)
+	if err != nil {
+		return nil, err
+	}
+	if turnSpanSet && !noProgressSelected {
+		return nil, loopGuardOrphanParam(loopGuardNoProgTurnEnv, loopGuardNoProgressEnv)
+	}
+	if toolSpanSet && !noProgressSelected {
+		return nil, loopGuardOrphanParam(loopGuardNoProgToolEnv, loopGuardNoProgressEnv)
+	}
+	if noProgressStopSet && !noProgressSelected {
+		return nil, loopGuardOrphanParam(loopGuardNoProgStopEnv, loopGuardNoProgressEnv)
+	}
+	if noProgressSelected {
+		resolvedTurn := uint64(50)
+		if turnSpanSet {
+			resolvedTurn = turnSpan
+		}
+		resolvedTool := uint64(100)
+		if toolSpanSet {
+			resolvedTool = toolSpan
+		}
+		if resolvedTurn == 0 || resolvedTool == 0 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d and %s=%d must be > 0: a zero span limit would fire on the first signal", loopGuardNoProgTurnEnv, resolvedTurn, loopGuardNoProgToolEnv, resolvedTool)
+		}
+		var stopAfter *uint64
+		if noProgressStopSet {
+			largest := max(resolvedTurn, resolvedTool)
+			if noProgressStop < largest {
+				return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= span limit %d: a stop threshold below the span limits can never be reached first", loopGuardNoProgStopEnv, noProgressStop, largest)
+			}
+			stopAfter = &noProgressStop
+		}
+		detectors = append(detectors, noProgressDetector{maxTurnSpan: resolvedTurn, maxToolSpan: resolvedTool, stopAfter: stopAfter})
+	}
+
+	if !enabled {
+		return nil, nil
+	}
+	return &loopGuardState{
+		provider:     provider,
+		detectors:    detectors,
+		injectPrompt: injectPrompt,
+		start:        time.Now(),
+	}, nil
+}
+
+// loopGuardBoolEnv reads an optional NAN_LOOP_GUARD_* boolean. Unset means
+// false; only an affirmative value (1, true, yes, on — case-insensitive,
+// surrounding whitespace ignored) is affirmative; 0, false, no and off are
+// negative; any other value is a typo and stops the process, never a silent
+// enable (the same value matrix the listen opt-in carries).
+func loopGuardBoolEnv(name string) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return false, nil
+	}
+	switch strings.ToLower(value) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid loop_guard configuration: %s=%q is not an accepted boolean: the accepted affirmative values are 1, true, yes and on (case-insensitive, surrounding whitespace ignored); 0, false, no and off are negative. Any other value is refused instead of silently enabling", name, value)
+}
+
+// loopGuardUintEnv reads an optional non-negative integer. Unset comes back as
+// not-set; a value that is set but unreadable stops the process with a message
+// naming the variable.
+func loopGuardUintEnv(name string) (value uint64, set bool, err error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return 0, false, nil
+	}
+	parsed, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, true, fmt.Errorf("invalid loop_guard configuration: %s=%q is not a non-negative integer", name, raw)
+	}
+	return parsed, true, nil
+}
+
+// loopGuardOrphanParam refuses a detector parameter stated without its
+// selector: the selector is the one way to select a detector, so a parameter
+// on its own is a config mistake, never a silent selection.
+func loopGuardOrphanParam(param, selector string) error {
+	return fmt.Errorf("invalid loop_guard configuration: %s is set but %s does not select its detector", param, selector)
+}
+
+// withLoopGuard wraps the relay with the loop-guard evaluation (T3): the
+// signal is built and evaluated before the relay's admission, so a stop
+// refuses without a slot and without the upstream, and an inject marker rides
+// the proxied answer as an additive header. A nil guard (the default) returns
+// the relay untouched — the byte-identical disabled contract.
+func withLoopGuard(next http.Handler, guard *loopGuardState) http.Handler {
+	if guard == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the served routes are evaluated: an unknown path under a declared
+		// prefix is the relay's 404, not a tool call, and must not pollute the
+		// signal history.
+		if !slices.Contains(relay.Paths, r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		signal := guard.buildSignal(r)
+		verdict := guard.evaluate(signal, guard.historySnapshot())
+		guard.record(signal, verdict)
+		switch verdict.action {
+		case loopActionStop:
+			w.Header().Set(loopGuardHeader, loopActionStop)
+			writeLoopGuardStop(w, verdict.reason)
+		case loopActionInject:
+			// The marker rides the proxied answer as an additive header: the body
+			// is never rewritten — the client adapter reads the marker and decides
+			// how to deliver the break prompt (the prompt text itself lives in the
+			// proxy's config, never on the wire).
+			w.Header().Set(loopGuardHeader, loopActionInject)
+			next.ServeHTTP(w, r)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// writeLoopGuardStop refuses with 409 and the reason, in the same shape omlx's
+// stop carries: the caller's own error envelope, nothing invented.
+func writeLoopGuardStop(w http.ResponseWriter, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"message": reason},
+	})
+}
+
+// hashLoopSignature hashes one tool-call signature into the u64 the detectors
+// compare. Deterministic within and across processes (FNV-1a): the same
+// signature always hashes the same, so the repeat detector sees a run. The
+// hash is process-local evidence — the wire contract is the header, not the
+// hash value.
+func hashLoopSignature(text string) uint64 {
+	hasher := fnv.New64a()
+	_, _ = hasher.Write([]byte(text))
+	return hasher.Sum64()
+}
+
+// saturatingAddU64 and saturatingSubU64 mirror the crate's saturating
+// arithmetic: a counter never wraps, it sticks at the bound.
+func saturatingAddU64(a, b uint64) uint64 {
+	sum := a + b
+	if sum < a {
+		return math.MaxUint64
+	}
+	return sum
+}
+
+func saturatingSubU64(a, b uint64) uint64 {
+	if a > b {
+		return a - b
+	}
+	return 0
+}
+
+func saturatingSubDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a - b
+	}
+	return 0
 }

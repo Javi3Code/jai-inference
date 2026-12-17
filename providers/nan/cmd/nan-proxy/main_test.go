@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +77,14 @@ func wiringMux(t *testing.T, upstream *httptest.Server) *http.ServeMux {
 // test observes the limits actually in force instead of rebuilding the merge.
 func meteringMux(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server) *http.ServeMux {
 	t.Helper()
+	return meteringMuxWith(t, artifactPath, limitsPath, upstream, nil)
+}
+
+// meteringMuxWith is meteringMux with the loop-guard state run() would resolve
+// from the environment handed in: the same registration under test, with the
+// guard the production config loader built (nil = disabled, the default).
+func meteringMuxWith(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server, loopGuard *loopGuardState) *http.ServeMux {
+	t.Helper()
 	isolateState(t)
 	doc, err := gates.Load(artifactPath)
 	if err != nil {
@@ -103,7 +112,7 @@ func meteringMux(t *testing.T, artifactPath, limitsPath string, upstream *httpte
 	}
 	// The same budget numbers the guard was opened with: the operator context
 	// reports what run() would report for this fixture.
-	return serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}})
+	return serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}, loopGuard: loopGuard})
 }
 
 // TestEveryDeclaredRouteReachesTheRelay dispatches every path the relay
@@ -1272,5 +1281,374 @@ func TestOverrideCanExplicitlyReplaceThePerModelLimits(t *testing.T) {
 		if recorder := <-held; recorder.Code != http.StatusOK {
 			t.Fatalf("request %d must be admitted by the global five-slot pool, got %d and %q", i+1, recorder.Code, recorder.Body.String())
 		}
+	}
+}
+
+// ── The loop guard (T3, S2/S3/S4/S6) ───────────────────────────────────────
+//
+// The nan proxy wires the loop-guard action contract the omlx proxy already
+// speaks: Observe changes nothing, Inject rides the additive
+// X-Omlx-Loop-Guard: inject header (the body is never rewritten), Stop refuses
+// with 409 and the reason and never reaches the upstream. Disabled (the
+// default) means byte-identical behaviour: no header, no metrics, no
+// evaluation.
+
+// loopGuardMux builds the mux run() serves with the loop-guard state the
+// production config loader resolves from the current environment, so the
+// tests exercise the real config path and the real serveMux registration.
+func loopGuardMux(t *testing.T, upstream *httptest.Server) *http.ServeMux {
+	t.Helper()
+	guard, err := loopGuardFromEnv()
+	if err != nil {
+		t.Fatalf("resolve the loop-guard configuration: %v", err)
+	}
+	return meteringMuxWith(t, artifact(t, true), "", upstream, guard)
+}
+
+// countingUpstream answers every request immediately and counts the attempts,
+// so a test can prove a refusal never reached the upstream.
+func countingUpstream(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(server.Close)
+	return server, &calls
+}
+
+// sendSignature serves one chat request carrying the client-declared tool
+// signature, the header the loop guard hashes into its signal.
+func sendSignature(mux *http.ServeMux, signature string) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(chatBody))
+	request.Header.Set("X-Omlx-Tool-Signature", signature)
+	mux.ServeHTTP(recorder, request)
+	return recorder
+}
+
+// TestLoopGuardDisabledIsByteIdentical pins the additive default: with no
+// NAN_LOOP_GUARD_* set — and with the guard explicitly disabled — the relay
+// answers exactly what a relay without the feature answers: the same status,
+// the same body, no loop-guard header, and no loop-guard metric lines. The
+// plain meteringMux is the control: it never touches the loop-guard code path
+// at all.
+func TestLoopGuardDisabledIsByteIdentical(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+
+	plain := meteringMux(t, artifact(t, true), "", upstream)
+	unset := loopGuardMux(t, upstream)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "0")
+	off := loopGuardMux(t, upstream)
+
+	const signature = "bash grep -rn https://"
+	for i := 0; i < 3; i++ {
+		control := sendSignature(plain, signature)
+		without := sendSignature(unset, signature)
+		disabled := sendSignature(off, signature)
+		for name, recorder := range map[string]*httptest.ResponseRecorder{"unset": without, "disabled": disabled} {
+			if recorder.Code != control.Code || recorder.Body.String() != control.Body.String() {
+				t.Fatalf("%s: the answer must be byte-identical to the control, got %d %q vs %d %q", name, recorder.Code, recorder.Body.String(), control.Code, control.Body.String())
+			}
+			if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+				t.Fatalf("%s: a disabled guard must never set the loop-guard header, got %q", name, header)
+			}
+		}
+	}
+	if calls.Load() != 9 {
+		t.Fatalf("every request of every mux must reach the upstream, got %d of 9", calls.Load())
+	}
+
+	for name, mux := range map[string]*http.ServeMux{"unset": unset, "disabled": off} {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if strings.Contains(recorder.Body.String(), "nan_proxy_loop_guard_") {
+			t.Fatalf("%s: a disabled guard must expose no loop-guard metrics, got:\n%s", name, recorder.Body.String())
+		}
+	}
+}
+
+// TestLoopGuardEnabledInjectsOnRepeatedSignature pins the Inject action: the
+// third consecutive identical tool signature rides the additive
+// X-Omlx-Loop-Guard: inject header on the proxied answer, the body is never
+// rewritten, and a changed signature breaks the run.
+func TestLoopGuardEnabledInjectsOnRepeatedSignature(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	const signature = "bash grep -rn https://"
+	for i := 1; i <= 2; i++ {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be proxied, got %d %q", i, recorder.Code, recorder.Body.String())
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("request %d is below the repeat threshold 3, must carry no loop-guard header, got %q", i, header)
+		}
+	}
+
+	recorder := sendSignature(mux, signature)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the third identical request must still be proxied, got %d %q", recorder.Code, recorder.Body.String())
+	}
+	if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "inject" {
+		t.Fatalf("the third identical request must carry X-Omlx-Loop-Guard: inject, got %q", header)
+	}
+	if recorder.Body.String() != `{"ok":true}` {
+		t.Fatalf("the inject marker must never rewrite the body, got %q", recorder.Body.String())
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("all three requests must reach the upstream, got %d", calls.Load())
+	}
+
+	recorder = sendSignature(mux, "bash grep -rn something-else")
+	if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+		t.Fatalf("a changed signature must break the consecutive run, got header %q", header)
+	}
+}
+
+// TestLoopGuardStopRefusesWithoutUpstream pins the Stop action: once the stop
+// threshold is reached the relay answers 409 with the reason and the
+// X-Omlx-Loop-Guard: stop header, and the upstream is never called for the
+// refused request.
+func TestLoopGuardStopRefusesWithoutUpstream(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD", "2")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER", "3")
+	mux := loopGuardMux(t, upstream)
+
+	const signature = "bash grep -rn https://"
+	first := sendSignature(mux, signature)
+	if first.Code != http.StatusOK || first.Header().Get("X-Omlx-Loop-Guard") != "" {
+		t.Fatalf("the first request must pass unmarked, got %d %q header %q", first.Code, first.Body.String(), first.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	second := sendSignature(mux, signature)
+	if second.Code != http.StatusOK || second.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("the second identical request must inject at threshold 2, got %d header %q", second.Code, second.Header().Get("X-Omlx-Loop-Guard"))
+	}
+
+	refused := sendSignature(mux, signature)
+	if refused.Code != http.StatusConflict {
+		t.Fatalf("the stop threshold must refuse with 409, got %d %q", refused.Code, refused.Body.String())
+	}
+	if header := refused.Header().Get("X-Omlx-Loop-Guard"); header != "stop" {
+		t.Fatalf("the refusal must carry X-Omlx-Loop-Guard: stop, got %q", header)
+	}
+	_, message := openAIError(t, refused.Body.Bytes())
+	if message != "3 identical tool signatures in a row (stop threshold 3)" {
+		t.Fatalf("the refusal must state the reason, got %q", message)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("a stop refusal must never reach the upstream, got %d upstream calls", calls.Load())
+	}
+}
+
+// TestLoopGuardBurnRateInjectsOnTokenBurn pins the burn-rate detector: input
+// tokens estimated from the request size (body-size/4, the documented
+// heuristic) accumulate over the window without a new signature, and the
+// threshold fires the inject marker.
+func TestLoopGuardBurnRateInjectsOnTokenBurn(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_BURN_RATE", "1")
+	t.Setenv("NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN", "1000")
+	mux := loopGuardMux(t, upstream)
+
+	// 2048 body bytes estimate 512 tokens: the first signal alone stays below
+	// the 1000-token threshold, the second crosses it.
+	body := strings.Repeat("x", 2048)
+	sendBurn := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		request.Header.Set("X-Omlx-Tool-Signature", "bash grep -rn https://")
+		mux.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	if first := sendBurn(); first.Header().Get("X-Omlx-Loop-Guard") != "" {
+		t.Fatalf("512 estimated tokens are below the 1000 threshold, must not fire, got header %q", first.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	second := sendBurn()
+	if second.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("1024 accumulated tokens must fire the inject marker, got header %q", second.Header().Get("X-Omlx-Loop-Guard"))
+	}
+}
+
+// TestLoopGuardNoProgressInjectsOnStalledSpan pins the no-progress detector:
+// the turn span grows past its limit while the signature stays unchanged, and
+// the span limit fires the inject marker.
+func TestLoopGuardNoProgressInjectsOnStalledSpan(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_NO_PROGRESS", "1")
+	t.Setenv("NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN", "2")
+	mux := loopGuardMux(t, upstream)
+
+	const signature = "bash grep -rn https://"
+	for i := 1; i <= 2; i++ {
+		recorder := sendSignature(mux, signature)
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("request %d is inside the turn span 2, must not fire, got header %q", i, header)
+		}
+	}
+	recorder := sendSignature(mux, signature)
+	if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "inject" {
+		t.Fatalf("the turn span 2 must fire the inject marker, got header %q", header)
+	}
+}
+
+// TestLoopGuardRefusesSetButInvalidConfig pins the config discipline: every
+// NAN_LOOP_GUARD_* value that is set but invalid stops the process with an
+// error naming the variable — never a silent fallback (audit #8 discipline).
+func TestLoopGuardRefusesSetButInvalidConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"enabled typo", map[string]string{"NAN_LOOP_GUARD_ENABLED": "maybe"}, "NAN_LOOP_GUARD_ENABLED"},
+		{"selector typo", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE": "yes-please"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE"},
+		{"repeat threshold below 2", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE": "1", "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD": "1"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD"},
+		{"repeat threshold unreadable", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE": "1", "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD": "abc"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD"},
+		{"repeat stop below threshold", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE": "1", "NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER": "2"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER"},
+		{"burn window zero", map[string]string{"NAN_LOOP_GUARD_BURN_RATE": "1", "NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS": "0"}, "NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS"},
+		{"burn token threshold zero", map[string]string{"NAN_LOOP_GUARD_BURN_RATE": "1", "NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN": "0"}, "NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN"},
+		{"burn stop below threshold", map[string]string{"NAN_LOOP_GUARD_BURN_RATE": "1", "NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER": "999"}, "NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER"},
+		{"no-progress span zero", map[string]string{"NAN_LOOP_GUARD_NO_PROGRESS": "1", "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN": "0"}, "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"},
+		{"no-progress stop below span", map[string]string{"NAN_LOOP_GUARD_NO_PROGRESS": "1", "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER": "99"}, "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"},
+		{"parameter without selector", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD": "5"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateState(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			var out bytes.Buffer
+			err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%v must be refused by naming %s, got %v", tc.env, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestLoopGuardDefaultsMatchOmlx pins the resolved defaults: provider "nan",
+// the Spanish break prompt identical to omlx's, and the three detectors at the
+// same defaults omlx's config carries (repeat 3, burn 60s/100000, no-progress
+// 50/100), in the fixed evaluation order, with no stop threshold.
+func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
+	isolateState(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	t.Setenv("NAN_LOOP_GUARD_BURN_RATE", "1")
+	t.Setenv("NAN_LOOP_GUARD_NO_PROGRESS", "1")
+	guard, err := loopGuardFromEnv()
+	if err != nil {
+		t.Fatalf("the defaults must resolve: %v", err)
+	}
+	if guard == nil {
+		t.Fatal("an enabled guard must build")
+	}
+	if guard.provider != "nan" {
+		t.Fatalf("the provider key must default to nan, got %q", guard.provider)
+	}
+	if guard.injectPrompt != "Detecté un bucle: repites la misma herramienta sin progreso. Cambia de estrategia o resume." {
+		t.Fatalf("the break prompt must default to omlx's Spanish text, got %q", guard.injectPrompt)
+	}
+	if len(guard.detectors) != 3 {
+		t.Fatalf("three selected detectors must compose, got %d", len(guard.detectors))
+	}
+	repeat, ok := guard.detectors[0].(repeatSignatureDetector)
+	if !ok || repeat.threshold != 3 || repeat.stopAfter != nil {
+		t.Fatalf("repeat-signature must default to threshold 3 with no stop, got %+v", guard.detectors[0])
+	}
+	burn, ok := guard.detectors[1].(burnRateDetector)
+	if !ok || burn.window != 60*time.Second || burn.maxTokensIn != 100000 || burn.stopAfter != nil {
+		t.Fatalf("burn-rate must default to a 60s window over 100000 tokens with no stop, got %+v", guard.detectors[1])
+	}
+	noProgress, ok := guard.detectors[2].(noProgressDetector)
+	if !ok || noProgress.maxTurnSpan != 50 || noProgress.maxToolSpan != 100 || noProgress.stopAfter != nil {
+		t.Fatalf("no-progress must default to spans 50/100 with no stop, got %+v", guard.detectors[2])
+	}
+}
+
+// TestLoopGuardEnabledWithoutDetectorsIsPureTelemetry pins the observe-only
+// policy: an enabled guard with no detector block evaluates signals and counts
+// them, but nothing fires — the additive default omlx carries too.
+func TestLoopGuardEnabledWithoutDetectorsIsPureTelemetry(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	mux := loopGuardMux(t, upstream)
+
+	const signature = "bash grep -rn https://"
+	for i := 0; i < 5; i++ {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("request %d must pass unmarked with no detector selected, got %d header %q", i+1, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	if got := metricValue(t, body, "nan_proxy_loop_guard_evaluations_total"); got != "5" {
+		t.Fatalf("five evaluations must be counted, got %q", got)
+	}
+	if got := metricValue(t, body, "nan_proxy_loop_guard_actions_total{action=\"observe\"}"); got != "5" {
+		t.Fatalf("five observe verdicts must be counted, got %q", got)
+	}
+}
+
+// TestLoopGuardMetricsPresentOnlyWhenEnabled pins the additive metric family:
+// the nan_proxy_loop_guard_* lines appear only when the guard is enabled, and
+// every existing metric name keeps its own line.
+func TestLoopGuardMetricsPresentOnlyWhenEnabled(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	for i := 0; i < 3; i++ {
+		sendSignature(mux, "bash grep -rn https://")
+	}
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	// Three identical requests at the default threshold 3: two observe verdicts
+	// and the third's inject.
+	for _, want := range []string{
+		"nan_proxy_loop_guard_enabled 1\n",
+		"nan_proxy_loop_guard_evaluations_total 3\n",
+		"nan_proxy_loop_guard_actions_total{action=\"observe\"} 2\n",
+		"nan_proxy_loop_guard_actions_total{action=\"inject\"} 1\n",
+		"nan_proxy_loop_guard_actions_total{action=\"stop\"} 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
+		}
+	}
+	if !strings.Contains(body, "nan_proxy_requests_total") || !strings.Contains(body, "requests_total") {
+		t.Fatalf("every existing metric name must keep its own line, got:\n%s", body)
+	}
+}
+
+// TestLoopGuardStartupLineStatesThePolicy makes the enabled guard visible to
+// the operator: the startup line names the provider and the detector count,
+// the same fact omlx states when its guard enables.
+func TestLoopGuardStartupLineStatesThePolicy(t *testing.T) {
+	isolateState(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	var out bytes.Buffer
+	_ = run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+	if !strings.Contains(out.String(), "loop guard enabled (provider nan, 1 detector(s))") {
+		t.Fatalf("the startup line must state the enabled guard, got %q", out.String())
 	}
 }

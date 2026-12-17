@@ -243,6 +243,76 @@ Every existing name keeps its own line; nothing is renamed. Token totals and
 request duration are not in the common set: this proxy keeps no cumulative
 token or duration counter — per-request values live in the usage log.
 
+The loop-guard family (below) is additive and appears only when the guard is
+enabled: `nan_proxy_loop_guard_enabled`,
+`nan_proxy_loop_guard_evaluations_total` and
+`nan_proxy_loop_guard_actions_total{action="observe"|"inject"|"stop"}`.
+
+## Loop guard
+
+The relay can embed a loop detector — the same component and the same wire
+contract the omlx proxy carries, header names included, so a caller needs no
+provider-specific logic. It is opt-in: with no `NAN_LOOP_GUARD_*` set the
+relay behaves byte-identically to a build without it (no evaluation, no
+header, no metrics). A value that is set but invalid stops the process with a
+message naming the variable, never a silent fallback — and the refusal happens
+whatever the enabled switch says: a typo is a typo even on a disabled guard.
+
+The guard evaluates one signal per served request, built only from data the
+proxy already has: the client-declared `X-Omlx-Tool-Signature` header (the
+same header omlx reads) or the request line `METHOD path` as the signature,
+the proxy-observed turn and tool counters, and the documented body-size/4
+token estimate taken from the request's `Content-Length` — the body is never
+read or rewritten, and conversation contents are never parsed. The signal
+history is bounded (64 entries). Detectors are pure and compose in a fixed
+order — repeat-signature, burn-rate, no-progress — and the first non-Observe
+verdict wins. Evaluation runs before the relay's admission, so a stop refuses
+without a slot and without the upstream.
+
+The action contract is the one omlx speaks:
+
+| Action | Wire behaviour |
+| --- | --- |
+| `Observe` | nothing changes |
+| `Inject` | the proxied answer carries the additive header `X-Omlx-Loop-Guard: inject`; the body is never rewritten — the client adapter reads the marker and decides how to deliver the break prompt |
+| `Stop` | `409` with the reason in the OpenAI error shape and the header `X-Omlx-Loop-Guard: stop`; the upstream is never called |
+
+The marker reflects the guard's recorded verdict: a request marked `inject`
+carries the header on the relay's answer to it, including a limit refusal that
+follows the verdict. (omlx sets the marker on the upstream's answer; the
+relay's forward/refuse decision is internal to the relay, so nan sets it where
+the verdict is recorded.)
+
+The break prompt never rides the wire: it lives in the proxy's config
+(`NAN_LOOP_GUARD_INJECT_PROMPT`, defaulting to the same Spanish text omlx
+carries) and the client adapter carries its own copy.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NAN_LOOP_GUARD_ENABLED` | unset (disabled) | `1`, `true`, `yes` or `on` enables the guard; `0`, `false`, `no` or `off` keeps it off; any other value stops the process |
+| `NAN_LOOP_GUARD_PROVIDER` | `nan` | the provider key the policy belongs to |
+| `NAN_LOOP_GUARD_INJECT_PROMPT` | the Spanish break prompt omlx carries | the break prompt the `Inject` action names; never sent on the wire |
+| `NAN_LOOP_GUARD_REPEAT_SIGNATURE` | unset (not selected) | selects the repeat-signature detector: N consecutive identical tool signatures |
+| `NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD` | `3` | consecutive identical signatures that trigger `Inject` (>= 2) |
+| `NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER` | unset (never stops) | consecutive identical signatures that trigger `Stop` (>= threshold) |
+| `NAN_LOOP_GUARD_BURN_RATE` | unset (not selected) | selects the burn-rate detector: input tokens accumulated over a window without a new signature |
+| `NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS` | `60` | the window width in seconds (> 0) |
+| `NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN` | `100000` | input tokens in the window that trigger `Inject` (> 0) |
+| `NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER` | unset (never stops) | tokens that trigger `Stop` (>= max tokens) |
+| `NAN_LOOP_GUARD_NO_PROGRESS` | unset (not selected) | selects the no-progress detector: turn/tool spans that grow past a limit while the signature stays unchanged |
+| `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN` | `50` | turns without a signature change that trigger `Inject` (> 0) |
+| `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN` | `100` | tool calls without a signature change that trigger `Inject` (> 0) |
+| `NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER` | unset (never stops) | span that triggers `Stop` (>= either span limit) |
+
+A detector parameter set without its selector is refused by naming the
+selector: the selector is the one way to select a detector. An enabled guard
+with no detector selected is pure telemetry — it evaluates and counts, and
+nothing fires. The startup line states the enabled guard
+(`loop guard enabled (provider nan, N detector(s))`); a disabled guard states
+nothing. When enabled, `/metrics` gains the additive family above — the
+last-action fact travels as the per-action counters, since the Prometheus text
+format carries numbers, not strings.
+
 ## Capabilities
 
 `GET /capabilities` is the read-only capability probe: it answers a loopback
