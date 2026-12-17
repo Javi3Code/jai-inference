@@ -4,6 +4,7 @@ members = [
     "rate-limiter-adapter",
     "providers/omlx",
     "dashboard",
+    "loop-guard",
 ]
 
 [profile.release]
