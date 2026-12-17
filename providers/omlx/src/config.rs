@@ -130,6 +130,10 @@ pub struct Limits {
     /// without the controller — no sampling, no limit adaptation, no
     /// `adaptive` section in /stats.
     pub adaptive: AdaptiveConfig,
+    /// The loop guard (T2, S3/S4/S6): opt-in, default off. When disabled
+    /// the proxy behaves byte-identically to a build without it — no
+    /// signal evaluation, no action, no `loop_guard` section in /stats.
+    pub loop_guard: LoopGuardConfig,
 }
 
 impl Default for Limits {
@@ -143,6 +147,7 @@ impl Default for Limits {
             mode: "enforce".to_string(),
             enforce_permille: 1000,
             adaptive: AdaptiveConfig::default(),
+            loop_guard: LoopGuardConfig::default(),
         }
     }
 }
@@ -366,6 +371,343 @@ impl Limits {
     }
 }
 
+/// The default break prompt the loop guard injects (S3): a short Spanish
+/// interruption telling the agent to change strategy or summarize. The
+/// operator may replace it with `limits.loop_guard.inject_prompt`.
+pub const DEFAULT_LOOP_GUARD_INJECT_PROMPT: &str =
+    "Detecté un bucle: repites la misma herramienta sin progreso. Cambia de estrategia o resume.";
+
+/// The loop guard's configuration (T2, S3/S4/S6), layered like the rest of
+/// the limits: `OMLX_LIMITS_JSON` beats the config file's `limits`, which
+/// beats the defaults. Opt-in: disabled by default, the proxy behaves
+/// byte-identically to a build without it.
+///
+/// A set-but-invalid value is refused with an error naming the key — never
+/// silently defaulted (research discipline). The cross-field rules (a stop
+/// threshold below the firing threshold, a repeat threshold below 2) belong
+/// to the loop-guard constructors and are refused by
+/// [`LoopGuardConfig::try_policy`] with the config key named.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopGuardConfig {
+    /// Opt-in switch. Default `false`: no signal is evaluated, no action
+    /// fires, no `loop_guard` section appears in /stats.
+    pub enabled: bool,
+    /// The provider key the policy belongs to (loop-guard's per-provider
+    /// registry axis). Default `"omlx"`.
+    pub provider: String,
+    /// The break prompt every selected detector carries (S3): the text the
+    /// `Inject` action exposes to the client adapter, which decides how to
+    /// deliver it. Default [`DEFAULT_LOOP_GUARD_INJECT_PROMPT`].
+    pub inject_prompt: String,
+    /// The selected detectors: a present block selects the detector, an
+    /// absent one leaves it out. Evaluation order is fixed —
+    /// repeat-signature, burn-rate, no-progress — and the first non-Observe
+    /// verdict wins.
+    pub detectors: LoopGuardDetectors,
+}
+
+impl Default for LoopGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "omlx".to_string(),
+            inject_prompt: DEFAULT_LOOP_GUARD_INJECT_PROMPT.to_string(),
+            detectors: LoopGuardDetectors::default(),
+        }
+    }
+}
+
+/// The detector selection: one optional block per detector. A present block
+/// selects the detector; an absent one leaves it out of the policy.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LoopGuardDetectors {
+    /// The repeat-signature detector block, when selected.
+    pub repeat_signature: Option<RepeatSignatureConfig>,
+    /// The burn-rate detector block, when selected.
+    pub burn_rate: Option<BurnRateConfig>,
+    /// The no-progress detector block, when selected.
+    pub no_progress: Option<NoProgressConfig>,
+}
+
+/// The repeat-signature detector's configuration: N consecutive identical
+/// tool signatures. Defaults: threshold 3, no stop threshold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeatSignatureConfig {
+    /// Consecutive identical signatures that trigger `Inject`. Default 3;
+    /// the loop-guard constructor refuses a value below 2.
+    pub threshold: usize,
+    /// Consecutive identical signatures that trigger `Stop`. `None` (the
+    /// default) never stops; the constructor refuses a value below
+    /// `threshold`.
+    pub stop_after: Option<usize>,
+}
+
+impl Default for RepeatSignatureConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 3,
+            stop_after: None,
+        }
+    }
+}
+
+/// The burn-rate detector's configuration: input tokens accumulated over a
+/// window without a new signature. Defaults: a 60-second window, 100000
+/// tokens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BurnRateConfig {
+    /// The window width in seconds. Default 60.
+    pub window_secs: u64,
+    /// Input tokens in the window that trigger `Inject`. Default 100000.
+    pub max_tokens_in: u64,
+    /// Tokens that trigger `Stop`. `None` (the default) never stops; the
+    /// constructor refuses a value below `max_tokens_in`.
+    pub stop_after: Option<u64>,
+}
+
+impl Default for BurnRateConfig {
+    fn default() -> Self {
+        Self {
+            window_secs: 60,
+            max_tokens_in: 100_000,
+            stop_after: None,
+        }
+    }
+}
+
+/// The no-progress detector's configuration: turn/tool spans that grow past
+/// a limit while the tool signature stays unchanged. Defaults: 50 turns,
+/// 100 tool calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoProgressConfig {
+    /// Turns without a signature change that trigger `Inject`. Default 50.
+    pub max_turn_span: u64,
+    /// Tool calls without a signature change that trigger `Inject`.
+    /// Default 100.
+    pub max_tool_span: u64,
+    /// Span that triggers `Stop`. `None` (the default) never stops; the
+    /// constructor refuses a value below either span limit.
+    pub stop_after: Option<u64>,
+}
+
+impl Default for NoProgressConfig {
+    fn default() -> Self {
+        Self {
+            max_turn_span: 50,
+            max_tool_span: 100,
+            stop_after: None,
+        }
+    }
+}
+
+impl LoopGuardConfig {
+    /// Build the loop-guard policy from this configuration: one detector per
+    /// selected block, in the fixed evaluation order (repeat-signature,
+    /// burn-rate, no-progress), each carrying [`Self::inject_prompt`].
+    ///
+    /// The loop-guard constructors validate the thresholds; a degenerate
+    /// value is refused with an error naming the config key and the
+    /// constructor's own message — never silently defaulted. An enabled
+    /// guard with no detector block builds an observe-only policy (pure
+    /// telemetry: nothing fires).
+    pub fn try_policy(&self) -> Result<loop_guard::LoopPolicy, String> {
+        let prompt = self.inject_prompt.clone();
+        let mut builder = loop_guard::LoopPolicy::builder(&self.provider);
+        if let Some(config) = &self.detectors.repeat_signature {
+            builder = builder.add_detector(
+                loop_guard::RepeatSignatureDetector::new(
+                    config.threshold,
+                    prompt.clone(),
+                    config.stop_after,
+                )
+                .map_err(|err| {
+                    format!("invalid loop_guard configuration: repeat_signature: {err}")
+                })?,
+            );
+        }
+        if let Some(config) = &self.detectors.burn_rate {
+            builder = builder.add_detector(
+                loop_guard::BurnRateDetector::new(
+                    Duration::from_secs(config.window_secs),
+                    config.max_tokens_in,
+                    prompt.clone(),
+                    config.stop_after,
+                )
+                .map_err(|err| format!("invalid loop_guard configuration: burn_rate: {err}"))?,
+            );
+        }
+        if let Some(config) = &self.detectors.no_progress {
+            builder = builder.add_detector(
+                loop_guard::NoProgressDetector::new(
+                    config.max_turn_span,
+                    config.max_tool_span,
+                    prompt.clone(),
+                    config.stop_after,
+                )
+                .map_err(|err| format!("invalid loop_guard configuration: no_progress: {err}"))?,
+            );
+        }
+        builder
+            .try_build()
+            .map_err(|err| format!("invalid loop_guard configuration: {err}"))
+    }
+}
+
+/// Refuse a set-but-invalid loop_guard value, naming the key and the
+/// accepted shape (research discipline: never a silent fallback).
+fn refuse_loop_guard_key(key: &str, value: &Value, accepted: &str) -> String {
+    format!("invalid loop_guard configuration: {key} must be {accepted} (got {value})")
+}
+
+/// Apply one `loop_guard` object over the defaults. Every key is optional
+/// (the default kept); a value that is set but invalid is refused with a
+/// named error. Unknown keys are refused too — a typo'd detector name must
+/// not silently disable the detector the operator meant to select.
+fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "invalid loop_guard configuration: loop_guard must be a JSON object (got {value})"
+        ));
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled"
+                | "provider"
+                | "inject_prompt"
+                | "repeat_signature"
+                | "burn_rate"
+                | "no_progress"
+        ) {
+            return Err(format!(
+                "invalid loop_guard configuration: unknown key {key:?} (accepted: enabled, provider, inject_prompt, repeat_signature, burn_rate, no_progress)"
+            ));
+        }
+    }
+    if let Some(enabled) = value.get("enabled") {
+        guard.enabled = enabled
+            .as_bool()
+            .ok_or_else(|| refuse_loop_guard_key("enabled", enabled, "a boolean"))?;
+    }
+    if let Some(provider) = value.get("provider") {
+        let text = provider
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| refuse_loop_guard_key("provider", provider, "a non-empty string"))?;
+        guard.provider = text.to_string();
+    }
+    if let Some(prompt) = value.get("inject_prompt") {
+        let text = prompt
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| refuse_loop_guard_key("inject_prompt", prompt, "a non-empty string"))?;
+        guard.inject_prompt = text.to_string();
+    }
+    if let Some(detector) = value.get("repeat_signature") {
+        guard.detectors.repeat_signature = Some(apply_repeat_signature(detector)?);
+    }
+    if let Some(detector) = value.get("burn_rate") {
+        guard.detectors.burn_rate = Some(apply_burn_rate(detector)?);
+    }
+    if let Some(detector) = value.get("no_progress") {
+        guard.detectors.no_progress = Some(apply_no_progress(detector)?);
+    }
+    Ok(())
+}
+
+/// Read one detector block: must be a JSON object; unknown keys are refused
+/// with the accepted key list named.
+fn loop_guard_detector_block<'a>(
+    value: &'a Value,
+    key: &str,
+    accepted: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "invalid loop_guard configuration: {key} must be a JSON object (got {value})"
+        ));
+    };
+    for name in object.keys() {
+        if !accepted.contains(&name.as_str()) {
+            return Err(format!(
+                "invalid loop_guard configuration: unknown key {name:?} in {key} (accepted: {})",
+                accepted.join(", ")
+            ));
+        }
+    }
+    Ok(object)
+}
+
+/// Read one optional positive-integer detector key; a value that is set but
+/// not a positive integer is refused with a named error. `null` reads as
+/// absent (the default kept).
+fn loop_guard_optional_u64(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .map(Some)
+            .ok_or_else(|| refuse_loop_guard_key(key, value, "a positive integer")),
+    }
+}
+
+fn apply_repeat_signature(value: &Value) -> Result<RepeatSignatureConfig, String> {
+    let object =
+        loop_guard_detector_block(value, "repeat_signature", &["threshold", "stop_after"])?;
+    let mut config = RepeatSignatureConfig::default();
+    if let Some(threshold) = loop_guard_optional_u64(object, "threshold")? {
+        config.threshold = threshold as usize;
+    }
+    if let Some(stop) = loop_guard_optional_u64(object, "stop_after")? {
+        config.stop_after = Some(stop as usize);
+    }
+    Ok(config)
+}
+
+fn apply_burn_rate(value: &Value) -> Result<BurnRateConfig, String> {
+    let object = loop_guard_detector_block(
+        value,
+        "burn_rate",
+        &["window_secs", "max_tokens_in", "stop_after"],
+    )?;
+    let mut config = BurnRateConfig::default();
+    if let Some(window) = loop_guard_optional_u64(object, "window_secs")? {
+        config.window_secs = window;
+    }
+    if let Some(max) = loop_guard_optional_u64(object, "max_tokens_in")? {
+        config.max_tokens_in = max;
+    }
+    if let Some(stop) = loop_guard_optional_u64(object, "stop_after")? {
+        config.stop_after = Some(stop);
+    }
+    Ok(config)
+}
+
+fn apply_no_progress(value: &Value) -> Result<NoProgressConfig, String> {
+    let object = loop_guard_detector_block(
+        value,
+        "no_progress",
+        &["max_turn_span", "max_tool_span", "stop_after"],
+    )?;
+    let mut config = NoProgressConfig::default();
+    if let Some(span) = loop_guard_optional_u64(object, "max_turn_span")? {
+        config.max_turn_span = span;
+    }
+    if let Some(span) = loop_guard_optional_u64(object, "max_tool_span")? {
+        config.max_tool_span = span;
+    }
+    if let Some(stop) = loop_guard_optional_u64(object, "stop_after")? {
+        config.stop_after = Some(stop);
+    }
+    Ok(config)
+}
+
 /// Settings for `serve`, layered like the rest: a `"serve"` object in the
 /// config file (or `OMLX_SERVE_JSON` in the environment) over the defaults.
 /// CLI flags beat both.
@@ -519,6 +861,14 @@ fn decide_limits(env: Option<&Value>, file: Option<&Value>) -> Result<Limits, St
     if let Some(value) = env {
         apply_limits(&mut limits, value.get("limits").unwrap_or(value))?;
     }
+    // An enabled loop guard is validated up front: the detectors' own
+    // constructors refuse a degenerate threshold combination with a named
+    // error, so a bad config never reaches the proxy (research discipline:
+    // set-but-invalid is refused, never silently defaulted). A disabled
+    // guard is never validated — an inert block cannot break startup.
+    if limits.loop_guard.enabled {
+        limits.loop_guard.try_policy()?;
+    }
     Ok(limits)
 }
 
@@ -554,6 +904,10 @@ fn apply_limits(limits: &mut Limits, value: &Value) -> Result<(), String> {
     // The adaptive controller block (S4/T4), layered like the rest.
     if let Some(adaptive) = value.get("adaptive") {
         apply_adaptive(&mut limits.adaptive, adaptive)?;
+    }
+    // The loop-guard block (T2, S3/S4/S6), layered like the rest.
+    if let Some(guard) = value.get("loop_guard") {
+        apply_loop_guard(&mut limits.loop_guard, guard)?;
     }
     Ok(())
 }
@@ -2147,5 +2501,237 @@ mod tests {
             decide_serve(Some(&env), Some(&file)).unwrap().read_timeout,
             None
         );
+    }
+
+    /// T2 (S3/S4/S6): the loop-guard block layers like the rest of the
+    /// limits (env > file > defaults) and defaults to disabled —
+    /// byte-identical proxy behavior until an operator opts in. Detector
+    /// blocks keep their documented defaults when their keys are absent.
+    #[test]
+    fn loop_guard_config_layers_and_defaults_to_disabled() {
+        let guard = LoopGuardConfig::default();
+        assert!(!guard.enabled);
+        assert_eq!(guard.provider, "omlx");
+        assert_eq!(guard.inject_prompt, DEFAULT_LOOP_GUARD_INJECT_PROMPT);
+        assert!(guard.detectors.repeat_signature.is_none());
+        assert!(guard.detectors.burn_rate.is_none());
+        assert!(guard.detectors.no_progress.is_none());
+
+        // The config file supplies the block.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "provider": "custom",
+            "inject_prompt": "cambia de estrategia",
+            "repeat_signature": {"threshold": 4, "stop_after": 6}
+        }}});
+        let limits = decide_limits(None, Some(&file)).expect("the file values are valid");
+        assert!(limits.loop_guard.enabled);
+        assert_eq!(limits.loop_guard.provider, "custom");
+        assert_eq!(limits.loop_guard.inject_prompt, "cambia de estrategia");
+        let repeat = limits
+            .loop_guard
+            .detectors
+            .repeat_signature
+            .expect("selected");
+        assert_eq!(repeat.threshold, 4);
+        assert_eq!(repeat.stop_after, Some(6));
+        assert!(limits.loop_guard.detectors.burn_rate.is_none());
+
+        // Environment wins per field; untouched fields survive from the file.
+        let env = json!({"loop_guard": {"repeat_signature": {"threshold": 5}}});
+        let limits = decide_limits(Some(&env), Some(&file)).expect("the env values are valid");
+        assert_eq!(
+            limits
+                .loop_guard
+                .detectors
+                .repeat_signature
+                .unwrap()
+                .threshold,
+            5
+        );
+        assert_eq!(
+            limits.loop_guard.provider, "custom",
+            "an absent env key keeps the file value"
+        );
+
+        // Detector blocks keep their documented defaults when keys are absent.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "burn_rate": {},
+            "no_progress": {}
+        }}});
+        let limits = decide_limits(None, Some(&file)).unwrap();
+        let burn = limits.loop_guard.detectors.burn_rate.unwrap();
+        assert_eq!(burn.window_secs, 60);
+        assert_eq!(burn.max_tokens_in, 100_000);
+        assert_eq!(burn.stop_after, None);
+        let no_progress = limits.loop_guard.detectors.no_progress.unwrap();
+        assert_eq!(no_progress.max_turn_span, 50);
+        assert_eq!(no_progress.max_tool_span, 100);
+        assert_eq!(no_progress.stop_after, None);
+    }
+
+    /// T2: a set-but-invalid loop_guard value is refused with an error
+    /// naming the key — never silently defaulted (research discipline).
+    /// Unknown keys are refused too: a typo'd detector name must not
+    /// silently disable the detector the operator meant to select.
+    #[test]
+    fn loop_guard_refuses_a_set_but_invalid_value_with_a_named_error() {
+        for (block, key) in [
+            (json!({"enabled": "yes"}), "enabled"),
+            (json!({"enabled": 1}), "enabled"),
+            (json!({"provider": ""}), "provider"),
+            (json!({"provider": "   "}), "provider"),
+            (json!({"provider": 5}), "provider"),
+            (json!({"inject_prompt": ""}), "inject_prompt"),
+            (json!({"inject_prompt": "   "}), "inject_prompt"),
+            (json!({"inject_prompt": 7}), "inject_prompt"),
+            (json!({"repeat_signature": "three"}), "repeat_signature"),
+            (json!({"repeat_signature": {"threshold": 0}}), "threshold"),
+            (
+                json!({"repeat_signature": {"threshold": "three"}}),
+                "threshold",
+            ),
+            (
+                json!({"repeat_signature": {"stop_after": -1}}),
+                "stop_after",
+            ),
+            (json!({"repeat_signature": {"threhsold": 3}}), "threhsold"),
+            (json!({"burn_rate": {"window_secs": 0}}), "window_secs"),
+            (json!({"burn_rate": {"max_tokens_in": 0}}), "max_tokens_in"),
+            (json!({"burn_rate": {"stop_after": "soon"}}), "stop_after"),
+            (
+                json!({"no_progress": {"max_turn_span": 0}}),
+                "max_turn_span",
+            ),
+            (
+                json!({"no_progress": {"max_tool_span": 0}}),
+                "max_tool_span",
+            ),
+            (json!({"loop_guardx": {}}), "loop_guardx"),
+        ] {
+            let file = json!({"limits": {"loop_guard": block}});
+            let err = decide_limits(None, Some(&file)).unwrap_err();
+            assert!(err.contains(key), "{block}: {err}");
+            assert!(err.contains("loop_guard"), "{block}: {err}");
+        }
+        // The environment refuses the same way.
+        let env = json!({"loop_guard": {"enabled": "yes"}});
+        let err = decide_limits(Some(&env), None).unwrap_err();
+        assert!(err.contains("enabled"), "{err}");
+        // A non-object loop_guard is refused.
+        let file = json!({"limits": {"loop_guard": 5}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("loop_guard"), "{err}");
+    }
+
+    /// Extract the refusal from a `Result<LoopPolicy, String>` without
+    /// requiring `LoopPolicy: Debug` — the policy holds boxed detectors and
+    /// loop-guard is read-only here, so the bound cannot be added.
+    fn policy_err(result: Result<loop_guard::LoopPolicy, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected the guard to be refused"),
+            Err(err) => err,
+        }
+    }
+
+    /// T2: the cross-field rules belong to the loop-guard constructors —
+    /// `try_policy` refuses a degenerate threshold combination with an
+    /// error naming the config key, and an enabled guard is validated up
+    /// front by `decide_limits` so a bad config never reaches the proxy.
+    #[test]
+    fn loop_guard_policy_validation_names_the_offending_key() {
+        // A repeat threshold below 2 can never distinguish a run.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                repeat_signature: Some(RepeatSignatureConfig {
+                    threshold: 1,
+                    stop_after: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("repeat_signature"), "{err}");
+        assert!(err.contains(">= 2"), "{err}");
+
+        // A stop threshold below the firing threshold can never be reached first.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                repeat_signature: Some(RepeatSignatureConfig {
+                    threshold: 3,
+                    stop_after: Some(2),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("repeat_signature"), "{err}");
+
+        // The burn-rate and no-progress blocks validate the same way.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                burn_rate: Some(BurnRateConfig {
+                    window_secs: 60,
+                    max_tokens_in: 1000,
+                    stop_after: Some(500),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("burn_rate"), "{err}");
+
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                no_progress: Some(NoProgressConfig {
+                    max_turn_span: 50,
+                    max_tool_span: 100,
+                    stop_after: Some(40),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("no_progress"), "{err}");
+
+        // decide_limits refuses an enabled guard with a degenerate
+        // combination up front — the error names the key.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "repeat_signature": {"threshold": 3, "stop_after": 2}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("repeat_signature"), "{err}");
+
+        // A disabled guard is never validated: an inert block cannot break
+        // startup (byte-identical behavior until opted in).
+        let file = json!({"limits": {"loop_guard": {
+            "repeat_signature": {"threshold": 1}
+        }}});
+        decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
+
+        // A valid selection builds a policy with one detector per block, in
+        // the fixed evaluation order.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                repeat_signature: Some(RepeatSignatureConfig::default()),
+                burn_rate: Some(BurnRateConfig::default()),
+                no_progress: Some(NoProgressConfig::default()),
+            },
+            ..Default::default()
+        };
+        let policy = guard.try_policy().expect("the defaults are valid");
+        assert_eq!(policy.detector_count(), 3);
+        assert_eq!(policy.provider(), "omlx");
     }
 }

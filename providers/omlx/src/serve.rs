@@ -68,6 +68,7 @@ use crate::config::{self, AdaptiveConfig, Config};
 use crate::context_cap;
 use crate::http::{self, Request};
 use jai_inference_rate_limiter_adapter::RateLimiter;
+use loop_guard::{LoopAction, LoopPolicy, LoopVerdict, Signal};
 
 const USAGE: &str = "\
 usage: omlx-client serve [--port N] [--request-log PATH]
@@ -305,10 +306,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // The loop guard (T2, S3/S4) is opt-in: disabled by default, the proxy
+    // behaves byte-identically to a build without it. When enabled, the
+    // configured policy is built here; decide_limits already refused an
+    // invalid enabled config, so the build cannot fail in practice — the
+    // error is a defensive backstop, never a path.
+    let loop_guard = if config.limits.loop_guard.enabled {
+        let policy = config
+            .limits
+            .loop_guard
+            .try_policy()
+            .map_err(|err| format!("cannot start the proxy: {err}"))?;
+        eprintln!(
+            "omlx-client: loop guard enabled (provider {}, {} detector(s))",
+            policy.provider(),
+            policy.detector_count()
+        );
+        Some(Arc::new(LoopGuardState::new(policy)))
+    } else {
+        None
+    };
     let stats = Arc::new(
         ProxyStats::new(token_budget.clone(), Arc::clone(&limiter))
             .with_stats_window(config.serve.stats_window)
-            .with_adaptive(adaptive.clone()),
+            .with_adaptive(adaptive.clone())
+            .with_loop_guard(loop_guard),
     );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -524,6 +546,36 @@ fn route(
         }
     }
 
+    // The loop guard (T2, S3/S4): opt-in, evaluated before the lease so a
+    // stop refuses the admission without a slot and without the upstream.
+    // Observe changes nothing; Inject rides an additive response header on
+    // the proxied answer (the body is never rewritten — the client adapter
+    // decides how to deliver the break prompt); Stop refuses with 409 and
+    // the reason. Disabled (the default) means this block never runs and
+    // the proxy behaves byte-identically to a build without it.
+    let mut loop_guard_inject = false;
+    if let Some(guard) = &stats.loop_guard {
+        let signal = loop_guard_signal(guard, &head, &bare_path, body.as_deref());
+        let history = guard.history_snapshot();
+        let verdict = guard.policy.evaluate(&signal, &history);
+        guard.record(signal, &verdict);
+        match &verdict.action {
+            LoopAction::Observe => {}
+            LoopAction::Inject { .. } => loop_guard_inject = true,
+            LoopAction::Stop { reason } => {
+                let mut headers = vec![("X-Omlx-Loop-Guard", "stop".to_string())];
+                headers.extend(rate_limit_headers(limiter));
+                let _ = write_json_headers(
+                    client,
+                    409,
+                    &json!({"error": {"message": reason}}),
+                    &headers,
+                );
+                return Err(reason.clone());
+            }
+        }
+    }
+
     // The lease spans the whole upstream exchange and drops when this frame
     // ends: concurrency and RPM are enforced against the OMLX server, while
     // a slow client reading its own body stays free. It is acquired after
@@ -599,6 +651,13 @@ fn route(
     // The draft-12 rate-limit report rides the proxied response too (S8): the
     // snapshot is taken here, after the grant this very request made.
     extra.extend(rate_limit_headers(limiter));
+    // The loop-guard inject action rides the proxied answer as an additive
+    // header (T2, S3): the body is never rewritten — the client adapter
+    // reads the marker and decides how to deliver the break prompt (the
+    // prompt text itself lives in the proxy's `loop_guard` config).
+    if loop_guard_inject {
+        extra.push(("X-Omlx-Loop-Guard", "inject".to_string()));
+    }
     http::write_response_head(client, upstream.head.status, &content_type, &extra)
         .map_err(|err| format!("writing the response head: {err}"))?;
 
@@ -974,6 +1033,10 @@ struct ProxyStats {
     /// (the default) keeps the proxy byte-identical to a build without it:
     /// no sampling, no limit adaptation, no `adaptive` section in /stats.
     adaptive: Option<Arc<AdaptiveController>>,
+    /// The loop guard (T2, S3/S4/S6), when opted in. `None` (the default)
+    /// keeps the proxy byte-identical to a build without it: no signal
+    /// evaluation, no action, no `loop_guard` section in /stats.
+    loop_guard: Option<Arc<LoopGuardState>>,
 }
 
 impl ProxyStats {
@@ -992,6 +1055,7 @@ impl ProxyStats {
             window: Mutex::new(VecDeque::with_capacity(config::DEFAULT_STATS_WINDOW)),
             stats_window: config::DEFAULT_STATS_WINDOW,
             adaptive: None,
+            loop_guard: None,
         }
     }
 
@@ -1000,6 +1064,14 @@ impl ProxyStats {
     /// attached; every pre-existing field keeps its own value.
     fn with_adaptive(mut self, adaptive: Option<Arc<AdaptiveController>>) -> Self {
         self.adaptive = adaptive;
+        self
+    }
+
+    /// Attach the loop guard (T2, S3/S4/S6). Additive: the snapshot gains a
+    /// `loop_guard` section only when a guard is attached; every
+    /// pre-existing field keeps its own value.
+    fn with_loop_guard(mut self, loop_guard: Option<Arc<LoopGuardState>>) -> Self {
+        self.loop_guard = loop_guard;
         self
     }
 
@@ -1124,6 +1196,11 @@ impl ProxyStats {
         if let Some(controller) = &self.adaptive {
             value["adaptive"] = controller.snapshot_section();
         }
+        // The loop-guard section (T2, S3/S4/S6): additive, present only
+        // when the guard is opted in. Disabled means byte-identical /stats.
+        if let Some(guard) = &self.loop_guard {
+            value["loop_guard"] = guard.snapshot_section();
+        }
         value
     }
 
@@ -1155,6 +1232,175 @@ impl ProxyStats {
         }
         value
     }
+}
+
+// ── The loop guard (T2, S3/S4/S6) ────────────────────────────────────────
+//
+// The opt-in loop-detection runtime embedded in the proxy: the configured
+// `LoopPolicy` from the `loop-guard` crate, the bounded signal history the
+// detectors evaluate against, and the observability counters behind the
+// /stats `loop_guard` section. No new service, no new thread: every
+// evaluation runs on the serving thread, before the lease, so a stop
+// refuses the admission without a slot and without the upstream.
+//
+// The signals come only from data the proxy already has — the request line
+// and an optional client-declared tool-signature header, the proxy-observed
+// turn/tool counters and the documented chars/4 body estimate. Conversation
+// contents are never parsed (S5): unknown fields stay `None`, never 0.
+
+/// The bounded signal history the loop guard evaluates against: the most
+/// recent signals, oldest first. The repeat-signature and burn-rate
+/// detectors only look back a few entries; the bound keeps the memory flat
+/// regardless of how long the proxy runs.
+const LOOP_GUARD_HISTORY: usize = 64;
+
+/// The loop-guard runtime state: the configured policy, the bounded signal
+/// history, and the /stats observability counters. Opt-in — `ProxyStats`
+/// holds `None` (the default) and the proxy behaves byte-identically to a
+/// build without it.
+struct LoopGuardState {
+    /// The composed policy evaluated on every serving request.
+    policy: LoopPolicy,
+    /// The provider key the policy belongs to (the /stats report).
+    provider: String,
+    /// Monotonic origin for the caller-injected signal timestamps: the
+    /// detectors compare timestamps relatively and never read a clock.
+    start: Instant,
+    /// The bounded chronological history of recent signals (the current one
+    /// is excluded at evaluation time).
+    history: Mutex<VecDeque<Signal>>,
+    /// Proxy-observed turn counter: every evaluated request, starting at 1.
+    turns: AtomicU64,
+    /// Proxy-observed tool counter: evaluated requests that carried an
+    /// explicit tool-signature header (a declared tool call).
+    tools: AtomicU64,
+    /// How many requests the guard has evaluated (the /stats count).
+    evaluations: AtomicU64,
+    /// The last verdict's action, as the /stats `last_action` name.
+    last_action: Mutex<Option<String>>,
+    /// The last verdict's stop reason, as the /stats `last_reason` (`None`
+    /// unless the last action was a stop).
+    last_reason: Mutex<Option<String>>,
+}
+
+impl LoopGuardState {
+    fn new(policy: LoopPolicy) -> Self {
+        let provider = policy.provider().to_string();
+        Self {
+            policy,
+            provider,
+            start: Instant::now(),
+            history: Mutex::new(VecDeque::with_capacity(LOOP_GUARD_HISTORY)),
+            turns: AtomicU64::new(0),
+            tools: AtomicU64::new(0),
+            evaluations: AtomicU64::new(0),
+            last_action: Mutex::new(None),
+            last_reason: Mutex::new(None),
+        }
+    }
+
+    /// The chronological history of recent signals (excluding the current
+    /// one), for the policy evaluation.
+    fn history_snapshot(&self) -> Vec<Signal> {
+        self.history
+            .lock()
+            .map(|history| history.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record one evaluated request: the signal joins the bounded history,
+    /// the evaluation count advances, and the verdict's action becomes the
+    /// /stats `last_action` (a stop's reason the `last_reason`).
+    fn record(&self, signal: Signal, verdict: &LoopVerdict) {
+        if let Ok(mut history) = self.history.lock() {
+            if history.len() == LOOP_GUARD_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(signal);
+        }
+        self.evaluations.fetch_add(1, Ordering::Relaxed);
+        let action = match &verdict.action {
+            LoopAction::Observe => "observe",
+            LoopAction::Inject { .. } => "inject",
+            LoopAction::Stop { .. } => "stop",
+        };
+        if let Ok(mut last) = self.last_action.lock() {
+            *last = Some(action.to_string());
+        }
+        let reason = match &verdict.action {
+            LoopAction::Stop { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        if let Ok(mut last) = self.last_reason.lock() {
+            *last = reason;
+        }
+    }
+
+    /// The /stats `loop_guard` section (additive): the guard's state.
+    fn snapshot_section(&self) -> serde_json::Value {
+        json!({
+            "enabled": true,
+            "provider": self.provider,
+            "last_action": self
+                .last_action
+                .lock()
+                .ok()
+                .and_then(|action| action.clone())
+                .unwrap_or_else(|| "observe".to_string()),
+            "last_reason": self.last_reason.lock().ok().and_then(|reason| reason.clone()),
+            "evaluations": self.evaluations.load(Ordering::Relaxed),
+        })
+    }
+}
+
+/// Hash one tool-call signature string into the `u64` the detectors compare.
+/// Deterministic within a process (the std hasher with fixed keys): the same
+/// signature always hashes the same, so the repeat detector sees a run.
+fn hash_tool_signature(text: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(text.as_bytes());
+    hasher.finish()
+}
+
+/// Build the signal for one serving request from data the proxy already has
+/// (S5): the tool-signature hash — the client-declared `X-Omlx-Tool-Signature`
+/// header when present, else the request line (`METHOD path`); the
+/// proxy-observed turn and tool counters; the documented chars/4 body
+/// estimate as `tokens_in` (unknown output stays `None`); and a
+/// caller-injected monotonic timestamp. Conversation contents are never
+/// parsed; unknown fields stay `None`, never 0.
+fn loop_guard_signal(
+    state: &LoopGuardState,
+    head: &http::RequestHead,
+    bare_path: &str,
+    body: Option<&[u8]>,
+) -> Signal {
+    let declared = head
+        .header("x-omlx-tool-signature")
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let turn_index = state.turns.fetch_add(1, Ordering::Relaxed) + 1;
+    let tool_count = if declared.is_some() {
+        state.tools.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        state.tools.load(Ordering::Relaxed)
+    };
+    let signature = match declared {
+        Some(text) => Some(hash_tool_signature(text)),
+        None => {
+            // No declared tool call: the request line is the only
+            // non-conversation signature the proxy can see.
+            Some(hash_tool_signature(&format!(
+                "{} {}",
+                head.method, bare_path
+            )))
+        }
+    };
+    let mut signal = Signal::new(turn_index, tool_count, state.start.elapsed());
+    signal.tool_signature_hash = signature;
+    signal.tokens_in = body.map(|body| heuristic_tokens(body.len() as u64));
+    signal
 }
 
 // ── The adaptive overload controller (S4/T4) ─────────────────────────────
@@ -5356,5 +5602,383 @@ mod tests {
         assert_eq!(snap["requests_served"], 0);
         assert_eq!(snap["errors"], 0);
         assert_eq!(limiter.stats().admitted_total, 0, "no lease was taken");
+    }
+
+    // ── The loop guard (T2, S3/S4/S6) ────────────────────────────────────
+
+    /// A `LoopGuardConfig` with the repeat-signature detector selected at
+    /// the given thresholds — the shape the behavior tests below drive.
+    fn repeat_guard(threshold: usize, stop_after: Option<usize>) -> crate::config::LoopGuardConfig {
+        crate::config::LoopGuardConfig {
+            enabled: true,
+            provider: "omlx".to_string(),
+            inject_prompt: crate::config::DEFAULT_LOOP_GUARD_INJECT_PROMPT.to_string(),
+            detectors: crate::config::LoopGuardDetectors {
+                repeat_signature: Some(crate::config::RepeatSignatureConfig {
+                    threshold,
+                    stop_after,
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A config pointed at the stub upstream with the given loop-guard
+    /// config applied over the default limits.
+    fn loop_guard_test_config(stub_port: u16, guard: crate::config::LoopGuardConfig) -> Config {
+        let mut config = test_config(stub_port);
+        config.limits.loop_guard = guard;
+        config
+    }
+
+    /// The loop-guard state for the behavior tests: the policy built from
+    /// the given guard config.
+    fn loop_guard_state(guard: &crate::config::LoopGuardConfig) -> Arc<LoopGuardState> {
+        Arc::new(LoopGuardState::new(
+            guard.try_policy().expect("the test guard is valid"),
+        ))
+    }
+
+    /// A stub upstream that counts the requests it actually receives, so a
+    /// test can prove a refusal never reached the upstream.
+    fn start_counting_stub_upstream() -> (u16, Arc<AtomicUsize>) {
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+        let port = listener.local_addr().expect("the stub port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                    let mut line = String::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                    let payload = b"{\"ok\":true}";
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(payload);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (port, received)
+    }
+
+    /// POST one body with an optional tool-signature header to the proxy-side
+    /// stream and read the whole response.
+    fn post_request_with_signature(
+        client: &mut TcpStream,
+        body: &str,
+        signature: Option<&str>,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let signature_header = signature
+            .map(|sig| format!("X-Omlx-Tool-Signature: {sig}\r\n"))
+            .unwrap_or_default();
+        let _ = client.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\n{signature_header}Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        );
+        let _ = client.flush();
+        read_response(client)
+    }
+
+    /// Run one route frame against a client pair and POST one request,
+    /// returning the response plus the route's own result (a stop refusal
+    /// ends the route with `Err`).
+    fn route_post(
+        config: Config,
+        limiter: Arc<adapter::RateLimiter>,
+        stats: Arc<ProxyStats>,
+        body: &str,
+        signature: Option<&str>,
+    ) -> AdminRouteResult {
+        let (mut client, server) = client_pair();
+        let handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(&mut server, &config, &limiter, None, &stats, None, None)
+        });
+        let (status, headers, text) = post_request_with_signature(&mut client, body, signature);
+        let route_result = handle.join().expect("the route thread must not panic");
+        (status, headers, text, route_result)
+    }
+
+    /// T2 (S4/S6): disabled is the default and stays byte-identical — the
+    /// proxied answer carries no loop-guard header and /stats carries no
+    /// `loop_guard` section, with every legacy field intact.
+    #[test]
+    fn the_disabled_loop_guard_is_byte_identical() {
+        let stub_port = start_stub_upstream();
+        let config = test_config(stub_port); // default limits: loop_guard disabled
+        let limiter = Arc::new(limiter(2));
+        let stats = Arc::new(ProxyStats::new(None, Arc::clone(&limiter)));
+        let (status, headers, body, route_result) = route_post(
+            config,
+            limiter,
+            Arc::clone(&stats),
+            r#"{"model":"m","messages":[]}"#,
+            None,
+        );
+        assert_eq!(status, 200, "the stub answers through the proxy: {body}");
+        route_result.expect("the route succeeds");
+        assert!(
+            header_of(&headers, "x-omlx-loop-guard").is_none(),
+            "a disabled guard never adds the header"
+        );
+        assert!(body.contains("{\"ok\":true}"), "the body passes through");
+        let snap = stats.snapshot();
+        assert!(
+            snap.get("loop_guard").is_none(),
+            "a disabled guard adds no /stats section"
+        );
+        // The legacy fields keep their own values.
+        assert_eq!(snap["requests_served"], 1);
+        assert_eq!(snap["common"]["requests_total"], 1);
+        assert!(snap["limiter"]["in_use"].is_number());
+    }
+
+    /// T2 (S3): enabled with a repeat-signature history produces the
+    /// additive `X-Omlx-Loop-Guard: inject` header on the proxied answer —
+    /// the body is never rewritten, the client adapter decides how to
+    /// inject, and /stats reports the verdict additively.
+    #[test]
+    fn the_enabled_loop_guard_injects_on_a_repeated_signature() {
+        let stub_port = start_stub_upstream();
+        let guard_config = repeat_guard(3, None);
+        let config = loop_guard_test_config(stub_port, guard_config.clone());
+        let limiter = Arc::new(limiter(2));
+        let guard = loop_guard_state(&guard_config);
+        let stats = Arc::new(
+            ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+        );
+        let body = r#"{"model":"m","messages":[]}"#;
+        // Calls one and two observe: no header yet.
+        for _ in 0..2 {
+            let (status, headers, body_text, result) = route_post(
+                config.clone(),
+                Arc::clone(&limiter),
+                Arc::clone(&stats),
+                body,
+                Some("grep -rn https://"),
+            );
+            assert_eq!(
+                status, 200,
+                "the stub answers through the proxy: {body_text}"
+            );
+            result.expect("the route succeeds");
+            assert_eq!(
+                header_of(&headers, "x-omlx-loop-guard"),
+                None,
+                "the first two identical calls only observe"
+            );
+            assert!(
+                body_text.contains("{\"ok\":true}"),
+                "the body is never rewritten"
+            );
+        }
+        // The third identical call injects: the additive header rides the
+        // proxied answer, the body passes through untouched.
+        let (status, headers, body_text, result) = route_post(
+            config,
+            limiter,
+            stats.clone(),
+            body,
+            Some("grep -rn https://"),
+        );
+        assert_eq!(
+            status, 200,
+            "the stub answers through the proxy: {body_text}"
+        );
+        result.expect("the route succeeds");
+        assert_eq!(
+            header_of(&headers, "x-omlx-loop-guard"),
+            Some("inject"),
+            "three identical signatures fire the inject action"
+        );
+        assert!(
+            body_text.contains("{\"ok\":true}"),
+            "the body is never rewritten"
+        );
+        // /stats reports the verdict additively.
+        let snap = stats.snapshot();
+        let section = &snap["loop_guard"];
+        assert_eq!(section["enabled"], true);
+        assert_eq!(section["provider"], "omlx");
+        assert_eq!(section["last_action"], "inject");
+        assert!(section["last_reason"].is_null());
+        assert_eq!(section["evaluations"], 3);
+        // The legacy fields keep their own values.
+        assert_eq!(snap["requests_served"], 3);
+        assert_eq!(snap["common"]["requests_total"], 3);
+    }
+
+    /// T2 (S4): the stop action refuses with 409 and the reason, never
+    /// forwarding upstream — the counting stub proves the refusal never
+    /// reached it.
+    #[test]
+    fn the_enabled_loop_guard_stops_without_contacting_the_upstream() {
+        let (stub_port, received) = start_counting_stub_upstream();
+        let guard_config = repeat_guard(2, Some(3));
+        let config = loop_guard_test_config(stub_port, guard_config.clone());
+        let limiter = Arc::new(limiter(2));
+        let guard = loop_guard_state(&guard_config);
+        let stats = Arc::new(
+            ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+        );
+        let body = r#"{"model":"m","messages":[]}"#;
+        // Call one observes (200, upstream reached).
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            Some("same-tool"),
+        );
+        assert_eq!(
+            status, 200,
+            "the stub answers through the proxy: {body_text}"
+        );
+        result.expect("the route succeeds");
+        assert!(header_of(&headers, "x-omlx-loop-guard").is_none());
+        // Call two injects (200 + header, upstream reached).
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            Some("same-tool"),
+        );
+        assert_eq!(
+            status, 200,
+            "the stub answers through the proxy: {body_text}"
+        );
+        result.expect("the route succeeds");
+        assert_eq!(header_of(&headers, "x-omlx-loop-guard"), Some("inject"));
+        // Call three stops: 409 with the reason, no upstream forwarding.
+        let (status, headers, body_text, result) =
+            route_post(config, limiter, stats.clone(), body, Some("same-tool"));
+        assert_eq!(
+            status, 409,
+            "the stop action refuses the admission: {body_text}"
+        );
+        assert_eq!(header_of(&headers, "x-omlx-loop-guard"), Some("stop"));
+        let response: serde_json::Value = serde_json::from_str(&body_text).expect("a JSON refusal");
+        let reason = response["error"]["message"].as_str().expect("the reason");
+        assert!(reason.contains("identical tool signatures"), "{reason}");
+        assert!(reason.contains("stop threshold 3"), "{reason}");
+        assert!(result.is_err(), "the route reports the refusal");
+        // The refusal never reached the upstream: only the first two calls did.
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            2,
+            "the stop refused before the upstream"
+        );
+        // /stats reports the stop additively.
+        let snap = stats.snapshot();
+        let section = &snap["loop_guard"];
+        assert_eq!(section["last_action"], "stop");
+        assert_eq!(section["last_reason"], reason);
+        assert_eq!(section["evaluations"], 3);
+    }
+
+    /// T2 (S6): the /stats `loop_guard` section is additive — present only
+    /// when the guard is opted in, and every legacy field keeps its own
+    /// value either way.
+    #[test]
+    fn the_stats_loop_guard_section_is_additive() {
+        // Disabled: no section, legacy fields intact.
+        let stats = proxy_stats(16, None);
+        let snap = stats.snapshot();
+        assert!(snap.get("loop_guard").is_none());
+        assert_eq!(snap["requests_served"], 0);
+        assert!(snap["common"]["requests_total"].is_number());
+
+        // Enabled: the section appears with the guard's state.
+        let guard_config = repeat_guard(3, None);
+        let guard = loop_guard_state(&guard_config);
+        let stats = ProxyStats::new(None, Arc::new(limiter(2))).with_loop_guard(Some(guard));
+        let snap = stats.snapshot();
+        let section = &snap["loop_guard"];
+        assert_eq!(section["enabled"], true);
+        assert_eq!(section["provider"], "omlx");
+        assert_eq!(section["last_action"], "observe");
+        assert!(section["last_reason"].is_null());
+        assert_eq!(section["evaluations"], 0);
+        // The legacy fields keep their own values.
+        assert_eq!(snap["requests_served"], 0);
+        assert_eq!(snap["errors"], 0);
+        assert!(snap["limiter"]["max_concurrent"].is_number());
+        assert!(snap["tokens"]["reserved"].is_number());
+    }
+
+    /// T2: the signal the proxy builds from a request — the explicit
+    /// signature header hashes deterministically, the method+path fallback
+    /// differs from it, and the proxy-observed counters advance per request.
+    #[test]
+    fn the_loop_guard_signal_carries_the_request_evidence() {
+        let guard_config = repeat_guard(3, None);
+        let guard = loop_guard_state(&guard_config);
+        let head = http::RequestHead {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![(
+                "X-Omlx-Tool-Signature".to_string(),
+                "grep -rn x".to_string(),
+            )],
+        };
+        let signal = loop_guard_signal(&guard, &head, "/v1/chat/completions", Some(b"body"));
+        assert!(signal.tool_signature_hash.is_some());
+        assert_eq!(signal.turn_index, 1);
+        assert_eq!(signal.tool_count, 1);
+        assert!(signal.tokens_in.is_some());
+        assert!(signal.tokens_out.is_none());
+        // The same signature hashes the same; the counters advance.
+        let again = loop_guard_signal(&guard, &head, "/v1/chat/completions", Some(b"body"));
+        assert_eq!(signal.tool_signature_hash, again.tool_signature_hash);
+        assert_eq!(again.turn_index, 2);
+        assert_eq!(again.tool_count, 2);
+        // Without the header the method+path fallback still signs the request.
+        let bare = http::RequestHead {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: Vec::new(),
+        };
+        let fallback = loop_guard_signal(&guard, &bare, "/v1/chat/completions", None);
+        assert!(fallback.tool_signature_hash.is_some());
+        assert_ne!(signal.tool_signature_hash, fallback.tool_signature_hash);
+        assert_eq!(fallback.turn_index, 3);
+        assert_eq!(
+            fallback.tool_count, 2,
+            "the fallback is not a declared tool call"
+        );
     }
 }

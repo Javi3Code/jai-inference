@@ -173,53 +173,45 @@ configuration. Bodies, headers and credentials are never logged.
   with an actionable message naming the key. The opt-in `adaptive` block
   (default off) turns on the adaptive overload controller — see
   [Adaptive overload control](#adaptive-overload-control).
-- **Backpressure headers**: responses that reached the limiter carry
-  `X-Omlx-Queue-Wait-Ms` and `X-Omlx-Limiter-In-Use`
-  (`in_use/max_concurrent`, the **live effective** `max_concurrent` from the
-  limiter snapshot — the same pair `/stats` reports, so a runtime setter is
-  reflected immediately);
-  a shed lease refusal also carries `Retry-After: 1`. Whenever the adapter has
-  a RPM policy, every response the proxy emits itself — proxied answers
-  (including the `502` that stands in for a failed proxying) and its own
-  refusals (request hygiene, context cap, `413`/`501`, and the `503` overload
-  refusals) — also carries the IETF draft-12 structured headers
-  `RateLimit-Policy: "omlx-rpm";q=<limit>;w=<window seconds>` and
-  `RateLimit: "omlx-rpm";r=<remaining>;t=<seconds until reset, 0 when the
-  window holds no grant>` (integer seconds, ceil for `t`; ASCII, quoted per
-  Structured Fields). They are absent when RPM limiting is off, and
-  `/healthz` and `/stats` answer locally, unthrottled and without a slot,
-  never carrying them. `/stats` reports
-  `requests_served`, `errors`, a bounded recent window
-  (`count`, `avg_ttft_ms`, `min_ttft_ms`, `avg_tok_s` over the last 64
-  requests), the limiter snapshot — `in_use`, `max_concurrent` (the **live
-  effective** concurrency from the limiter snapshot, the single source of
-  truth: after `POST /admin/limits`, `POST /admin/admission/unblock` or
-  adaptive adaptation it reports the new limit, never the startup-configured
-  one; the configured value lives in the config `limits` block), `rpm_limit`
-  (the effective RPM cap, additive; `null` when RPM limiting is off), plus
-  the adapter counters `admitted_total`, `shed_total`, `timed_out_total`,
-  `shadow_blocked_total`, `wait_nanos_total`, `oldest_wait_ms` and
-  `enforced` (the kill-switch state) — and the token reservation
-  (`reserved`, `max_tokens_per_minute`) plus the cumulative token totals
-  `prompt_tokens_total`, `completion_tokens_total`, `reasoning_tokens_total`
-  and `cached_tokens_total`: what was actually served, accumulated from the
-  settled per-request usage block (never the reserved budget; a request whose
-  upstream sent no usage block counts nothing). Additive: the reservation
-  fields keep their own values. The
-  `common` section carries the unified-telemetry names both proxies share:
-  `requests_total` (every request that reached the serving surface, refusals
-  included), `requests_failed_total` (the `errors` counter) and
-  `requests_rejected_total` (limiter `shed_total` + `timed_out_total`).
-  Additive: every pre-existing field keeps its own value. When the
-  adaptive overload controller is enabled, `/stats` also carries an
-  `adaptive` section: `enabled`, `pressure_score` (the EWMA-smoothed
-  score, `null` before the first scored sample), `raw_score`,
-  `effective_max_concurrent`, `effective_max_requests_per_minute`,
-  `paused`, `consecutive_extreme`, `ticks`, plus the sampler health
-  fields `sampler_bin` (the resolved pathname, `null` when unconfigured),
-  `sampler_status` (`ok`/`stale`/`unavailable`), `sampler_readings`
-  (fresh readings carrying host evidence; 0 = never) and `sampler_stale`
-  (the most recent sample was a cached replay).
+- **Backpressure headers**: responses that reached the limiter carry the
+  headers below; a shed lease refusal also carries `Retry-After: 1`.
+
+| Header | When it appears | Meaning |
+| --- | --- | --- |
+| `X-Omlx-Queue-Wait-Ms` | every response that reached the limiter | milliseconds the request blocked in admission — token budget, then lease; 0 when it did not queue |
+| `X-Omlx-Limiter-In-Use` | every response that reached the limiter | `in_use/max_concurrent` — the **live effective** `max_concurrent` from the limiter snapshot, the same pair `/stats` reports, so a runtime setter is reflected immediately |
+| `Retry-After: 1` | a shed lease refusal | retry after one second |
+| `RateLimit-Policy: "omlx-rpm";q=<limit>;w=<window seconds>` | every response the proxy emits itself, whenever the adapter has an RPM policy | the RPM policy (IETF draft-12 structured header) |
+| `RateLimit: "omlx-rpm";r=<remaining>;t=<seconds until reset>` | the same responses | remaining grants and seconds until reset — `0` when the window holds no grant; integer seconds, ceil for `t`; ASCII, quoted per Structured Fields |
+| `X-Omlx-Loop-Guard` | a proxied answer the loop guard injected (`inject`), and a loop-guard stop refusal (`stop`) | the loop-guard action marker; the break prompt itself is never written into the body — see [Loop guard](#loop-guard) |
+
+The proxy's own responses include the proxied answers (the `502` that stands
+in for a failed proxying included) and its own refusals (request hygiene,
+context cap, `413`/`501`, and the `503` overload refusals). The structured
+headers are absent when RPM limiting is off, and `/healthz` and `/stats`
+answer locally, unthrottled and without a slot, never carrying them.
+
+`/stats` reports:
+
+| Key | Meaning |
+| --- | --- |
+| `requests_served` / `errors` | the proxy's own served and failed counters |
+| `common.requests_total` | every request that reached the serving surface, refusals included (a unified-telemetry name both proxies share) |
+| `common.requests_failed_total` | the `errors` counter, under the unified-telemetry name |
+| `common.requests_rejected_total` | limiter `shed_total` + `timed_out_total` |
+| `window.count` / `window.avg_ttft_ms` / `window.min_ttft_ms` / `window.avg_tok_s` | the bounded recent window over the last 64 requests |
+| `limiter.in_use` | admissions currently in use |
+| `limiter.max_concurrent` | the **live effective** concurrency from the limiter snapshot — the single source of truth: after `POST /admin/limits`, `POST /admin/admission/unblock` or adaptive adaptation it reports the new limit, never the startup-configured one (the configured value lives in the config `limits` block) |
+| `limiter.rpm_limit` | the effective RPM cap (additive; `null` when RPM limiting is off) |
+| `limiter.admitted_total` / `limiter.shed_total` / `limiter.timed_out_total` / `limiter.shadow_blocked_total` / `limiter.wait_nanos_total` / `limiter.oldest_wait_ms` | the adapter counters |
+| `limiter.enforced` | the kill-switch state |
+| `tokens.reserved` / `tokens.max_tokens_per_minute` | the token reservation |
+| `tokens.prompt_tokens_total` / `tokens.completion_tokens_total` / `tokens.reasoning_tokens_total` / `tokens.cached_tokens_total` | what was actually served, accumulated from the settled per-request usage block — never the reserved budget; a request whose upstream sent no usage block counts nothing |
+| `adaptive.*` | present only when the controller is enabled: `enabled`, `pressure_score` (the EWMA-smoothed score, `null` before the first scored sample), `raw_score`, `effective_max_concurrent`, `effective_max_requests_per_minute`, `paused`, `consecutive_extreme`, `ticks`, plus the sampler health fields `sampler_bin` (the resolved pathname, `null` when unconfigured), `sampler_status` (`ok` — the most recent sample was fresh; `stale` — the most recent call failed and the cached last good reading served; `unavailable` — no fresh reading carrying host evidence has ever been produced), `sampler_readings` (fresh readings carrying host evidence; 0 = never) and `sampler_stale` (the most recent sample was a cached replay) |
+| `loop_guard.*` | present only when the loop guard is enabled: `enabled`, `provider` (the policy's provider key), `last_action` (`observe` / `inject` / `stop` — the most recent verdict), `last_reason` (the stop reason, `null` unless the last action was a stop) and `evaluations` (how many requests the guard has evaluated) — see [Loop guard](#loop-guard) |
+
+Additive: every pre-existing field keeps its own value — the reservation
+fields, the `common` names and the `adaptive` section are all additive.
 
 Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 `limits` > defaults (`max_concurrent: 16`, no RPM cap, no token cap, `slot_ttl:
@@ -339,6 +331,71 @@ sensitive references, and shrinks the request-body cap:
 
 The same keys ride `OMLX_LIMITS_JSON` / `OMLX_SERVE_JSON` for a per-run
 override (the environment wins per field over the file).
+
+### Loop guard
+
+An opt-in loop-detection runtime embedded in the proxy (ODD
+loop-guard-component T2, S3/S4/S6): a composition-based sibling of the rate
+limiter, backed by the zero-dependency `loop-guard` crate. No new service, no
+new binary, no new thread — every evaluation runs on the serving thread,
+before the lease. Enabled with `limits.loop_guard.enabled: true` in the config
+file or `OMLX_LIMITS_JSON`; **default off — byte-identical behavior without
+it** (no signal evaluation, no action, no `loop_guard` section in `/stats`).
+
+On every serving request the proxy builds a `Signal` from data it already has
+and evaluates it against the configured policy. It never parses conversation
+contents; unknown fields stay unknown, never zero.
+
+- **Signals**: the tool-signature hash — the client-declared
+  `X-Omlx-Tool-Signature` header when present, else the request line
+  (`METHOD path`); the proxy-observed turn counter (every evaluated request)
+  and tool counter (requests that carried a declared signature); the
+  documented chars/4 body estimate as `tokens_in` (output stays unknown); and
+  a caller-injected monotonic timestamp. A bounded history of recent signals
+  is what the detectors compare against.
+- **Actions** (the first non-Observe verdict in the fixed order
+  repeat-signature → burn-rate → no-progress wins):
+  - `Observe` — record only; the request proceeds unchanged.
+  - `Inject { prompt }` — the proxied answer carries the additive header
+    `X-Omlx-Loop-Guard: inject`. The body is **never rewritten**: the client
+    adapter reads the marker and decides how to deliver the break prompt (the
+    prompt text itself lives in `limits.loop_guard.inject_prompt`, which the
+    adapter reads from the same config chain).
+  - `Stop { reason }` — the admission is refused with `409`, the proxy's error
+    shape `{"error": {"message": <reason>}}` and the header
+    `X-Omlx-Loop-Guard: stop`. No lease is taken and the request never reaches
+    the upstream. The guard never fires unless `enabled`.
+- **`/stats`** gains an additive `loop_guard` section when enabled:
+  `enabled`, `provider`, `last_action` (`observe` / `inject` / `stop`),
+  `last_reason` (the stop reason, `null` otherwise) and `evaluations`.
+
+| Key (under `limits.loop_guard`) | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | opt-in switch; disabled is byte-identical |
+| `provider` | `"omlx"` | the provider key the policy belongs to |
+| `inject_prompt` | a short Spanish break prompt | the text every selected detector carries on `Inject` |
+| `repeat_signature.threshold` | `3` | consecutive identical signatures that trigger `Inject` (≥ 2) |
+| `repeat_signature.stop_after` | none | consecutive identical signatures that trigger `Stop` (≥ `threshold`) |
+| `burn_rate.window_secs` | `60` | the burn-rate window width, in seconds |
+| `burn_rate.max_tokens_in` | `100000` | input tokens in the window without a new signature that trigger `Inject` |
+| `burn_rate.stop_after` | none | tokens that trigger `Stop` (≥ `max_tokens_in`) |
+| `no_progress.max_turn_span` | `50` | turns without a signature change that trigger `Inject` |
+| `no_progress.max_tool_span` | `100` | tool calls without a signature change that trigger `Inject` |
+| `no_progress.stop_after` | none | span that triggers `Stop` (≥ either span limit) |
+
+A detector block that is present selects the detector; an absent one leaves it
+out. An enabled guard with no detector block builds an observe-only policy
+(pure telemetry — nothing fires).
+
+Set every key under `limits.loop_guard` (or `OMLX_LIMITS_JSON`): a
+set-but-invalid value is refused at startup with an error naming the key,
+never silently defaulted — and unknown keys are refused too, so a typo'd
+detector name cannot silently disable the detector you meant to select. The
+cross-field rules (a `stop_after` below its firing threshold, a repeat
+threshold below 2) belong to the loop-guard constructors and are refused with
+the config key named; an enabled guard is validated up front, so a bad config
+never reaches the proxy. A disabled guard is never validated — an inert block
+cannot break startup.
 
 ### Admin control endpoints
 
