@@ -396,8 +396,32 @@ cargo run -p gateway-dashboard -- http://127.0.0.1:9090 # any other loopback bas
 The base URL must be loopback (`127.0.0.1`/`::1`, any port): non-loopback
 hosts, `https`, userinfo and path prefixes are refused before any socket
 opens, and the client never reads or sends an `Authorization` header.
-`GATEWAY_DASHBOARD_BASE_URL` and `GATEWAY_DASHBOARD_POLL_MS` override the
-defaults (invalid values are ignored, the default stands).
+
+Every knob is settings-driven (`dashboard/src/settings.rs`,
+`DashboardSettings::from_env`); the `GATEWAY_DASHBOARD_*` environment
+overrides below are additive — an unset config keeps today's defaults
+byte-identical, and an invalid value is ignored (the default stands) rather
+than crashing the app at startup:
+
+| Env key | Default | Meaning |
+| --- | --- | --- |
+| `GATEWAY_DASHBOARD_BASE_URL` | `http://127.0.0.1:8082` | proxy base URL (loopback only) |
+| `GATEWAY_DASHBOARD_POLL_MS` | `2000` | `GET /stats` poll interval in ms (≥ 250) |
+| `GATEWAY_DASHBOARD_CONCURRENCY_MIN` | `1` | concurrency slider minimum (≥ 1) |
+| `GATEWAY_DASHBOARD_CONCURRENCY_MAX` | `16` | concurrency slider maximum (≥ min) |
+| `GATEWAY_DASHBOARD_CONCURRENCY_STEP` | `1` | concurrency grid step (0 = free integers) |
+| `GATEWAY_DASHBOARD_RPM_MIN` | `30` | RPM slider minimum (≥ 1) |
+| `GATEWAY_DASHBOARD_RPM_MAX` | `480` | RPM slider maximum (≥ min) |
+| `GATEWAY_DASHBOARD_RPM_STEP` | `10` | RPM grid step (0 = free integers) |
+| `GATEWAY_DASHBOARD_INITIAL_CONCURRENCY` | `8` | initial concurrency slider position (clamped into the range) |
+| `GATEWAY_DASHBOARD_INITIAL_RPM` | `240` | initial RPM slider position (clamped into the range) |
+| `GATEWAY_DASHBOARD_WINDOW_WIDTH` | `1280` | initial window width in px (≥ 1) |
+| `GATEWAY_DASHBOARD_WINDOW_HEIGHT` | `860` | initial window height in px (≥ 1) |
+| `GATEWAY_DASHBOARD_NARROW_BELOW_PX` | `880` | below this window width the layout stacks into one column (≥ 1) |
+
+For a slider range, an unparseable component falls back to its default;
+if the combined range is incoherent (min > max) the whole default range
+stands.
 
 Safety: destructive actions (reset, pause) require an on-screen confirmation
 before the POST; every call shows the server's effective-state response as a

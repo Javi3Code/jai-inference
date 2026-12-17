@@ -14,7 +14,9 @@
 //!
 //! - [`settings::DashboardSettings`] — every knob (base URL, poll interval,
 //!   slider ranges, pressure bands, language) is settings-driven; nothing in
-//!   the UI is hardcoded.
+//!   the UI is hardcoded. [`settings::DashboardSettings::from_env`] layers
+//!   the additive `GATEWAY_DASHBOARD_*` environment overrides on top of the
+//!   defaults (invalid values are ignored, the default stands).
 //! - [`client::GatewayClient`] — the UI talks to the proxy only through this
 //!   trait; [`client::HttpGatewayClient`] is the loopback HTTP implementation,
 //!   and an embedder can substitute its own.

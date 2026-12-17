@@ -139,11 +139,27 @@ impl Default for DashboardSettings {
     }
 }
 
-/// Environment overrides (local-only, no credentials):
-/// - `GATEWAY_DASHBOARD_BASE_URL` — must pass the loopback guard; an
-///   invalid value is ignored (the default stands) rather than crashing the
-///   app at startup.
+/// Environment overrides (local-only, no credentials). Policy: an invalid
+/// value is ignored and the default stands rather than crashing the app at
+/// startup (the same rule as `GATEWAY_DASHBOARD_BASE_URL` / `_POLL_MS`);
+/// nothing is renamed or removed — every key is additive (S5).
+///
+/// - `GATEWAY_DASHBOARD_BASE_URL` — must pass the loopback guard.
 /// - `GATEWAY_DASHBOARD_POLL_MS` — poll interval in milliseconds (≥ 250).
+/// - `GATEWAY_DASHBOARD_CONCURRENCY_MIN` / `_MAX` / `_STEP` — concurrency
+///   slider range (defaults 1 / 16 / 1). `MIN` must be ≥ 1, `MAX` ≥ `MIN`,
+///   `STEP` ≥ 0 (0 = free integers). An unparseable component falls back to
+///   its default; if the combined range is incoherent (`MIN` > `MAX`) the
+///   whole default range stands.
+/// - `GATEWAY_DASHBOARD_RPM_MIN` / `_MAX` / `_STEP` — RPM slider range
+///   (defaults 30 / 480 / 10), same validation as the concurrency range.
+/// - `GATEWAY_DASHBOARD_INITIAL_CONCURRENCY` / `_INITIAL_RPM` — initial
+///   slider positions (defaults 8 / 240). Any `u64` is accepted; the view
+///   clamps them into the (possibly overridden) ranges at construction.
+/// - `GATEWAY_DASHBOARD_WINDOW_WIDTH` / `_HEIGHT` — initial window size in
+///   pixels (defaults 1280 / 860); each must be ≥ 1.
+/// - `GATEWAY_DASHBOARD_NARROW_BELOW_PX` — below this window width the
+///   layout stacks into one column (default 880); must be ≥ 1.
 impl DashboardSettings {
     pub fn from_env() -> Self {
         let mut settings = DashboardSettings::default();
@@ -159,7 +175,68 @@ impl DashboardSettings {
                 }
             }
         }
+        settings.concurrency = range_from_env(
+            settings.concurrency,
+            "GATEWAY_DASHBOARD_CONCURRENCY_MIN",
+            "GATEWAY_DASHBOARD_CONCURRENCY_MAX",
+            "GATEWAY_DASHBOARD_CONCURRENCY_STEP",
+        );
+        settings.rpm = range_from_env(
+            settings.rpm,
+            "GATEWAY_DASHBOARD_RPM_MIN",
+            "GATEWAY_DASHBOARD_RPM_MAX",
+            "GATEWAY_DASHBOARD_RPM_STEP",
+        );
+        if let Some(value) = env_u64("GATEWAY_DASHBOARD_INITIAL_CONCURRENCY") {
+            settings.initial_concurrency = value;
+        }
+        if let Some(value) = env_u64("GATEWAY_DASHBOARD_INITIAL_RPM") {
+            settings.initial_rpm = value;
+        }
+        if let Some(width) = env_u32_at_least_1("GATEWAY_DASHBOARD_WINDOW_WIDTH") {
+            settings.window_size.0 = width;
+        }
+        if let Some(height) = env_u32_at_least_1("GATEWAY_DASHBOARD_WINDOW_HEIGHT") {
+            settings.window_size.1 = height;
+        }
+        if let Some(px) = env_u32_at_least_1("GATEWAY_DASHBOARD_NARROW_BELOW_PX") {
+            settings.narrow_below_px = px;
+        }
         settings
+    }
+}
+
+/// Parse a `u64` environment override; unparseable or unset → `None` (the
+/// caller keeps its default).
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|raw| raw.parse().ok())
+}
+
+/// Parse a `u32` environment override that must be ≥ 1; anything else
+/// (unset, unparseable, zero, above `u32::MAX`) → `None`.
+fn env_u32_at_least_1(key: &str) -> Option<u32> {
+    env_u64(key)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value >= 1)
+}
+
+/// Apply the `_MIN` / `_MAX` / `_STEP` overrides to a slider range. Each
+/// unparseable component falls back to the default's component; if the
+/// combined range is incoherent (`min` < 1 or `max` < `min`) the whole
+/// default range stands rather than a half-applied override.
+fn range_from_env(
+    default: SliderRange,
+    min_key: &str,
+    max_key: &str,
+    step_key: &str,
+) -> SliderRange {
+    let min = env_u64(min_key).unwrap_or(default.min);
+    let max = env_u64(max_key).unwrap_or(default.max);
+    let step = env_u64(step_key).unwrap_or(default.step);
+    if min >= 1 && max >= min {
+        SliderRange::new(min, max, step)
+    } else {
+        default
     }
 }
 
@@ -182,6 +259,7 @@ mod tests {
         assert_eq!(settings.language, Language::Es);
         assert_eq!(settings.initial_concurrency, 8);
         assert_eq!(settings.initial_rpm, 240);
+        assert_eq!(settings.window_size, (1280, 860));
         assert_eq!(settings.narrow_below_px, 880);
     }
 
@@ -232,5 +310,98 @@ mod tests {
         std::env::remove_var("GATEWAY_DASHBOARD_POLL_MS");
         let settings = DashboardSettings::from_env();
         assert_eq!(settings.base_url, "http://127.0.0.1:8082");
+    }
+
+    const RANGE_ENV_KEYS: [&str; 11] = [
+        "GATEWAY_DASHBOARD_CONCURRENCY_MIN",
+        "GATEWAY_DASHBOARD_CONCURRENCY_MAX",
+        "GATEWAY_DASHBOARD_CONCURRENCY_STEP",
+        "GATEWAY_DASHBOARD_RPM_MIN",
+        "GATEWAY_DASHBOARD_RPM_MAX",
+        "GATEWAY_DASHBOARD_RPM_STEP",
+        "GATEWAY_DASHBOARD_INITIAL_CONCURRENCY",
+        "GATEWAY_DASHBOARD_INITIAL_RPM",
+        "GATEWAY_DASHBOARD_WINDOW_WIDTH",
+        "GATEWAY_DASHBOARD_WINDOW_HEIGHT",
+        "GATEWAY_DASHBOARD_NARROW_BELOW_PX",
+    ];
+
+    fn clear_range_env() {
+        for key in RANGE_ENV_KEYS {
+            std::env::remove_var(key);
+        }
+    }
+
+    #[test]
+    fn env_overrides_apply_to_ranges_initials_window_and_breakpoint() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MIN", "2");
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MAX", "32");
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_STEP", "2");
+        std::env::set_var("GATEWAY_DASHBOARD_RPM_MIN", "60");
+        std::env::set_var("GATEWAY_DASHBOARD_RPM_MAX", "600");
+        std::env::set_var("GATEWAY_DASHBOARD_RPM_STEP", "20");
+        std::env::set_var("GATEWAY_DASHBOARD_INITIAL_CONCURRENCY", "4");
+        std::env::set_var("GATEWAY_DASHBOARD_INITIAL_RPM", "120");
+        std::env::set_var("GATEWAY_DASHBOARD_WINDOW_WIDTH", "1440");
+        std::env::set_var("GATEWAY_DASHBOARD_WINDOW_HEIGHT", "900");
+        std::env::set_var("GATEWAY_DASHBOARD_NARROW_BELOW_PX", "960");
+        let settings = DashboardSettings::from_env();
+        assert_eq!(settings.concurrency, SliderRange::new(2, 32, 2));
+        assert_eq!(settings.rpm, SliderRange::new(60, 600, 20));
+        assert_eq!(settings.initial_concurrency, 4);
+        assert_eq!(settings.initial_rpm, 120);
+        assert_eq!(settings.window_size, (1440, 900));
+        assert_eq!(settings.narrow_below_px, 960);
+        clear_range_env();
+    }
+
+    #[test]
+    fn invalid_range_and_window_env_values_fall_back_to_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let defaults = DashboardSettings::default();
+
+        // Unparseable values: the default stands for each knob.
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MAX", "abc");
+        std::env::set_var("GATEWAY_DASHBOARD_RPM_MIN", "1.5");
+        std::env::set_var("GATEWAY_DASHBOARD_WINDOW_WIDTH", "big");
+        std::env::set_var("GATEWAY_DASHBOARD_NARROW_BELOW_PX", "-5");
+        let settings = DashboardSettings::from_env();
+        assert_eq!(settings.concurrency, defaults.concurrency);
+        assert_eq!(settings.rpm, defaults.rpm);
+        assert_eq!(settings.window_size, defaults.window_size);
+        assert_eq!(settings.narrow_below_px, defaults.narrow_below_px);
+
+        // Semantically invalid: concurrency min must be >= 1, window
+        // dimensions and the breakpoint must be >= 1.
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MIN", "0");
+        std::env::set_var("GATEWAY_DASHBOARD_WINDOW_HEIGHT", "0");
+        std::env::set_var("GATEWAY_DASHBOARD_NARROW_BELOW_PX", "0");
+        let settings = DashboardSettings::from_env();
+        assert_eq!(settings.concurrency, defaults.concurrency);
+        assert_eq!(settings.window_size, defaults.window_size);
+        assert_eq!(settings.narrow_below_px, defaults.narrow_below_px);
+
+        // Incoherent combination (min > max): the whole default range
+        // stands, not a half-applied override.
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MIN", "20");
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_MAX", "16");
+        let settings = DashboardSettings::from_env();
+        assert_eq!(settings.concurrency, defaults.concurrency);
+
+        clear_range_env();
+    }
+
+    #[test]
+    fn partial_range_overrides_keep_other_components_and_step_zero_is_free() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Only RPM max overridden: min and step keep their defaults.
+        std::env::set_var("GATEWAY_DASHBOARD_RPM_MAX", "360");
+        // Step 0 is the documented free-integer mode: valid.
+        std::env::set_var("GATEWAY_DASHBOARD_CONCURRENCY_STEP", "0");
+        let settings = DashboardSettings::from_env();
+        assert_eq!(settings.rpm, SliderRange::new(30, 360, 10));
+        assert_eq!(settings.concurrency, SliderRange::new(1, 16, 0));
+        clear_range_env();
     }
 }
