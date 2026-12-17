@@ -200,6 +200,79 @@ func TestCacheReadStaysAbsentWhenTheAnswerCarriesNoDetails(t *testing.T) {
 	}
 }
 
+// TestReasoningReadIsRecordedFromTheFinalStreamChunk is the completion-side
+// mirror of the cache-read end-to-end test: the record carries the upstream's
+// reasoning count from the authoritative final usage chunk, and a count an
+// earlier chunk stated but the final one omits is never borrowed.
+func TestReasoningReadIsRecordedFromTheFinalStreamChunk(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"completion_tokens_details\":{\"reasoning_tokens\":9999}}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":64,\"completion_tokens_details\":{\"reasoning_tokens\":48}}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	server, path := serverWithLog(t, upstream)
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3","stream":true}`))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	record := records[0]
+	if record.ReasoningTokens == nil || *record.ReasoningTokens != 48 {
+		t.Fatalf("reasoning tokens = %v, want the final chunk's 48", record.ReasoningTokens)
+	}
+	if record.CompletionTokens == nil || *record.CompletionTokens != 64 {
+		t.Fatalf("completion tokens = %v, want 64", record.CompletionTokens)
+	}
+	if record.ReasoningTokens != nil && *record.ReasoningTokens > *record.CompletionTokens {
+		t.Fatalf("reasoning %d exceeds completion %d, breaking the documented subset relation", *record.ReasoningTokens, *record.CompletionTokens)
+	}
+}
+
+// TestReasoningReadStaysAbsentWhenTheAnswerCarriesNoDetails keeps the record
+// boundary honest end to end: an answer whose usage never mentioned reasoning
+// reports its usage and leaves the reasoning key absent, never zero.
+func TestReasoningReadStaysAbsentWhenTheAnswerCarriesNoDetails(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"c1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2},"reasoning_tokens":7}`)
+	}))
+	defer upstream.Close()
+
+	server, path := serverWithLog(t, upstream)
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	record := records[0]
+	if record.ReasoningTokens != nil {
+		t.Fatalf("a top-level reasoning_tokens became a generation reasoning read: %v", *record.ReasoningTokens)
+	}
+	if record.PromptTokens == nil || *record.PromptTokens != 10 {
+		t.Fatalf("prompt tokens = %v, want 10", record.PromptTokens)
+	}
+	if !record.UsageSeen {
+		t.Fatal("usage was present but not seen")
+	}
+}
+
 // TestUpstreamFailureIsRecordedAsAFailure keeps the failure rate honest: a 502
 // the relay synthesized is a failure, not a successful request.
 func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {

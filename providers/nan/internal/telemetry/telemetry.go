@@ -36,6 +36,11 @@ type Record struct {
 	// prompt tokens, so a hit rate is cached/prompt and a sum would double-count.
 	// Absent when the response did not say, never zero-invented.
 	CachedTokens *int `json:"cached_tokens,omitempty"`
+	// ReasoningTokens is how many of CompletionTokens the upstream reported as
+	// spent on reasoning (OpenAI's completion_tokens_details.reasoning_tokens).
+	// Like CachedTokens it is a subset of its parent count, never an extra count
+	// on top. Absent when the response did not say, never zero-invented.
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 	// Images is how many images an images response declared. Absent when the
 	// response carried none, never zero-invented.
 	Images        int    `json:"images,omitempty"`
@@ -153,6 +158,15 @@ var (
 	// details object's own members; a provider that nests another object there
 	// before the count records the count as absent, which is the honest reading.
 	cachedTokensPattern = regexp.MustCompile(`"prompt_tokens_details"\s*:\s*\{[^{}]{0,256}"cached_tokens"\s*:\s*(\d{1,18})`)
+	// reasoningTokensPattern is the completion-side mirror of
+	// cachedTokensPattern: "completion_tokens_details":{"reasoning_tokens":N}.
+	// The same two-directional narrowness applies: a bare "reasoning_tokens" is
+	// refused, because a metering row or a sibling object can carry it at another
+	// level, and a count belonging to a sibling object is never borrowed. The
+	// {0,256} bound keeps the span to the details object's own members; a
+	// provider that nests another object there before the count records the count
+	// as absent, which is the honest reading.
+	reasoningTokensPattern = regexp.MustCompile(`"completion_tokens_details"\s*:\s*\{[^{}]{0,256}"reasoning_tokens"\s*:\s*(\d{1,18})`)
 )
 
 // Capture observes one request: a bounded prefix of the request body and a
@@ -245,6 +259,23 @@ func (c *Capture) CachedTokens() *int {
 		return nil
 	}
 	return lastInt(cachedTokensPattern, usage)
+}
+
+// ReasoningTokens reports how many of the completion tokens the upstream said
+// it spent on reasoning. It is nil when the bytes did not carry the nested
+// completion_tokens_details.reasoning_tokens count, and it is a separate method
+// rather than another return value so every caller of Usage keeps its shape.
+// It reads the same authoritative usage object as Usage, so a reasoning count
+// can never be borrowed from a chunk whose completion count was superseded: a
+// final chunk that omits the details records the reasoning read as absent, so
+// the documented subset relation holds of every single record: the reasoning
+// read is part of the completion count, never more than it.
+func (c *Capture) ReasoningTokens() *int {
+	usage := c.authoritativeUsage()
+	if usage == nil {
+		return nil
+	}
+	return lastInt(reasoningTokensPattern, usage)
 }
 
 // authoritativeUsage returns the region of the tail that starts at the last

@@ -914,6 +914,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) 
 			PromptTokens:      prompt,
 			CompletionTokens:  completion,
 			CachedTokens:      capture.CachedTokens(),
+			ReasoningTokens:   capture.ReasoningTokens(),
 			UsageSeen:         seen,
 			UpstreamError:     upstreamFailed,
 			Caller:            caller,

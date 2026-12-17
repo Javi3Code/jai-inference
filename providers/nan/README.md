@@ -174,12 +174,16 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 
 `NAN_PROXY_USAGE_LOG` names a JSONL file, one record per proxied request
 (`ts`, `path`, `status`, `duration_ms`, `model`, `prompt_tokens`,
-`completion_tokens`, `cached_tokens`, `images`, `caller`, `rejected`,
-`usage_seen`, `upstream_error`, `stream_interrupted`).
+`completion_tokens`, `cached_tokens`, `reasoning_tokens`, `images`, `caller`,
+`rejected`, `usage_seen`, `upstream_error`, `stream_interrupted`).
 `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it (default 64 MiB): past the bound the
 file rotates to `<path>.1`. Unset records nothing. `cached_tokens` is the
 upstream's own cached-token count, a **subset** of `prompt_tokens`, never an
 addition to it, and absent — never zero — when the answer did not report it.
+`reasoning_tokens` is the upstream's reasoning-token count
+(`completion_tokens_details.reasoning_tokens`), a **subset** of
+`completion_tokens`, and absent — never zero — when the answer did not report
+it; nan's upstream may not emit it, so its absence is the normal case.
 Nothing is cached by this proxy.
 
 ## Metrics

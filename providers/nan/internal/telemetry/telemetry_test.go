@@ -492,6 +492,175 @@ func TestCacheReadIsLoggedUnderItsOwnName(t *testing.T) {
 	}
 }
 
+// TestReasoningReadComesFromTheCompletionTokenDetails is the completion-side
+// mirror of the cache read: the answer says how many of its completion tokens
+// the upstream spent on reasoning. The count is part of the completion count,
+// so it is recorded beside it, not added to it.
+func TestReasoningReadComesFromTheCompletionTokenDetails(t *testing.T) {
+	bodies := map[string]string{
+		"compact": `{"id":"c1","choices":[{"message":{"role":"assistant","content":"hola"}}],` +
+			`"usage":{"prompt_tokens":120,"completion_tokens":64,"total_tokens":184,` +
+			`"completion_tokens_details":{"reasoning_tokens":48,"audio_tokens":0}}}`,
+		"spaced": `{"usage": {"prompt_tokens": 120, "completion_tokens": 64, ` +
+			`"completion_tokens_details": {"reasoning_tokens": 32}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen || prompt == nil || *prompt != 120 || completion == nil || *completion != 64 {
+				t.Fatalf("usage lost: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+			}
+			want := 48
+			if name == "spaced" {
+				want = 32
+			}
+			reasoning := capture.ReasoningTokens()
+			if reasoning == nil || *reasoning != want {
+				t.Fatalf("reasoning tokens = %v, want %d (a subset of the 64 completion tokens)", reasoning, want)
+			}
+		})
+	}
+}
+
+// TestReasoningReadTakesTheFinalStreamChunk is the streaming mirror: the final
+// usage chunk is authoritative, so a reasoning count an earlier chunk stated
+// but the final one does not must stay absent rather than be borrowed.
+func TestReasoningReadTakesTheFinalStreamChunk(t *testing.T) {
+	capture := NewCapture(0)
+	stream := strings.Join([]string{
+		`data: {"usage":{"prompt_tokens":10,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":9999}}}`,
+		`data: {"usage":{"prompt_tokens":11,"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":512}}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	reader := capture.ResponseBody(strings.NewReader(stream))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	reasoning := capture.ReasoningTokens()
+	if reasoning == nil || *reasoning != 512 {
+		t.Fatalf("reasoning tokens = %v, want the final chunk's 512", reasoning)
+	}
+}
+
+// TestReasoningReadIsAbsentWhenTheFinalUsageChunkOmitsIt pins the boundary a
+// superseded chunk's count must not cross: the final chunk is the authoritative
+// one, so a reasoning count it never stated stays absent rather than being
+// borrowed from a chunk its own counts superseded.
+func TestReasoningReadIsAbsentWhenTheFinalUsageChunkOmitsIt(t *testing.T) {
+	capture := NewCapture(0)
+	stream := strings.Join([]string{
+		`data: {"usage":{"prompt_tokens":10,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":9999}}}`,
+		`data: {"usage":{"prompt_tokens":20,"completion_tokens":5}}`,
+		`data: [DONE]`,
+	}, "\n\n")
+	reader := capture.ResponseBody(strings.NewReader(stream))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	if reasoning := capture.ReasoningTokens(); reasoning != nil {
+		t.Fatalf("reasoning tokens = %d came from the superseded chunk, want absent", *reasoning)
+	}
+}
+
+// TestUsageWithoutCompletionDetailsLeavesReasoningReadAbsent keeps a usage
+// object that never mentioned reasoning from being reported as a zero reasoning
+// read: absent is not zero, and a zero here would claim the upstream reasoned
+// and produced nothing.
+func TestUsageWithoutCompletionDetailsLeavesReasoningReadAbsent(t *testing.T) {
+	capture := NewCapture(0)
+	reader := capture.ResponseBody(strings.NewReader(`{"usage":{"prompt_tokens":12,"completion_tokens":3}}`))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	if reasoning := capture.ReasoningTokens(); reasoning != nil {
+		t.Fatalf("reasoning tokens = %v, want absent", *reasoning)
+	}
+}
+
+// TestTopLevelReasoningTokensAreNotAGenerationReasoningRead is the boundary
+// that keeps two different numbers apart: a bare "reasoning_tokens" outside
+// "completion_tokens_details" describes something else (a metering row, a
+// sibling object) and is never attributed to this generation.
+func TestTopLevelReasoningTokensAreNotAGenerationReasoningRead(t *testing.T) {
+	bodies := map[string]string{
+		"top-level beside usage": `{"usage":{"prompt_tokens":12,"completion_tokens":3},"reasoning_tokens":9}`,
+		"sibling details object": `{"usage":{"prompt_tokens":12,"completion_tokens":3,"completion_tokens_details":{"audio_tokens":5},"reasoning_tokens":9}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if reasoning := capture.ReasoningTokens(); reasoning != nil {
+				t.Fatalf("a top-level reasoning_tokens became a generation reasoning read: %v", *reasoning)
+			}
+		})
+	}
+}
+
+// TestReasoningTokensIsLoggedUnderItsOwnName pins the wire name a consumer
+// reads and the absence shape: a record that carried no reasoning read must not
+// grow the key, and a record that carried one must not grow a zero.
+func TestReasoningTokensIsLoggedUnderItsOwnName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	completion, reasoning := 64, 48
+	records := []Record{
+		{Path: "/v1/chat/completions", Status: 200, CompletionTokens: &completion, ReasoningTokens: &reasoning, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: 200, CompletionTokens: &completion, UsageSeen: true},
+	}
+	for _, record := range records {
+		if err := logger.Write(record); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2", len(lines))
+	}
+
+	var withReasoning map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &withReasoning); err != nil {
+		t.Fatalf("first line is not JSON: %v", err)
+	}
+	if got, ok := withReasoning["reasoning_tokens"]; !ok || got != float64(48) {
+		t.Fatalf("reasoning_tokens = %v (present=%v), want 48", got, ok)
+	}
+	if got := withReasoning["completion_tokens"]; got != float64(64) {
+		t.Fatalf("completion_tokens = %v, want the unchanged 64", got)
+	}
+
+	var withoutReasoning map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &withoutReasoning); err != nil {
+		t.Fatalf("second line is not JSON: %v", err)
+	}
+	if got, ok := withoutReasoning["reasoning_tokens"]; ok {
+		t.Fatalf("an absent reasoning read was logged as %v, want no key at all", got)
+	}
+}
+
 // TestNilLoggerRecordsNothing keeps telemetry off by default.
 func TestNilLoggerRecordsNothing(t *testing.T) {
 	var logger *Logger
