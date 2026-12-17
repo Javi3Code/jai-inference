@@ -26,6 +26,31 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Read timeout. Generous: a long generation keeps the socket open.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
+// The `serve` mechanics defaults (S4/T4 config drift): the historical
+// literals of `serve.rs`, now configurable under `serve` in the config file
+// or `OMLX_SERVE_JSON`. The defaults equal the literals exactly, so an
+// unconfigured proxy behaves byte-identically to a build without the keys.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Response-stream tail kept in memory for usage extraction (32 KiB).
+pub const DEFAULT_LOG_TAIL_BYTES: usize = 32 * 1024;
+/// Size of the bounded recent /stats observability window.
+pub const DEFAULT_STATS_WINDOW: usize = 64;
+/// Completion tokens reserved when a request carries no `max_tokens`.
+pub const DEFAULT_COMPLETION_RESERVE: u64 = 1024;
+/// Width of the sliding token budget window: one minute, like RPM.
+pub const DEFAULT_TOKEN_WINDOW: Duration = Duration::from_secs(60);
+/// How often a blocked admission re-checks the token window.
+pub const DEFAULT_TOKEN_POLL: Duration = Duration::from_millis(25);
+/// How long one adaptive sampler call may block the control loop.
+pub const DEFAULT_SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
+/// The adaptive controller's signal weights, in `PressureSignals` field
+/// order (gpu, vram, memory, occupancy, queue, throughput); they sum to 1.0.
+pub const DEFAULT_SIGNAL_WEIGHTS: [f64; 6] = [0.25, 0.2, 0.2, 0.2, 0.1, 0.05];
+/// The oldest parked waiter that maps onto full queue pressure (ms).
+pub const DEFAULT_QUEUE_WAIT_REF_MS: f64 = 5_000.0;
+/// The completion tokens per second that maps onto full throughput pressure.
+pub const DEFAULT_THROUGHPUT_REF_TOKENS_PER_S: f64 = 1_000.0;
+
 #[derive(Clone)]
 pub struct Config {
     /// Full base URL as resolved, e.g. `http://127.0.0.1:8000/v1`.
@@ -166,6 +191,21 @@ pub struct AdaptiveConfig {
     /// startup warns. The README documents the `/stats` sampler health
     /// fields.
     pub sampler_bin: Option<String>,
+    /// How long one sampler call may block the control loop before it is
+    /// killed (S4/T4). Default 2 seconds.
+    pub sampler_timeout_secs: u64,
+    /// The weight of each signal in the score, in `PressureSignals` field
+    /// order (gpu, vram, memory, occupancy, queue, throughput) (S4/T4).
+    /// They need not sum to 1.0 — the score renormalizes over the signals
+    /// present — but at least one must be positive. Default
+    /// [`DEFAULT_SIGNAL_WEIGHTS`].
+    pub signal_weights: [f64; 6],
+    /// The oldest parked waiter (ms) that maps onto full queue pressure
+    /// (S4/T4). Default 5000.
+    pub queue_wait_ref_ms: f64,
+    /// The completion tokens per second that maps onto full throughput
+    /// pressure (S4/T4). Default 1000.
+    pub throughput_ref_tokens_per_s: f64,
 }
 
 impl Default for AdaptiveConfig {
@@ -184,6 +224,10 @@ impl Default for AdaptiveConfig {
             concurrency_decrease_factor: 0.75,
             pause_rpm: 1,
             sampler_bin: None,
+            sampler_timeout_secs: 2,
+            signal_weights: DEFAULT_SIGNAL_WEIGHTS,
+            queue_wait_ref_ms: DEFAULT_QUEUE_WAIT_REF_MS,
+            throughput_ref_tokens_per_s: DEFAULT_THROUGHPUT_REF_TOKENS_PER_S,
         }
     }
 }
@@ -255,6 +299,32 @@ impl AdaptiveConfig {
         if self.pause_rpm == 0 {
             return Err("adaptive.pause_rpm must be at least 1".to_string());
         }
+        if self.sampler_timeout_secs == 0 {
+            return Err("adaptive.sampler_timeout_secs must be at least 1".to_string());
+        }
+        if self
+            .signal_weights
+            .iter()
+            .any(|weight| !weight.is_finite() || *weight < 0.0)
+            || self.signal_weights.iter().sum::<f64>() <= 0.0
+        {
+            return Err(
+                "adaptive.signal_weights must hold six non-negative numbers with at least one positive".to_string(),
+            );
+        }
+        if !(self.queue_wait_ref_ms.is_finite() && self.queue_wait_ref_ms > 0.0) {
+            return Err(format!(
+                "adaptive.queue_wait_ref_ms must be a positive number (got {})",
+                self.queue_wait_ref_ms
+            ));
+        }
+        if !(self.throughput_ref_tokens_per_s.is_finite() && self.throughput_ref_tokens_per_s > 0.0)
+        {
+            return Err(format!(
+                "adaptive.throughput_ref_tokens_per_s must be a positive number (got {})",
+                self.throughput_ref_tokens_per_s
+            ));
+        }
         Ok(())
     }
 }
@@ -314,6 +384,25 @@ pub struct ServeConfig {
     /// indefinitely. A slow client holding a thread forever is the failure
     /// this bounds.
     pub read_timeout: Option<Duration>,
+    /// Maximum inbound request body the proxy accepts (S4/T4): beyond it a
+    /// request is refused with 413. Default [`DEFAULT_MAX_BODY_BYTES`].
+    pub max_body_bytes: usize,
+    /// Response-stream tail kept in memory for the best-effort usage
+    /// extraction and the tok/s estimate (S4/T4). Default
+    /// [`DEFAULT_LOG_TAIL_BYTES`].
+    pub log_tail_bytes: usize,
+    /// Size of the bounded recent /stats observability window (S4/T4).
+    /// Default [`DEFAULT_STATS_WINDOW`].
+    pub stats_window: usize,
+    /// Completion tokens reserved when a request carries no `max_tokens`
+    /// (S4/T4). Default [`DEFAULT_COMPLETION_RESERVE`].
+    pub default_completion_reserve: u64,
+    /// Width of the sliding token budget window (S4/T4). Default
+    /// [`DEFAULT_TOKEN_WINDOW`].
+    pub token_window: Duration,
+    /// How often a blocked admission re-checks the token window (S4/T4).
+    /// Default [`DEFAULT_TOKEN_POLL`].
+    pub token_poll: Duration,
 }
 
 impl Default for ServeConfig {
@@ -322,6 +411,12 @@ impl Default for ServeConfig {
             port: 8082,
             max_connections: None,
             read_timeout: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            log_tail_bytes: DEFAULT_LOG_TAIL_BYTES,
+            stats_window: DEFAULT_STATS_WINDOW,
+            default_completion_reserve: DEFAULT_COMPLETION_RESERVE,
+            token_window: DEFAULT_TOKEN_WINDOW,
+            token_poll: DEFAULT_TOKEN_POLL,
         }
     }
 }
@@ -330,18 +425,41 @@ impl Default for ServeConfig {
 /// file. Pure: no IO, testable. Environment wins per-field over the file.
 /// The env object carries the `serve` object itself; the nested
 /// `{"serve": {...}}` shape is accepted too.
-fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> ServeConfig {
+///
+/// The pre-existing keys keep the layer's historical style: an out-of-range
+/// value is ignored and the default kept. The S4/T4 mechanics keys
+/// (`max_body_bytes`, `log_tail_bytes`, `stats_window`,
+/// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`) are
+/// stricter: a value that is set but invalid is refused with an error
+/// naming the key, never silently defaulted (audit #8 discipline).
+fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> Result<ServeConfig, String> {
     let mut serve = ServeConfig::default();
     if let Some(value) = file.and_then(|value| value.get("serve")) {
-        apply_serve(&mut serve, value);
+        apply_serve(&mut serve, value)?;
     }
     if let Some(value) = env {
-        apply_serve(&mut serve, value.get("serve").unwrap_or(value));
+        apply_serve(&mut serve, value.get("serve").unwrap_or(value))?;
     }
-    serve
+    Ok(serve)
 }
 
-fn apply_serve(serve: &mut ServeConfig, value: &Value) {
+/// A set-but-invalid mechanics value is refused, naming the key and the
+/// accepted shape. The pre-existing keys keep the ignore style and never
+/// reach this helper.
+fn refuse_serve_key(key: &str, value: &Value, accepted: &str) -> String {
+    format!("invalid serve configuration: {key} must be {accepted} (got {value})")
+}
+
+/// Read one positive-integer mechanics key; a value that is set but not a
+/// positive integer is refused with a named error.
+fn positive_serve_u64(value: &Value, key: &str) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(n) if n >= 1 => Ok(n),
+        _ => Err(refuse_serve_key(key, value, "a positive integer")),
+    }
+}
+
+fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
     if let Some(port) = value.get("port").and_then(Value::as_u64) {
         if (1..=65535).contains(&port) {
             serve.port = port as u16;
@@ -362,24 +480,49 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) {
             Some(Duration::from_secs(secs))
         };
     }
+    // The S4/T4 mechanics keys: set-but-invalid is refused, never defaulted.
+    if let Some(n) = value.get("max_body_bytes") {
+        serve.max_body_bytes = positive_serve_u64(n, "max_body_bytes")? as usize;
+    }
+    if let Some(n) = value.get("log_tail_bytes") {
+        serve.log_tail_bytes = positive_serve_u64(n, "log_tail_bytes")? as usize;
+    }
+    if let Some(n) = value.get("stats_window") {
+        serve.stats_window = positive_serve_u64(n, "stats_window")? as usize;
+    }
+    if let Some(n) = value.get("default_completion_reserve") {
+        serve.default_completion_reserve = positive_serve_u64(n, "default_completion_reserve")?;
+    }
+    if let Some(n) = value.get("token_window_secs") {
+        serve.token_window = Duration::from_secs(positive_serve_u64(n, "token_window_secs")?);
+    }
+    if let Some(n) = value.get("token_poll_ms") {
+        serve.token_poll = Duration::from_millis(positive_serve_u64(n, "token_poll_ms")?);
+    }
+    Ok(())
 }
 
 /// Resolve limits from an optional environment object and config file.
 /// Pure: no IO, testable. Environment wins per-field over the file.
 /// The env object carries the `limits` object itself; the nested
 /// `{"limits": {...}}` shape is accepted too.
-fn decide_limits(env: Option<&Value>, file: Option<&Value>) -> Limits {
+///
+/// The S4/T4 adaptive tunables (`sampler_timeout_secs`, `signal_weights`,
+/// `queue_wait_ref_ms`, `throughput_ref_tokens_per_s`) refuse a value that
+/// is set but invalid with an error naming the key; the pre-existing keys
+/// keep the layer's historical ignore style.
+fn decide_limits(env: Option<&Value>, file: Option<&Value>) -> Result<Limits, String> {
     let mut limits = Limits::default();
     if let Some(value) = file.and_then(|value| value.get("limits")) {
-        apply_limits(&mut limits, value);
+        apply_limits(&mut limits, value)?;
     }
     if let Some(value) = env {
-        apply_limits(&mut limits, value.get("limits").unwrap_or(value));
+        apply_limits(&mut limits, value.get("limits").unwrap_or(value))?;
     }
-    limits
+    Ok(limits)
 }
 
-fn apply_limits(limits: &mut Limits, value: &Value) {
+fn apply_limits(limits: &mut Limits, value: &Value) -> Result<(), String> {
     if let Some(n) = value.get("max_concurrent").and_then(Value::as_u64) {
         limits.max_concurrent = n as usize;
     }
@@ -410,14 +553,17 @@ fn apply_limits(limits: &mut Limits, value: &Value) {
     }
     // The adaptive controller block (S4/T4), layered like the rest.
     if let Some(adaptive) = value.get("adaptive") {
-        apply_adaptive(&mut limits.adaptive, adaptive);
+        apply_adaptive(&mut limits.adaptive, adaptive)?;
     }
+    Ok(())
 }
 
 /// Apply one `adaptive` object over the defaults. Out-of-range values are
 /// ignored (the default kept), the style this layer already uses; the
 /// combination is validated by [`AdaptiveConfig::validate`] at startup.
-fn apply_adaptive(adaptive: &mut AdaptiveConfig, value: &Value) {
+/// The S4/T4 tunables are stricter: a value that is set but invalid is
+/// refused with an error naming the key (audit #8 discipline).
+fn apply_adaptive(adaptive: &mut AdaptiveConfig, value: &Value) -> Result<(), String> {
     if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
         adaptive.enabled = enabled;
     }
@@ -485,6 +631,75 @@ fn apply_adaptive(adaptive: &mut AdaptiveConfig, value: &Value) {
             adaptive.sampler_bin = Some(bin.to_string());
         }
     }
+    // The S4/T4 tunables: set-but-invalid is refused, never defaulted.
+    if let Some(n) = value.get("sampler_timeout_secs") {
+        match n.as_u64() {
+            Some(secs) if secs >= 1 => adaptive.sampler_timeout_secs = secs,
+            _ => {
+                return Err(format!(
+                    "invalid adaptive configuration: sampler_timeout_secs must be a positive integer (got {n})"
+                ))
+            }
+        }
+    }
+    if let Some(weights) = value.get("signal_weights") {
+        let Some(array) = weights.as_array() else {
+            return Err(format!(
+                "invalid adaptive configuration: signal_weights must be an array of 6 numbers (got {weights})"
+            ));
+        };
+        if array.len() != 6 {
+            return Err(format!(
+                "invalid adaptive configuration: signal_weights must hold exactly 6 numbers, one per signal in gpu, vram, memory, occupancy, queue, throughput order (got {})",
+                array.len()
+            ));
+        }
+        let mut parsed = [0.0f64; 6];
+        let mut sum = 0.0;
+        for (slot, weight) in parsed.iter_mut().zip(array) {
+            let Some(weight) = weight.as_f64() else {
+                return Err(format!(
+                    "invalid adaptive configuration: signal_weights must hold numbers (got {weights})"
+                ));
+            };
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(format!(
+                    "invalid adaptive configuration: signal_weights must hold non-negative numbers (got {weights})"
+                ));
+            }
+            *slot = weight;
+            sum += weight;
+        }
+        if sum <= 0.0 {
+            return Err(
+                "invalid adaptive configuration: signal_weights must hold at least one positive number".to_string(),
+            );
+        }
+        adaptive.signal_weights = parsed;
+    }
+    if let Some(reference) = value.get("queue_wait_ref_ms") {
+        match reference.as_f64() {
+            Some(ms) if ms.is_finite() && ms > 0.0 => adaptive.queue_wait_ref_ms = ms,
+            _ => {
+                return Err(format!(
+                    "invalid adaptive configuration: queue_wait_ref_ms must be a positive number (got {reference})"
+                ))
+            }
+        }
+    }
+    if let Some(reference) = value.get("throughput_ref_tokens_per_s") {
+        match reference.as_f64() {
+            Some(rate) if rate.is_finite() && rate > 0.0 => {
+                adaptive.throughput_ref_tokens_per_s = rate
+            }
+            _ => {
+                return Err(format!(
+                    "invalid adaptive configuration: throughput_ref_tokens_per_s must be a positive number (got {reference})"
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Endpoint names under the base URL. They are OpenAI's defaults, but a server
@@ -788,11 +1003,11 @@ pub fn resolve() -> Result<Config, String> {
 
     let limits_env =
         env_nonempty("OMLX_LIMITS_JSON").and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let limits = decide_limits(limits_env.as_ref(), file.as_ref());
+    let limits = decide_limits(limits_env.as_ref(), file.as_ref())?;
 
     let serve_env =
         env_nonempty("OMLX_SERVE_JSON").and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let serve = decide_serve(serve_env.as_ref(), file.as_ref());
+    let serve = decide_serve(serve_env.as_ref(), file.as_ref())?;
 
     Ok(Config {
         base_url,
@@ -1410,16 +1625,20 @@ mod tests {
         // Config file supplies it.
         let file = json!({"limits": {"max_tokens_per_minute": 4000}});
         assert_eq!(
-            decide_limits(None, Some(&file)).max_tokens_per_minute,
+            decide_limits(None, Some(&file))
+                .unwrap()
+                .max_tokens_per_minute,
             Some(4000)
         );
         // Environment wins per field; untouched fields survive from the file.
         let env = json!({"max_tokens_per_minute": 2000});
-        let limits = decide_limits(Some(&env), Some(&file));
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
         assert_eq!(limits.max_tokens_per_minute, Some(2000));
         // Environment alone over the default.
         assert_eq!(
-            decide_limits(Some(&env), None).max_tokens_per_minute,
+            decide_limits(Some(&env), None)
+                .unwrap()
+                .max_tokens_per_minute,
             Some(2000)
         );
     }
@@ -1427,7 +1646,7 @@ mod tests {
     #[test]
     fn limits_come_from_the_config_file() {
         let file = json!({"limits": {"max_concurrent": 4, "max_requests_per_minute": 30, "slot_ttl_secs": 60}});
-        let limits = decide_limits(None, Some(&file));
+        let limits = decide_limits(None, Some(&file)).unwrap();
         assert_eq!(limits.max_concurrent, 4);
         assert_eq!(limits.max_requests_per_minute, Some(30));
         assert_eq!(limits.slot_ttl, Duration::from_secs(60));
@@ -1437,7 +1656,7 @@ mod tests {
     fn limits_environment_beats_file_per_field() {
         let file = json!({"limits": {"max_concurrent": 4, "max_requests_per_minute": 30}});
         let env = json!({"limits": {"max_concurrent": 2}});
-        let limits = decide_limits(Some(&env), Some(&file));
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
         assert_eq!(limits.max_concurrent, 2);
         // Untouched fields survive from the file.
         assert_eq!(limits.max_requests_per_minute, Some(30));
@@ -1448,7 +1667,7 @@ mod tests {
         // OMLX_LIMITS_JSON carries the limits object itself.
         let file = json!({"limits": {"max_concurrent": 4}});
         let env = json!({"max_concurrent": 2, "max_requests_per_minute": 30});
-        let limits = decide_limits(Some(&env), Some(&file));
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
         assert_eq!(limits.max_concurrent, 2);
         assert_eq!(limits.max_requests_per_minute, Some(30));
     }
@@ -1456,14 +1675,14 @@ mod tests {
     #[test]
     fn limits_environment_beats_defaults() {
         let env = json!({"limits": {"max_concurrent": 0}});
-        let limits = decide_limits(Some(&env), None);
+        let limits = decide_limits(Some(&env), None).unwrap();
         assert_eq!(limits.max_concurrent, 0);
     }
 
     #[test]
     fn limits_file_beats_defaults() {
         let file = json!({"limits": {"max_concurrent": 0}});
-        let limits = decide_limits(None, Some(&file));
+        let limits = decide_limits(None, Some(&file)).unwrap();
         assert_eq!(limits.max_concurrent, 0);
     }
 
@@ -1493,7 +1712,7 @@ mod tests {
             "mode": "shadow",
             "enforce_permille": 500
         }});
-        let limits = decide_limits(None, Some(&file));
+        let limits = decide_limits(None, Some(&file)).unwrap();
         assert_eq!(limits.max_waiters, Some(3));
         assert_eq!(limits.mode, "shadow");
         assert_eq!(limits.enforce_permille, 500);
@@ -1507,7 +1726,7 @@ mod tests {
 
         // Environment wins per field; untouched fields survive from the file.
         let env = json!({"limits": {"mode": "enforce", "enforce_permille": 250}});
-        let limits = decide_limits(Some(&env), Some(&file));
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
         assert_eq!(limits.mode, "enforce");
         assert_eq!(limits.enforce_permille, 250);
         assert_eq!(
@@ -1518,7 +1737,7 @@ mod tests {
 
         // The bare env object shape works too.
         let env = json!({"max_waiters": 0, "mode": "shadow"});
-        let limits = decide_limits(Some(&env), None);
+        let limits = decide_limits(Some(&env), None).unwrap();
         assert_eq!(limits.max_waiters, Some(0));
         assert_eq!(limits.mode, "shadow");
     }
@@ -1563,7 +1782,7 @@ mod tests {
 
     #[test]
     fn serve_defaults_to_8082() {
-        let serve = decide_serve(None, None);
+        let serve = decide_serve(None, None).unwrap();
         assert_eq!(serve, ServeConfig::default());
         assert_eq!(serve.port, 8082);
     }
@@ -1571,25 +1790,25 @@ mod tests {
     #[test]
     fn serve_port_comes_from_the_config_file() {
         let file = json!({"serve": {"port": 9100}});
-        assert_eq!(decide_serve(None, Some(&file)).port, 9100);
+        assert_eq!(decide_serve(None, Some(&file)).unwrap().port, 9100);
     }
 
     #[test]
     fn serve_environment_beats_file() {
         let file = json!({"serve": {"port": 9100}});
         let env = json!({"serve": {"port": 9200}});
-        assert_eq!(decide_serve(Some(&env), Some(&file)).port, 9200);
+        assert_eq!(decide_serve(Some(&env), Some(&file)).unwrap().port, 9200);
         // The bare object shape works too.
         let env = json!({"port": 9300});
-        assert_eq!(decide_serve(Some(&env), Some(&file)).port, 9300);
+        assert_eq!(decide_serve(Some(&env), Some(&file)).unwrap().port, 9300);
     }
 
     #[test]
     fn serve_ignores_out_of_range_ports() {
         let file = json!({"serve": {"port": 0}});
-        assert_eq!(decide_serve(None, Some(&file)).port, 8082);
+        assert_eq!(decide_serve(None, Some(&file)).unwrap().port, 8082);
         let file = json!({"serve": {"port": 70000}});
-        assert_eq!(decide_serve(None, Some(&file)).port, 8082);
+        assert_eq!(decide_serve(None, Some(&file)).unwrap().port, 8082);
     }
 
     /// The connection bound layers like the rest: default unset (today's
@@ -1599,18 +1818,29 @@ mod tests {
     fn serve_connection_limit_layers_like_the_rest() {
         assert_eq!(ServeConfig::default().max_connections, None);
         let file = json!({"serve": {"max_connections": 64}});
-        assert_eq!(decide_serve(None, Some(&file)).max_connections, Some(64));
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().max_connections,
+            Some(64)
+        );
         let env = json!({"max_connections": 32});
         assert_eq!(
-            decide_serve(Some(&env), Some(&file)).max_connections,
+            decide_serve(Some(&env), Some(&file))
+                .unwrap()
+                .max_connections,
             Some(32)
         );
         // The bare object shape works too.
         let env = json!({"max_connections": 16});
-        assert_eq!(decide_serve(Some(&env), None).max_connections, Some(16));
+        assert_eq!(
+            decide_serve(Some(&env), None).unwrap().max_connections,
+            Some(16)
+        );
         // A zero limit would refuse every connection: ignored, default kept.
         let file = json!({"serve": {"max_connections": 0}});
-        assert_eq!(decide_serve(None, Some(&file)).max_connections, None);
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().max_connections,
+            None
+        );
     }
 
     /// S4/T4: the adaptive controller block layers like the rest of the
@@ -1636,7 +1866,7 @@ mod tests {
 
         // The config file supplies the block.
         let file = json!({"limits": {"adaptive": {"enabled": true, "interval_secs": 10, "floor_percent": 60}}});
-        let limits = decide_limits(None, Some(&file));
+        let limits = decide_limits(None, Some(&file)).unwrap();
         assert!(limits.adaptive.enabled);
         assert_eq!(limits.adaptive.interval_secs, 10);
         assert_eq!(limits.adaptive.floor_percent, 60);
@@ -1645,7 +1875,7 @@ mod tests {
 
         // Environment wins per field; untouched fields survive from the file.
         let env = json!({"adaptive": {"enabled": true, "ewma_alpha": 0.5}});
-        let limits = decide_limits(Some(&env), Some(&file));
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
         assert!((limits.adaptive.ewma_alpha - 0.5).abs() < f64::EPSILON);
         assert_eq!(
             limits.adaptive.interval_secs, 10,
@@ -1660,7 +1890,7 @@ mod tests {
             "ewma_alpha": 0.0,
             "extreme_samples": 0
         }}});
-        let adaptive = decide_limits(None, Some(&file)).adaptive;
+        let adaptive = decide_limits(None, Some(&file)).unwrap().adaptive;
         assert_eq!(adaptive.interval_secs, 5);
         assert_eq!(adaptive.floor_percent, 50);
         assert_eq!(adaptive.ceiling_percent, 150);
@@ -1728,23 +1958,194 @@ mod tests {
         assert!(err.contains("pause_rpm"), "{err}");
     }
 
+    /// S4/T4 config drift: the serve mechanics literals (body cap, log
+    /// tail, stats window, completion reserve, token window/poll) become
+    /// config keys whose defaults equal today's literals — byte-identical
+    /// behavior until configured — layered env > file > defaults like the
+    /// rest, and a set-but-invalid value is refused with a named error.
+    #[test]
+    fn serve_mechanics_defaults_equal_the_historical_literals() {
+        let serve = ServeConfig::default();
+        assert_eq!(serve.max_body_bytes, 64 * 1024 * 1024);
+        assert_eq!(serve.log_tail_bytes, 32 * 1024);
+        assert_eq!(serve.stats_window, 64);
+        assert_eq!(serve.default_completion_reserve, 1024);
+        assert_eq!(serve.token_window, Duration::from_secs(60));
+        assert_eq!(serve.token_poll, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn serve_mechanics_keys_layer_env_over_file_over_defaults() {
+        let file = json!({"serve": {
+            "max_body_bytes": 1024,
+            "log_tail_bytes": 512,
+            "stats_window": 8,
+            "default_completion_reserve": 256,
+            "token_window_secs": 30,
+            "token_poll_ms": 5
+        }});
+        let serve = decide_serve(None, Some(&file)).expect("the file values are valid");
+        assert_eq!(serve.max_body_bytes, 1024);
+        assert_eq!(serve.log_tail_bytes, 512);
+        assert_eq!(serve.stats_window, 8);
+        assert_eq!(serve.default_completion_reserve, 256);
+        assert_eq!(serve.token_window, Duration::from_secs(30));
+        assert_eq!(serve.token_poll, Duration::from_millis(5));
+        // Environment wins per field; untouched fields survive from the file.
+        let env = json!({"max_body_bytes": 2048});
+        let serve = decide_serve(Some(&env), Some(&file)).expect("the env value is valid");
+        assert_eq!(serve.max_body_bytes, 2048);
+        assert_eq!(serve.stats_window, 8);
+        // The bare env object shape works too, over the defaults.
+        let env = json!({"stats_window": 4});
+        let serve = decide_serve(Some(&env), None).expect("the env value is valid");
+        assert_eq!(serve.stats_window, 4);
+        assert_eq!(serve.max_body_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn serve_mechanics_refuse_a_set_but_invalid_value_with_a_named_error() {
+        // Zero, a negative number and a non-number are all refused, each
+        // message naming the offending key — never a silent fallback.
+        for (key, bad) in [
+            ("max_body_bytes", json!(0)),
+            ("max_body_bytes", json!("big")),
+            ("log_tail_bytes", json!(-1)),
+            ("stats_window", json!(0)),
+            ("default_completion_reserve", json!(0)),
+            ("token_window_secs", json!(0)),
+            ("token_poll_ms", json!(0)),
+            ("token_poll_ms", json!(null)),
+        ] {
+            let file = json!({"serve": {key: bad}});
+            let err = decide_serve(None, Some(&file)).unwrap_err();
+            assert!(err.contains(key), "{key}={bad}: {err}");
+        }
+        // The environment refuses the same way.
+        let env = json!({"max_body_bytes": 0});
+        let err = decide_serve(Some(&env), None).unwrap_err();
+        assert!(err.contains("max_body_bytes"), "{err}");
+    }
+
+    /// S4/T4 config drift: the adaptive controller's tunables (sampler
+    /// timeout, signal weights, reference points) join the `adaptive`
+    /// block with defaults equal to today's literals; invalid values are
+    /// refused with a named error.
+    #[test]
+    fn adaptive_tunables_default_to_the_historical_literals() {
+        let adaptive = AdaptiveConfig::default();
+        assert_eq!(adaptive.sampler_timeout_secs, 2);
+        assert_eq!(adaptive.signal_weights, [0.25, 0.2, 0.2, 0.2, 0.1, 0.05]);
+        assert!((adaptive.queue_wait_ref_ms - 5_000.0).abs() < f64::EPSILON);
+        assert!((adaptive.throughput_ref_tokens_per_s - 1_000.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn adaptive_tunables_layer_env_over_file_and_refuse_invalid_values() {
+        let file = json!({"limits": {"adaptive": {
+            "sampler_timeout_secs": 5,
+            "signal_weights": [0.5, 0.1, 0.1, 0.1, 0.1, 0.1],
+            "queue_wait_ref_ms": 2_000.0,
+            "throughput_ref_tokens_per_s": 500.0
+        }}});
+        let adaptive = decide_limits(None, Some(&file))
+            .expect("the file values are valid")
+            .adaptive;
+        assert_eq!(adaptive.sampler_timeout_secs, 5);
+        assert_eq!(adaptive.signal_weights, [0.5, 0.1, 0.1, 0.1, 0.1, 0.1]);
+        assert!((adaptive.queue_wait_ref_ms - 2_000.0).abs() < f64::EPSILON);
+        assert!((adaptive.throughput_ref_tokens_per_s - 500.0).abs() < f64::EPSILON);
+        // Environment wins per field.
+        let env = json!({"adaptive": {"sampler_timeout_secs": 1}});
+        let adaptive = decide_limits(Some(&env), Some(&file))
+            .expect("the env value is valid")
+            .adaptive;
+        assert_eq!(adaptive.sampler_timeout_secs, 1);
+        assert_eq!(adaptive.queue_wait_ref_ms, 2_000.0);
+
+        // A set-but-invalid value is refused, naming the key.
+        for (bad, key) in [
+            (json!({"sampler_timeout_secs": 0}), "sampler_timeout_secs"),
+            (
+                json!({"sampler_timeout_secs": "soon"}),
+                "sampler_timeout_secs",
+            ),
+            (
+                json!({"signal_weights": [0.1, 0.1, 0.1, 0.1, 0.1]}),
+                "signal_weights",
+            ),
+            (
+                json!({"signal_weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}),
+                "signal_weights",
+            ),
+            (
+                json!({"signal_weights": [-0.1, 0.2, 0.2, 0.2, 0.1, 0.05]}),
+                "signal_weights",
+            ),
+            (json!({"signal_weights": "heavy"}), "signal_weights"),
+            (json!({"queue_wait_ref_ms": 0}), "queue_wait_ref_ms"),
+            (
+                json!({"throughput_ref_tokens_per_s": -1.0}),
+                "throughput_ref_tokens_per_s",
+            ),
+        ] {
+            let file = json!({"limits": {"adaptive": bad}});
+            let err = decide_limits(None, Some(&file)).unwrap_err();
+            assert!(err.contains(key), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn adaptive_tunable_validation_names_the_offending_key() {
+        let adaptive = AdaptiveConfig {
+            sampler_timeout_secs: 0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("sampler_timeout_secs"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            signal_weights: [0.0; 6],
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("signal_weights"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            queue_wait_ref_ms: 0.0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("queue_wait_ref_ms"), "{err}");
+
+        let adaptive = AdaptiveConfig {
+            throughput_ref_tokens_per_s: 0.0,
+            ..AdaptiveConfig::default()
+        };
+        let err = adaptive.validate().unwrap_err();
+        assert!(err.contains("throughput_ref_tokens_per_s"), "{err}");
+    }
+
     #[test]
     fn serve_read_timeout_layers_like_the_rest_and_zero_disables() {
         // Default: unset, the historical "wait indefinitely".
         assert_eq!(ServeConfig::default().read_timeout, None);
         let file = json!({"serve": {"read_timeout_secs": 30}});
         assert_eq!(
-            decide_serve(None, Some(&file)).read_timeout,
+            decide_serve(None, Some(&file)).unwrap().read_timeout,
             Some(Duration::from_secs(30))
         );
         // Environment wins per field.
         let env = json!({"serve": {"read_timeout_secs": 5}});
         assert_eq!(
-            decide_serve(Some(&env), Some(&file)).read_timeout,
+            decide_serve(Some(&env), Some(&file)).unwrap().read_timeout,
             Some(Duration::from_secs(5))
         );
         // Zero turns the bound back off.
         let env = json!({"read_timeout_secs": 0});
-        assert_eq!(decide_serve(Some(&env), Some(&file)).read_timeout, None);
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file)).unwrap().read_timeout,
+            None
+        );
     }
 }

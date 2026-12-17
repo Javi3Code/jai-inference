@@ -177,7 +177,9 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `images`, `caller`,
 `rejected`, `usage_seen`, `upstream_error`, `stream_interrupted`).
 `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it (default 64 MiB): past the bound the
-file rotates to `<path>.1`. Unset records nothing. `cached_tokens` is the
+file rotates to `<path>.1`. A value that is set but not a positive integer
+stops the process with a message naming the variable — a typo never quietly
+becomes the package default (audit #8). Unset records nothing. `cached_tokens` is the
 upstream's own cached-token count, a **subset** of `prompt_tokens`, never an
 addition to it, and absent — never zero — when the answer did not report it.
 `reasoning_tokens` is the upstream's reasoning-token count
@@ -185,6 +187,37 @@ addition to it, and absent — never zero — when the answer did not report it.
 `completion_tokens`, and absent — never zero — when the answer did not report
 it; nan's upstream may not emit it, so its absence is the normal case.
 Nothing is cached by this proxy.
+
+## Sweep and capture limits
+
+The relay bounds its own memory in two ways, both configurable through the
+`NAN_PROXY_*` environment (S4/T4 config drift; the defaults are the
+historical literals, so an unconfigured relay behaves identically):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NAN_PROXY_SWEEP_INTERVAL` | `10m` | how often the idle-caller sweep runs (Go duration, e.g. `30s`, `1h`) |
+| `NAN_PROXY_SWEEP_MAX_IDLE` | `1h` | how quiet a caller must be before the sweep evicts its bucket |
+| `NAN_PROXY_CAPTURE_LIMIT` | `16384` (16 KiB) | the telemetry capture bound: the request prefix and response tail kept per request for the usage record |
+
+A value that is set but unreadable or non-positive stops the process with a
+message naming the variable, never a silent fallback: a zero sweep interval
+would spin and a zero idle bound would evict every caller the moment it went
+quiet. The startup line states the sweep in force
+(`sweeping idle callers every <interval> (max idle <idle>)`).
+
+Raising or lowering the relay without code changes is an environment edit and
+a restart — the same "fine adapter" deal omlx's config keys give:
+
+```bash
+# Tighter memory bounds and a smaller capture for a quiet deployment:
+NAN_PROXY_SWEEP_INTERVAL=5m \
+NAN_PROXY_SWEEP_MAX_IDLE=30m \
+NAN_PROXY_CAPTURE_LIMIT=8192 \
+NAN_PROXY_USAGE_LOG=/var/log/nan-proxy/usage.jsonl \
+NAN_PROXY_USAGE_LOG_MAX_BYTES=16777216 \
+  ./bin/nan-proxy --gates gates.json
+```
 
 ## Metrics
 

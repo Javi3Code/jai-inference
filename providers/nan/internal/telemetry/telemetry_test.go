@@ -793,3 +793,35 @@ func TestLogRotatesInsteadOfGrowingForever(t *testing.T) {
 		}
 	}
 }
+
+// TestSetCaptureLimitOverridesTheDefaultBound: the capture bound the relay
+// gets without stating one (NewCapture(0)) follows the process-wide
+// override NAN_PROXY_CAPTURE_LIMIT sets at startup; an explicitly stated
+// bound always wins. A non-positive value clears the override, back to the
+// package default.
+func TestSetCaptureLimitOverridesTheDefaultBound(t *testing.T) {
+	// The default bound is the historical literal: 16 KiB.
+	capture := NewCapture(0)
+	if capture.limit != 16*1024 {
+		t.Fatalf("the default bound must be 16 KiB, got %d", capture.limit)
+	}
+
+	SetCaptureLimit(8)
+	t.Cleanup(func() { SetCaptureLimit(0) })
+	capture = NewCapture(0)
+	if capture.limit != 8 {
+		t.Fatalf("the override must bound NewCapture(0), got %d", capture.limit)
+	}
+	// An explicitly stated bound ignores the override.
+	capture = NewCapture(64)
+	if capture.limit != 64 {
+		t.Fatalf("a stated bound must win over the override, got %d", capture.limit)
+	}
+
+	// A non-positive value clears the override: back to the default.
+	SetCaptureLimit(0)
+	capture = NewCapture(0)
+	if capture.limit != 16*1024 {
+		t.Fatalf("clearing the override must restore the default, got %d", capture.limit)
+	}
+}

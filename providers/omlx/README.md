@@ -261,7 +261,7 @@ section in `/stats`).
   (default 5) and a non-blocking claim, so at most one sample runs at a
   time. The due tick per interval runs the sampler on the triggering
   thread — it spawns the OS_monitor binary and polls it for up to
-  `SAMPLER_TIMEOUT` (2 s) — so at most one admission or `/stats` scrape
+  `adaptive.sampler_timeout_secs` (default 2 s) — so at most one admission or `/stats` scrape
   per interval can be delayed by up to ~2 s. This cost exists only when
   the controller is enabled (default off), and an unknown sampler result
   leaves pressure unknown and the controller inert. The sampler shells
@@ -295,6 +295,50 @@ section in `/stats`).
 | `concurrency_decrease_factor` | `0.75` | multiplicative-decrease factor, `(0.0, 1.0]` |
 | `pause_rpm` | `1` | the small RPM floor the pause sets |
 | `sampler_bin` | none | the OS_monitor app the sampler shells out to; `OMLX_OS_MONITOR_BIN` overrides when unset; with neither, the sampler is unavailable and the controller stays inert |
+| `sampler_timeout_secs` | `2` | how long one sampler call may block the control loop before it is killed |
+| `signal_weights` | `[0.25, 0.2, 0.2, 0.2, 0.1, 0.05]` | the weight of each signal in the score, in gpu, vram, memory, occupancy, queue, throughput order; six non-negative numbers with at least one positive (they need not sum to 1.0 — the score renormalizes over the signals present) |
+| `queue_wait_ref_ms` | `5000` | the oldest parked waiter (ms) that maps onto full queue pressure |
+| `throughput_ref_tokens_per_s` | `1000` | the completion tokens per second that maps onto full throughput pressure |
+
+A set-but-invalid value on any of the four tunables (`sampler_timeout_secs`,
+`signal_weights`, `queue_wait_ref_ms`, `throughput_ref_tokens_per_s`) is
+refused at startup with an error naming the key, never silently defaulted;
+the pre-existing keys keep the layer's historical style (an out-of-range
+value is ignored, the default kept).
+
+#### Raising or lowering an adapter without code changes
+
+Every tunable above is a config key: a "fine adapter" — tighter limits, a
+faster or slower controller, different reference points — is a config file
+edit, never a rebuild. A minimal example that lowers the concurrency and
+RPM caps, enables the controller with a 2 s sampler budget and more
+sensitive references, and shrinks the request-body cap:
+
+```json
+{
+  "base_url": "http://127.0.0.1:8000/v1",
+  "api_key_from": "~/.omlx/settings.json#/auth/api_key",
+  "model": "<the model id OMLX serves>",
+  "limits": {
+    "max_concurrent": 8,
+    "max_requests_per_minute": 30,
+    "adaptive": {
+      "enabled": true,
+      "sampler_bin": "/path/to/OSMonitorApp",
+      "sampler_timeout_secs": 2,
+      "queue_wait_ref_ms": 2000,
+      "throughput_ref_tokens_per_s": 500
+    }
+  },
+  "serve": {
+    "max_body_bytes": 16777216,
+    "stats_window": 128
+  }
+}
+```
+
+The same keys ride `OMLX_LIMITS_JSON` / `OMLX_SERVE_JSON` for a per-run
+override (the environment wins per field over the file).
 
 ### Admin control endpoints
 
@@ -406,7 +450,7 @@ fills `model` only if the server answers.
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
 | `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unbounded), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
-| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound) |
+| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window). A set-but-invalid value on any of the six is refused at startup with an error naming the key, never silently defaulted |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,
 a key and a model:

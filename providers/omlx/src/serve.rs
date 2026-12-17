@@ -116,6 +116,14 @@ body) exceeds the cap is refused with 400 before the lease and the
 upstream, and a request carrying max_tokens past the remaining context
 (cap - prompt estimate) is forwarded with max_tokens clamped to it,
 never below 1.
+The proxy mechanics are config keys, not literals: the request-body cap,
+the response tail, the /stats window, the completion reserve and the
+token window/poll live under `serve` in the config file or
+OMLX_SERVE_JSON, and the controller's tunables (sampler timeout, signal
+weights, reference points) under `limits.adaptive` in the config file or
+OMLX_LIMITS_JSON. The defaults are the values stated above, so an
+unconfigured proxy behaves identically; a set-but-invalid value on any
+new key is refused at startup naming the key.
 `serve.max_connections` (config file or OMLX_SERVE_JSON, default unset)
 bounds the concurrent connections the proxy accepts: beyond it a
 connection is answered 503 in the overload shape instead of spawning
@@ -165,23 +173,12 @@ and release the adaptive controller's floor (enabled controllers only).
 Every response reports the resulting effective state.
 ";
 
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// How much of a response stream to keep in memory for the best-effort
-/// usage extraction of the request log and the tok/s estimate. The usage
-/// block rides the final chunk, so a tail is enough — the stream itself is
-/// never buffered.
-const LOG_TAIL_BYTES: usize = 32 * 1024;
-/// Bounded recent window of per-request observability samples behind /stats.
-const STATS_WINDOW: usize = 64;
-/// Completion tokens reserved when the request carries no `max_tokens`.
-/// The fallback is deliberately generous: under-reserving would let a
-/// heavy turn through uncharged, while over-reserving only costs a short
-/// wait that the settle refunds.
-const DEFAULT_COMPLETION_RESERVE: u64 = 1024;
-/// Width of the sliding token budget window: one minute, like RPM.
-const TOKEN_WINDOW: Duration = Duration::from_secs(60);
-/// How often a blocked admission re-checks the token window.
-const TOKEN_POLL: Duration = Duration::from_millis(25);
+// The serve mechanics (S4/T4 config drift): the body cap, the response
+// tail, the /stats window, the completion reserve and the token timings
+// live in `serve` in the config file or `OMLX_SERVE_JSON`
+// (`config::ServeConfig`); the adaptive controller's tunables live in the
+// `limits.adaptive` block. The defaults equal the historical literals, so
+// an unconfigured proxy behaves byte-identically.
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut port: Option<u16> = None;
@@ -234,11 +231,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map_err(|err| format!("cannot start the proxy: {err}"))?,
     ));
     // Token-aware admission is opt-in: a budget only exists when the limits
-    // name one (OMLX_LIMITS_JSON > config file > default disabled).
-    let token_budget = config
-        .limits
-        .max_tokens_per_minute
-        .map(|max| Arc::new(TokenBudget::new(max)));
+    // name one (OMLX_LIMITS_JSON > config file > default disabled). The
+    // window and the re-check poll are configured under `serve` (S4/T4).
+    let token_budget = config.limits.max_tokens_per_minute.map(|max| {
+        Arc::new(
+            TokenBudget::new(max).with_timings(config.serve.token_window, config.serve.token_poll),
+        )
+    });
     // The request log is best effort: a path that cannot be opened warns and
     // disables the log, it never keeps the proxy from serving. Without
     // `--request-log` the durable default applies (S2b): the usage/v1 source
@@ -295,7 +294,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         Some(Arc::new(AdaptiveController::new(
             &config.limits.adaptive,
-            Arc::new(OSMonitorSampler::new(sampler_bin)),
+            Arc::new(
+                OSMonitorSampler::new(sampler_bin).with_timeout(Duration::from_secs(
+                    config.limits.adaptive.sampler_timeout_secs,
+                )),
+            ),
             Arc::new(SystemClock),
             Arc::clone(&limiter),
         )))
@@ -303,7 +306,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None
     };
     let stats = Arc::new(
-        ProxyStats::new(token_budget.clone(), Arc::clone(&limiter)).with_adaptive(adaptive.clone()),
+        ProxyStats::new(token_budget.clone(), Arc::clone(&limiter))
+            .with_stats_window(config.serve.stats_window)
+            .with_adaptive(adaptive.clone()),
     );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -479,7 +484,7 @@ fn route(
         controller.tick(stats);
     }
 
-    let body = match read_request_body(&mut reader, &head) {
+    let body = match read_request_body(&mut reader, &head, config.serve.max_body_bytes) {
         Ok(body) => body,
         Err(failure) => {
             let _ = write_json_headers(
@@ -536,7 +541,11 @@ fn route(
     // waits are backpressure (blocking, never a rejection), and the
     // queue-wait header reports their sum.
     let admission_start = Instant::now();
-    let mut admission = TokenAdmission::new(token_budget, body.as_deref());
+    let mut admission = TokenAdmission::new(
+        token_budget,
+        body.as_deref(),
+        config.serve.default_completion_reserve,
+    );
     let _lease = match acquire_lease(limiter) {
         Ok(lease) => lease,
         Err(refusal) => {
@@ -615,8 +624,8 @@ fn route(
         writer.write_all(chunk)?;
         writer.flush()?;
         tail.extend_from_slice(chunk);
-        if tail.len() > LOG_TAIL_BYTES {
-            let excess = tail.len() - LOG_TAIL_BYTES;
+        if tail.len() > config.serve.log_tail_bytes {
+            let excess = tail.len() - config.serve.log_tail_bytes;
             tail.drain(..excess);
         }
         Ok(())
@@ -710,7 +719,7 @@ fn handle_admin(
         let _ = write_json(client, 405, &json!({"error": {"message": message}}));
         return Err(message);
     }
-    let body = match read_request_body(reader, head) {
+    let body = match read_request_body(reader, head, config.serve.max_body_bytes) {
         Ok(body) => body,
         Err(failure) => {
             let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
@@ -956,6 +965,11 @@ struct ProxyStats {
     cumulative_reasoning_tokens: AtomicU64,
     cumulative_cached_tokens: AtomicU64,
     window: Mutex<VecDeque<RequestSample>>,
+    /// The size of the bounded recent window (S4/T4 config drift): the
+    /// default equals the historical literal, `serve.stats_window` replaces
+    /// it. The deque is allocated at the default; a configured window
+    /// evicts at the configured size regardless of the allocation hint.
+    stats_window: usize,
     /// The adaptive overload controller (S4/T4), when opted in. `None`
     /// (the default) keeps the proxy byte-identical to a build without it:
     /// no sampling, no limit adaptation, no `adaptive` section in /stats.
@@ -975,7 +989,8 @@ impl ProxyStats {
             cumulative_completion_tokens: AtomicU64::new(0),
             cumulative_reasoning_tokens: AtomicU64::new(0),
             cumulative_cached_tokens: AtomicU64::new(0),
-            window: Mutex::new(VecDeque::with_capacity(STATS_WINDOW)),
+            window: Mutex::new(VecDeque::with_capacity(config::DEFAULT_STATS_WINDOW)),
+            stats_window: config::DEFAULT_STATS_WINDOW,
             adaptive: None,
         }
     }
@@ -985,6 +1000,14 @@ impl ProxyStats {
     /// attached; every pre-existing field keeps its own value.
     fn with_adaptive(mut self, adaptive: Option<Arc<AdaptiveController>>) -> Self {
         self.adaptive = adaptive;
+        self
+    }
+
+    /// Set the size of the bounded recent window (S4/T4 config drift):
+    /// the default equals the historical literal, the configured value
+    /// replaces it. At least 1; the layer refuses 0 before it gets here.
+    fn with_stats_window(mut self, stats_window: usize) -> Self {
+        self.stats_window = stats_window;
         self
     }
 
@@ -1014,7 +1037,7 @@ impl ProxyStats {
 
     fn record(&self, sample: RequestSample) {
         if let Ok(mut window) = self.window.lock() {
-            if window.len() == STATS_WINDOW {
+            if window.len() == self.stats_window {
                 window.pop_front();
             }
             window.push_back(sample);
@@ -1155,7 +1178,8 @@ impl ProxyStats {
 // every admission and every /stats scrape, gated by `interval_secs` and a
 // non-blocking claim, so at most one sample runs at a time. The due tick
 // per interval runs the sampler on the triggering thread — spawning the
-// binary and polling it up to SAMPLER_TIMEOUT (2 s) — so at most one
+// binary and polling it up to `adaptive.sampler_timeout_secs` (default 2 s)
+// — so at most one
 // admission or /stats scrape per interval can be delayed by up to ~2 s.
 // Opt-in (default off); an unknown sampler result leaves pressure unknown
 // and the controller inert. The sampler and the clock are injectable (S10):
@@ -1223,24 +1247,22 @@ impl Clock for SystemClock {
     }
 }
 
-/// How long one sampler call may block the control loop before it is
-/// killed. The OS_monitor snapshot prints once and exits immediately; this
-/// only bounds a hung binary.
-const SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// The default sampler: shells out to the OS_monitor app
 /// (`OSMonitorApp --system-stats --json`), parses the one-snapshot JSON
 /// (T1 schema) and returns it. Best-effort by contract: any failure —
 /// no binary configured, missing binary, non-zero exit, timeout,
 /// unparseable output, foreign schema — serves the cached last good
 /// reading (marked `stale`) or an all-unknown sample. Unknown is never
-/// zero pressure.
+/// zero pressure. The bounded wait for one call is `timeout` (S4/T4:
+/// `adaptive.sampler_timeout_secs`, default 2 s).
 struct OSMonitorSampler {
     /// The resolved binary pathname, or `None` when neither
     /// `adaptive.sampler_bin` nor `OMLX_OS_MONITOR_BIN` names one (advisory
     /// R1-002: no machine-specific default). `None` never spawns: every
     /// sample is unknown and the controller stays inert.
     bin: Option<String>,
+    /// The bounded wait for one sampler call (S4/T4 config drift).
+    timeout: Duration,
     last_good: Mutex<Option<PressureSample>>,
 }
 
@@ -1248,8 +1270,15 @@ impl OSMonitorSampler {
     fn new(bin: Option<String>) -> Self {
         Self {
             bin,
+            timeout: config::DEFAULT_SAMPLER_TIMEOUT,
             last_good: Mutex::new(None),
         }
+    }
+
+    /// Set the bounded wait for one sampler call (S4/T4 config drift).
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// One best-effort run: spawn, bounded wait, parse. `None` on any
@@ -1265,7 +1294,7 @@ impl OSMonitorSampler {
             .ok()?;
         // Bounded wait on the calling thread: poll until the deadline, then
         // kill. No helper thread, no unbounded block.
-        let deadline = Instant::now() + SAMPLER_TIMEOUT;
+        let deadline = Instant::now() + self.timeout;
         loop {
             match child.try_wait().ok()? {
                 Some(status) if status.success() => break,
@@ -1371,27 +1400,26 @@ struct PressureSignals {
     throughput: Option<f64>,
 }
 
-/// The weight of each signal in the score, in [`PressureSignals`] field
-/// order (gpu, vram, memory, occupancy, queue, throughput). They sum to
-/// 1.0; when a signal is unknown its weight is redistributed over the
-/// signals present.
-const SIGNAL_WEIGHTS: [f64; 6] = [0.25, 0.2, 0.2, 0.2, 0.1, 0.05];
-
-/// Reference points that map a raw reading onto [0,1]: the oldest parked
-/// waiter at 5 s is full queue pressure; 1000 completion tokens per second
-/// is full throughput pressure.
-const QUEUE_WAIT_REF_MS: f64 = 5_000.0;
-const THROUGHPUT_REF_TOKENS_PER_S: f64 = 1_000.0;
-
 /// Build the bounded signals from one host reading plus the proxy's own
 /// measurements (limiter occupancy, queue depth, token throughput). The
 /// queue is always measurable: an empty queue is a real 0.0, not unknown.
+///
+/// The references are the configured points (S4/T4) that map the raw
+/// readings onto [0,1]: the oldest parked waiter at `queue_wait_ref_ms`
+/// (`adaptive.queue_wait_ref_ms`, default 5 s) is full queue pressure;
+/// `throughput_ref_tokens_per_s` (`adaptive.throughput_ref_tokens_per_s`,
+/// default 1000) completion tokens per second is full throughput pressure.
+/// The score's weights (`adaptive.signal_weights`, default
+/// [0.25, 0.2, 0.2, 0.2, 0.1, 0.05] in gpu, vram, memory, occupancy, queue,
+/// throughput order) live with [`pressure_score`].
 fn pressure_signals(
     sample: &PressureSample,
     in_use: usize,
     max_concurrent: usize,
     oldest_wait_ms: Option<u64>,
     throughput: Option<f64>,
+    queue_wait_ref_ms: f64,
+    throughput_ref_tokens_per_s: f64,
 ) -> PressureSignals {
     let clamp01 = |value: f64| value.clamp(0.0, 1.0);
     // Memory pressure: the level (0 normal, 1 warn, 2 critical) maps onto
@@ -1418,15 +1446,18 @@ fn pressure_signals(
             Some(clamp01(in_use as f64 / max_concurrent as f64))
         },
         queue: Some(clamp01(
-            oldest_wait_ms.map(|ms| ms as f64).unwrap_or(0.0) / QUEUE_WAIT_REF_MS,
+            oldest_wait_ms.map(|ms| ms as f64).unwrap_or(0.0) / queue_wait_ref_ms,
         )),
-        throughput: throughput.map(|rate| clamp01(rate / THROUGHPUT_REF_TOKENS_PER_S)),
+        throughput: throughput.map(|rate| clamp01(rate / throughput_ref_tokens_per_s)),
     }
 }
 
 /// The weighted score over the signals present, or `None` when every
-/// signal is unknown — never zero.
-fn pressure_score(signals: &PressureSignals) -> Option<f64> {
+/// signal is unknown — never zero. The weights are the configured set
+/// (S4/T4: `adaptive.signal_weights`, default [0.25, 0.2, 0.2, 0.2, 0.1,
+/// 0.05] in gpu, vram, memory, occupancy, queue, throughput order); when a
+/// signal is unknown its weight is redistributed over the signals present.
+fn pressure_score(signals: &PressureSignals, weights: [f64; 6]) -> Option<f64> {
     let values = [
         signals.gpu,
         signals.vram,
@@ -1437,7 +1468,7 @@ fn pressure_score(signals: &PressureSignals) -> Option<f64> {
     ];
     let mut weighted = 0.0;
     let mut weight = 0.0;
-    for (value, slot) in values.iter().zip(SIGNAL_WEIGHTS) {
+    for (value, slot) in values.iter().zip(weights) {
         if let Some(value) = value {
             weighted += slot * value.clamp(0.0, 1.0);
             weight += slot;
@@ -1530,7 +1561,8 @@ impl AdaptiveController {
     /// scrape. Gated by the interval and a non-blocking claim: within the
     /// interval, or while another thread is already sampling, the call
     /// returns without doing anything. The due tick per interval runs the
-    /// sampler on the calling thread (up to SAMPLER_TIMEOUT, 2 s), so at
+    /// sampler on the calling thread (up to `adaptive.sampler_timeout_secs`,
+    /// default 2 s), so at
     /// most one admission or /stats scrape per interval can be delayed by
     /// up to ~2 s; opt-in, default off. A disabled controller is inert (S8).
     fn tick(&self, stats: &ProxyStats) {
@@ -1613,8 +1645,10 @@ impl AdaptiveController {
                 .oldest_wait
                 .map(|wait| wait.as_millis() as u64),
             throughput,
+            self.config.queue_wait_ref_ms,
+            self.config.throughput_ref_tokens_per_s,
         );
-        let Some(raw) = pressure_score(&signals) else {
+        let Some(raw) = pressure_score(&signals, self.config.signal_weights) else {
             return; // every signal unknown: no evidence
         };
         state.last_raw_score = Some(raw);
@@ -1804,6 +1838,12 @@ struct TokenBudget {
     /// (id, reserved at, charged tokens) of live reservations, oldest first.
     entries: Mutex<Vec<(u64, Instant, u64)>>,
     next_id: AtomicU64,
+    /// Width of the sliding budget window (S4/T4: `serve.token_window_secs`,
+    /// default one minute, like RPM).
+    window: Duration,
+    /// How often a blocked admission re-checks the window (S4/T4:
+    /// `serve.token_poll_ms`, default 25 ms).
+    poll: Duration,
 }
 
 impl TokenBudget {
@@ -1812,7 +1852,17 @@ impl TokenBudget {
             max_tokens_per_minute,
             entries: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
+            window: config::DEFAULT_TOKEN_WINDOW,
+            poll: config::DEFAULT_TOKEN_POLL,
         }
+    }
+
+    /// Set the window and the re-check poll (S4/T4 config drift); the
+    /// defaults equal the historical literals.
+    fn with_timings(mut self, window: Duration, poll: Duration) -> Self {
+        self.window = window;
+        self.poll = poll;
+        self
     }
 
     /// Block until `estimate` fits the sliding one-minute window, then
@@ -1830,7 +1880,7 @@ impl TokenBudget {
                 Err(_) => return None,
             };
             let now = Instant::now();
-            entries.retain(|(_, at, _)| now.duration_since(*at) < TOKEN_WINDOW);
+            entries.retain(|(_, at, _)| now.duration_since(*at) < self.window);
             let used: u64 = entries.iter().map(|(_, _, charged)| *charged).sum();
             if used + estimate <= self.max_tokens_per_minute as u64 {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1842,7 +1892,7 @@ impl TokenBudget {
                 });
             }
             drop(entries);
-            std::thread::sleep(TOKEN_POLL);
+            std::thread::sleep(self.poll);
         }
     }
 
@@ -1854,7 +1904,7 @@ impl TokenBudget {
         let now = Instant::now();
         entries
             .iter()
-            .filter(|(_, at, _)| now.duration_since(*at) < TOKEN_WINDOW)
+            .filter(|(_, at, _)| now.duration_since(*at) < self.window)
             .map(|(_, _, charged)| *charged)
             .sum()
     }
@@ -1906,11 +1956,12 @@ struct TokenAdmission<'a> {
 }
 
 impl<'a> TokenAdmission<'a> {
-    fn new(budget: Option<&'a TokenBudget>, body: Option<&[u8]>) -> Self {
+    fn new(budget: Option<&'a TokenBudget>, body: Option<&[u8]>, completion_reserve: u64) -> Self {
         let prompt_estimate = body
             .map(|body| heuristic_tokens(body.len() as u64))
             .unwrap_or(0);
-        let reservation = budget.and_then(|budget| budget.reserve(estimate_request_tokens(body)));
+        let reservation = budget
+            .and_then(|budget| budget.reserve(estimate_request_tokens(body, completion_reserve)));
         Self {
             reservation,
             prompt_estimate,
@@ -1929,25 +1980,27 @@ impl<'a> TokenAdmission<'a> {
 /// The token estimate one forwarded request reserves: the request body at
 /// ~4 bytes per token (the documented chars/4 heuristic — approximate by
 /// design, like the tok/s estimate) plus the request's `max_tokens` when
-/// it carries one, else DEFAULT_COMPLETION_RESERVE. A bodyless request
+/// it carries one, else `completion_reserve` (S4/T4:
+/// `serve.default_completion_reserve`, default 1024). A bodyless request
 /// (GET /models) carries no reservation: there is nothing to estimate.
 ///
 /// `max_tokens` is read by a targeted scan of the body — a body can be up to
-/// MAX_BODY_BYTES (64 MB) and a full JSON parse just to read one integer is
-/// wasted work. The scan falls back to the full parse only when it cannot
-/// answer (the key appears more than once at the top level — the server may
-/// honour the other occurrence — or a value is not a bare number); a scan
-/// that proves the key absent needs no parse at all. The fallback is bounded:
-/// the body is rejected with 413 above MAX_BODY_BYTES (64 MB) before it ever
-/// reaches here, so the parse can never exceed that cap.
-fn estimate_request_tokens(body: Option<&[u8]>) -> u64 {
+/// the configured body cap (`serve.max_body_bytes`, default 64 MB) and a
+/// full JSON parse just to read one integer is wasted work. The scan falls
+/// back to the full parse only when it cannot answer (the key appears more
+/// than once at the top level — the server may honour the other occurrence
+/// — or a value is not a bare number); a scan that proves the key absent
+/// needs no parse at all. The fallback is bounded: the body is rejected with
+/// 413 above the configured cap before it ever reaches here, so the parse
+/// can never exceed that cap.
+fn estimate_request_tokens(body: Option<&[u8]>, completion_reserve: u64) -> u64 {
     let Some(body) = body else { return 0 };
     let completion = match scan_max_tokens(body) {
         MaxTokensScan::Found(value) => Some(value),
         MaxTokensScan::Ambiguous => full_parse_max_tokens(body),
         MaxTokensScan::Absent => None,
     }
-    .unwrap_or(DEFAULT_COMPLETION_RESERVE);
+    .unwrap_or(completion_reserve);
     heuristic_tokens(body.len() as u64) + completion
 }
 
@@ -2467,9 +2520,12 @@ type ClientError = (u16, String);
 
 /// Read an inbound request body by `Content-Length`. Loopback clients (curl,
 /// SDKs) always send one; chunked uploads are refused rather than misparsed.
+/// `max_body` is the configured cap (S4/T4: `serve.max_body_bytes`); a body
+/// beyond it is refused with 413.
 fn read_request_body<R: BufRead>(
     reader: &mut R,
     head: &http::RequestHead,
+    max_body: usize,
 ) -> Result<Option<Vec<u8>>, ClientError> {
     if let Some(encoding) = head.header("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
@@ -2487,10 +2543,10 @@ fn read_request_body<R: BufRead>(
     if length == 0 {
         return Ok(Some(Vec::new()));
     }
-    if length > MAX_BODY_BYTES {
+    if length > max_body {
         return Err((
             413,
-            format!("request body of {length} bytes exceeds the {MAX_BODY_BYTES}-byte limit"),
+            format!("request body of {length} bytes exceeds the {max_body}-byte limit"),
         ));
     }
     let mut buffer = vec![0u8; length];
@@ -2616,6 +2672,7 @@ impl Write for FlushWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_COMPLETION_RESERVE;
     use jai_inference_rate_limiter_adapter as adapter;
     use std::io::Read;
     use std::time::Duration;
@@ -3252,29 +3309,108 @@ mod tests {
         assert_eq!(budget.reserved(), 0);
     }
 
+    /// S4/T4 config drift: the completion reserve is a configured value,
+    /// not a literal — the estimate honours whatever reserve it is given,
+    /// and the default equals today's 1024.
+    #[test]
+    fn the_token_estimate_honours_a_configured_completion_reserve() {
+        let bare = br#"{"model":"m","messages":[{"role":"user","content":"aa"}]}"#;
+        // The default reserve keeps the historical estimate.
+        assert_eq!(
+            estimate_request_tokens(Some(bare), config::DEFAULT_COMPLETION_RESERVE),
+            bare.len() as u64 / 4 + 1024
+        );
+        // A configured reserve replaces the literal.
+        assert_eq!(
+            estimate_request_tokens(Some(bare), 4096),
+            bare.len() as u64 / 4 + 4096
+        );
+        // A bodyless request still carries no reservation.
+        assert_eq!(estimate_request_tokens(None, 4096), 0);
+    }
+
+    /// S4/T4 config drift: the /stats observation window is a configured
+    /// value — the window evicts at the configured size, and the default
+    /// equals today's 64.
+    #[test]
+    fn the_stats_window_evicts_at_the_configured_size() {
+        let stats = ProxyStats::new(None, Arc::new(limiter(4))).with_stats_window(2);
+        for _ in 0..5 {
+            stats.record(RequestSample {
+                ttft_ms: 1,
+                tok_s: None,
+            });
+        }
+        let snap = stats.snapshot();
+        assert_eq!(
+            snap["window"]["count"], 2,
+            "the window keeps the configured size"
+        );
+        // The default equals the historical literal.
+        let stats = ProxyStats::new(None, Arc::new(limiter(4)));
+        for _ in 0..70 {
+            stats.record(RequestSample {
+                ttft_ms: 1,
+                tok_s: None,
+            });
+        }
+        let snap = stats.snapshot();
+        assert_eq!(snap["window"]["count"], 64, "the default window is 64");
+    }
+
+    /// S4/T4 config drift: the pressure references and signal weights are
+    /// configured values — the scoring honours whatever refs and weights
+    /// it is given, and the defaults equal today's literals.
+    #[test]
+    fn the_pressure_scoring_honours_configured_references_and_weights() {
+        let sample = PressureSample {
+            gpu_utilization_percent: Some(50.0),
+            ..PressureSample::default()
+        };
+        // The queue reference maps the oldest wait onto [0,1]: 2500 ms at a
+        // 5000 ms reference is 0.5; at a 1000 ms reference it clamps to 1.0.
+        let signals = pressure_signals(&sample, 0, 8, Some(2_500), None, 5_000.0, 1_000.0);
+        assert!((signals.queue.expect("queue is measurable") - 0.5).abs() < 1e-9);
+        let signals = pressure_signals(&sample, 0, 8, Some(2_500), None, 1_000.0, 1_000.0);
+        assert!((signals.queue.expect("queue is measurable") - 1.0).abs() < 1e-9);
+        // The throughput reference: 500 tok/s at a 1000 tok/s reference is 0.5.
+        let signals = pressure_signals(&sample, 0, 8, None, Some(500.0), 5_000.0, 1_000.0);
+        assert!((signals.throughput.expect("throughput is measurable") - 0.5).abs() < 1e-9);
+        // A custom weight set scores accordingly: gpu-only with weight 1.0.
+        let signals = pressure_signals(&sample, 0, 8, None, None, 5_000.0, 1_000.0);
+        let score = pressure_score(&signals, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .expect("a score with a signal present");
+        assert!((score - 0.5).abs() < 1e-9, "score was {score}");
+        // The default weights equal the historical literal.
+        assert_eq!(
+            AdaptiveConfig::default().signal_weights,
+            [0.25, 0.2, 0.2, 0.2, 0.1, 0.05]
+        );
+    }
+
     #[test]
     fn the_token_estimate_is_chars_over_four_plus_max_tokens() {
         // Body at ~4 bytes per token plus the request's max_tokens.
         let body =
             br#"{"model":"m","messages":[{"role":"user","content":"aaaa"}],"max_tokens":64}"#;
         assert_eq!(
-            estimate_request_tokens(Some(body)),
+            estimate_request_tokens(Some(body), DEFAULT_COMPLETION_RESERVE),
             body.len() as u64 / 4 + 64
         );
         // No max_tokens: the documented fallback.
         let bare = br#"{"model":"m","messages":[{"role":"user","content":"aa"}]}"#;
         assert_eq!(
-            estimate_request_tokens(Some(bare)),
+            estimate_request_tokens(Some(bare), DEFAULT_COMPLETION_RESERVE),
             bare.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
         // Unparseable body: still the chars/4 heuristic plus the fallback.
         let junk = b"not json";
         assert_eq!(
-            estimate_request_tokens(Some(junk)),
+            estimate_request_tokens(Some(junk), DEFAULT_COMPLETION_RESERVE),
             junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
         // A bodyless request (GET /models) carries no reservation.
-        assert_eq!(estimate_request_tokens(None), 0);
+        assert_eq!(estimate_request_tokens(None, DEFAULT_COMPLETION_RESERVE), 0);
     }
 
     #[test]
@@ -3286,14 +3422,14 @@ mod tests {
             format!(r#"{{"model":"m","messages":["{filler}"],"max_tokens":64}}"#).into_bytes();
         assert_eq!(scan_max_tokens(&body), MaxTokensScan::Found(64));
         assert_eq!(
-            estimate_request_tokens(Some(&body)),
+            estimate_request_tokens(Some(&body), DEFAULT_COMPLETION_RESERVE),
             body.len() as u64 / 4 + 64
         );
         // The key absent anywhere: no parse, the documented fallback.
         let no_key = format!(r#"{{"model":"m","messages":["{filler}"]}}"#).into_bytes();
         assert_eq!(scan_max_tokens(&no_key), MaxTokensScan::Absent);
         assert_eq!(
-            estimate_request_tokens(Some(&no_key)),
+            estimate_request_tokens(Some(&no_key), DEFAULT_COMPLETION_RESERVE),
             no_key.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
         // Key present with a non-numeric value: ambiguous, the full parse
@@ -3301,29 +3437,29 @@ mod tests {
         let stringy = br#"{"max_tokens":"64"}"#;
         assert_eq!(scan_max_tokens(stringy), MaxTokensScan::Ambiguous);
         assert_eq!(
-            estimate_request_tokens(Some(stringy)),
+            estimate_request_tokens(Some(stringy), DEFAULT_COMPLETION_RESERVE),
             stringy.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
         // The key trapped inside a string value is not the key: the scan stays
         // out of strings, and the real top-level key still wins.
         let trapped = br#"{"messages":["\"max_tokens\": 99"],"max_tokens":8}"#;
         assert_eq!(
-            estimate_request_tokens(Some(trapped)),
+            estimate_request_tokens(Some(trapped), DEFAULT_COMPLETION_RESERVE),
             trapped.len() as u64 / 4 + 8
         );
         // A nested max_tokens (inside a tool schema) is not the top-level one.
         let nested = br#"{"tools":[{"function":{"parameters":{"max_tokens":5}}}],"max_tokens":7}"#;
         assert_eq!(
-            estimate_request_tokens(Some(nested)),
+            estimate_request_tokens(Some(nested), DEFAULT_COMPLETION_RESERVE),
             nested.len() as u64 / 4 + 7
         );
         // Junk: absent, the fallback, never a crash.
         let junk = b"not json";
         assert_eq!(
-            estimate_request_tokens(Some(junk)),
+            estimate_request_tokens(Some(junk), DEFAULT_COMPLETION_RESERVE),
             junk.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
-        assert_eq!(estimate_request_tokens(None), 0);
+        assert_eq!(estimate_request_tokens(None, DEFAULT_COMPLETION_RESERVE), 0);
     }
 
     #[test]
@@ -3333,7 +3469,7 @@ mod tests {
         // the larger one, not just the first.
         let body = br#"{"model":"m","messages":["a"],"max_tokens":64,"max_tokens":4096}"#;
         assert_eq!(
-            estimate_request_tokens(Some(body)),
+            estimate_request_tokens(Some(body), DEFAULT_COMPLETION_RESERVE),
             body.len() as u64 / 4 + 4096
         );
         // The mirrored order: the authoritative parse honours the last
@@ -3341,14 +3477,14 @@ mod tests {
         // the first occurrence's 4096.
         let mirrored = br#"{"model":"m","messages":["a"],"max_tokens":4096,"max_tokens":64}"#;
         assert_eq!(
-            estimate_request_tokens(Some(mirrored)),
+            estimate_request_tokens(Some(mirrored), DEFAULT_COMPLETION_RESERVE),
             mirrored.len() as u64 / 4 + 64
         );
         // A duplicate whose later value is not a bare number is still only
         // the full parse's call (it finds no integer, so the fallback stands).
         let stringy = br#"{"max_tokens":64,"max_tokens":"4096"}"#;
         assert_eq!(
-            estimate_request_tokens(Some(stringy)),
+            estimate_request_tokens(Some(stringy), DEFAULT_COMPLETION_RESERVE),
             stringy.len() as u64 / 4 + DEFAULT_COMPLETION_RESERVE
         );
     }
@@ -4270,9 +4406,12 @@ mod tests {
             8,
             Some(0),
             Some(0.0),
+            5_000.0,
+            1_000.0,
         );
         let expected = 0.25 * 0.8 + 0.2 * 0.5 + 0.2 * 1.0 + 0.2 * 0.5;
-        let score = pressure_score(&signals).expect("a score with signals present");
+        let score = pressure_score(&signals, AdaptiveConfig::default().signal_weights)
+            .expect("a score with signals present");
         assert!((score - expected).abs() < 1e-9, "score was {score}");
 
         // Nulls: only gpu (0.5), occupancy (2/8 -> 0.25) and the queue
@@ -4291,14 +4430,17 @@ mod tests {
             8,
             None,
             None,
+            5_000.0,
+            1_000.0,
         );
         let expected = (0.25 * 0.5 + 0.2 * 0.25 + 0.1 * 0.0) / (0.25 + 0.2 + 0.1);
-        let score = pressure_score(&signals).expect("a score with signals present");
+        let score = pressure_score(&signals, AdaptiveConfig::default().signal_weights)
+            .expect("a score with signals present");
         assert!((score - expected).abs() < 1e-9, "score was {score}");
 
         // Every signal unknown: no score, never zero pressure.
         let signals = PressureSignals::default();
-        assert!(pressure_score(&signals).is_none());
+        assert!(pressure_score(&signals, AdaptiveConfig::default().signal_weights).is_none());
 
         // Out-of-range inputs clamp into [0,1] instead of poisoning the score.
         let signals = pressure_signals(
@@ -4314,8 +4456,11 @@ mod tests {
             8,
             Some(99_999),
             Some(99_999.0),
+            5_000.0,
+            1_000.0,
         );
-        let score = pressure_score(&signals).expect("a score with signals present");
+        let score = pressure_score(&signals, AdaptiveConfig::default().signal_weights)
+            .expect("a score with signals present");
         assert!((0.0..=1.0).contains(&score), "score was {score}");
     }
 
@@ -4618,7 +4763,7 @@ mod tests {
         // The pressure word carries the signal when the level is null.
         let json = r#"{"schema":"osmonitor/system-stats","schema_version":1,"memory":{"pressure_level":null,"pressure":"critical"}}"#;
         let sample = parse_system_stats_json(json).expect("the schema parses");
-        let signals = pressure_signals(&sample, 0, 8, None, None);
+        let signals = pressure_signals(&sample, 0, 8, None, None, 5_000.0, 1_000.0);
         assert_eq!(
             signals.memory,
             Some(1.0),

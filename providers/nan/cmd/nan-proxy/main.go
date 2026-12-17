@@ -38,14 +38,28 @@ import (
 const (
 	defaultListen   = "127.0.0.1:8083"
 	defaultProvider = "nan"
-	sweepInterval   = 10 * time.Minute
-	sweepMaxIdle    = time.Hour
+	// defaultSweepInterval and defaultSweepMaxIdle are the historical sweep
+	// literals; NAN_PROXY_SWEEP_INTERVAL and NAN_PROXY_SWEEP_MAX_IDLE
+	// configure them (S4/T4 config drift). The defaults keep an unconfigured
+	// relay byte-identical.
+	defaultSweepInterval = 10 * time.Minute
+	defaultSweepMaxIdle  = time.Hour
+	// defaultCaptureLimit is the historical telemetry capture bound (16 KiB);
+	// NAN_PROXY_CAPTURE_LIMIT configures it.
+	defaultCaptureLimit = 16 * 1024
 	// allowNonLoopbackEnv is the explicit opt-in that admits a non-loopback
 	// --listen, named in the codebase's NAN_PROXY_* style and mirroring omlx's
 	// OMLX_ALLOW_INSECURE_BASE_URL: off by default, only an explicit
 	// affirmative value counts, and an unreadable value is refused, never
 	// silently honoured.
 	allowNonLoopbackEnv = "NAN_PROXY_ALLOW_NON_LOOPBACK_LISTEN"
+	// sweepIntervalEnv and sweepMaxIdleEnv configure the idle-caller sweep;
+	// captureLimitEnv bounds the telemetry capture. A value that is set but
+	// unreadable or non-positive stops the process (audit #8 discipline).
+	sweepIntervalEnv = "NAN_PROXY_SWEEP_INTERVAL"
+	sweepMaxIdleEnv  = "NAN_PROXY_SWEEP_MAX_IDLE"
+	captureLimitEnv  = "NAN_PROXY_CAPTURE_LIMIT"
+	usageLogMaxEnv   = "NAN_PROXY_USAGE_LOG_MAX_BYTES"
 )
 
 func main() {
@@ -132,12 +146,31 @@ func run(args []string, stdout io.Writer) error {
 	// (the default) records nothing and changes no behaviour.
 	var usageLog *telemetry.Logger
 	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" {
-		usageLog, err = telemetry.Open(path, usageLogMaxBytes())
+		maxBytes, err := usageLogMaxBytes()
+		if err != nil {
+			return err
+		}
+		usageLog, err = telemetry.Open(path, maxBytes)
 		if err != nil {
 			return fmt.Errorf("usage log %q is not writable: %w", path, err)
 		}
 		defer usageLog.Close()
 	}
+
+	// The sweep and the capture bound are configurable (S4/T4 config drift):
+	// the defaults are the historical literals, and a value that is set but
+	// unreadable or non-positive stops the process, never a silent fallback.
+	sweepInterval, sweepMaxIdle, err := sweepSettings()
+	if err != nil {
+		return err
+	}
+	capture, err := captureLimit()
+	if err != nil {
+		return err
+	}
+	// The capture bound the relay gets without stating one follows this
+	// override; the relay itself is untouched by the configuration.
+	telemetry.SetCaptureLimit(capture)
 
 	// The retry path and the two upstream timeouts are opt-in: unset keeps
 	// today's one-attempt, unbounded behaviour. A value that is set but
@@ -189,7 +222,7 @@ func run(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
 	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrUnset(responseHeaderTimeout), durationOrUnset(requestTimeout))
-	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine())
+	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine(sweepInterval, sweepMaxIdle))
 
 	server := &http.Server{Addr: *listen, Handler: adminGuard(mux), ReadHeaderTimeout: 10 * time.Second}
 	listener, err := net.Listen("tcp", *listen)
@@ -207,7 +240,7 @@ func run(args []string, stdout io.Writer) error {
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 	go watchReloads(ctx, hup, reloader.reload)
-	go sweep(service)
+	go sweep(service, sweepInterval, sweepMaxIdle)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -779,31 +812,74 @@ func sameAddress(listen, upstream string) bool {
 	return normalize(listen) == normalize(upstream)
 }
 
-func sweepLine() string {
-	return fmt.Sprintf("sweeping idle callers every %s (max idle %s)", sweepInterval, sweepMaxIdle)
+func sweepLine(interval, maxIdle time.Duration) string {
+	return fmt.Sprintf("sweeping idle callers every %s (max idle %s)", interval, maxIdle)
 }
 
 // sweep bounds the relay's own memory: one bucket per distinct caller, evicted
 // when it goes quiet. It is the same lifecycle the collector's limiter uses.
-func sweep(service *relay.Server) {
-	ticker := time.NewTicker(sweepInterval)
+// The interval and the idle bound are the configured values (S4/T4).
+func sweep(service *relay.Server, interval, maxIdle time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for range ticker.C {
-		service.Sweep(sweepMaxIdle)
+		service.Sweep(maxIdle)
 	}
 }
 
-// usageLogMaxBytes reads the optional cap on the usage log. Zero means the
-// package default: rotation keeps a quiet month from filling the disk, and the
-// cap is a size, never a loss of the record being written.
-func usageLogMaxBytes() int64 {
-	value := os.Getenv("NAN_PROXY_USAGE_LOG_MAX_BYTES")
+// sweepSettings reads the two sweep knobs. Unset takes the historical
+// literals; a value that is set but unreadable or non-positive stops the
+// process with a message naming the variable, never a silent fallback
+// (audit #8 discipline): a zero interval would spin and a zero idle bound
+// would evict every caller the moment it went quiet.
+func sweepSettings() (time.Duration, time.Duration, error) {
+	interval, err := positiveDurationEnv(sweepIntervalEnv, defaultSweepInterval)
+	if err != nil {
+		return 0, 0, err
+	}
+	maxIdle, err := positiveDurationEnv(sweepMaxIdleEnv, defaultSweepMaxIdle)
+	if err != nil {
+		return 0, 0, err
+	}
+	return interval, maxIdle, nil
+}
+
+// captureLimit reads the optional telemetry capture bound. Unset takes the
+// historical literal (16 KiB); a value that is set but not a positive
+// integer stops the process with a message naming the variable.
+func captureLimit() (int, error) {
+	return positiveEnv(captureLimitEnv, defaultCaptureLimit)
+}
+
+// positiveDurationEnv reads an optional duration that must be positive when
+// set; unset takes the fallback. A value that is set but unreadable or
+// non-positive stops the process, like every other stated limit.
+func positiveDurationEnv(name string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
 	if value == "" {
-		return 0
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s=%q is not a positive duration: a stated interval is a limit, never a guess", name, value)
+	}
+	return parsed, nil
+}
+
+// usageLogMaxBytes reads the optional cap on the usage log. Zero (unset) means
+// the package default: rotation keeps a quiet month from filling the disk, and
+// the cap is a size, never a loss of the record being written. A value that is
+// set but not a positive integer stops the process with an actionable message
+// naming the variable (audit #8): a typo must not quietly become the package
+// default.
+func usageLogMaxBytes() (int64, error) {
+	value := os.Getenv(usageLogMaxEnv)
+	if value == "" {
+		return 0, nil
 	}
 	bytes, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || bytes <= 0 {
-		return 0
+		return 0, fmt.Errorf("%s=%q is not a positive integer: a stated cap is a limit, never a guess; unset keeps the package default (%d bytes)", usageLogMaxEnv, value, telemetry.DefaultMaxBytes)
 	}
-	return bytes
+	return bytes, nil
 }

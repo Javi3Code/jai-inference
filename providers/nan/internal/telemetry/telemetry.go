@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -179,12 +180,45 @@ type Capture struct {
 }
 
 // NewCapture builds a capture with the given bound; a non-positive limit picks
-// the default 16 KiB.
+// the process-wide override set by SetCaptureLimit (NAN_PROXY_CAPTURE_LIMIT,
+// S4/T4 config drift), else the default 16 KiB.
 func NewCapture(limit int) *Capture {
 	if limit <= 0 {
-		limit = 16 * 1024
+		limit = effectiveCaptureLimit()
 	}
 	return &Capture{limit: limit}
+}
+
+// defaultCaptureLimit is the historical capture bound: the tail kept for the
+// usage extraction and the request prefix kept for the model field.
+const defaultCaptureLimit = 16 * 1024
+
+// captureLimitOverride is the process-wide bound NAN_PROXY_CAPTURE_LIMIT sets
+// at startup. Zero (the default) means no override: NewCapture(0) picks
+// defaultCaptureLimit. Atomic because the relay reads it per request while a
+// test may set and clear it.
+var captureLimitOverride atomic.Int64
+
+// SetCaptureLimit sets the process-wide capture bound NewCapture(0) picks when
+// the caller states no limit of its own (the relay forwards to
+// telemetry.NewCapture(0); the bound is a startup configuration, not a
+// per-request one). A non-positive value clears the override, back to the
+// package default. Call it once at startup, before serving.
+func SetCaptureLimit(limit int) {
+	if limit > 0 {
+		captureLimitOverride.Store(int64(limit))
+		return
+	}
+	captureLimitOverride.Store(0)
+}
+
+// effectiveCaptureLimit resolves the bound a non-positive request picks: the
+// override when set, else the package default.
+func effectiveCaptureLimit() int {
+	if override := captureLimitOverride.Load(); override > 0 {
+		return int(override)
+	}
+	return defaultCaptureLimit
 }
 
 // RequestBody tees the first limit bytes of the request. The upstream still
