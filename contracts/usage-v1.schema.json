@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "usage/v1",
+  "description": "One durable, append-only JSONL record per request, emitted by both proxies: omlx's request log and nan's telemetry log. The schema is the union of the two existing row shapes documented in docs/provider-contract.md section 5: the required keys are always part of the record's vocabulary, and the optional token breakdowns are present only when the upstream reported them. Absent means absent, never zero. `model` is NOT required: omlx emits it only when the request body parsed and named a model (providers/omlx/src/serve.rs:2531-2532, model_of at serve.rs:2556) and nan drops it when empty (providers/nan/internal/telemetry/telemetry.go:30, json:\"model,omitempty\") — a no-model row omits the key entirely, never carries null. Consumers MUST ignore keys this schema does not declare: each proxy's log MAY carry proxy-specific keys (omlx's wait_time_ms, nan's path, duration_ms, images, rejected, upstream_error, caller, stream_interrupted) that stay outside the standard.",
+  "type": "object",
+  "required": ["ts", "status", "usage_seen"],
+  "properties": {
+    "ts": {
+      "type": "string",
+      "description": "UTC RFC3339 timestamp of the request. omlx emits fixed microsecond precision (2026-02-10T12:34:56.123456Z) so identical same-second requests emit different lines; nan emits Go time.Time as RFC3339."
+    },
+    "model": {
+      "type": "string",
+      "description": "The model that served the request. Present when the proxy knows it; omitted when the request body or response did not name one (serve.rs:2531-2532, telemetry.go:30) — never invented, never null."
+    },
+    "status": {
+      "type": "integer",
+      "description": "HTTP status the proxy answered."
+    },
+    "usage_seen": {
+      "type": "boolean",
+      "description": "The record's honesty flag: true when the upstream response carried a usage block; false when it carried none, in which case the token keys stay absent and the consumer must not count the request's tokens."
+    },
+    "prompt_tokens": {
+      "type": "integer",
+      "description": "Prompt tokens the upstream usage block reported. Present only when usage_seen is true; absent when the stream carried no usage block, never 0."
+    },
+    "completion_tokens": {
+      "type": "integer",
+      "description": "Completion tokens the upstream usage block reported. Present only when usage_seen is true; absent when the stream carried no usage block, never 0."
+    },
+    "cached_tokens": {
+      "type": "integer",
+      "description": "Optional breakdown: how many prompt tokens the upstream served from its own prompt cache — a subset of prompt_tokens, never an extra count on top. Present only when the upstream reported it."
+    },
+    "reasoning_tokens": {
+      "type": "integer",
+      "description": "Optional breakdown: how many completion tokens the upstream reported as spent on reasoning — a subset of completion_tokens, never an extra count on top. Present only when the upstream reported it; nan's upstream may not expose it at all."
+    }
+  }
+}

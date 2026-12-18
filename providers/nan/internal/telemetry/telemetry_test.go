@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 // TestCaptureKeepsRequestBodyByteForByte pins the contract that matters most:
@@ -823,5 +825,119 @@ func TestSetCaptureLimitOverridesTheDefaultBound(t *testing.T) {
 	capture = NewCapture(0)
 	if capture.limit != 16*1024 {
 		t.Fatalf("clearing the override must restore the default, got %d", capture.limit)
+	}
+}
+
+// TestEmittedRecordsValidateAgainstTheSharedUsageSchema pins the contract
+// artifact: every line the telemetry log writes is a `usage/v1` record, and
+// contracts/usage-v1.schema.json is its machine-checkable form
+// (provider-contract §5). Validation uses encoding/json only — no schema
+// library. The fixture lives four levels up from the package directory
+// (providers/nan/internal/telemetry -> contracts/), located deterministically
+// relative to the test's cwd.
+func TestEmittedRecordsValidateAgainstTheSharedUsageSchema(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "..", "..", "contracts", "usage-v1.schema.json")
+	rawSchema, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("reading the shared usage/v1 schema failed: %v", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatalf("the shared usage/v1 schema is not valid JSON: %v", err)
+	}
+
+	// Real records the logger writes: one whose upstream usage block parsed
+	// (usage_seen=true, full breakdowns), one that carried none
+	// (usage_seen=false, token keys absent — never zero-invented), and the
+	// no-model shape: an empty Model omitempty-drops the key (telemetry.go:30),
+	// so the schema must accept a record with no model at all.
+	prompt, completion, cached, reasoning := 120, 64, 64, 48
+	promptOnly, completionOnly := 14, 8
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	records := []Record{
+		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: 200, DurationMillis: 40, Model: "glm5.3", PromptTokens: &prompt, CompletionTokens: &completion, CachedTokens: &cached, ReasoningTokens: &reasoning, UsageSeen: true},
+		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: 429, DurationMillis: 1, Model: "glm5.3"},
+		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: 200, DurationMillis: 33, PromptTokens: &promptOnly, CompletionTokens: &completionOnly, UsageSeen: true},
+		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: 502, DurationMillis: 2},
+	}
+	for _, record := range records {
+		if err := logger.Write(record); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("emitted line is not JSON: %v", err)
+		}
+		validateUsageV1Row(t, row, schema)
+	}
+}
+
+// validateUsageV1Row checks one emitted record against the shared schema:
+// every `required` key is present, and every declared property the record
+// carries has the declared type. An unknown declared type fails loudly — the
+// schema and the checker must not drift apart silently.
+func validateUsageV1Row(t *testing.T, row map[string]any, schema map[string]any) {
+	t.Helper()
+	required, ok := schema["required"].([]any)
+	if !ok {
+		t.Fatal("the schema declares no required list")
+	}
+	for _, key := range required {
+		name, ok := key.(string)
+		if !ok {
+			t.Fatal("required entries must be key names")
+		}
+		if _, present := row[name]; !present {
+			t.Fatalf("record is missing required key %s", name)
+		}
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("the schema declares no properties")
+	}
+	for name, decl := range properties {
+		value, present := row[name]
+		if !present {
+			continue
+		}
+		declMap, ok := decl.(map[string]any)
+		if !ok {
+			t.Fatalf("property %s is not an object", name)
+		}
+		declared, ok := declMap["type"].(string)
+		if !ok {
+			t.Fatalf("property %s declares no type", name)
+		}
+		switch declared {
+		case "string":
+			if _, ok := value.(string); !ok {
+				t.Fatalf("key %s: value %v does not match declared type %s", name, value, declared)
+			}
+		case "integer":
+			number, ok := value.(float64)
+			if !ok || number != math.Trunc(number) {
+				t.Fatalf("key %s: value %v does not match declared type %s", name, value, declared)
+			}
+		case "boolean":
+			if _, ok := value.(bool); !ok {
+				t.Fatalf("key %s: value %v does not match declared type %s", name, value, declared)
+			}
+		default:
+			t.Fatalf("unsupported declared type %s in the schema", declared)
+		}
 	}
 }

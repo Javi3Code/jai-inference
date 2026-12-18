@@ -3322,6 +3322,93 @@ mod tests {
     }
 
     #[test]
+    fn the_emitted_usage_v1_rows_validate_against_the_shared_contract_schema() {
+        // S3 (ontology-hardening T2): `contracts/usage-v1.schema.json` is the
+        // machine-checkable form of provider-contract §5, and both emitters'
+        // tests validate their real emitted rows against it so the schema and
+        // the two logs cannot drift. Validation uses serde_json only — the
+        // same facilities the request log itself uses, no new dependency.
+        let schema_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/usage-v1.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&schema_path)
+                .unwrap_or_else(|err| panic!("reading {}: {err}", schema_path.display())),
+        )
+        .expect("the shared usage/v1 schema is valid JSON");
+
+        // Two real rows from the request log: one whose upstream usage block
+        // parsed (usage_seen=true, full breakdowns) and one that carried none
+        // (usage_seen=false, token keys absent — never zero-invented).
+        // Plus the no-model shape: when the request body named no model the
+        // `model` key is simply absent (model_of -> None, request_log_row
+        // skips it, serve.rs:2531-2532) — the schema must accept it.
+        let rows = [
+            request_log_row(
+                Some("fake-small"),
+                200,
+                12,
+                Some(Usage {
+                    prompt_tokens: 1240,
+                    completion_tokens: 312,
+                    reasoning_tokens: 96,
+                    cached_tokens: 512,
+                }),
+            ),
+            request_log_row(Some("fake-small"), 502, 0, None),
+            request_log_row(
+                None,
+                200,
+                7,
+                Some(Usage {
+                    prompt_tokens: 14,
+                    completion_tokens: 8,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                }),
+            ),
+            request_log_row(None, 502, 0, None),
+        ];
+        for line in rows {
+            let row: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("one valid JSON line");
+            validate_usage_v1_row_against_schema(&row, &schema);
+        }
+    }
+
+    /// Checks one emitted `usage/v1` row against the shared schema: every
+    /// `required` key is present, and every declared property the row carries
+    /// has the declared type. An unknown declared type fails loudly — the
+    /// schema and the checker must not drift apart silently.
+    fn validate_usage_v1_row_against_schema(row: &serde_json::Value, schema: &serde_json::Value) {
+        let required = schema["required"]
+            .as_array()
+            .expect("the schema declares a required list");
+        for key in required {
+            let key = key.as_str().expect("required entries are key names");
+            assert!(row.get(key).is_some(), "row is missing required key {key}");
+        }
+        let properties = schema["properties"]
+            .as_object()
+            .expect("the schema declares properties");
+        for (key, decl) in properties {
+            let Some(value) = row.get(key) else { continue };
+            let declared = decl["type"]
+                .as_str()
+                .expect("each property declares a type");
+            let matches = match declared {
+                "string" => value.is_string(),
+                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                "boolean" => value.is_boolean(),
+                other => panic!("unsupported declared type {other} in the schema"),
+            };
+            assert!(
+                matches,
+                "key {key}: row value {value} does not match declared type {declared}"
+            );
+        }
+    }
+
+    #[test]
     fn the_request_log_defaults_under_omlx_and_the_flag_overrides_it() {
         // S2b: without --request-log the durable default resolves under
         // ~/.omlx, so the usage/v1 source exists without configuration.
