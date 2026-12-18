@@ -50,6 +50,26 @@ pub fn over_cap_message(model_id: &str, cap: u64, estimate: u64) -> String {
 }
 
 /// Clamp a capped model's top-level `max_tokens` to the remaining context
+/// (cap minus the prompt estimate), never below 1, from a body that is
+/// already parsed (S6: the serve request path parses the body once and the
+/// clamp decision reads from the same parse). `None` when the value carries
+/// no integer `max_tokens`, or the requested value already fits — the caller
+/// then forwards the body untouched. `Some(rewritten)` only when the clamp
+/// actually changes the value; the rewrite re-serializes `value` (key order
+/// may change), so it is reserved for capped models only. `value` is updated
+/// in place with the clamped value.
+pub fn clamp_body_max_tokens_value(value: &mut Value, cap: u64, estimate: u64) -> Option<Vec<u8>> {
+    let requested = value.get("max_tokens")?.as_u64()?;
+    let remaining = cap.saturating_sub(estimate).max(1);
+    if requested <= remaining {
+        return None;
+    }
+    let object = value.as_object_mut()?;
+    object.insert("max_tokens".to_string(), json!(remaining));
+    serde_json::to_vec(value).ok()
+}
+
+/// Clamp a capped model's top-level `max_tokens` to the remaining context
 /// (cap minus the prompt estimate), never below 1. `None` when the body is
 /// not parseable JSON, carries no integer `max_tokens`, or the requested
 /// value already fits — the caller then forwards the body untouched.
@@ -58,14 +78,7 @@ pub fn over_cap_message(model_id: &str, cap: u64, estimate: u64) -> String {
 /// for capped models only.
 pub fn clamp_body_max_tokens(body: &[u8], cap: u64, estimate: u64) -> Option<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
-    let requested = value.get("max_tokens")?.as_u64()?;
-    let remaining = cap.saturating_sub(estimate).max(1);
-    if requested <= remaining {
-        return None;
-    }
-    let object = value.as_object_mut()?;
-    object.insert("max_tokens".to_string(), json!(remaining));
-    serde_json::to_vec(&value).ok()
+    clamp_body_max_tokens_value(&mut value, cap, estimate)
 }
 
 #[cfg(test)]
@@ -130,5 +143,65 @@ mod tests {
         // Unparseable or non-integer max_tokens: untouched, never a panic.
         assert!(clamp_body_max_tokens(b"not json", 300_000, 0).is_none());
         assert!(clamp_body_max_tokens(br#"{"max_tokens":"big"}"#, 300_000, 0).is_none());
+    }
+
+    /// S6: the clamp decision reads from the request's one parse — the
+    /// parsed-value entry point (the serve request path) and the byte
+    /// entry point (the chat client) must agree on every case: same
+    /// None/Some decision, same rewritten bytes, and the parsed value
+    /// updated in place with the clamped value.
+    #[test]
+    fn the_clamp_decision_reads_the_parsed_value_and_matches_the_byte_entry_point() {
+        // Every case the byte entry point's contract names, plus the edges:
+        // no max_tokens, fits, exactly at the remaining context, over, the
+        // estimate at the cap, a non-integer value, a non-object root and a
+        // key alongside other members.
+        let cases: &[(&[u8], u64)] = &[
+            (br#"{"model":"qwen4"}"#, 299_000),
+            (br#"{"model":"qwen4","max_tokens":512}"#, 299_000),
+            (br#"{"model":"qwen4","max_tokens":1000}"#, 299_000),
+            (br#"{"model":"qwen4","max_tokens":1001}"#, 299_000),
+            (br#"{"model":"qwen4","max_tokens":300000}"#, 299_000),
+            (br#"{"model":"qwen4","max_tokens":5}"#, 300_000),
+            (br#"{"max_tokens":"big"}"#, 299_000),
+            (br#"[1,2,3]"#, 299_000),
+            (
+                br#"{"model":"qwen4","max_tokens":299000,"extra":1}"#,
+                299_000,
+            ),
+        ];
+        let mut clamped_cases = 0;
+        for (body, estimate) in cases {
+            // The byte entry point: parse, then clamp.
+            let by_bytes = clamp_body_max_tokens(body, 300_000, *estimate);
+            // The parsed entry point: the serve path's one parse.
+            let mut value: Value = serde_json::from_slice(body).expect("every case parses");
+            let by_value = clamp_body_max_tokens_value(&mut value, 300_000, *estimate);
+            assert_eq!(
+                by_bytes.is_some(),
+                by_value.is_some(),
+                "the clamp decision agrees for {body:?}"
+            );
+            if let Some(clamped) = &by_bytes {
+                clamped_cases += 1;
+                assert_eq!(
+                    Some(clamped.clone()),
+                    by_value,
+                    "the rewritten bytes agree for {body:?}"
+                );
+                // The parsed value carries the clamped value in place.
+                let clamped_value: Value =
+                    serde_json::from_slice(clamped).expect("the rewrite is valid JSON");
+                assert_eq!(
+                    value["max_tokens"], clamped_value["max_tokens"],
+                    "the parsed value holds the clamped max_tokens"
+                );
+            }
+        }
+        assert!(clamped_cases >= 3, "the cases exercise the rewrite path");
+        // An unparseable body never reaches the parsed entry point: the
+        // caller skips the clamp when the model is unknown (the byte entry
+        // point still answers None for it).
+        assert!(clamp_body_max_tokens(b"not json", 300_000, 0).is_none());
     }
 }

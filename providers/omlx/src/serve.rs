@@ -530,11 +530,27 @@ fn route(
         }
     };
 
+    // S6: one parse per request path — the model name, the token estimate
+    // and the clamp decision all read from this one parse of the body. An
+    // unparseable body has no parse: the model stays unknown (no model key
+    // in the log row, no context cap) and the token estimate falls back to
+    // the chars/4 scan, exactly as before.
+    let mut parsed: Option<serde_json::Value> = body
+        .as_deref()
+        .and_then(|body| serde_json::from_slice(body).ok());
     // The per-model context cap: a request for a capped model is refused
     // before the lease and the upstream when its prompt estimate exceeds
     // the cap, and its max_tokens is clamped to the remaining context. The
     // model id is read once here and reused for the request log below.
-    let model = model_of(body.as_deref());
+    let model = model_of_value(parsed.as_ref());
+    // S6: the token reservation estimate reads the same one parse — taken
+    // before the clamp below consumes it — so the budget honours the
+    // request as sent.
+    let reservation_estimate = parsed_estimate(
+        body.as_deref(),
+        parsed.as_ref(),
+        config.serve.default_completion_reserve,
+    );
     let mut forwarded: Option<Vec<u8>> = None;
     if let Some(model) = model.as_deref() {
         if let Some(cap) = context_cap::cap_for(model) {
@@ -549,8 +565,13 @@ fn route(
                 );
                 return Err(message);
             }
-            if let Some(body) = body.as_deref() {
-                if let Some(clamped) = context_cap::clamp_body_max_tokens(body, cap, estimate) {
+            // S6: the clamp decision reads from the same one parse; the
+            // parse is consumed here so nothing downstream can read a
+            // clamped value.
+            if let Some(mut value) = parsed.take() {
+                if let Some(clamped) =
+                    context_cap::clamp_body_max_tokens_value(&mut value, cap, estimate)
+                {
                     forwarded = Some(clamped);
                 }
             }
@@ -606,8 +627,10 @@ fn route(
     let admission_start = Instant::now();
     let mut admission = TokenAdmission::new(
         token_budget,
-        body.as_deref(),
-        config.serve.default_completion_reserve,
+        body.as_ref()
+            .map(|body| heuristic_tokens(body.len() as u64))
+            .unwrap_or(0),
+        reservation_estimate,
     );
     let _lease = match acquire_lease(limiter) {
         Ok(lease) => lease,
@@ -2240,12 +2263,17 @@ struct TokenAdmission<'a> {
 }
 
 impl<'a> TokenAdmission<'a> {
-    fn new(budget: Option<&'a TokenBudget>, body: Option<&[u8]>, completion_reserve: u64) -> Self {
-        let prompt_estimate = body
-            .map(|body| heuristic_tokens(body.len() as u64))
-            .unwrap_or(0);
-        let reservation = budget
-            .and_then(|budget| budget.reserve(estimate_request_tokens(body, completion_reserve)));
+    /// S6: the reservation estimate arrives precomputed — the request path
+    /// read it from the body's one parse before any clamp rewrite consumed
+    /// it — so the admission never re-reads the body. `prompt_estimate` is
+    /// the chars/4 body estimate the settlement adds the completion charge
+    /// to; a bodyless request carries 0.
+    fn new(
+        budget: Option<&'a TokenBudget>,
+        prompt_estimate: u64,
+        reservation_estimate: u64,
+    ) -> Self {
+        let reservation = budget.and_then(|budget| budget.reserve(reservation_estimate));
         Self {
             reservation,
             prompt_estimate,
@@ -2268,6 +2296,11 @@ impl<'a> TokenAdmission<'a> {
 /// `serve.default_completion_reserve`, default 1024). A bodyless request
 /// (GET /models) carries no reservation: there is nothing to estimate.
 ///
+/// S6: a parseable body never reaches this scan — the request path reads
+/// `max_tokens` from its one parse of the body ([`parsed_estimate`]) — this
+/// is the estimate for bodies without a parse (unparseable JSON), which the
+/// scan answers lexically.
+///
 /// `max_tokens` is read by a targeted scan of the body — a body can be up to
 /// the configured body cap (`serve.max_body_bytes`, default 64 MB) and a
 /// full JSON parse just to read one integer is wasted work. The scan falls
@@ -2286,6 +2319,30 @@ fn estimate_request_tokens(body: Option<&[u8]>, completion_reserve: u64) -> u64 
     }
     .unwrap_or(completion_reserve);
     heuristic_tokens(body.len() as u64) + completion
+}
+
+/// S6: the token estimate one forwarded request reserves, read from the
+/// request's one parse of the body: chars/4 over the body plus the request's
+/// top-level `max_tokens` when the parse carries one, else `completion_reserve`.
+/// A body without a parse — unparseable JSON — falls back to the chars/4
+/// scan, the estimate today's code gives it. A bodyless request (GET /models)
+/// carries no reservation: there is nothing to estimate.
+fn parsed_estimate(
+    body: Option<&[u8]>,
+    parsed: Option<&serde_json::Value>,
+    completion_reserve: u64,
+) -> u64 {
+    let Some(body) = body else { return 0 };
+    match parsed {
+        Some(value) => {
+            let completion = value
+                .get("max_tokens")
+                .and_then(|max| max.as_u64())
+                .unwrap_or(completion_reserve);
+            heuristic_tokens(body.len() as u64) + completion
+        }
+        None => estimate_request_tokens(Some(body), completion_reserve),
+    }
 }
 
 /// The authoritative reader, kept for the scan's ambiguous cases.
@@ -2716,11 +2773,25 @@ fn request_log_row(
     format!("{}\n", serde_json::Value::Object(row))
 }
 
+/// The model id of a parsed request body — a read-only peek, the body
+/// itself is forwarded untouched. S6: the serve request path parses the body
+/// once and reads the model from that parse. A body without a parse
+/// (unparseable), a non-object root or a non-string `model`: no model.
+fn model_of_value(value: Option<&serde_json::Value>) -> Option<String> {
+    value?.get("model")?.as_str().map(str::to_string)
+}
+
 /// The model id of a request body, for the log only — a read-only peek, the
 /// body itself is forwarded untouched. Unparseable or absent: no model key.
+/// S6: the request path no longer parses here — it reads the model from its
+/// one parse ([`model_of_value`]); this byte-level entry point pins the
+/// detection contract for the tests.
+#[cfg(test)]
 fn model_of(body: Option<&[u8]>) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body?).ok()?;
-    value.get("model")?.as_str().map(str::to_string)
+    model_of_value(
+        body.and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .as_ref(),
+    )
 }
 
 /// The bounded response tail (S3): keeps the last `capacity` bytes of the
@@ -3691,6 +3762,43 @@ mod tests {
         assert_eq!(model_of(None), None);
     }
 
+    /// S6: the serve request path reads the model from its one parse — the
+    /// parsed-value entry point answers exactly what the byte entry point
+    /// answers for every body shape the contract names, including the
+    /// unparseable and no-model cases the request log depends on.
+    #[test]
+    fn the_model_is_read_from_the_one_parse() {
+        // A string model: the id.
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":"fake-small"}"#).expect("valid JSON");
+        assert_eq!(model_of_value(Some(&value)).as_deref(), Some("fake-small"));
+        // A non-string model: no model.
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":42}"#).expect("valid JSON");
+        assert_eq!(model_of_value(Some(&value)), None);
+        // A non-object root: no model, never a panic.
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"["fake-small"]"#).expect("valid JSON");
+        assert_eq!(model_of_value(Some(&value)), None);
+        // A body without a parse (unparseable): no model.
+        assert_eq!(model_of_value(None), None);
+        // The byte entry point (the pin the tests keep) agrees on every
+        // shape — the one parse must never drift from it.
+        let bodies: &[Option<&[u8]>] = &[
+            Some(br#"{"model":"fake-small"}"#),
+            Some(br#"{"model":42}"#),
+            Some(br#"["fake-small"]"#),
+            Some(br#"{"model":null}"#),
+            Some(b"not json"),
+            None,
+        ];
+        for body in bodies.iter().copied() {
+            let parsed =
+                body.and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
+            assert_eq!(model_of(body), model_of_value(parsed.as_ref()));
+        }
+    }
+
     #[test]
     fn the_log_row_carries_no_body_content() {
         let line = request_log_row(
@@ -4465,6 +4573,74 @@ mod tests {
         );
     }
 
+    /// S6: the token estimate one forwarded request reserves reads the
+    /// request's one parse of the body — the model name, the estimate and
+    /// the clamp decision all come from the same parse — so the estimate
+    /// never re-reads the body: chars/4 plus the parsed top-level
+    /// `max_tokens`, or the completion reserve when the parse carries none.
+    #[test]
+    fn the_token_estimate_reads_the_max_tokens_from_the_one_parse() {
+        let reserve = DEFAULT_COMPLETION_RESERVE;
+        // A parsed body carrying a top-level max_tokens: chars/4 plus it.
+        let body =
+            br#"{"model":"m","messages":[{"role":"user","content":"aaaa"}],"max_tokens":64}"#;
+        let parsed: serde_json::Value = serde_json::from_slice(body).expect("valid JSON");
+        assert_eq!(
+            parsed_estimate(Some(body), Some(&parsed), reserve),
+            body.len() as u64 / 4 + 64
+        );
+        // A parsed body without max_tokens: the documented fallback.
+        let bare = br#"{"model":"m","messages":[{"role":"user","content":"aa"}]}"#;
+        let parsed: serde_json::Value = serde_json::from_slice(bare).expect("valid JSON");
+        assert_eq!(
+            parsed_estimate(Some(bare), Some(&parsed), reserve),
+            bare.len() as u64 / 4 + reserve
+        );
+        // A configured reserve replaces the literal.
+        assert_eq!(
+            parsed_estimate(Some(bare), Some(&parsed), 4096),
+            bare.len() as u64 / 4 + 4096
+        );
+        // A duplicated max_tokens: the parse honours the last occurrence, so
+        // the estimate matches it exactly (never under-reserves the first).
+        let duplicated = br#"{"model":"m","messages":["a"],"max_tokens":64,"max_tokens":4096}"#;
+        let parsed: serde_json::Value = serde_json::from_slice(duplicated).expect("valid JSON");
+        assert_eq!(
+            parsed_estimate(Some(duplicated), Some(&parsed), reserve),
+            duplicated.len() as u64 / 4 + 4096
+        );
+        // A non-integer max_tokens: no integer in the parse, the fallback.
+        let stringy = br#"{"max_tokens":"64"}"#;
+        let parsed: serde_json::Value = serde_json::from_slice(stringy).expect("valid JSON");
+        assert_eq!(
+            parsed_estimate(Some(stringy), Some(&parsed), reserve),
+            stringy.len() as u64 / 4 + reserve
+        );
+        // A nested max_tokens is not the top-level one: the parse finds none.
+        let nested = br#"{"tools":[{"function":{"parameters":{"max_tokens":5}}}],"max_tokens":7}"#;
+        let parsed: serde_json::Value = serde_json::from_slice(nested).expect("valid JSON");
+        assert_eq!(
+            parsed_estimate(Some(nested), Some(&parsed), reserve),
+            nested.len() as u64 / 4 + 7
+        );
+        // An unparseable body has no parse: the chars/4 scan answers it,
+        // exactly as the estimate always did for it.
+        let junk = b"not json";
+        assert_eq!(
+            parsed_estimate(Some(junk), None, reserve),
+            junk.len() as u64 / 4 + reserve
+        );
+        // The scan fallback keeps the lexical max_tokens an unparseable body
+        // carries — the estimate today's code gives it.
+        let lexical = br#"{"max_tokens": 4096} trailing junk"#;
+        assert_eq!(
+            parsed_estimate(Some(lexical), None, reserve),
+            lexical.len() as u64 / 4 + 4096
+        );
+        // A bodyless request (GET /models) carries no reservation.
+        assert_eq!(parsed_estimate(None, None, reserve), 0);
+    }
+
     #[test]
     fn the_request_line_rejects_control_bytes_spaces_and_bad_methods() {
         assert!(validate_request_line("POST", "/v1/chat/completions?x=1&a=b%20~a_b-c.d").is_ok());
@@ -4869,6 +5045,165 @@ mod tests {
         );
         let _ = client.flush();
         read_response(client)
+    }
+
+    /// A stub upstream answering every request with `{"ok":true}` and
+    /// recording each request body it received, in order (S6: the request
+    /// path tests assert what was forwarded).
+    fn start_recording_stub() -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+        let port = listener.local_addr().expect("the stub port").port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                    let mut line = String::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                    let _ = tx.send(String::from_utf8_lossy(&body).to_string());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                          Content-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    /// Runs one request through the real request path: `route` on a server
+    /// stream with the given request log attached, the body posted from the
+    /// client side, the response read and the route thread joined.
+    fn route_once(
+        stub_port: u16,
+        log_path: &Path,
+        body: &str,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let config = test_config(stub_port);
+        let limiter = limiter(2);
+        let stats = Arc::new(proxy_stats(2, None));
+        let log = RequestLog::open(log_path).expect("the log opens");
+        let (mut client, server) = client_pair();
+        let route_limiter = Arc::new(limiter);
+        let route_stats = Arc::clone(&stats);
+        let handle = std::thread::spawn(move || {
+            let mut server = server;
+            route(
+                &mut server,
+                &config,
+                &route_limiter,
+                Some(&log),
+                &route_stats,
+                None,
+                None,
+            )
+        });
+        let result = post_request(&mut client, body);
+        handle
+            .join()
+            .expect("the route thread must not panic")
+            .expect("the route succeeds");
+        result
+    }
+
+    /// S6: the single-parse request path keeps every observable effect — the
+    /// request log row carries the model the one parse found (or no model
+    /// key for an unparseable body), the clamp rewrites a capped model's
+    /// `max_tokens` to the remaining context, and an unparseable body is
+    /// forwarded untouched. Driven through the real request path with a
+    /// recording stub and a real request log.
+    #[test]
+    fn the_single_parse_path_keeps_the_log_row_and_forwarding_effects() {
+        let (stub_port, seen) = start_recording_stub();
+        let dir = std::env::temp_dir().join(format!(
+            "omlx-single-parse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("the temp dir is created");
+        let log_path = dir.join("requests.jsonl");
+
+        // Phase 1: a capped model whose max_tokens exceeds the remaining
+        // context — forwarded clamped, and the log row names the model the
+        // one parse found.
+        let body =
+            r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"max_tokens":300000}"#;
+        let (status, _headers, resp) = route_once(stub_port, &log_path, body);
+        assert_eq!(status, 200, "the under-cap request is forwarded: {resp}");
+        let forwarded = seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stub records the forwarded body");
+        let forwarded: serde_json::Value =
+            serde_json::from_str(&forwarded).expect("the stub parses the forwarded body");
+        let expected = 300_000 - (body.len() as u64 / 4);
+        assert_eq!(
+            forwarded["max_tokens"], expected,
+            "max_tokens is clamped to the remaining context"
+        );
+        assert_eq!(
+            forwarded["model"], "qwen4",
+            "the model key survives the clamp"
+        );
+
+        // Phase 2: an unparseable body — no model key in the log row, and
+        // the body is forwarded untouched.
+        let junk = "not json at all";
+        let (status, _headers, resp) = route_once(stub_port, &log_path, junk);
+        assert_eq!(
+            status, 200,
+            "an unparseable body is forwarded, not refused: {resp}"
+        );
+        let forwarded = seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stub records the forwarded body");
+        assert_eq!(
+            forwarded, junk,
+            "the unparseable body passes through byte for byte"
+        );
+
+        // The log rows: the clamped request names qwen4, the unparseable
+        // one carries no model key.
+        let lines = std::fs::read_to_string(&log_path).expect("the log is readable");
+        let rows: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one valid JSON row"))
+            .collect();
+        assert_eq!(rows.len(), 2, "one row per request");
+        assert_eq!(rows[0]["status"], 200);
+        assert_eq!(
+            rows[0]["model"], "qwen4",
+            "the log row names the parsed model"
+        );
+        assert!(
+            rows[1].get("model").is_none(),
+            "an unparseable body logs no model"
+        );
+        assert_eq!(rows[1]["status"], 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// S8/S9: a proxied response carries the exact draft-12 headers on top of
