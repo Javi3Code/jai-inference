@@ -98,13 +98,19 @@ fn serve_stub_connection(
         .nth(1)
         .unwrap_or("")
         .to_string();
+    let body_text = String::from_utf8_lossy(&body).to_string();
     let _ = requests.send(SeenRequest {
         line: request_line,
         headers,
-        body: String::from_utf8_lossy(&body).to_string(),
+        body: body_text.clone(),
     });
 
-    if path.ends_with("/chat/completions") {
+    if path.ends_with("/chat/completions") && body_text.contains("flood-stream") {
+        // S11 (F8), ODD resilience-efficiency-2 T8: the write-bound test —
+        // a long body with no usage block and no gate, streamed while the
+        // test client stops reading.
+        serve_flood(&mut stream);
+    } else if path.ends_with("/chat/completions") {
         serve_stream(&mut stream, gate);
     } else {
         // Never expected: local routes and refusals must not reach here.
@@ -156,6 +162,26 @@ fn write_chunk(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     stream.write_all(format!("{:x}\r\n", payload.len()).as_bytes())?;
     stream.write_all(payload)?;
     stream.write_all(b"\r\n")
+}
+
+/// Streams a long body with no usage block and no gate: the write-bound
+/// test needs the stub to keep pushing bytes while the test client stops
+/// reading, so the proxy's client writes fill the socket buffers and block.
+/// 32 MiB in 64 KiB chunks — far past any socket buffer pair. Once the
+/// proxy's frame ends (the write bound interrupted it), these writes fail
+/// and the stub thread ends; every error is ignored by design.
+fn serve_flood(stream: &mut TcpStream) {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let _ = stream.write_all(head);
+    let _ = stream.flush();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..512 {
+        if write_chunk(stream, &chunk).is_err() {
+            break;
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let _ = stream.flush();
 }
 
 /// A free loopback port, taken and released for the proxy.
@@ -666,6 +692,203 @@ fn serve_refuses_bodies_beyond_the_inflight_budget() {
         "the refused second body never reaches the upstream"
     );
     drop(stream_a);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Polls the request log until it carries at least one row, returning the
+/// parsed rows. The proxy appends the row before it closes the interrupted
+/// connection, so the row is the completion signal; the bounded poll turns
+/// a never-interrupting proxy into a failure instead of a hang. A line that
+/// cannot parse yet (mid-append) is picked up by the next poll.
+fn wait_for_log_rows(path: &std::path::Path, timeout: Duration) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            return rows;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request log never carried the interrupted stream's row"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// S11 (F8), ODD resilience-efficiency-2 T8: the client write is bounded
+/// and the interrupted stream reaches the usage/v1 log. Phase 1: the stub
+/// streams 32 MiB with no usage block while the client reads the response
+/// head and then stops reading — its socket buffers fill, the proxy's next
+/// client write blocks, and the finite client-write bound (30 s,
+/// `CLIENT_WRITE_TIMEOUT` in `src/serve.rs`) interrupts it: the proxy
+/// finishes the request — releasing the only lease, `max_concurrent` 1 —
+/// and logs one row with the status the wire already carried and
+/// `usage_seen` false with the token keys absent, never zero-invented.
+/// Phase 2: a healthy request passes right after it, unchanged.
+#[test]
+fn serve_bounds_client_writes_and_logs_interrupted_streams() {
+    let (stub_port, requests, gate_tx) = start_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-write-bound-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    // One slot: a lease leaked by the interrupted request would park the
+    // healthy phase-2 request instead of answering it.
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
+    );
+    // The durable default request log (S2b): HOME is the temp home.
+    let log_path = home.join(".omlx").join("omlx-requests.jsonl");
+
+    // Phase 1: the flood. The client reads the response head — 200, the
+    // status the wire carries — and then stops reading, keeping the
+    // connection open so the write bound (not a disconnect) is what
+    // interrupts the request.
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the head read is bounded");
+    let body = r#"{"model":"flood-stream","messages":[{"role":"user","content":"hi"}]}"#;
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the flood request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the flood request body is sent");
+    // Read the head, then stop: the proxy's writes fill the socket buffers
+    // and block. Nothing reads the socket again — a read would consume and
+    // unblock the very write under test.
+    let mut reader = BufReader::new(stream.try_clone().expect("the client clones for the head"));
+    let mut line = String::new();
+    let mut head_status = 0u16;
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the response head"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the flood response head: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            head_status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        }
+    }
+    assert_eq!(head_status, 200, "the flood head passes through");
+    drop(reader);
+
+    // The row is the completion signal: the proxy logs before it closes the
+    // interrupted connection. The bounded poll turns a never-interrupting
+    // proxy into a failure instead of a hang.
+    let rows = wait_for_log_rows(&log_path, Duration::from_secs(40));
+    assert_eq!(rows.len(), 1, "exactly one row: the interrupted request");
+    let row = &rows[0];
+    assert_eq!(
+        row["status"], 200,
+        "the row carries the status the wire already carried"
+    );
+    assert_eq!(
+        row["usage_seen"], false,
+        "no usage block ever rode the flood"
+    );
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
+    }
+    assert_eq!(row["model"], "flood-stream");
+    assert!(
+        row["wait_time_ms"].as_u64().is_some(),
+        "the row carries the admission wait"
+    );
+    assert!(
+        matches!(row["ts"].as_str(), Some(ts) if ts.ends_with('Z')),
+        "the row carries a UTC timestamp"
+    );
+    drop(stream);
+
+    // Phase 2: the interrupted request released the only lease — a healthy
+    // request passes right after it, unchanged (a leaked lease would park
+    // this request: the bounded head read fails instead of answering 200).
+    gate_tx.send(()).expect("the gate is signalled");
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    let body = padded_chat_body(100);
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the healthy request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the healthy request body is sent");
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 200,
+        "a healthy request passes right after the interruption"
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the healthy answer carries its usage"
+    );
+    drop(stream);
+
+    // The upstream saw the flood and the healthy request, in order, and
+    // nothing else.
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the flood reached the upstream");
+    assert!(seen.body.contains("flood-stream"), "{}", seen.body);
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the healthy request was forwarded");
+    assert!(seen.body.contains("fake-small"), "{}", seen.body);
+    assert!(requests.try_recv().is_err(), "no further upstream request");
 
     // Teardown: the test owns the child and its own temp directory.
     let _ = child.kill();

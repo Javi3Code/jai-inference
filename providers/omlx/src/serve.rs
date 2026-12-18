@@ -18,8 +18,9 @@
 //! S1/S8) is one of the fields carried through: forwarded byte for byte,
 //! never parsed for admission, never used to reorder, shed or time
 //! requests — inert until a future scheduler reads it. `--request-log`
-//! appends one metadata-only JSON line per forwarded request (never bodies,
-//! headers or credentials); without the flag the durable default
+//! appends one metadata-only JSON line per forwarded request — interrupted
+//! streams included (never bodies, headers or credentials); without the
+//! flag the durable default
 //! `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists
 //! without configuration. The log is bounded: it rotates at 64 MiB to
 //! `<path>.1` (nan's usage-log discipline — a rotation that cannot complete
@@ -74,18 +75,32 @@ use crate::http::{self, Request};
 use jai_inference_rate_limiter_adapter::RateLimiter;
 use loop_guard::{LoopAction, LoopPolicy, LoopVerdict, Signal};
 
+/// The finite client-write bound (S11/F8, ODD resilience-efficiency-2 T8):
+/// how long one forwarded chunk may take to write to a serving client before
+/// the request is interrupted. Per chunk write, never per stream: a
+/// legitimately slow answer whose chunks each write promptly is unaffected;
+/// a client that stopped reading holds the thread, the lease and the
+/// reservation for at most this long, then the request is interrupted and its
+/// usage/v1 row lands. S11 names no configurability for this bound (unlike
+/// S9/S10), so it is a documented constant, not a config key. The forwarding
+/// writer enforces it tightly per chunk — see [`FlushWriter`].
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 const USAGE: &str = "\
 usage: omlx-client serve [--port N] [--request-log PATH]
 
     --port <N>           port to listen on (default: 8082, config serve.port);
                          1-65535, not 0
-    --request-log <PATH> append one JSON line per forwarded request (a
-                         usage/v1 record): ts, model, status, wait_time_ms,
+    --request-log <PATH> append one JSON line per forwarded request,
+                         interrupted streams included (a usage/v1 record):
+                         ts, model, status, wait_time_ms,
                          prompt/completion tokens, cached_tokens and
                          reasoning_tokens when the upstream usage block is
                          parseable, plus usage_seen (false when no usage
                          block was seen — the token keys then stay absent,
-                         never zero). Default: ~/.omlx/omlx-requests.jsonl.
+                         never zero). An interrupted stream's row carries
+                         the status the wire already carried. Default:
+                         ~/.omlx/omlx-requests.jsonl.
                          Bodies, headers and credentials are never logged;
                          the log is bounded: it rotates at 64 MiB to
                          <PATH>.1 (nan's usage-log discipline — a rotation
@@ -485,6 +500,13 @@ fn route(
     if let Some(timeout) = config.serve.read_timeout {
         let _ = client.set_read_timeout(Some(timeout));
     }
+    // S11 (F8): bound the client write the same way — a client that stops
+    // reading while the proxy forwards a stream must not hold the serving
+    // thread, the lease and the reservation forever. The bound is per write
+    // call, never per stream: a legitimately slow answer whose chunks each
+    // write promptly is unaffected; a stalled client is interrupted at the
+    // bound and its request lands in the request log (below).
+    let _ = client.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     let mut reader = BufReader::new(
         client
             .try_clone()
@@ -766,6 +788,21 @@ fn route(
         // refunded minus that estimate (documented choice: a partial stream
         // charges what was delivered, never the whole reserve).
         admission.settle(heuristic_tokens(body_bytes));
+        // S11 (F8): the interrupted request still reaches the usage/v1 log —
+        // one row with the status it actually ended with (the head the wire
+        // already carries) and an honest `usage_seen`: the partial tail's
+        // usage block when it arrived and parsed before the failure, absent
+        // (never zero-invented) when it did not.
+        if let Some(log) = request_log {
+            let (tail_first, tail_second) = tail.segments();
+            let usage = usage_from_segments(tail_first, tail_second);
+            log.record(&request_log_row(
+                model.as_deref(),
+                upstream.head.status,
+                wait_time_ms,
+                usage,
+            ));
+        }
         return Err(format!("forwarding the response body: {err}"));
     }
     let (tail_first, tail_second) = tail.segments();
@@ -1681,17 +1718,24 @@ impl PressureSampler for OSMonitorSampler {
     }
 
     fn sample(&self) -> PressureSample {
-        let mut last_good = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        // S12 (F12): the cache lock is never held across `run()` — a slow
+        // sampler (up to `adaptive.sampler_timeout_secs`) must not block any
+        // other reader of the last good reading, and its run must not extend
+        // any lock hold. Snapshot the cache, run unlocked, store after.
+        let cached = self
+            .last_good
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         match self.run() {
             Some(sample) => {
-                *last_good = Some(sample.clone());
+                *self.last_good.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample.clone());
                 sample
             }
-            None => last_good
-                .as_ref()
+            None => cached
                 .map(|sample| PressureSample {
                     stale: true,
-                    ..sample.clone()
+                    ..sample
                 })
                 .unwrap_or_default(),
         }
@@ -3454,6 +3498,14 @@ fn write_json_headers(
 
 /// Flushes after every write: `Write::flush` on a `TcpStream` is a no-op, so
 /// this is what actually pushes each SSE event out immediately.
+///
+/// S11 (F8): `write_all` is bounded as a whole. A plain `write_all` on a
+/// stalled client takes up to 2× `CLIENT_WRITE_TIMEOUT` per chunk — the
+/// kernel may return partial progress at the timeout, and every retry then
+/// restarts a fresh socket timeout — so the remaining budget of one per-chunk
+/// deadline is written into the socket before every syscall: once the deadline
+/// passes no syscall can block, partial progress still lands, and a stall
+/// fails the chunk write at the bound.
 struct FlushWriter<'a> {
     stream: &'a mut TcpStream,
 }
@@ -3461,6 +3513,42 @@ struct FlushWriter<'a> {
 impl Write for FlushWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.stream.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let deadline = Instant::now() + CLIENT_WRITE_TIMEOUT;
+        let mut written = 0;
+        while written < bytes.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // The deadline passed: fail without a syscall. Rust refuses
+                // a zero socket timeout (`set_write_timeout` errors on
+                // `Duration::ZERO`), so a swallowed error there would leave
+                // the previous timeout armed and the next syscall blocking a
+                // full budget again — the guard lives here, not in the
+                // socket option.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "client write deadline exceeded",
+                ));
+            }
+            // The syscall may block at most what is left of this chunk's
+            // budget: partial progress still lands, a stall fails at the
+            // bound instead of restarting a fresh timeout per retry.
+            let _ = self.stream.set_write_timeout(Some(remaining));
+            match self.stream.write(&bytes[written..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ))
+                }
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -6401,6 +6489,83 @@ mod tests {
         // Teardown: the scratch directory goes away with the test.
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_file(dir.join("fake-osmonitor.sh.count"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// S12 (F12), ODD resilience-efficiency-2 T8: the sampler never holds
+    /// the last-good cache lock across its run — a slow sampler cannot block
+    /// a concurrent sample. The old shape locked the cache for the whole
+    /// bounded wait, so a second concurrent call queued behind the first
+    /// run (≈ 2× the timeout); with the run unlocked, both calls overlap
+    /// (≈ 1× the timeout each).
+    #[test]
+    fn adaptive_os_monitor_sampler_does_not_hold_the_cache_lock_across_a_slow_run() {
+        // A script that outlives the sampler timeout: every run burns the
+        // whole bounded wait and yields nothing (killed at the deadline).
+        // `exec` keeps the child the sleep itself, so the kill reaps it and
+        // no orphan outlives the test.
+        let dir = std::env::temp_dir().join(format!(
+            "omlx-sampler-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("the scratch dir creates");
+        let marker = dir.join("started");
+        let script = dir.join("slow-osmonitor.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", marker.display()),
+        )
+        .expect("the script writes");
+        // The sampler spawns it: it must be executable.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script)
+                .expect("the script metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).expect("the script is executable");
+        }
+
+        let sampler = Arc::new(
+            OSMonitorSampler::new(Some(script.display().to_string()))
+                .with_timeout(Duration::from_secs(2)),
+        );
+
+        // Thread A starts the slow sample: once the marker appears it is
+        // inside `run()`, and the old shape holds the cache lock for the
+        // whole bounded wait from here.
+        let slow = Arc::clone(&sampler);
+        let a = std::thread::spawn(move || slow.sample());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "the slow sampler never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Thread B samples concurrently: with the lock held across the run
+        // it would wait for A's whole bounded wait plus its own (≈ 2× the
+        // timeout); unlocked, it runs its own call immediately (≈ 1×).
+        let start = Instant::now();
+        let sample = sampler.sample();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a concurrent sample waited for the slow run's cache lock ({:?})",
+            elapsed
+        );
+        // Both runs yielded nothing and the cache stayed empty: unknown,
+        // never zero pressure, never a fabricated stale reading.
+        assert!(sample.is_unknown());
+        assert!(!sample.stale);
+        assert!(a.join().expect("the slow sample returns").is_unknown());
+
+        // Teardown: the scratch directory goes away with the test.
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&marker);
         let _ = std::fs::remove_dir(&dir);
     }
 
