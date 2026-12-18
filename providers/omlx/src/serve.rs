@@ -24,8 +24,10 @@
 //! `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists
 //! without configuration. The log is bounded: it rotates at 64 MiB to
 //! `<path>.1` (nan's usage-log discipline — a rotation that cannot complete
-//! keeps the log writable through the existing file and retries), and
-//! `/stats` reports its write failures (`request_log` section). `GET /stats` answers locally, unthrottled and
+//! keeps the log writable through the existing file and retries; while
+//! rotation keeps failing the log sheds lines instead of growing past the
+//! cap, counted), and `/stats` reports its health (`request_log` section).
+//! `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
 //! window plus the limiter snapshot plus the common metric section (the
 //! unified-telemetry names both proxies share: `requests_total`,
@@ -105,9 +107,11 @@ usage: omlx-client serve [--port N] [--request-log PATH]
                          the log is bounded: it rotates at 64 MiB to
                          <PATH>.1 (nan's usage-log discipline — a rotation
                          that cannot complete keeps the log writable through
-                         the existing file and retries). A failed append
-                         never breaks serving: it warns once per failure
-                         episode and counts on /stats (request_log).
+                         the existing file and retries; while rotation keeps
+                         failing the log sheds lines instead of growing past
+                         the cap, counted). A failed append never breaks
+                         serving: it warns once per failure episode and
+                         counts on /stats (request_log).
     -h, --help
 
 Sits between an OpenAI-compatible client and the OMLX server: every
@@ -1343,10 +1347,14 @@ impl ProxyStats {
         if let Some(guard) = &self.loop_guard {
             value["loop_guard"] = guard.snapshot_section();
         }
-        // The request-log health section (S2): additive, present only when a
-        // request log is attached. write_failures counts the lines a failed
-        // append lost; rotation_failures counts the rotations the logger
-        // absorbed — the line landed through the existing file.
+        // The request-log health section (S2, S13): additive, present only
+        // when a request log is attached. write_failures counts the lost
+        // lines — failed appends plus the lines shed while rotation keeps
+        // failing past the cap; rotation_failures counts the rotations the
+        // logger could not complete — the absorbed ones (the line landed
+        // through the existing file) and the shed ones (the line dropped to
+        // keep the file bounded). A completed rotation is never counted,
+        // even when the retired file's close fails.
         if let Some(log) = &self.request_log {
             value["request_log"] = json!({
                 "write_failures": log.write_failures(),
@@ -2701,10 +2709,17 @@ fn resolve_request_log_path(explicit: Option<&str>, home: Option<&Path>) -> Opti
 /// previous rotated file) and a fresh one opens. A rotation that cannot
 /// complete keeps the log writable through the existing file — the line
 /// still lands, the failure is counted (`rotation_failures`) and the next
-/// write retries, so the rotation completes once the condition clears. An
-/// append that fails loses its line: it is counted (`write_failures`,
-/// visible on `/stats`) and warned once per failure episode — never silent,
-/// never a per-line spam. Bodies, headers and credentials never enter it.
+/// write retries, so the rotation completes once the condition clears.
+/// While rotation keeps failing, though, the log must not grow past the cap
+/// without bound (R1-001): every failed rotation after the first sheds its
+/// line instead of appending it — counted in `rotation_failures` and
+/// `write_failures` — so the file stays bounded, and every write still
+/// retries, so logging resumes once the condition clears. A rotation that
+/// completed is never counted as a failure, even when the retired file's
+/// close fails — that is not a failed rotation (S13b). An append that fails
+/// loses its line: it is counted (`write_failures`, visible on `/stats`) and
+/// warned once per failure episode — never silent, never a per-line spam.
+/// Bodies, headers and credentials never enter it.
 struct RequestLog {
     path: PathBuf,
     /// The open file and its size, guarded together: the size drives the
@@ -2719,11 +2734,25 @@ struct RequestLog {
     rotation_failures: AtomicU64,
 }
 
-/// The request log's open state: the descriptor and the bytes written through
-/// it since the last rotation.
+/// The request log's open state: the descriptor, the bytes written through it
+/// since the last rotation, and the rotation-failure streak.
 struct RequestLogFile {
     file: std::fs::File,
     size: u64,
+    /// Consecutive rotation failures since the last completed rotation or
+    /// open (R1-001): drives the shed decision — the first failed rotation
+    /// absorbs the line (S2), while rotation keeps failing the log stops
+    /// appending past the cap. Guarded by the state mutex like the rest.
+    rotation_fail_streak: u64,
+}
+
+/// The outcome of one append attempt under the state lock: the line landed,
+/// the line was shed to keep the log bounded while rotation keeps failing
+/// (R1-001), or the append failed and the line was lost (S2).
+enum AppendOutcome {
+    Landed,
+    Shed,
+    Failed(std::io::Error),
 }
 
 impl RequestLog {
@@ -2739,7 +2768,11 @@ impl RequestLog {
         let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         Ok(Self {
             path: path.to_path_buf(),
-            state: Mutex::new(RequestLogFile { file, size }),
+            state: Mutex::new(RequestLogFile {
+                file,
+                size,
+                rotation_fail_streak: 0,
+            }),
             max_bytes: DEFAULT_REQUEST_LOG_MAX_BYTES,
             warned: AtomicBool::new(false),
             write_failures: AtomicU64::new(0),
@@ -2757,11 +2790,19 @@ impl RequestLog {
     }
 
     fn record(&self, line: &str) {
-        let result: std::io::Result<()> = match self.state.lock() {
+        let outcome = match self.state.lock() {
             Ok(mut state) => self.append_locked(&mut state, line),
-            Err(_) => Err(std::io::Error::other("request log lock poisoned")),
+            Err(_) => AppendOutcome::Failed(std::io::Error::other("request log lock poisoned")),
         };
-        self.note_append_result(result);
+        match outcome {
+            AppendOutcome::Landed => self.note_append_result(Ok(())),
+            // A shed line is counted inside the append (R1-001): both
+            // counters move, the line is never appended, and the
+            // append-failure episode state stays untouched — a shed is not
+            // an append success.
+            AppendOutcome::Shed => {}
+            AppendOutcome::Failed(err) => self.note_append_result(Err(err)),
+        }
     }
 
     /// The outcome of one append attempt (S2): a failure counts and warns
@@ -2782,15 +2823,20 @@ impl RequestLog {
         }
     }
 
-    /// Append failures that lost their line (S2): the counter `/stats`
-    /// reports under `request_log.write_failures`.
+    /// Lost lines (S2, R1-001): failed appends plus the lines shed while
+    /// rotation keeps failing past the cap — the counter `/stats` reports
+    /// under `request_log.write_failures`.
     fn write_failures(&self) -> u64 {
         self.write_failures.load(Ordering::Relaxed)
     }
 
-    /// Rotations the logger could not complete (S2, nan's discipline): the
-    /// log stayed writable through the existing file and the line landed, so
-    /// this counts degraded rotations, not lost lines.
+    /// Rotations the logger could not complete (S2, nan's discipline; S13b):
+    /// a rename that failed or an open that failed. The first such rotation
+    /// absorbed the line — the log stayed writable through the existing
+    /// file; while rotation keeps failing, further ones shed the line to keep
+    /// the file bounded (counted here and in `write_failures` as the lost
+    /// line). A rotation that completed is never counted, even when the
+    /// retired file's close fails.
     fn rotation_failures(&self) -> u64 {
         self.rotation_failures.load(Ordering::Relaxed)
     }
@@ -2798,20 +2844,41 @@ impl RequestLog {
     /// One append attempt under the state lock: rotate first when the line
     /// would pass the cap, then append. The `size > 0` guard is nan's: a
     /// file that opened empty grows past the cap only when the line itself
-    /// is larger than the cap — a line never splits.
-    fn append_locked(&self, state: &mut RequestLogFile, line: &str) -> std::io::Result<()> {
+    /// is larger than the cap — a line never splits. A rotation the logger
+    /// cannot complete must not silence the log (S2, nan's discipline): the
+    /// existing file stays open, the line lands through it, and the failure
+    /// is counted. While rotation keeps failing, though, the log must not
+    /// grow past the cap without bound (R1-001): every failed rotation after
+    /// the first sheds its line — counted, never appended — until a rotation
+    /// completes again.
+    fn append_locked(&self, state: &mut RequestLogFile, line: &str) -> AppendOutcome {
         if state.size > 0 && state.size + line.len() as u64 > self.max_bytes {
-            // A rotation the logger cannot complete must not silence the log:
-            // the existing file stays open, the line lands through it, and
-            // the failure is counted (S2, nan's discipline).
-            if self.rotate_locked(state).is_err() {
-                self.rotation_failures.fetch_add(1, Ordering::Relaxed);
+            match self.rotate_locked(state) {
+                Ok(()) => state.rotation_fail_streak = 0,
+                Err(_) => {
+                    self.rotation_failures.fetch_add(1, Ordering::Relaxed);
+                    state.rotation_fail_streak += 1;
+                    if state.rotation_fail_streak > 1 {
+                        // R1-001: rotation keeps failing — appending would
+                        // grow the file past the cap without bound. The line
+                        // is shed: the rotation failure counted above, the
+                        // lost line counted here, and the next write still
+                        // retries, so logging resumes once the condition
+                        // clears.
+                        self.write_failures.fetch_add(1, Ordering::Relaxed);
+                        return AppendOutcome::Shed;
+                    }
+                }
             }
         }
-        state.file.write_all(line.as_bytes())?;
-        state.file.flush()?;
+        if let Err(err) = state.file.write_all(line.as_bytes()) {
+            return AppendOutcome::Failed(err);
+        }
+        if let Err(err) = state.file.flush() {
+            return AppendOutcome::Failed(err);
+        }
         state.size += line.len() as u64;
-        Ok(())
+        AppendOutcome::Landed
     }
 
     /// Rotate at the cap (S2, nan's discipline): move the file aside to
@@ -2821,7 +2888,9 @@ impl RequestLog {
     /// rename fails the file is still there and the descriptor still points
     /// at it, and when the open fails after a successful rename the rotated
     /// file is moved back. The next write retries, so a later rotation
-    /// completes once the condition clears.
+    /// completes once the condition clears. The rotation's outcome is the
+    /// rename and the fresh open alone: the retired descriptor drops on its
+    /// own and a close failure there is not a failed rotation (S13b).
     fn rotate_locked(&self, state: &mut RequestLogFile) -> std::io::Result<()> {
         let mut aside_name = self.path.as_os_str().to_os_string();
         aside_name.push(".1");
@@ -2922,9 +2991,17 @@ fn model_of(body: Option<&[u8]>) -> Option<String> {
 /// or two copies into the ring, never the O(capacity) memmove of the
 /// `drain(..excess)` it replaces — and [`TailRing::segments`] hands the
 /// retained bytes to the usage extractor in stream order, borrowed (zero
-/// copy) when the content has not wrapped.
+/// copy) when the content has not wrapped. The buffer grows on demand
+/// (R2-C, S13c): it starts empty and reaches the full capacity only for
+/// streams that actually fill it, growing by copies of the data it retains —
+/// never zero-fill — so a short response never allocates, let alone
+/// zero-fills, the whole capacity; the ring behaviour is unchanged.
 struct TailRing {
-    /// Exactly `capacity` bytes, allocated once at construction.
+    /// The configured capacity: the retained content never exceeds it.
+    capacity: usize,
+    /// The backing buffer: empty at construction, grown with the data it
+    /// retains up to `capacity` (R2-C) — every byte in it is retained stream
+    /// content, never zero-fill padding.
     buf: Vec<u8>,
     /// The write position: also the logical start of the retained content
     /// once the ring has wrapped (the oldest byte sits there).
@@ -2936,7 +3013,8 @@ struct TailRing {
 impl TailRing {
     fn new(capacity: usize) -> Self {
         Self {
-            buf: vec![0u8; capacity],
+            capacity,
+            buf: Vec::new(),
             pos: 0,
             count: 0,
         }
@@ -2946,10 +3024,38 @@ impl TailRing {
     /// everything pushed so far. A chunk at least as large as the capacity
     /// keeps only its own tail.
     fn push(&mut self, chunk: &[u8]) {
-        let capacity = self.buf.len();
+        let capacity = self.capacity;
         if capacity == 0 || chunk.is_empty() {
             return;
         }
+        if self.buf.len() < capacity {
+            // Growing phase (R2-C): every byte so far is retained and the
+            // buffer grows with the stream — copies of data, never
+            // zero-fill. The first chunk that crosses the capacity fills the
+            // ring in one move: the retained content is the last `capacity`
+            // bytes of everything pushed, laid out contiguously with the
+            // oldest byte first — the same base the ring phase's "chunk at
+            // least as large as the capacity" branch keeps.
+            let room = capacity - self.buf.len();
+            if chunk.len() <= room {
+                self.buf.extend_from_slice(chunk);
+            } else if chunk.len() >= capacity {
+                let mut grown = Vec::with_capacity(capacity);
+                grown.extend_from_slice(&chunk[chunk.len() - capacity..]);
+                self.buf = grown;
+            } else {
+                let keep = self.buf.len() + chunk.len() - capacity;
+                let mut grown = Vec::with_capacity(capacity);
+                grown.extend_from_slice(&self.buf[keep..]);
+                grown.extend_from_slice(chunk);
+                self.buf = grown;
+            }
+            self.pos = self.buf.len() % capacity;
+            self.count = self.buf.len();
+            return;
+        }
+        // Ring phase: the buffer holds exactly `capacity` bytes and the ring
+        // arithmetic keeps the last `capacity` of everything pushed.
         if chunk.len() >= capacity {
             // The retained content is the chunk's own tail: one contiguous
             // copy, oldest byte first, no wrap to compute.
@@ -2976,8 +3082,7 @@ impl TailRing {
     /// contiguous slice, and a wrapped ring splits the logical view across
     /// the buffer's end.
     fn segments(&self) -> (&[u8], &[u8]) {
-        let capacity = self.buf.len();
-        if self.count < capacity || self.pos == 0 {
+        if self.count < self.capacity || self.pos == 0 {
             (&self.buf[..self.count], &[])
         } else {
             (&self.buf[self.pos..], &self.buf[..self.pos])
@@ -4018,6 +4123,85 @@ mod tests {
     }
 
     #[test]
+    fn the_tail_ring_grows_on_demand_and_never_zero_fills_the_full_capacity() {
+        // R2-C (S13c): the response tail must not zero-fill a full 32 KiB
+        // buffer on every short response — the buffer starts empty and grows
+        // with the data it retains, every buffer byte being retained stream
+        // content, never zero-fill padding. The S3 ring behaviour is
+        // unchanged: the retained bytes are the stream's last `capacity`
+        // bytes in stream order, a chunk at least as large as the capacity
+        // keeps only its own tail, and a short stream borrows one contiguous
+        // slice.
+        let capacity = 32768;
+        let mut tail = TailRing::new(capacity);
+        assert!(
+            tail.buf.is_empty(),
+            "nothing is allocated upfront — the tail starts empty"
+        );
+        // A short response keeps a buffer that grew with the data, not the
+        // full capacity.
+        let short: Vec<u8> = "payload".repeat(40).into_bytes(); // 280 bytes
+        tail.push(&short);
+        assert_eq!(
+            &tail.buf[..],
+            &short[..],
+            "the buffer holds exactly the data pushed — no zero-fill padding"
+        );
+        assert!(
+            tail.buf.len() < capacity,
+            "a short response keeps a small buffer, not the full capacity"
+        );
+        let (first, second) = tail.segments();
+        assert_eq!(first, &short[..]);
+        assert!(
+            second.is_empty(),
+            "a short stream borrows one contiguous slice"
+        );
+        // Growing with the stream, still below the capacity.
+        let mid: Vec<u8> = "filler".repeat(100).into_bytes(); // 600 bytes
+        tail.push(&mid);
+        let mut grown = short.clone();
+        grown.extend_from_slice(&mid);
+        assert_eq!(&tail.buf[..], &grown[..]);
+        assert!(tail.buf.len() < capacity);
+        // Crossing the capacity fills the ring exactly: the retained content
+        // is the last `capacity` bytes of everything pushed.
+        let big: Vec<u8> = vec![0x62u8; capacity + 1000];
+        tail.push(&big);
+        assert_eq!(tail.buf.len(), capacity);
+        assert_eq!(tail.count, capacity);
+        let mut stream = grown;
+        stream.extend_from_slice(&big);
+        let start = stream.len() - capacity;
+        let (first, second) = tail.segments();
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        assert_eq!(
+            retained,
+            stream[start..].to_vec(),
+            "the ring keeps the stream's last capacity bytes"
+        );
+        // Ring behaviour continues once the ring is full: a further chunk
+        // evicts the oldest bytes and the view splits across the wrap.
+        tail.push(b"XYZW");
+        assert_eq!(tail.count, capacity);
+        let (first, second) = tail.segments();
+        assert_eq!(first.len() + second.len(), capacity);
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        let mut expected: Vec<u8> = vec![0x62u8; capacity - 4];
+        expected.extend_from_slice(b"XYZW");
+        assert_eq!(retained, expected);
+        // A chunk at least as large as the capacity keeps only its own tail.
+        let huge: Vec<u8> = vec![0x63u8; capacity + 7];
+        tail.push(&huge);
+        let (first, second) = tail.segments();
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        assert_eq!(retained, vec![0x63u8; capacity]);
+    }
+
+    #[test]
     fn reads_the_model_from_the_request_body_only() {
         assert_eq!(
             model_of(Some(br#"{"model":"fake-small"}"#)).as_deref(),
@@ -4378,6 +4562,88 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("the fresh file reads"),
             third
+        );
+    }
+
+    #[test]
+    fn repeated_rotation_failures_shed_instead_of_growing_past_the_cap() {
+        // R1-001 (S13a): when rotation keeps failing, the log must not keep
+        // appending past its cap without bound. The first failed rotation
+        // absorbs the line (S2); every failed rotation after that sheds it —
+        // counted in both counters, never appended — so the file stays
+        // bounded, and every write still retries: once the condition clears,
+        // logging resumes fully and the completed rotation is not counted as
+        // a failure (R2-A/R3-A).
+        let scratch = ScratchDir::new("rotation-shed");
+        let path = scratch.path("omlx-requests.jsonl");
+        let log = RequestLog::open(&path).expect("the log opens");
+        let log = log.with_max_bytes(60);
+        let rows: Vec<String> = (0..10)
+            .map(|i| request_log_row(Some("fake-small"), 200, i, None))
+            .collect();
+        log.record(&rows[0]);
+        // Block the rotation: the rotated target exists as a non-empty
+        // directory, so the rename cannot complete.
+        let aside = PathBuf::from(format!("{}.1", path.display()));
+        std::fs::create_dir_all(aside.join("blocker")).expect("the blocker dir");
+        // The first failed rotation absorbs the line through the existing
+        // file (S2): counted once, nothing lost yet.
+        log.record(&rows[1]);
+        assert_eq!(log.rotation_failures(), 1);
+        assert_eq!(log.write_failures(), 0);
+        let content = std::fs::read_to_string(&path).expect("the live file reads");
+        assert_eq!(content, format!("{}{}", rows[0], rows[1]));
+        // Rotation keeps failing: the file must not grow past the cap without
+        // bound — the further lines are shed, counted, and never appended.
+        for row in &rows[2..8] {
+            log.record(row);
+        }
+        let content = std::fs::read_to_string(&path).expect("the live file reads");
+        assert_eq!(
+            content,
+            format!("{}{}", rows[0], rows[1]),
+            "the shed lines never reached the file"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("live metadata").len(),
+            (rows[0].len() + rows[1].len()) as u64,
+            "the file stayed bounded: no shed line ever landed"
+        );
+        assert_eq!(log.rotation_failures(), 7, "1 absorbed + 6 shed rotations");
+        assert_eq!(
+            log.write_failures(),
+            6,
+            "every shed line is counted as lost"
+        );
+        // Once the condition clears, the next write retries and the rotation
+        // completes: logging resumes, the absorbed content moves aside, and
+        // the completed rotation is not counted as a failure.
+        std::fs::remove_dir_all(&aside).expect("the blocker dir is removable");
+        log.record(&rows[8]);
+        assert!(
+            aside.exists(),
+            "the retry completes once the condition clears"
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside).expect("the rotated file reads"),
+            format!("{}{}", rows[0], rows[1])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the fresh file reads"),
+            rows[8]
+        );
+        assert_eq!(
+            log.rotation_failures(),
+            7,
+            "the completed retry is not a failure"
+        );
+        assert_eq!(log.write_failures(), 6, "the recovered write loses no line");
+        // And healthy logging continues after the recovery: the next line
+        // rotates again at the cap, as it always did.
+        log.record(&rows[9]);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the live file reads"),
+            rows[9]
         );
     }
 

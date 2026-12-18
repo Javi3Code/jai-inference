@@ -62,15 +62,27 @@ type Record struct {
 // is how telemetry stays off by default.
 type Logger struct {
 	mu       sync.Mutex
-	file     *os.File
+	file     logFile
 	path     string
 	maxBytes int64
 	size     int64
-	// rotationFailures counts the rotations the logger could not complete.
-	// A failed rotation does not silence the log — the existing file stays
-	// open and keeps receiving records — so the counter is how the failure
-	// reaches an observer instead of being swallowed (S1).
+	// rotationFailures counts the rotations the logger could not complete —
+	// a rename that failed or an open that failed (S1). A rotation that
+	// completed is never counted, even when the retired descriptor's Close
+	// fails: that is not a failed rotation (S13b). A failed rotation does not
+	// silence the log — the existing file stays open and keeps receiving
+	// records — so the counter is how the failure reaches an observer instead
+	// of being swallowed.
 	rotationFailures atomic.Int64
+}
+
+// logFile is the file surface the Logger drives. It is an interface so the
+// tests can stand in for a file whose Close fails: the retired descriptor's
+// Close outcome is not a rotation outcome (S13b), and only an injected
+// failure can pin that.
+type logFile interface {
+	Write([]byte) (int, error)
+	Close() error
 }
 
 // DefaultMaxBytes bounds the log when the caller asks for no bound of its own:
@@ -122,9 +134,11 @@ func (l *Logger) Write(record Record) error {
 	return err
 }
 
-// RotationFailures counts the rotations the logger could not complete. A
-// failed rotation keeps the log writable through the existing file, so this is
-// the observable trace of a rotation the logger absorbed (S1).
+// RotationFailures counts the rotations the logger could not complete — a
+// rename that failed or an open that failed. A failed rotation keeps the log
+// writable through the existing file, so this is the observable trace of a
+// rotation the logger absorbed (S1). A rotation that completed is never
+// counted, even when the retired descriptor's Close fails (S13b).
 func (l *Logger) RotationFailures() int64 {
 	if l == nil {
 		return 0
@@ -139,7 +153,9 @@ func (l *Logger) RotationFailures() int64 {
 // is still at its path and the open descriptor keeps pointing at it, and when
 // the open fails after a successful rename the rotated file is moved back so
 // the descriptor still points at the log's own path. The next write retries,
-// so a later rotation completes once the condition clears.
+// so a later rotation completes once the condition clears. The rotation's
+// outcome is the rename and the fresh open alone: the retired descriptor's
+// Close failure is not a failed rotation (S13b) and is not returned as one.
 func (l *Logger) rotateLocked() error {
 	renamed := false
 	if err := os.Rename(l.path, l.path+".1"); err != nil {
@@ -166,7 +182,13 @@ func (l *Logger) rotateLocked() error {
 	old := l.file
 	l.file = file
 	l.size = 0
-	return old.Close()
+	// The rotation is complete once the new file is open: the retired
+	// descriptor's Close outcome is not a rotation outcome (S13b, R2-A/R3-A)
+	// — the records are already in the kernel's hands and the new file takes
+	// over. Let it pass: the counter must count only rotations the logger
+	// could not complete.
+	_ = old.Close()
+	return nil
 }
 
 // Close closes the log file. A nil receiver is a no-op.

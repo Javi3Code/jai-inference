@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -925,6 +926,71 @@ func TestLogRotatesInsteadOfGrowingForever(t *testing.T) {
 		}
 	}
 }
+
+// TestCompletedRotationIsNotCountedAsAFailure pins S13b (R2-A/R3-A): the
+// rotation counter counts only rotations the logger could not complete — a
+// rename that failed or an open that failed. A rotation that completed (the
+// old file moved aside, a fresh one open) is never counted, even when the
+// retired descriptor's Close fails: that is not a failed rotation. The retired
+// descriptor is stood in for by a file whose Close fails, so the outcome the
+// rotation actually reached — complete — is what the counter must report, and
+// the triggering record lands in the fresh file.
+func TestCompletedRotationIsNotCountedAsAFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage.jsonl")
+	logger, err := Open(path, 256)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	t.Cleanup(func() { logger.Close() })
+
+	probe := Record{Path: "/v1/chat/completions", Status: 200}
+	line, err := json.Marshal(probe)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	line = append(line, '\n')
+
+	// Fill until the next write is the one that would rotate.
+	for logger.size+int64(len(line)) <= logger.maxBytes {
+		if err := logger.Write(probe); err != nil {
+			t.Fatalf("fill write failed: %v", err)
+		}
+	}
+
+	// Stand in for the retired descriptor: the same open file, but its Close
+	// fails. The rotation on disk still completes — the rename and the fresh
+	// open do not involve the retired descriptor.
+	logger.file = failingCloseFile{inner: logger.file.(*os.File)}
+
+	if err := logger.Write(probe); err != nil {
+		t.Fatalf("write triggering the rotation failed: %v", err)
+	}
+	if got := logger.RotationFailures(); got != 0 {
+		t.Fatalf("rotation failures = %d, want 0: a completed rotation is not a failure even when the retired descriptor's Close fails", got)
+	}
+	// The rotation completed on disk and the triggering record landed in the
+	// fresh file: nothing was lost and nothing was miscounted.
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatalf("the rotation did not complete: %v", err)
+	}
+	active, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read of the fresh file failed: %v", err)
+	}
+	if string(active) != string(line) {
+		t.Fatalf("the fresh file holds %q, want the triggering record %q", active, line)
+	}
+}
+
+// failingCloseFile wraps an open file and fails its Close — the stand-in for
+// a retired descriptor whose close fails (S13b).
+type failingCloseFile struct {
+	inner *os.File
+}
+
+func (f failingCloseFile) Write(p []byte) (int, error) { return f.inner.Write(p) }
+func (f failingCloseFile) Close() error                { return fmt.Errorf("close failed") }
 
 // TestSetCaptureLimitOverridesTheDefaultBound: the capture bound the relay
 // gets without stating one (NewCapture(0)) follows the process-wide
