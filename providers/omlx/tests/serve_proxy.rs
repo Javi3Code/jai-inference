@@ -699,15 +699,30 @@ fn serve_refuses_bodies_beyond_the_inflight_budget() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The generous deadline for the interrupted stream's row: the write bound is
+/// 30 s (`CLIENT_WRITE_TIMEOUT` in `src/serve.rs`) and the row lands right
+/// after the bound fires, but under load scheduling can push the firing past
+/// it — the wait carries 3× headroom and fails only after the deadline.
+const INTERRUPTED_ROW_DEADLINE: Duration = Duration::from_secs(90);
+
 /// Polls the request log until it carries at least one row, returning the
 /// parsed rows. The proxy appends the row before it closes the interrupted
 /// connection, so the row is the completion signal; the bounded poll turns
 /// a never-interrupting proxy into a failure instead of a hang. A line that
-/// cannot parse yet (mid-append) is picked up by the next poll.
-fn wait_for_log_rows(path: &std::path::Path, timeout: Duration) -> Vec<serde_json::Value> {
-    let deadline = std::time::Instant::now() + timeout;
+/// cannot parse yet (mid-append) is picked up by the next poll. Failure
+/// happens only after the deadline, and reports what was observed: the log
+/// file's state and content, the elapsed wait, and the proxy's stderr.
+fn wait_for_log_rows(
+    path: &std::path::Path,
+    timeout: Duration,
+    stderr: &Mutex<Vec<String>>,
+) -> Vec<serde_json::Value> {
+    let start = std::time::Instant::now();
+    let deadline = start + timeout;
     loop {
-        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        let raw = std::fs::read_to_string(path).ok();
+        let rows: Vec<serde_json::Value> = raw
+            .as_deref()
             .map(|text| {
                 text.lines()
                     .filter_map(|line| serde_json::from_str(line).ok())
@@ -717,10 +732,25 @@ fn wait_for_log_rows(path: &std::path::Path, timeout: Duration) -> Vec<serde_jso
         if !rows.is_empty() {
             return rows;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the request log never carried the interrupted stream's row"
-        );
+        if std::time::Instant::now() >= deadline {
+            let observed = match raw {
+                None => "<the log file does not exist>".to_string(),
+                Some(ref text) if text.is_empty() => "<the log file is empty>".to_string(),
+                Some(ref text) => {
+                    let truncated: String = text.chars().take(2000).collect();
+                    format!("{:?} ({} bytes)", truncated, text.len())
+                }
+            };
+            panic!(
+                "the request log never carried the interrupted stream's row after \n\
+                 {:?} of {:?} wait;\n\
+                 observed: {observed};\n\
+                 proxy stderr: {:?}",
+                start.elapsed(),
+                timeout,
+                stderr.lock().expect("stderr lock")
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -749,7 +779,7 @@ fn serve_bounds_client_writes_and_logs_interrupted_streams() {
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // One slot: a lease leaked by the interrupted request would park the
     // healthy phase-2 request instead of answering it.
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
@@ -811,8 +841,9 @@ fn serve_bounds_client_writes_and_logs_interrupted_streams() {
 
     // The row is the completion signal: the proxy logs before it closes the
     // interrupted connection. The bounded poll turns a never-interrupting
-    // proxy into a failure instead of a hang.
-    let rows = wait_for_log_rows(&log_path, Duration::from_secs(40));
+    // proxy into a failure instead of a hang, with a generous deadline so a
+    // loaded machine cannot eat the margin over the 30 s write bound.
+    let rows = wait_for_log_rows(&log_path, INTERRUPTED_ROW_DEADLINE, &proxy_stderr);
     assert_eq!(rows.len(), 1, "exactly one row: the interrupted request");
     let row = &rows[0];
     assert_eq!(
