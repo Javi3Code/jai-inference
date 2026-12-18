@@ -1,12 +1,16 @@
 //! Exact sliding-window rate limiter with weighted costs (units per window).
 //!
-//! Keeps a `VecDeque` of `(Instant, weight)` grants; an entry leaves the
-//! window `window` after it was recorded. `Config.max_requests_per_minute`
-//! is a budget of units per window: a grant of cost `c` is admitted only
-//! when the sum of the weights still inside the window plus `c` does not
-//! exceed the limit. Every weight is at least 1, so the entry count — and
-//! therefore the memory — stays bounded by `limit`. Zero dependencies, one
-//! short mutex critical section per call.
+//! Keeps a `VecDeque` of `(Instant, weight)` grants plus the running sum of
+//! their weights (S5/F5); an entry leaves the window `window` after it was
+//! recorded. `Config.max_requests_per_minute` is a budget of units per
+//! window: a grant of cost `c` is admitted only when the sum of the weights
+//! still inside the window plus `c` does not exceed the limit. The sum is
+//! maintained on every grant (add) and every expiry (subtract), so the
+//! reads (`used`, `remaining`, the stats and rate-limit snapshots) and the
+//! refusal checks are O(1) — no full scan of the deque under the lock.
+//! Every weight is at least 1, so the entry count — and therefore the
+//! memory — stays bounded by `limit`. Zero dependencies, one short mutex
+//! critical section per call.
 //!
 //! # Fairness
 //!
@@ -24,15 +28,27 @@ use std::time::{Duration, Instant};
 
 /// Shared sliding window counter: the grants inside the window as
 /// `(recorded at, weight)`, oldest first (timestamps are monotonic, so the
-/// deque order is also expiry order).
+/// deque order is also expiry order), plus the running sum of their weights
+/// (S5/F5 — see [`WindowState`]).
 pub(crate) struct SlidingWindow {
-    grants: Mutex<VecDeque<(Instant, u32)>>,
+    state: Mutex<WindowState>,
     /// S4 runtime limit: the budget of units per window, changeable at
     /// runtime via [`SlidingWindow::set_limit`]. Atomic so a limit change
     /// is visible to every reader immediately; the grants themselves stay
-    /// behind the mutex below.
+    /// behind the mutex above.
     limit: AtomicUsize,
     window: Duration,
+}
+
+/// The window's mutable state under one mutex: the grants deque plus the
+/// running sum of their weights. The sum is maintained on every grant (add)
+/// and every expiry (subtract) inside the same critical section, so every
+/// read of the budget is O(1) instead of a full scan of the deque; the unit
+/// tests pin that the sum always equals the full re-sum of the deque.
+struct WindowState {
+    grants: VecDeque<(Instant, u32)>,
+    /// Running sum of the weights of the grants inside `grants`.
+    used: usize,
 }
 
 impl SlidingWindow {
@@ -45,7 +61,10 @@ impl SlidingWindow {
     /// The crate's `validate` rejects `Some(0)` before any window is built.
     pub(crate) fn new(limit: usize, window: Duration) -> Self {
         Self {
-            grants: Mutex::new(VecDeque::with_capacity(limit)),
+            state: Mutex::new(WindowState {
+                grants: VecDeque::with_capacity(limit),
+                used: 0,
+            }),
             limit: AtomicUsize::new(limit),
             window,
         }
@@ -62,46 +81,43 @@ impl SlidingWindow {
         self.limit.store(limit, Ordering::Relaxed);
     }
 
-    /// Acquire the grants lock, recovering the guard even if the mutex
+    /// Acquire the state lock, recovering the guard even if the mutex
     /// was poisoned: one panic while locked must not brick every later call.
-    fn lock(grants: &Mutex<VecDeque<(Instant, u32)>>) -> MutexGuard<'_, VecDeque<(Instant, u32)>> {
-        grants.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(state: &Mutex<WindowState>) -> MutexGuard<'_, WindowState> {
+        state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drop grants that have left the window. Caller holds the lock.
-    fn prune_locked(grants: &mut VecDeque<(Instant, u32)>, now: Instant, window: Duration) {
-        while let Some(&(front, _)) = grants.front() {
+    /// Drop grants that have left the window, subtracting each leaving
+    /// weight from the running sum (S5). Caller holds the lock.
+    fn prune_locked(state: &mut WindowState, now: Instant, window: Duration) {
+        while let Some(&(front, weight)) = state.grants.front() {
             if now.saturating_duration_since(front) >= window {
-                grants.pop_front();
+                state.grants.pop_front();
+                state.used = state.used.saturating_sub(weight as usize);
             } else {
                 break;
             }
         }
     }
 
-    /// Summed weight of the grants inside the window at `now`. Caller holds
-    /// the lock (pruned). Weights are bounded by `limit` and the recorded
-    /// sum never exceeds `limit` (every record checks first), so this
-    /// cannot overflow in practice; `saturating_add` keeps the pathological
-    /// case (a hand-built window, bypassing the crate's validation) from
-    /// panicking either.
-    fn used_locked(grants: &VecDeque<(Instant, u32)>) -> usize {
-        grants
-            .iter()
-            .map(|&(_, weight)| weight as usize)
-            .fold(0usize, usize::saturating_add)
-    }
-
     /// Try to record a grant of `cost` units at `now`. Returns false when
     /// the summed weight inside the window plus `cost` would exceed the
     /// limit (the window is full for that cost).
+    ///
+    /// The running sum is only touched on the admitting path: a refused
+    /// grant spends nothing and leaves the sum unchanged.
     pub(crate) fn try_record_weighted(&self, now: Instant, cost: u32) -> bool {
-        let mut grants = Self::lock(&self.grants);
-        Self::prune_locked(&mut grants, now, self.window);
-        if Self::used_locked(&grants) + cost as usize > self.limit.load(Ordering::Relaxed) {
+        let mut state = Self::lock(&self.state);
+        Self::prune_locked(&mut state, now, self.window);
+        // Weights are bounded by `limit` and every recorded sum fits it, so
+        // the addition cannot overflow in practice; the saturating forms
+        // keep the pathological case (a hand-built window, bypassing the
+        // crate's validation) from panicking either.
+        if state.used.saturating_add(cost as usize) > self.limit.load(Ordering::Relaxed) {
             return false;
         }
-        grants.push_back((now, cost));
+        state.grants.push_back((now, cost));
+        state.used = state.used.saturating_add(cost as usize);
         true
     }
 
@@ -117,16 +133,18 @@ impl SlidingWindow {
     /// (only reachable for a zero limit or a cost above the limit, both
     /// excluded upstream), and in the pathological `Instant` overflow case.
     pub(crate) fn next_admissible_at(&self, now: Instant, cost: u32) -> Option<Instant> {
-        let mut grants = Self::lock(&self.grants);
-        Self::prune_locked(&mut grants, now, self.window);
-        let used = Self::used_locked(&grants);
-        let remaining = self.limit.load(Ordering::Relaxed).saturating_sub(used);
+        let mut state = Self::lock(&self.state);
+        Self::prune_locked(&mut state, now, self.window);
+        let remaining = self
+            .limit
+            .load(Ordering::Relaxed)
+            .saturating_sub(state.used);
         if remaining >= cost as usize {
             return None; // a grant of `cost` fits right now
         }
         let needed = cost as usize - remaining; // weight that must leave
         let mut prefix = 0usize;
-        for &(at, weight) in grants.iter() {
+        for &(at, weight) in state.grants.iter() {
             prefix = prefix.saturating_add(weight as usize);
             if prefix >= needed {
                 return at.checked_add(self.window);
@@ -139,11 +157,11 @@ impl SlidingWindow {
     /// Used by the pool's wake accounting: a release or reclaim may wake at
     /// most as many waiters as the remaining budget and their costs allow.
     pub(crate) fn remaining(&self, now: Instant) -> usize {
-        let mut grants = Self::lock(&self.grants);
-        Self::prune_locked(&mut grants, now, self.window);
+        let mut state = Self::lock(&self.state);
+        Self::prune_locked(&mut state, now, self.window);
         self.limit
             .load(Ordering::Relaxed)
-            .saturating_sub(Self::used_locked(&grants))
+            .saturating_sub(state.used)
     }
 
     /// Whether a grant of `cost` units fits the budget at `now` (prunes
@@ -155,11 +173,12 @@ impl SlidingWindow {
 
     /// Summed weight of the grants currently inside the window at `now`
     /// (prunes first). Identical to the grant count when every cost is 1.
-    /// Used by the stats snapshot.
+    /// Used by the stats snapshot. Reads the running sum (S5): O(1), no
+    /// scan of the deque.
     pub(crate) fn used(&self, now: Instant) -> usize {
-        let mut grants = Self::lock(&self.grants);
-        Self::prune_locked(&mut grants, now, self.window);
-        Self::used_locked(&grants)
+        let mut state = Self::lock(&self.state);
+        Self::prune_locked(&mut state, now, self.window);
+        state.used
     }
 
     /// The effective admission limit (units of weight per window): the
@@ -187,9 +206,9 @@ impl SlidingWindow {
     /// saturating forms keep the pathological hand-built-window case (a zero
     /// limit or an overflowed instant) from panicking.
     pub(crate) fn reset_after(&self, now: Instant) -> Option<Duration> {
-        let mut grants = Self::lock(&self.grants);
-        Self::prune_locked(&mut grants, now, self.window);
-        let &(front, _) = grants.front()?;
+        let mut state = Self::lock(&self.state);
+        Self::prune_locked(&mut state, now, self.window);
+        let &(front, _) = state.grants.front()?;
         let elapsed = now.saturating_duration_since(front);
         self.window.checked_sub(elapsed)
     }
@@ -327,6 +346,68 @@ mod tests {
         assert_eq!(w.next_admissible_at(now, 2), None);
         // Cost 3 needs one more unit: the earliest edge is the first grant's.
         assert_eq!(w.next_admissible_at(now, 3), Some(at(t0, W)));
+    }
+
+    /// S5 invariant: the running weight sum equals the full re-sum of the
+    /// grants after every mutation and read path — a grant adds its cost, an
+    /// expiry subtracts the leaving weight, refusals and reads change
+    /// nothing, and a runtime limit change never touches the sum.
+    #[test]
+    fn running_sum_equals_the_full_resum_after_every_step() {
+        /// Full re-sum under the lock, pruned to `now` first — the reference
+        /// value the running sum must always match, asserted in place.
+        fn resum(w: &SlidingWindow, now: Instant) -> usize {
+            let mut state = w.state.lock().unwrap_or_else(PoisonError::into_inner);
+            SlidingWindow::prune_locked(&mut state, now, w.window);
+            let sum = state
+                .grants
+                .iter()
+                .map(|&(_, weight)| weight as usize)
+                .fold(0usize, usize::saturating_add);
+            assert_eq!(state.used, sum, "running sum drifted from the full re-sum");
+            sum
+        }
+
+        let w = SlidingWindow::new(7, W);
+        let t0 = Instant::now();
+
+        assert!(w.try_record_weighted(t0, 3));
+        assert_eq!(resum(&w, t0), 3);
+
+        assert!(w.try_record_weighted(at(t0, Duration::from_secs(1)), 4));
+        assert_eq!(resum(&w, at(t0, Duration::from_secs(1))), 7);
+
+        // Full (7 = limit): the refusal spends nothing, the sum stays put.
+        assert!(!w.try_record_weighted(at(t0, Duration::from_secs(2)), 1));
+        assert_eq!(resum(&w, at(t0, Duration::from_secs(2))), 7);
+
+        // At t0+W the first grant (weight 3) leaves: the sum drops by 3 and
+        // the window takes a cost-1 grant (4 + 1 <= 7).
+        let slid = at(t0, W);
+        assert!(w.try_record_weighted(slid, 1));
+        assert_eq!(resum(&w, slid), 5);
+
+        // Reads prune and must agree with the running sum at every instant:
+        // at t0+11s the weight-4 grant leaves (elapsed 10s >= W), leaving
+        // only the weight-1 grant.
+        let t11 = at(t0, Duration::from_secs(11));
+        assert_eq!(w.used(t11), 1);
+        assert_eq!(resum(&w, t11), 1);
+
+        // At t0+20s the last grant leaves: the window reads empty again.
+        let t20 = at(t0, Duration::from_secs(20));
+        assert_eq!(w.used(t20), 0);
+        assert_eq!(resum(&w, t20), 0);
+        assert_eq!(w.remaining(t20), 7);
+
+        // A runtime limit change never touches the sum: the grants stay,
+        // the remaining budget saturates below the new (lower) limit.
+        let t21 = at(t0, Duration::from_secs(21));
+        assert!(w.try_record_weighted(t21, 2));
+        w.set_limit(1);
+        assert_eq!(w.used(t21), 2);
+        assert_eq!(resum(&w, t21), 2);
+        assert_eq!(w.remaining(t21), 0);
     }
 
     #[test]
