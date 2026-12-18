@@ -21,7 +21,10 @@
 //! appends one metadata-only JSON line per forwarded request (never bodies,
 //! headers or credentials); without the flag the durable default
 //! `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists
-//! without configuration. `GET /stats` answers locally, unthrottled and
+//! without configuration. The log is bounded: it rotates at 64 MiB to
+//! `<path>.1` (nan's usage-log discipline — a rotation that cannot complete
+//! keeps the log writable through the existing file and retries), and
+//! `/stats` reports its write failures (`request_log` section). `GET /stats` answers locally, unthrottled and
 //! without a slot, with live aggregates: TTFT and tok/s over a bounded recent
 //! window plus the limiter snapshot plus the common metric section (the
 //! unified-telemetry names both proxies share: `requests_total`,
@@ -52,6 +55,7 @@
 //! (removed in `5726d38`, ADR 0001) stay removed: this is forwarding +
 //! limits + `/healthz` + `/stats`, nothing else.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -82,9 +86,13 @@ usage: omlx-client serve [--port N] [--request-log PATH]
                          parseable, plus usage_seen (false when no usage
                          block was seen — the token keys then stay absent,
                          never zero). Default: ~/.omlx/omlx-requests.jsonl.
-                         Bodies, headers and credentials are never logged; a
-                         failed append warns once on stderr and never breaks
-                         serving.
+                         Bodies, headers and credentials are never logged;
+                         the log is bounded: it rotates at 64 MiB to
+                         <PATH>.1 (nan's usage-log discipline — a rotation
+                         that cannot complete keeps the log writable through
+                         the existing file and retries). A failed append
+                         never breaks serving: it warns once per failure
+                         episode and counts on /stats (request_log).
     -h, --help
 
 Sits between an OpenAI-compatible client and the OMLX server: every
@@ -143,7 +151,9 @@ reasoning_tokens_total, cached_tokens_total — the tokens actually
 served, accumulated from the settled per-request usage block) and
 the common metric section
 (requests_total, requests_failed_total, requests_rejected_total —
-the unified-telemetry names both proxies share).
+the unified-telemetry names both proxies share) plus, when a request
+log is attached, the request-log health counters
+(request_log.write_failures, request_log.rotation_failures).
 Bodies are never exposed.
 
 Every response that reached the limiter carries two backpressure headers:
@@ -330,7 +340,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ProxyStats::new(token_budget.clone(), Arc::clone(&limiter))
             .with_stats_window(config.serve.stats_window)
             .with_adaptive(adaptive.clone())
-            .with_loop_guard(loop_guard),
+            .with_loop_guard(loop_guard)
+            .with_request_log(request_log.clone()),
     );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -663,11 +674,13 @@ fn route(
 
     // Forward body bytes as they arrive and flush each chunk, so a streamed
     // answer reaches the client at the upstream's cadence, not ours. The
-    // bounded tail feeds both the request-log usage extraction and the tok/s
-    // estimate; the stream itself is never buffered. The first and last body
-    // chunks give TTFT and the generation wall time.
+    // bounded tail is a ring buffer (S3): the per-chunk cost is O(chunk),
+    // never an O(capacity) memmove; it feeds both the request-log usage
+    // extraction and the tok/s estimate, and the stream itself is never
+    // buffered. The first and last body chunks give TTFT and the generation
+    // wall time.
     let mut writer = FlushWriter { stream: client };
-    let mut tail: Vec<u8> = Vec::new();
+    let mut tail = TailRing::new(config.serve.log_tail_bytes);
     let mut first_chunk: Option<Instant> = None;
     let mut last_chunk: Option<Instant> = None;
     let mut body_bytes: u64 = 0;
@@ -682,11 +695,7 @@ fn route(
         body_bytes += chunk.len() as u64;
         writer.write_all(chunk)?;
         writer.flush()?;
-        tail.extend_from_slice(chunk);
-        if tail.len() > config.serve.log_tail_bytes {
-            let excess = tail.len() - config.serve.log_tail_bytes;
-            tail.drain(..excess);
-        }
+        tail.push(chunk);
         Ok(())
     });
     if let Err(err) = forward_result {
@@ -698,7 +707,8 @@ fn route(
         admission.settle(heuristic_tokens(body_bytes));
         return Err(format!("forwarding the response body: {err}"));
     }
-    let usage = usage_from_tail(&tail);
+    let (tail_first, tail_second) = tail.segments();
+    let usage = usage_from_segments(tail_first, tail_second);
     // Settle the token reservation with the real charge: the upstream usage
     // block when parseable from the bounded tail, else the ~4-bytes-per-token
     // heuristic over the response body (documented approximation).
@@ -1037,6 +1047,10 @@ struct ProxyStats {
     /// keeps the proxy byte-identical to a build without it: no signal
     /// evaluation, no action, no `loop_guard` section in /stats.
     loop_guard: Option<Arc<LoopGuardState>>,
+    /// The request log behind /stats' `request_log` section (S2), when one
+    /// is attached. `None` (the default) keeps /stats byte-identical to a
+    /// build without it: no section, no counters.
+    request_log: Option<Arc<RequestLog>>,
 }
 
 impl ProxyStats {
@@ -1056,6 +1070,7 @@ impl ProxyStats {
             stats_window: config::DEFAULT_STATS_WINDOW,
             adaptive: None,
             loop_guard: None,
+            request_log: None,
         }
     }
 
@@ -1072,6 +1087,14 @@ impl ProxyStats {
     /// pre-existing field keeps its own value.
     fn with_loop_guard(mut self, loop_guard: Option<Arc<LoopGuardState>>) -> Self {
         self.loop_guard = loop_guard;
+        self
+    }
+
+    /// Attach the request log (S2). Additive: the snapshot gains a
+    /// `request_log` section only when a log is attached; every
+    /// pre-existing field keeps its own value.
+    fn with_request_log(mut self, request_log: Option<Arc<RequestLog>>) -> Self {
+        self.request_log = request_log;
         self
     }
 
@@ -1200,6 +1223,16 @@ impl ProxyStats {
         // when the guard is opted in. Disabled means byte-identical /stats.
         if let Some(guard) = &self.loop_guard {
             value["loop_guard"] = guard.snapshot_section();
+        }
+        // The request-log health section (S2): additive, present only when a
+        // request log is attached. write_failures counts the lines a failed
+        // append lost; rotation_failures counts the rotations the logger
+        // absorbed — the line landed through the existing file.
+        if let Some(log) = &self.request_log {
+            value["request_log"] = json!({
+                "write_failures": log.write_failures(),
+                "rotation_failures": log.rotation_failures(),
+            });
         }
         value
     }
@@ -2467,6 +2500,11 @@ fn heuristic_tokens(body_bytes: u64) -> u64 {
 /// exists at `~/.omlx/omlx-requests.jsonl` without configuration.
 const DEFAULT_REQUEST_LOG_FILE: &str = "omlx-requests.jsonl";
 
+/// The default request-log ceiling (S2): the same cap nan's usage log keeps
+/// (`DefaultMaxBytes` in `providers/nan/internal/telemetry`), so both
+/// durable logs rotate under one discipline.
+const DEFAULT_REQUEST_LOG_MAX_BYTES: u64 = 64 << 20; // 64 MiB
+
 /// The request-log path in effect: the explicit `--request-log` value wins
 /// (S4: the flag keeps working unchanged); otherwise the durable default
 /// under `~/.omlx` (S2b). `None` when neither is available — no flag and no
@@ -2477,12 +2515,35 @@ fn resolve_request_log_path(explicit: Option<&str>, home: Option<&Path>) -> Opti
         .or_else(|| home.map(|home| home.join(".omlx").join(DEFAULT_REQUEST_LOG_FILE)))
 }
 
-/// The append-only JSONL request log: one line per forwarded request. Bodies,
-/// headers and credentials never enter it; an append failure warns once on
-/// stderr and never breaks serving.
+/// The append-only JSONL request log: one line per forwarded request,
+/// bounded by rotation (S2, nan's usage-log discipline): when the next line
+/// would pass the cap, the file moves aside to `<path>.1` (replacing any
+/// previous rotated file) and a fresh one opens. A rotation that cannot
+/// complete keeps the log writable through the existing file — the line
+/// still lands, the failure is counted (`rotation_failures`) and the next
+/// write retries, so the rotation completes once the condition clears. An
+/// append that fails loses its line: it is counted (`write_failures`,
+/// visible on `/stats`) and warned once per failure episode — never silent,
+/// never a per-line spam. Bodies, headers and credentials never enter it.
 struct RequestLog {
-    file: Mutex<std::fs::File>,
+    path: PathBuf,
+    /// The open file and its size, guarded together: the size drives the
+    /// rotation decision and must never disagree with the descriptor.
+    state: Mutex<RequestLogFile>,
+    max_bytes: u64,
+    /// One warning per failure episode (S2): set on the first failed append,
+    /// cleared by the first success that follows — a flaky disk warns per
+    /// episode, never per line and never once forever.
     warned: AtomicBool,
+    write_failures: AtomicU64,
+    rotation_failures: AtomicU64,
+}
+
+/// The request log's open state: the descriptor and the bytes written through
+/// it since the last rotation.
+struct RequestLogFile {
+    file: std::fs::File,
+    size: u64,
 }
 
 impl RequestLog {
@@ -2492,22 +2553,126 @@ impl RequestLog {
             .create(true)
             .open(path)
             .map_err(|err| format!("cannot open the request log {}: {err}", path.display()))?;
+        // The size starts at the existing file's length (nan's discipline): a
+        // log opened fresh and one already near the cap rotate on the same
+        // rule, and a reopened log never restarts the count.
+        let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         Ok(Self {
-            file: Mutex::new(file),
+            path: path.to_path_buf(),
+            state: Mutex::new(RequestLogFile { file, size }),
+            max_bytes: DEFAULT_REQUEST_LOG_MAX_BYTES,
             warned: AtomicBool::new(false),
+            write_failures: AtomicU64::new(0),
+            rotation_failures: AtomicU64::new(0),
         })
     }
 
+    /// Set the size cap (test seam): the default equals nan's usage-log cap;
+    /// the tests inject a small one to exercise rotation without writing
+    /// 64 MiB.
+    #[cfg(test)]
+    fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
     fn record(&self, line: &str) {
-        let result: std::io::Result<()> = match self.file.lock() {
-            Ok(mut file) => file.write_all(line.as_bytes()).and_then(|_| file.flush()),
+        let result: std::io::Result<()> = match self.state.lock() {
+            Ok(mut state) => self.append_locked(&mut state, line),
             Err(_) => Err(std::io::Error::other("request log lock poisoned")),
         };
-        if let Err(err) = result {
-            if !self.warned.swap(true, Ordering::Relaxed) {
-                eprintln!("omlx-client: request log append failed ({err}); continuing without it");
+        self.note_append_result(result);
+    }
+
+    /// The outcome of one append attempt (S2): a failure counts and warns
+    /// once per episode — the warning re-arms on the first success — and the
+    /// counter is what `/stats` reports, so a loss is never silent even
+    /// between warnings. A success never uncounts a failure.
+    fn note_append_result(&self, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => self.warned.store(false, Ordering::Relaxed),
+            Err(err) => {
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "omlx-client: request log append failed ({err}); continuing without it"
+                    );
+                }
             }
         }
+    }
+
+    /// Append failures that lost their line (S2): the counter `/stats`
+    /// reports under `request_log.write_failures`.
+    fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Relaxed)
+    }
+
+    /// Rotations the logger could not complete (S2, nan's discipline): the
+    /// log stayed writable through the existing file and the line landed, so
+    /// this counts degraded rotations, not lost lines.
+    fn rotation_failures(&self) -> u64 {
+        self.rotation_failures.load(Ordering::Relaxed)
+    }
+
+    /// One append attempt under the state lock: rotate first when the line
+    /// would pass the cap, then append. The `size > 0` guard is nan's: a
+    /// file that opened empty grows past the cap only when the line itself
+    /// is larger than the cap — a line never splits.
+    fn append_locked(&self, state: &mut RequestLogFile, line: &str) -> std::io::Result<()> {
+        if state.size > 0 && state.size + line.len() as u64 > self.max_bytes {
+            // A rotation the logger cannot complete must not silence the log:
+            // the existing file stays open, the line lands through it, and
+            // the failure is counted (S2, nan's discipline).
+            if self.rotate_locked(state).is_err() {
+                self.rotation_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        state.file.write_all(line.as_bytes())?;
+        state.file.flush()?;
+        state.size += line.len() as u64;
+        Ok(())
+    }
+
+    /// Rotate at the cap (S2, nan's discipline): move the file aside to
+    /// `<path>.1` — replacing any previous rotated file — and open a fresh
+    /// one. The caller holds the state lock. A rotation that cannot complete
+    /// leaves the open descriptor pointing at the log's own path: when the
+    /// rename fails the file is still there and the descriptor still points
+    /// at it, and when the open fails after a successful rename the rotated
+    /// file is moved back. The next write retries, so a later rotation
+    /// completes once the condition clears.
+    fn rotate_locked(&self, state: &mut RequestLogFile) -> std::io::Result<()> {
+        let mut aside_name = self.path.as_os_str().to_os_string();
+        aside_name.push(".1");
+        let aside = PathBuf::from(aside_name);
+        let mut renamed = false;
+        match std::fs::rename(&self.path, &aside) {
+            Ok(()) => renamed = true,
+            // The log file is gone: start a fresh one, as before.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            // The file could not be moved aside: keep the open descriptor and
+            // let the caller count the failure.
+            Err(err) => return Err(err),
+        }
+        let file = match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                if renamed {
+                    // Put the old file back so the open descriptor keeps
+                    // pointing at the log's own path (nan's discipline).
+                    let _ = std::fs::rename(&aside, &self.path);
+                }
+                return Err(err);
+            }
+        };
+        state.file = file;
+        state.size = 0;
+        Ok(())
     }
 }
 
@@ -2558,6 +2723,74 @@ fn model_of(body: Option<&[u8]>) -> Option<String> {
     value.get("model")?.as_str().map(str::to_string)
 }
 
+/// The bounded response tail (S3): keeps the last `capacity` bytes of the
+/// response stream in a ring buffer. The per-chunk cost is O(chunk) — one
+/// or two copies into the ring, never the O(capacity) memmove of the
+/// `drain(..excess)` it replaces — and [`TailRing::segments`] hands the
+/// retained bytes to the usage extractor in stream order, borrowed (zero
+/// copy) when the content has not wrapped.
+struct TailRing {
+    /// Exactly `capacity` bytes, allocated once at construction.
+    buf: Vec<u8>,
+    /// The write position: also the logical start of the retained content
+    /// once the ring has wrapped (the oldest byte sits there).
+    pos: usize,
+    /// The retained bytes, at most `capacity`.
+    count: usize,
+}
+
+impl TailRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: vec![0u8; capacity],
+            pos: 0,
+            count: 0,
+        }
+    }
+
+    /// Retain one streamed chunk: the ring keeps the last `capacity` bytes of
+    /// everything pushed so far. A chunk at least as large as the capacity
+    /// keeps only its own tail.
+    fn push(&mut self, chunk: &[u8]) {
+        let capacity = self.buf.len();
+        if capacity == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= capacity {
+            // The retained content is the chunk's own tail: one contiguous
+            // copy, oldest byte first, no wrap to compute.
+            let start = chunk.len() - capacity;
+            self.buf.copy_from_slice(&chunk[start..]);
+            self.pos = 0;
+            self.count = capacity;
+            return;
+        }
+        let head = capacity - self.pos;
+        let first = head.min(chunk.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&chunk[..first]);
+        let rest = &chunk[first..];
+        if !rest.is_empty() {
+            let second = rest.len().min(capacity);
+            self.buf[..second].copy_from_slice(&rest[..second]);
+        }
+        self.pos = (self.pos + chunk.len()) % capacity;
+        self.count = (self.count + chunk.len()).min(capacity);
+    }
+
+    /// The retained bytes in stream order: `(first, second)` where `second`
+    /// is empty unless the ring wrapped — a short stream borrows one
+    /// contiguous slice, and a wrapped ring splits the logical view across
+    /// the buffer's end.
+    fn segments(&self) -> (&[u8], &[u8]) {
+        let capacity = self.buf.len();
+        if self.count < capacity || self.pos == 0 {
+            (&self.buf[..self.count], &[])
+        } else {
+            (&self.buf[self.pos..], &self.buf[..self.pos])
+        }
+    }
+}
+
 /// The per-request usage block the proxy extracts from the response tail:
 /// the two totals the request log records, plus the reasoning and cached
 /// breakdowns the cumulative counters accumulate (S3). The breakdowns are
@@ -2570,49 +2803,96 @@ struct Usage {
     cached_tokens: u64,
 }
 
-/// Best-effort usage extraction from the tail of a response stream: finds a
-/// `"usage"` key and parses the object that follows it, without buffering the
-/// stream. The usage block rides the final chunk, so a tail is enough.
+/// The byte pattern the usage extractor searches for: the `"usage"` JSON key.
+const USAGE_KEY: &[u8] = b"\"usage\"";
+
+/// Best-effort usage extraction from the retained tail of a response stream
+/// (S3): the linear entry the existing tests pin — extraction over one
+/// contiguous tail, the shape the drain implementation kept. The production
+/// path is [`usage_from_segments`], which reads the ring's logical view
+/// without copying it; this stays as the differential anchor, test-only.
+#[cfg(test)]
 fn usage_from_tail(tail: &[u8]) -> Option<Usage> {
-    let text = String::from_utf8_lossy(tail);
+    usage_from_segments(tail, &[])
+}
+
+/// Best-effort usage extraction from the retained response tail: finds a
+/// `"usage"` key and parses the object that follows it, over the ring's
+/// logical view — one contiguous segment (the common case) or two (the ring
+/// wrapped). Every scan walks the view byte by byte, so content that
+/// straddles the wrap point is found exactly as it would be in a linear
+/// copy, and the usage object is parsed from a borrowed slice when it sits
+/// inside one segment — only a straddling object is copied, and then only
+/// its own bytes, never the whole tail. The usage block rides the final
+/// chunk, so a bounded tail is enough. The extraction is byte-exact: for
+/// the valid-UTF-8 inputs every test names, this is the result the
+/// lossy-`String` path produced; raw bytes are never replaced with
+/// substitution characters.
+fn usage_from_segments(first: &[u8], second: &[u8]) -> Option<Usage> {
     let mut search_from = 0;
-    while let Some(rel) = text[search_from..].find("\"usage\"") {
-        let key_at = search_from + rel;
-        if let Some(tokens) = usage_after_key(&text[key_at..]) {
-            return Some(tokens);
+    while let Some(key_at) = find_usage_key(first, second, search_from) {
+        if let Some(usage) = usage_after_key(first, second, key_at) {
+            return Some(usage);
         }
-        search_from = key_at + "\"usage\"".len();
+        search_from = key_at + USAGE_KEY.len();
     }
     None
 }
 
+/// Find the next `"usage"` key at or after `from`, across up to two
+/// segments: the match may straddle the segment boundary.
+fn find_usage_key(first: &[u8], second: &[u8], from: usize) -> Option<usize> {
+    let total = first.len() + second.len();
+    let mut start = from;
+    while start + USAGE_KEY.len() <= total {
+        if (0..USAGE_KEY.len())
+            .all(|offset| segment_byte(first, second, start + offset) == Some(USAGE_KEY[offset]))
+        {
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
+}
+
+/// One byte of the logical view at `at`: the first segment, then the second.
+fn segment_byte(first: &[u8], second: &[u8], at: usize) -> Option<u8> {
+    if at < first.len() {
+        first.get(at).copied()
+    } else {
+        second.get(at.checked_sub(first.len())?).copied()
+    }
+}
+
 /// Parse the JSON object that follows a `"usage"` key, scanning braces while
-/// respecting strings and escapes.
-fn usage_after_key(text: &str) -> Option<Usage> {
-    let open = text.find('{')?;
-    let bytes = text.as_bytes();
+/// respecting strings and escapes — over the logical view, byte by byte, so
+/// the wrap point is transparent.
+fn usage_after_key(first: &[u8], second: &[u8], from: usize) -> Option<Usage> {
+    let total = first.len() + second.len();
+    let open = (from..total).find(|at| segment_byte(first, second, *at) == Some(b'{'))?;
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut end = None;
-    for (offset, byte) in bytes[open..].iter().enumerate() {
+    for offset in open..total {
+        let byte = segment_byte(first, second, offset)?;
         if in_string {
             if escaped {
                 escaped = false;
-            } else if *byte == b'\\' {
+            } else if byte == b'\\' {
                 escaped = true;
-            } else if *byte == b'"' {
+            } else if byte == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match *byte {
+        match byte {
             b'"' => in_string = true,
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    end = Some(open + offset + 1);
+                    end = Some(offset + 1);
                     break;
                 }
             }
@@ -2620,7 +2900,8 @@ fn usage_after_key(text: &str) -> Option<Usage> {
         }
     }
     let end = end?;
-    let value: serde_json::Value = serde_json::from_str(&text[open..end]).ok()?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&object_bytes(first, second, open, end)).ok()?;
     let prompt = value.get("prompt_tokens")?.as_u64()?;
     let completion = value.get("completion_tokens")?.as_u64()?;
     // The breakdowns are optional: a usage block without them counts zero
@@ -2641,6 +2922,25 @@ fn usage_after_key(text: &str) -> Option<Usage> {
         reasoning_tokens: reasoning,
         cached_tokens: cached,
     })
+}
+
+/// The bytes of one logical range `[from, to)`: borrowed when the range sits
+/// inside a single segment (the common case), copied — the range's own bytes,
+/// never the whole tail — when it straddles the wrap point.
+fn object_bytes<'a>(first: &'a [u8], second: &'a [u8], from: usize, to: usize) -> Cow<'a, [u8]> {
+    if to <= first.len() {
+        Cow::Borrowed(&first[from..to])
+    } else if from >= first.len() {
+        Cow::Borrowed(&second[from - first.len()..to - first.len()])
+    } else {
+        let mut bytes = Vec::with_capacity(to - from);
+        for at in from..to {
+            bytes.push(
+                segment_byte(first, second, at).expect("the range is inside the logical view"),
+            );
+        }
+        Cow::Owned(bytes)
+    }
 }
 
 /// Current time as UTC RFC3339 with microsecond precision
@@ -2945,6 +3245,36 @@ mod tests {
         ProxyStats::new(token_budget, Arc::new(limiter(max_concurrent)))
     }
 
+    /// A fresh scratch directory outside the worktree for one request-log
+    /// test: unique per call, removed on drop so no test leaves scratch
+    /// behind (test scratch never lives in the repository).
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "omlx-request-log-{tag}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("the scratch dir is creatable");
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A misconfigured (zero-capacity) limiter must surface as an error the
     /// proxy can answer with 503 — never a panic at startup and never a
     /// hang. The builder validates via `try_build`, and the proxy's own
@@ -3221,6 +3551,137 @@ mod tests {
     }
 
     #[test]
+    fn the_tail_ring_keeps_the_last_capacity_bytes() {
+        // S3: the bounded response tail is a ring — the per-chunk cost is
+        // O(chunk), never the O(capacity) memmove of the drain it replaces —
+        // and the retained bytes are exactly the stream's last `capacity`
+        // bytes in stream order, matching the linear reference below.
+        let capacity = 8;
+        let mut ring = TailRing::new(capacity);
+        let mut reference: Vec<u8> = Vec::new(); // the drain implementation it replaces
+        let chunks: [&[u8]; 6] = [b"abcd", b"efgh", b"ijklmnop", b"q", b"rstuvwxy", b"z"];
+        for chunk in chunks {
+            ring.push(chunk);
+            reference.extend_from_slice(chunk);
+            if reference.len() > capacity {
+                let excess = reference.len() - capacity;
+                reference.drain(..excess);
+            }
+        }
+        let (first, second) = ring.segments();
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        assert_eq!(retained, reference);
+        // A single chunk larger than the capacity keeps only its own tail.
+        let mut ring = TailRing::new(capacity);
+        ring.push(b"0123456789abcdef");
+        let (first, second) = ring.segments();
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        assert_eq!(retained, b"89abcdef".to_vec());
+        // An empty push changes nothing.
+        let mut ring = TailRing::new(capacity);
+        ring.push(b"ab");
+        ring.push(b"");
+        let (first, second) = ring.segments();
+        let mut retained = first.to_vec();
+        retained.extend_from_slice(second);
+        assert_eq!(retained, b"ab".to_vec());
+    }
+
+    #[test]
+    fn usage_extraction_through_the_ring_matches_the_linear_tail() {
+        // S3 differential: the ring's retained bytes feed the same extraction
+        // the linear tail feeds — identical usage for every input the
+        // existing tests name, at every chunk size, with the wrap point
+        // landing in different places. The linear reference is the drain
+        // implementation over the same chunks: same retained bytes, same
+        // result.
+        let tails: [&[u8]; 3] = [
+            b"data: {\"choices\": []}\n\ndata: {\"choices\": [], \"usage\": {\"prompt_tokens\": 14, \"completion_tokens\": 8, \"prompt_tokens_details\": {\"cached_tokens\": 12}}}\n\ndata: [DONE]\n\n",
+            b"{\"usage\": {\"note\": \"} { \\\"\", \"prompt_tokens\": 3, \"completion_tokens\": 4}}",
+            b"data: {\"choices\": []}\n\n",
+        ];
+        // Untruncated (capacity above every tail): the ring extraction is
+        // identical to the linear one the existing tests pin.
+        let wide = 4096;
+        for tail in tails {
+            let expected = usage_from_tail(tail);
+            for chunk_size in [1usize, 7, 64, 1024] {
+                let mut ring = TailRing::new(wide);
+                for chunk in tail.chunks(chunk_size) {
+                    ring.push(chunk);
+                }
+                let (first, second) = ring.segments();
+                assert_eq!(
+                    usage_from_segments(first, second),
+                    expected,
+                    "chunk size {chunk_size} must not change the extraction"
+                );
+            }
+        }
+        // Truncated by a small capacity: the ring keeps the last `capacity`
+        // bytes exactly like the drain implementation, so the extraction over
+        // the retained bytes is identical too.
+        let narrow = 64;
+        for tail in tails {
+            for chunk_size in [1usize, 7, 16, 64, 1024] {
+                let mut ring = TailRing::new(narrow);
+                let mut reference: Vec<u8> = Vec::new();
+                for chunk in tail.chunks(chunk_size) {
+                    ring.push(chunk);
+                    reference.extend_from_slice(chunk);
+                    if reference.len() > narrow {
+                        let excess = reference.len() - narrow;
+                        reference.drain(..excess);
+                    }
+                }
+                let (first, second) = ring.segments();
+                assert_eq!(
+                    usage_from_segments(first, second),
+                    usage_from_tail(&reference),
+                    "the ring must keep exactly what the drain kept (chunk size {chunk_size})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_usage_object_straddling_the_wrap_point_is_found() {
+        // S3: the retained content can wrap inside the ring, so a complete
+        // usage object can straddle the physical wrap point — split across
+        // the two segments. The segmented scan must find it exactly as the
+        // linear tail does, borrowing the object when it sits inside one
+        // segment and copying only the object when it straddles.
+        let object = br#"{"usage": {"prompt_tokens": 7, "completion_tokens": 3}}"#;
+        let capacity = 64;
+        let mut stream: Vec<u8> = vec![b'p'; 20];
+        stream.extend_from_slice(object);
+        // 74 bytes over a 64-byte ring: the last 64 are retained — the whole
+        // object plus the pad tail — and this push cadence lands the wrap
+        // point inside the object.
+        let mut ring = TailRing::new(capacity);
+        for chunk in stream.chunks(13) {
+            ring.push(chunk);
+        }
+        let (first, second) = ring.segments();
+        let found = usage_from_segments(first, second);
+        assert_eq!(
+            found,
+            Some(Usage {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            }),
+            "the straddling object is found through the ring"
+        );
+        // The linear tail over the same retained bytes agrees.
+        let retained_start = stream.len().saturating_sub(capacity);
+        assert_eq!(usage_from_tail(&stream[retained_start..]), found);
+    }
+
+    #[test]
     fn reads_the_model_from_the_request_body_only() {
         assert_eq!(
             model_of(Some(br#"{"model":"fake-small"}"#)).as_deref(),
@@ -3424,6 +3885,183 @@ mod tests {
         // No flag and no HOME: the log stays opt-in (None), never a
         // fabricated path.
         assert_eq!(resolve_request_log_path(None, None), None);
+    }
+
+    #[test]
+    fn the_request_log_rotates_at_its_size_cap() {
+        // S2: the log is bounded — the same discipline and default cap as
+        // nan's usage log — and the JSONL record format is unchanged: the
+        // rotated file holds one generation (nan's discipline: the `.1`
+        // target replaces any previous one), every landed line is one valid
+        // JSON row, and nothing failed on the way.
+        let scratch = ScratchDir::new("rotate");
+        let path = scratch.path("omlx-requests.jsonl");
+        let log = RequestLog::open(&path).expect("the log opens");
+        let log = log.with_max_bytes(120);
+        let rows: Vec<String> = (0..10)
+            .map(|i| request_log_row(Some("fake-small"), 200, i, None))
+            .collect();
+        for row in &rows {
+            log.record(row);
+        }
+        let aside = PathBuf::from(format!("{}.1", path.display()));
+        assert!(aside.exists(), "the cap forces a rotation");
+        let live = std::fs::read_to_string(&path).expect("the live file reads");
+        let rotated = std::fs::read_to_string(aside).expect("the rotated file reads");
+        assert!(!live.is_empty() && !rotated.is_empty());
+        // Both files are valid JSONL, every landed line is a real row of this
+        // log, and the rotated generation never exceeds the cap.
+        for line in rotated.lines().chain(live.lines()) {
+            let value: serde_json::Value =
+                serde_json::from_str(line).expect("every landed line is one JSON row");
+            assert!(value.get("status").is_some() && value.get("usage_seen").is_some());
+            assert!(
+                rows.iter().any(|row| row.trim_end_matches('\n') == line),
+                "a landed line is one of this log's rows"
+            );
+        }
+        assert!(std::fs::metadata(&path).expect("live metadata").len() <= 120);
+        assert!(rotated.len() <= 120);
+        // A healthy rotation loses nothing it was asked to keep.
+        assert_eq!(log.write_failures(), 0);
+        assert_eq!(log.rotation_failures(), 0);
+    }
+
+    #[test]
+    fn a_healthy_request_log_appends_without_rotating() {
+        // S2 preservation: below the cap the log behaves exactly as today —
+        // one file, every line appended in order, no rotated file ever — and
+        // a reopened log continues from the existing file's length, so it
+        // rotates on the same rule instead of restarting the count.
+        let scratch = ScratchDir::new("healthy");
+        let path = scratch.path("omlx-requests.jsonl");
+        let log = RequestLog::open(&path).expect("the log opens");
+        let rows: Vec<String> = (0..5)
+            .map(|i| request_log_row(Some("fake-small"), 200, i, None))
+            .collect();
+        for row in &rows {
+            log.record(row);
+        }
+        assert!(
+            !PathBuf::from(format!("{}.1", path.display())).exists(),
+            "no rotation below the cap"
+        );
+        let content = std::fs::read_to_string(&path).expect("the live file reads");
+        assert_eq!(content, rows.concat());
+        let reopened = RequestLog::open(&path).expect("the log reopens");
+        assert_eq!(
+            reopened.state.lock().expect("the lock holds").size,
+            content.len() as u64
+        );
+        assert_eq!(reopened.write_failures(), 0);
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_the_log_writable_and_counts_the_failure() {
+        // S2 + nan's discipline (S1): a rotation that cannot complete must
+        // not silence the log — the existing file stays open, the line lands
+        // through it, and the absorbed rotation is counted; a later write
+        // retries, so the rotation completes once the condition clears.
+        let scratch = ScratchDir::new("rotation-failure");
+        let path = scratch.path("omlx-requests.jsonl");
+        let log = RequestLog::open(&path).expect("the log opens");
+        let log = log.with_max_bytes(60);
+        let first = request_log_row(Some("fake-small"), 200, 1, None);
+        let second = request_log_row(Some("fake-small"), 200, 2, None);
+        log.record(&first);
+        // Block the rotation: the rotated target exists as a non-empty
+        // directory, so the rename cannot complete.
+        let aside = PathBuf::from(format!("{}.1", path.display()));
+        std::fs::create_dir_all(aside.join("blocker")).expect("the blocker dir");
+        log.record(&second);
+        // The line landed through the existing file — nothing was lost — and
+        // the absorbed rotation is counted.
+        let content = std::fs::read_to_string(&path).expect("the live file reads");
+        assert_eq!(content, format!("{first}{second}"));
+        assert_eq!(log.rotation_failures(), 1);
+        assert_eq!(
+            log.write_failures(),
+            0,
+            "an absorbed rotation loses no line"
+        );
+        // Clear the condition: the next write retries and the rotation
+        // completes, moving the absorbed content aside.
+        std::fs::remove_dir_all(&aside).expect("the blocker dir is removable");
+        let third = request_log_row(Some("fake-small"), 200, 3, None);
+        log.record(&third);
+        assert!(
+            aside.exists(),
+            "the retry completes once the condition clears"
+        );
+        assert_eq!(
+            log.rotation_failures(),
+            1,
+            "the completed retry is not a failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside).expect("the rotated file reads"),
+            format!("{first}{second}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the fresh file reads"),
+            third
+        );
+    }
+
+    #[test]
+    fn request_log_write_failures_count_and_warn_once_per_episode() {
+        // S2: a write failure is never silent — every lost line counts, one
+        // warning fires per failure episode (re-armed by the first success),
+        // and the counter /stats reports is the same counter.
+        let scratch = ScratchDir::new("write-failure");
+        let path = scratch.path("omlx-requests.jsonl");
+        let log = Arc::new(RequestLog::open(&path).expect("the log opens"));
+        let stats =
+            ProxyStats::new(None, Arc::new(limiter(2))).with_request_log(Some(Arc::clone(&log)));
+        let snap = stats.snapshot();
+        assert_eq!(snap["request_log"]["write_failures"], 0);
+        assert_eq!(snap["request_log"]["rotation_failures"], 0);
+        // One failed append: counted, and the episode opens (the warning
+        // fires on this transition only).
+        log.note_append_result(Err(std::io::Error::other("disk full")));
+        assert_eq!(log.write_failures(), 1);
+        assert!(log.warned.load(Ordering::Relaxed), "the episode is open");
+        // A second failure inside the same episode: counted, not re-warned.
+        log.note_append_result(Err(std::io::Error::other("disk full")));
+        assert_eq!(log.write_failures(), 2);
+        // A success closes the episode and never uncounts a failure; a later
+        // failure opens a new one and warns again.
+        log.note_append_result(Ok(()));
+        assert!(!log.warned.load(Ordering::Relaxed), "the episode closed");
+        assert_eq!(log.write_failures(), 2);
+        log.note_append_result(Err(std::io::Error::other("disk full")));
+        assert_eq!(log.write_failures(), 3);
+        assert!(
+            log.warned.load(Ordering::Relaxed),
+            "a new episode warns again"
+        );
+        assert_eq!(stats.snapshot()["request_log"]["write_failures"], 3);
+    }
+
+    #[test]
+    fn the_stats_request_log_section_is_additive() {
+        // The section is present only when a request log is attached: without
+        // one, /stats is byte-identical to today, and with one every
+        // pre-existing field keeps its own value.
+        let snap = ProxyStats::new(None, Arc::new(limiter(2))).snapshot();
+        assert!(snap.get("request_log").is_none());
+        let scratch = ScratchDir::new("section");
+        let log = RequestLog::open(&scratch.path("omlx-requests.jsonl")).expect("the log opens");
+        let snap = ProxyStats::new(None, Arc::new(limiter(2)))
+            .with_request_log(Some(Arc::new(log)))
+            .snapshot();
+        assert_eq!(
+            snap["request_log"],
+            json!({"write_failures": 0, "rotation_failures": 0})
+        );
+        assert_eq!(snap["requests_served"], 0);
+        assert_eq!(snap["errors"], 0);
+        assert_eq!(snap["common"]["requests_total"], 0);
     }
 
     #[test]
