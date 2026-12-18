@@ -390,29 +390,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .serve
         .max_connections
         .map(|max| Arc::new(ConnGate::new(max)));
+    // The per-limit notes are built before the line so no `format!` nests
+    // inside the `eprintln!` arguments (clippy::format_in_format_args); the
+    // rendered line is byte-identical.
+    let rpm_note = config
+        .limits
+        .max_requests_per_minute
+        .map_or(String::new(), |rpm| format!(", max {rpm} requests/min"));
+    let tpm_note = config
+        .limits
+        .max_tokens_per_minute
+        .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min"));
+    let conn_note = config
+        .serve
+        .max_connections
+        .map_or(String::new(), |max| format!(", max {max} connections"));
+    let waiters_note = format!(
+        ", max {} parked waiters",
+        config
+            .limits
+            .max_waiters
+            .unwrap_or(config::DEFAULT_MAX_WAITERS)
+    );
     eprintln!(
         "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}{}{}{})",
-        config.base_url,
-        config.limits.max_concurrent,
-        config
-            .limits
-            .max_requests_per_minute
-            .map_or(String::new(), |rpm| format!(", max {rpm} requests/min")),
-        config
-            .limits
-            .max_tokens_per_minute
-            .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min")),
-        config
-            .serve
-            .max_connections
-            .map_or(String::new(), |max| format!(", max {max} connections")),
-        format!(
-            ", max {} parked waiters",
-            config
-                .limits
-                .max_waiters
-                .unwrap_or(config::DEFAULT_MAX_WAITERS)
-        )
+        config.base_url, config.limits.max_concurrent, rpm_note, tpm_note, conn_note, waiters_note
     );
 
     // One thread per connection: requests are long-lived streams, and the
@@ -3441,6 +3443,12 @@ impl Drop for BodyGuard<'_> {
 /// A client-side failure the proxy can still answer with a status code.
 type ClientError = (u16, String);
 
+/// The result of one inbound body read: the bytes plus the budget guard
+/// holding them until the request frame ends, or `None` when the request
+/// carries no body (the admin surface, and the unit-test default) reads
+/// unbounded.
+type BodyRead<'a> = Result<Option<(Vec<u8>, Option<BodyGuard<'a>>)>, ClientError>;
+
 /// Read an inbound request body by `Content-Length`. Loopback clients (curl,
 /// SDKs) always send one; chunked uploads are refused rather than misparsed.
 /// `max_body` is the configured cap (S4/T4: `serve.max_body_bytes`); a body
@@ -3456,7 +3464,7 @@ fn read_request_body<'a, R: BufRead>(
     head: &http::RequestHead,
     max_body: usize,
     budget: Option<&'a BodyBudget>,
-) -> Result<Option<(Vec<u8>, Option<BodyGuard<'a>>)>, ClientError> {
+) -> BodyRead<'a> {
     if let Some(encoding) = head.header("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
             let message = "chunked request bodies are not supported".to_string();
@@ -7747,10 +7755,15 @@ mod tests {
             Some(config::DEFAULT_MAX_WAITERS),
             "the unset waiter bound gets the finite default"
         );
-        assert!(
-            config::DEFAULT_MAX_WAITERS > 0,
-            "the default bound is finite"
-        );
+        // The default bound is a constant, so its finiteness is a
+        // compile-time pin, not a test-time one
+        // (clippy::assertions_on_constants).
+        const _: () = {
+            assert!(
+                config::DEFAULT_MAX_WAITERS > 0,
+                "the default bound is finite"
+            );
+        };
 
         let mut configured = test_config(1);
         configured.limits.max_waiters = Some(0);

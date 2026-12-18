@@ -2451,9 +2451,9 @@ mod tests {
         }
     }
 
-    /// S9 (F3): the token-wait deadline defaults finite, layers env > file
-    /// > defaults like the rest — a fine adapter moves the deadline
-    /// without a rebuild.
+    /// S9 (F3): the token-wait deadline defaults finite, layers env > file >
+    /// defaults like the rest — a fine adapter moves the deadline without a
+    /// rebuild.
     #[test]
     fn the_token_wait_deadline_layers_like_the_mechanics_keys() {
         let serve = decide_serve(None, None).unwrap();
