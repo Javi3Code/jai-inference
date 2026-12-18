@@ -743,6 +743,136 @@ func TestMultipartModelIsDerivedFromTheFormField(t *testing.T) {
 	}
 }
 
+// TestFailedRotationKeepsTheLogWritable pins S1: a rotation that cannot
+// complete must not silence the usage log. The rename target is blocked with a
+// non-empty directory — a rename a regular file cannot replace, deterministically
+// for every uid — so rotateLocked cannot complete while the block stands.
+// The logger must keep its existing file open and write through it (the old fd
+// is kept, not re-opened: the rename never happened, so the file is still at
+// its path), later writes must land again once the condition clears, and the
+// healthy rotation that follows must behave exactly as today.
+func TestFailedRotationKeepsTheLogWritable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage.jsonl")
+	logger, err := Open(path, 256)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	t.Cleanup(func() { logger.Close() })
+
+	probe := Record{Path: "/v1/chat/completions", Status: 200}
+	line, err := json.Marshal(probe)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	line = append(line, '\n')
+
+	// Fill until the next write is the one that would rotate.
+	for logger.size+int64(len(line)) <= logger.maxBytes {
+		if err := logger.Write(probe); err != nil {
+			t.Fatalf("fill write failed: %v", err)
+		}
+	}
+	linesBefore := countLines(t, path)
+
+	// Block the rotation target.
+	block := path + ".1"
+	if err := os.Mkdir(block, 0o755); err != nil {
+		t.Fatalf("blocking directory failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(block, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("blocker file failed: %v", err)
+	}
+
+	// The write that triggers the failed rotation must still land: the logger
+	// keeps the existing file open and writes through it — no permanent silence.
+	if err := logger.Write(probe); err != nil {
+		t.Fatalf("write through a failed rotation must succeed, got %v", err)
+	}
+	if after := countLines(t, path); after != linesBefore+1 {
+		t.Fatalf("the record was lost by the failed rotation: %d lines before, %d after", linesBefore, after)
+	}
+	if got := logger.RotationFailures(); got != 1 {
+		t.Fatalf("rotation failures = %d, want 1: the failure the logger absorbed must be counted", got)
+	}
+
+	// The failure is not a one-shot silence: while the block stands, the next
+	// write retries the rotation, fails again, and still lands.
+	if err := logger.Write(probe); err != nil {
+		t.Fatalf("the second write through the failed rotation must succeed, got %v", err)
+	}
+	if after := countLines(t, path); after != linesBefore+2 {
+		t.Fatalf("the second record was lost: %d lines, want %d", after, linesBefore+2)
+	}
+	if got := logger.RotationFailures(); got != 2 {
+		t.Fatalf("rotation failures = %d, want 2: each failed rotation attempt is counted", got)
+	}
+
+	// Once the condition clears, a later rotation completes: the accumulated
+	// file moves aside, a fresh one starts, and no stuck state remains.
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatalf("removing the block failed: %v", err)
+	}
+	if err := logger.Write(probe); err != nil {
+		t.Fatalf("write after the block cleared failed: %v", err)
+	}
+
+	rotated, err := os.Stat(block)
+	if err != nil {
+		t.Fatalf("the rotation never completed after the block cleared: %v", err)
+	}
+	if rotated.Size() == 0 {
+		t.Fatal("the rotated log is empty: the pre-rotation records were lost")
+	}
+	active, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("the active log is missing after recovery: %v", err)
+	}
+	if active.Size() > 256 {
+		t.Fatalf("the recovered active log grew to %d bytes, cap was 256", active.Size())
+	}
+	if got := logger.RotationFailures(); got != 2 {
+		t.Fatalf("the recovered rotation counted as a failure: %d, want 2", got)
+	}
+
+	// Every line in both files must still be complete JSON: recovery must not
+	// split a record.
+	for _, candidate := range []string{block, path} {
+		raw, err := os.ReadFile(candidate)
+		if err != nil {
+			t.Fatalf("read %s failed: %v", candidate, err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var record Record
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("%s has a split or broken line: %v", candidate, err)
+			}
+		}
+	}
+}
+
+// countLines counts the non-empty lines of a file, 0 when it does not exist.
+func countLines(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatalf("read %s failed: %v", path, err)
+	}
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line != "" {
+			count++
+		}
+	}
+	return count
+}
+
 // TestLogRotatesInsteadOfGrowingForever pins the operational bound: the active
 // file never exceeds the cap, the previous one moves aside, and no record is
 // split across the rotation.

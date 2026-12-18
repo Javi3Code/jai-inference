@@ -1,8 +1,10 @@
 package gates
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -366,6 +368,120 @@ func TestNormalizeModelName(t *testing.T) {
 		if got := NormalizeModelName(name); got != want {
 			t.Fatalf("NormalizeModelName(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+// referenceNormalizeModelName is the documented normalization recomputed per
+// call — the pre-memoization implementation. The differential table below runs
+// every case against it and against NormalizeModelName, so the memoization is
+// pinned to the same output for every input on both sides of the change.
+func referenceNormalizeModelName(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	normalized = strings.TrimPrefix(normalized, "nan/")
+	for {
+		stripped := normalized
+		for _, marker := range []string{"-draft", "-preview", "-latest"} {
+			stripped = strings.TrimSuffix(stripped, marker)
+		}
+		stripped = modelDateSuffix.ReplaceAllString(stripped, "")
+		stripped = modelVersionSuffix.ReplaceAllString(stripped, "")
+		if stripped == normalized {
+			return normalized
+		}
+		normalized = stripped
+	}
+}
+
+// TestNormalizeModelNameMatchesTheDocumentedAlgorithm is the differential table
+// (S4): every case the existing tests and the code's own comments name, plus
+// the boundaries they imply, through repeated calls so the cache-hit and the
+// cache-miss paths are both exercised. The memoized function must return the
+// reference output for every input, every time.
+func TestNormalizeModelNameMatchesTheDocumentedAlgorithm(t *testing.T) {
+	cases := []string{
+		// The cases TestNormalizeModelName pins.
+		"deepseek-v4-pro",
+		"DeepSeek-V4-Pro",
+		"  deepseek-v4-pro  ",
+		"nan/deepseek-v4-pro",
+		"NAN/DeepSeek-V4-Flash",
+		"deepseek-v4-flash-draft",
+		"glm5.3-flash-preview",
+		"mimo-v2.6-flash-latest",
+		"deepseek-v4-pro-20250605",
+		"deepseek-v4-flash-v2",
+		"deepseek-v4-pro-draft-20250605",
+		"glm5.3-flash-2",
+		"deepseek-v4-pro2",
+		"unlisted-model",
+		// The case the function's own comment names: "x-draft-20250605"
+		// normalizes like "x".
+		"x-draft-20250605",
+		"x",
+		// Boundaries the algorithm implies: empty and blank input, the prefix
+		// alone, marker-only names, stacked markers, date-then-version, a
+		// version with too many digits, and a second nan/ prefix that survives.
+		"",
+		"   ",
+		"nan/",
+		"-draft",
+		"-20250605",
+		"a-latest-preview-draft",
+		"a-20250605-v2",
+		"a-v1234",
+		"a-v1",
+		"nan/nan/x",
+		"NAN/NAN/X-DRAFT",
+	}
+	for _, name := range cases {
+		want := referenceNormalizeModelName(name)
+		// Repeated calls: the first misses the memo, the rest hit it.
+		for call := 0; call < 3; call++ {
+			if got := NormalizeModelName(name); got != want {
+				t.Fatalf("NormalizeModelName(%q) = %q on call %d, want %q", name, got, call, want)
+			}
+		}
+	}
+}
+
+// TestNormalizeModelNameIsConcurrencySafe hammers the memo from many goroutines
+// at once: every call must return the reference output whatever the cache is
+// doing, which the -race run watches closely.
+func TestNormalizeModelNameIsConcurrencySafe(t *testing.T) {
+	names := []string{
+		"deepseek-v4-pro", "nan/deepseek-v4-pro", "DeepSeek-V4-Pro",
+		"glm5.3-flash-preview", "x-draft-20250605", "unlisted-model", "",
+	}
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 250; i++ {
+				name := fmt.Sprintf("%s-%d", names[(worker+i)%len(names)], i%3)
+				if got, want := NormalizeModelName(name), referenceNormalizeModelName(name); got != want {
+					t.Errorf("concurrent NormalizeModelName(%q) = %q, want %q", name, got, want)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
+
+// TestNormalizeModelNameCacheIsBounded pins the memo's bound (S4): the cache
+// is a fixed-size map — at most modelNameCacheLimit entries ever exist, and
+// overflow resets the map instead of growing it, so unbounded unique model
+// names cannot turn the memo into unbounded memory.
+func TestNormalizeModelNameCacheIsBounded(t *testing.T) {
+	for i := 0; i < modelNameCacheLimit+50; i++ {
+		NormalizeModelName(fmt.Sprintf("model-%d", i))
+	}
+	modelNameCacheMu.Lock()
+	size := len(modelNameCache)
+	modelNameCacheMu.Unlock()
+	if size > modelNameCacheLimit {
+		t.Fatalf("the memo holds %d entries, bound is %d", size, modelNameCacheLimit)
 	}
 }
 

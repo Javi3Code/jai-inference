@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Schema is the only artifact version this relay understands.
@@ -380,7 +381,49 @@ var (
 // so "x-draft-20250605" normalizes like "x". It normalizes strings only: it
 // never invents or fetches model identities, and a trailing segment that is not
 // a known marker stays.
+//
+// The result is memoized by exact input name (S4): the relay calls this inside
+// the global slotsMu on every admission and waiter wake, and the strip loop runs
+// two regexes per pass, so repeated names become a lookup. The memo is a plain
+// map with a hard cap: at most modelNameCacheLimit entries exist at any moment,
+// and overflow resets the map instead of growing it. That is why it stays
+// bounded — the cap is a construction property, not an eviction policy that can
+// lag — and it is concurrency-safe under a mutex: normalization is a pure
+// function of its input, so a hit, a miss, a concurrent compute and a reset all
+// return the same output today's code would.
 func NormalizeModelName(name string) string {
+	modelNameCacheMu.Lock()
+	if cached, ok := modelNameCache[name]; ok {
+		modelNameCacheMu.Unlock()
+		return cached
+	}
+	modelNameCacheMu.Unlock()
+
+	normalized := normalizeModelNameUncached(name)
+
+	modelNameCacheMu.Lock()
+	if len(modelNameCache) >= modelNameCacheLimit {
+		modelNameCache = make(map[string]string, modelNameCacheLimit)
+	}
+	modelNameCache[name] = normalized
+	modelNameCacheMu.Unlock()
+	return normalized
+}
+
+// modelNameCacheLimit bounds the memoization: a fixed-size map, never a growing
+// one. Model names arrive from request bodies as well as the gate artifact, so
+// a flood of unique names must not turn the memo into unbounded memory; on
+// overflow the map resets and recomputation resumes, which is cheap because
+// normalization is a pure function.
+const modelNameCacheLimit = 1024
+
+var (
+	modelNameCacheMu sync.Mutex
+	modelNameCache   = make(map[string]string, modelNameCacheLimit)
+)
+
+// normalizeModelNameUncached is the normalization itself, without the memo.
+func normalizeModelNameUncached(name string) string {
 	normalized := strings.ToLower(strings.TrimSpace(name))
 	normalized = strings.TrimPrefix(normalized, "nan/")
 	for {

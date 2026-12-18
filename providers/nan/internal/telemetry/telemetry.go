@@ -11,6 +11,7 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -65,6 +66,11 @@ type Logger struct {
 	path     string
 	maxBytes int64
 	size     int64
+	// rotationFailures counts the rotations the logger could not complete.
+	// A failed rotation does not silence the log — the existing file stays
+	// open and keeps receiving records — so the counter is how the failure
+	// reaches an observer instead of being swallowed (S1).
+	rotationFailures atomic.Int64
 }
 
 // DefaultMaxBytes bounds the log when the caller asks for no bound of its own:
@@ -105,7 +111,10 @@ func (l *Logger) Write(record Record) error {
 	defer l.mu.Unlock()
 	if l.size > 0 && l.size+int64(len(line)) > l.maxBytes {
 		if err := l.rotateLocked(); err != nil {
-			return err
+			// A rotation the logger cannot complete must not silence the log:
+			// the existing file stays open and the record lands through it,
+			// and the failure is counted so it is observable (S1).
+			l.rotationFailures.Add(1)
 		}
 	}
 	written, err := l.file.Write(line)
@@ -113,22 +122,51 @@ func (l *Logger) Write(record Record) error {
 	return err
 }
 
-// rotateLocked closes the active file, moves it aside and starts a fresh one.
-// The caller holds the mutex.
-func (l *Logger) rotateLocked() error {
-	if err := l.file.Close(); err != nil {
-		return err
+// RotationFailures counts the rotations the logger could not complete. A
+// failed rotation keeps the log writable through the existing file, so this is
+// the observable trace of a rotation the logger absorbed (S1).
+func (l *Logger) RotationFailures() int64 {
+	if l == nil {
+		return 0
 	}
-	if err := os.Rename(l.path, l.path+".1"); err != nil && !os.IsNotExist(err) {
-		return err
+	return l.rotationFailures.Load()
+}
+
+// rotateLocked moves the active file aside and starts a fresh one. The caller
+// holds the mutex. The old descriptor stays open until the replacement exists,
+// so a failed rename or a failed open leaves the logger writing through the
+// existing file instead of closing it forever: when the rename fails the file
+// is still at its path and the open descriptor keeps pointing at it, and when
+// the open fails after a successful rename the rotated file is moved back so
+// the descriptor still points at the log's own path. The next write retries,
+// so a later rotation completes once the condition clears.
+func (l *Logger) rotateLocked() error {
+	renamed := false
+	if err := os.Rename(l.path, l.path+".1"); err != nil {
+		if !os.IsNotExist(err) {
+			// The file could not be moved aside: keep the open descriptor and
+			// let the caller count the failure.
+			return err
+		}
+		// The log file is gone: start a fresh one, as before.
+	} else {
+		renamed = true
 	}
 	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		if renamed {
+			// Put the old file back so the open descriptor keeps pointing at
+			// the log's own path.
+			if backErr := os.Rename(l.path+".1", l.path); backErr != nil {
+				err = fmt.Errorf("open new usage log: %w (restoring the rotated file also failed: %v)", err, backErr)
+			}
+		}
 		return err
 	}
+	old := l.file
 	l.file = file
 	l.size = 0
-	return nil
+	return old.Close()
 }
 
 // Close closes the log file. A nil receiver is a no-op.
