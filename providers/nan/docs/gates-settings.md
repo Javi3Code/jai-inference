@@ -339,9 +339,10 @@ manifest change and re-render, in order:
 
 ## Resilience knobs
 
-All three are environment variables of the relay process; unset means the
-today's unbounded/off behaviour, and a set-but-unreadable value stops the
-process instead of falling back.
+All three are environment variables of the relay process; unset takes each
+knob's stated default — retries off, the 60 s header wait, no bound on the
+request deadline — and a set-but-unreadable value stops the process instead of
+falling back.
 
 - `NAN_PROXY_RETRIES` (default `0`, off) — bounded retries per request, only
   for 429 and 5xx, honouring the upstream `Retry-After` capped at 30 s in
@@ -349,10 +350,14 @@ process instead of falling back.
   rate token when a retry is refused. Trade-off: every retry adds latency and
   upstream load; the budget is what prevents retry amplification, so the
   number you set is the worst-case multiplier.
-- `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset, unbounded) — how long to wait
-  for the upstream's first response bytes. Trade-off: too short aborts slow
-  first tokens on large prompts or long generations; too long lets a hung
-  upstream hold a concurrency slot until the slot TTL reclaims it.
+- `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated 60 s default,
+  `relay.DefaultResponseHeaderTimeout`,
+  `providers/nan/internal/relay/relay.go:165`; the env var overrides it) — how
+  long to wait for the upstream's first response bytes. Trade-off: too short
+  aborts slow first tokens on large prompts or long generations; too long lets
+  a hung upstream hold a concurrency slot for that long — the stated default is
+  what keeps the wait bounded without setting the knob, and a stream that
+  starts headers promptly runs to its end however long it takes.
 - `NAN_PROXY_REQUEST_TIMEOUT` (unset, unbounded) — a hard ceiling on the whole
   request, streaming included. Trade-off: it can kill a legitimately long
   stream mid-flight; the slot TTL already bounds how long a stalled upstream

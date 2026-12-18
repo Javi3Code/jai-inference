@@ -145,7 +145,14 @@ microsecond precision (`2026-02-10T12:34:56.123456Z`), so two identical
 requests in the same second emit different lines — a consumer that dedupes by
 line hash never drops a row. Without the flag the durable default
 `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists without
-configuration. Bodies, headers and credentials are never logged.
+configuration. Bodies, headers and credentials are never logged. The log is
+bounded: when the next line would pass 64 MiB the file rotates to `<path>.1`
+(replacing any previous rotated file) and a fresh one opens; a rotation that
+cannot complete keeps the existing file open, lands the line through it and
+counts (`rotation_failures`), never silencing the log. A failed append loses
+its line: it counts (`write_failures`), warns once per failure episode on
+stderr — the warning re-arms on the first success — and never breaks serving;
+both counters are visible on `/stats` under `request_log`.
 
 - **Forwarding**: requests go to the configured base URL with this binary's own
   credentials — the client's key never reaches the upstream; responses stream
@@ -516,8 +523,8 @@ fills `model` only if the server answers.
 | `api_key_from` / `api_key` | a `<path>#<json-pointer>` or plain file holding the key / a literal key (not recommended, it gets copied around) |
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
-| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unbounded), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
-| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window). A set-but-invalid value on any of the six is refused at startup with an error naming the key, never silently defaulted |
+| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unconfigured: the proxy applies a bound of 128 parked waiters — `DEFAULT_MAX_WAITERS` — shedding a caller beyond a full queue; a configured bound, including `0`, passes through untouched), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
+| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely; `0` disables the bound), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window) — plus the S9/S10 admission keys `token_wait_secs` (default 30; how long a blocked token admission may wait for the budget before the deadline admits it unreserved) and `max_inflight_body_bytes` (default 268435456 = 256 MiB; the aggregate in-flight request-body budget across all connections). A set-but-invalid value on any of the eight is refused at startup with an error naming the key, never silently defaulted |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,
 a key and a model:

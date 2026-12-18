@@ -165,12 +165,18 @@ request whose body the relay still holds (with retries on, the body is buffered
 up to 1 MiB so every attempt gets a fresh reader); and **one retry budget per
 client request, never per hop**. Upstream error answers are never rewritten.
 
-Both timeouts are opt-in; unset means no bound beyond the slot TTL, and a
-set-but-unreadable value stops the process. `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`
-(unset) bounds the time from sending a request to receiving response headers;
-`NAN_PROXY_REQUEST_TIMEOUT` (unset) is the overall deadline for one forwarded
-request, applied through its context. The relay's own transport forces HTTP/2;
-a caller-supplied `Transport` is used as given and owns its own protocol.
+Both timeouts are opt-in and a set-but-unreadable value stops the process.
+`NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated default of 60 s,
+`relay.DefaultResponseHeaderTimeout`,
+`providers/nan/internal/relay/relay.go:165`) bounds the time from sending a
+request to receiving response headers, so an upstream that accepts and never
+answers releases its slot within a bounded wait; the bound covers the headers
+only — a stream that starts headers promptly runs to its end however long it
+takes — and the env var overrides the default. `NAN_PROXY_REQUEST_TIMEOUT`
+(unset) is the overall deadline for one forwarded request, applied through its
+context, and stays unbounded when unset. The relay's own transport forces
+HTTP/2; a caller-supplied `Transport` is used as given and owns its own
+protocol.
 
 ## Errors answer in the OpenAI shape, typed by status
 

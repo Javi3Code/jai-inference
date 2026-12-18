@@ -46,7 +46,7 @@ configuration (first match wins):
     OMLX_CONFIG                   config file (default ~/ai_suite/configs/omlx/env.json)
     OMLX_SETTINGS_PATH            OMLX settings (default ~/.omlx/settings.json)
     OMLX_LIMITS_JSON              proxy limits (max_concurrent, max_requests_per_minute, slot_ttl_secs)
-    OMLX_SERVE_JSON               proxy settings (port, max_connections)
+    OMLX_SERVE_JSON               proxy settings (port, max_connections, read_timeout_secs, max_body_bytes, log_tail_bytes, stats_window, default_completion_reserve, token_window_secs, token_poll_ms, token_wait_secs, max_inflight_body_bytes)
 
 context caps:
     qwen4 models are capped at 300000 context tokens on every surface: the
