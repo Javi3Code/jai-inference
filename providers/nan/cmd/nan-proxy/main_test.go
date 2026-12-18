@@ -1619,11 +1619,47 @@ func TestLoopGuardRefusesSetButInvalidConfig(t *testing.T) {
 	}
 }
 
-// TestLoopGuardDefaultsMatchOmlx pins the resolved defaults: provider "nan",
-// the Spanish break prompt identical to omlx's, and the three detectors at the
-// same defaults omlx's config carries (repeat 3, burn 60s/100000, no-progress
-// 50/100), in the fixed evaluation order, with no stop threshold.
+// loopGuardFixture is the shared loop-guard contract fixture
+// (contracts/loop-guard.json, ODD ontology-hardening T3/S4): the single source
+// of truth the Go mirror tripwire and the Rust crate tests both read. Every
+// value is the contract as the tree carries it today.
+type loopGuardFixture struct {
+	RepeatSignatureThreshold int      `json:"repeat_signature_threshold"`
+	BurnRateWindowSecs       int      `json:"burn_rate_window_secs"`
+	BurnRateMaxTokensIn      int      `json:"burn_rate_max_tokens_in"`
+	NoProgressMaxTurnSpan    int      `json:"no_progress_max_turn_span"`
+	NoProgressMaxToolSpan    int      `json:"no_progress_max_tool_span"`
+	ToolSignatureHeader      string   `json:"tool_signature_header"`
+	LoopGuardHeader          string   `json:"loop_guard_header"`
+	Actions                  []string `json:"actions"`
+	BreakPrompt              string   `json:"break_prompt"`
+}
+
+// loadLoopGuardFixture reads the shared fixture. The test's cwd is the package
+// directory providers/nan/cmd/nan-proxy, so the fixture is four levels up.
+func loadLoopGuardFixture(t *testing.T) loopGuardFixture {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "..", "contracts", "loop-guard.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the shared loop-guard fixture %s: %v", path, err)
+	}
+	var fixture loopGuardFixture
+	if err := json.Unmarshal(body, &fixture); err != nil {
+		t.Fatalf("parse the shared loop-guard fixture %s: %v", path, err)
+	}
+	return fixture
+}
+
+// TestLoopGuardDefaultsMatchOmlx pins the resolved defaults against the shared
+// fixture (contracts/loop-guard.json): provider "nan", the Spanish break
+// prompt, the three detectors at the fixture's defaults, in the fixed
+// evaluation order, with no stop threshold — plus the wire contract's header
+// names and action spellings. The expectations come from the one fixture the
+// Rust crate tests read too, so the hand-written Go mirror is checked against
+// a single source of truth instead of hard-coded copies.
 func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
+	fixture := loadLoopGuardFixture(t)
 	isolateState(t)
 	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
 	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
@@ -1639,23 +1675,34 @@ func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	if guard.provider != "nan" {
 		t.Fatalf("the provider key must default to nan, got %q", guard.provider)
 	}
-	if guard.injectPrompt != "Detecté un bucle: repites la misma herramienta sin progreso. Cambia de estrategia o resume." {
-		t.Fatalf("the break prompt must default to omlx's Spanish text, got %q", guard.injectPrompt)
+	if guard.injectPrompt != fixture.BreakPrompt {
+		t.Fatalf("the break prompt must default to the shared fixture text %q, got %q", fixture.BreakPrompt, guard.injectPrompt)
 	}
 	if len(guard.detectors) != 3 {
 		t.Fatalf("three selected detectors must compose, got %d", len(guard.detectors))
 	}
 	repeat, ok := guard.detectors[0].(repeatSignatureDetector)
-	if !ok || repeat.threshold != 3 || repeat.stopAfter != nil {
-		t.Fatalf("repeat-signature must default to threshold 3 with no stop, got %+v", guard.detectors[0])
+	if !ok || repeat.threshold != uint64(fixture.RepeatSignatureThreshold) || repeat.stopAfter != nil {
+		t.Fatalf("repeat-signature must default to threshold %d with no stop, got %+v", fixture.RepeatSignatureThreshold, guard.detectors[0])
 	}
 	burn, ok := guard.detectors[1].(burnRateDetector)
-	if !ok || burn.window != 60*time.Second || burn.maxTokensIn != 100000 || burn.stopAfter != nil {
-		t.Fatalf("burn-rate must default to a 60s window over 100000 tokens with no stop, got %+v", guard.detectors[1])
+	if !ok || burn.window != time.Duration(fixture.BurnRateWindowSecs)*time.Second || burn.maxTokensIn != uint64(fixture.BurnRateMaxTokensIn) || burn.stopAfter != nil {
+		t.Fatalf("burn-rate must default to a %ds window over %d tokens with no stop, got %+v", fixture.BurnRateWindowSecs, fixture.BurnRateMaxTokensIn, guard.detectors[1])
 	}
 	noProgress, ok := guard.detectors[2].(noProgressDetector)
-	if !ok || noProgress.maxTurnSpan != 50 || noProgress.maxToolSpan != 100 || noProgress.stopAfter != nil {
-		t.Fatalf("no-progress must default to spans 50/100 with no stop, got %+v", guard.detectors[2])
+	if !ok || noProgress.maxTurnSpan != uint64(fixture.NoProgressMaxTurnSpan) || noProgress.maxToolSpan != uint64(fixture.NoProgressMaxToolSpan) || noProgress.stopAfter != nil {
+		t.Fatalf("no-progress must default to spans %d/%d with no stop, got %+v", fixture.NoProgressMaxTurnSpan, fixture.NoProgressMaxToolSpan, guard.detectors[2])
+	}
+	// The wire contract: the mirror's header constants and action spellings
+	// must equal the fixture's.
+	if loopGuardHeader != fixture.LoopGuardHeader {
+		t.Fatalf("the response header must be the fixture's %q, got %q", fixture.LoopGuardHeader, loopGuardHeader)
+	}
+	if loopGuardSignatureHeader != fixture.ToolSignatureHeader {
+		t.Fatalf("the signature header must be the fixture's %q, got %q", fixture.ToolSignatureHeader, loopGuardSignatureHeader)
+	}
+	if !slices.Equal(fixture.Actions, []string{loopActionObserve, loopActionInject, loopActionStop}) {
+		t.Fatalf("the action values must be the mirror's spellings %v, got %v", []string{loopActionObserve, loopActionInject, loopActionStop}, fixture.Actions)
 	}
 }
 

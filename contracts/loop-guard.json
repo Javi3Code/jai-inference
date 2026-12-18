@@ -1,0 +1,11 @@
+{
+  "repeat_signature_threshold": 3,
+  "burn_rate_window_secs": 60,
+  "burn_rate_max_tokens_in": 100000,
+  "no_progress_max_turn_span": 50,
+  "no_progress_max_tool_span": 100,
+  "tool_signature_header": "X-Omlx-Tool-Signature",
+  "loop_guard_header": "X-Omlx-Loop-Guard",
+  "actions": ["observe", "inject", "stop"],
+  "break_prompt": "Detecté un bucle: repites la misma herramienta sin progreso. Cambia de estrategia o resume."
+}

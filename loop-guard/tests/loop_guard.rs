@@ -361,3 +361,243 @@ fn detectors_are_object_safe_and_composable() {
         "both detectors must fire on the same repeating signal"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Shared contract fixture (`contracts/loop-guard.json`, S4): one flat source
+// of truth that the Rust crate tests, the Go mirror tripwire
+// `TestLoopGuardDefaultsMatchOmlx` and the wire contract all read. Every value
+// is the contract as the tree carries it today. The crate has zero runtime
+// dependencies and no JSON facility, so the flat fixture is read with small
+// targeted extractors for its top-level keys.
+// ---------------------------------------------------------------------------
+
+fn fixture_text() -> String {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/loop-guard.json");
+    std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "missing shared loop-guard fixture {}: {err}",
+            path.display()
+        )
+    })
+}
+
+/// The value of a top-level string key, e.g. `"break_prompt": "..."`.
+fn fixture_string(text: &str, key: &str) -> String {
+    let marker = format!("\"{key}\"");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the shared fixture is missing key {key:?}"));
+    let rest = &text[start + marker.len()..];
+    let colon = rest
+        .find(':')
+        .unwrap_or_else(|| panic!("fixture key {key:?} must be followed by ':'"));
+    let after = rest[colon + 1..].trim_start();
+    let inner = after
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("fixture key {key:?} must hold a string"));
+    let end = inner
+        .find('"')
+        .unwrap_or_else(|| panic!("fixture key {key:?} string is not terminated"));
+    inner[..end].to_string()
+}
+
+/// The value of a top-level numeric key.
+fn fixture_number(text: &str, key: &str) -> u64 {
+    let marker = format!("\"{key}\"");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the shared fixture is missing key {key:?}"));
+    let rest = &text[start + marker.len()..];
+    let colon = rest
+        .find(':')
+        .unwrap_or_else(|| panic!("fixture key {key:?} must be followed by ':'"));
+    let token: String = rest[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    token
+        .parse()
+        .unwrap_or_else(|err| panic!("fixture key {key:?} must hold a number: {err}"))
+}
+
+/// The values of a top-level string-array key, e.g. `"actions": [...]`.
+fn fixture_string_array(text: &str, key: &str) -> Vec<String> {
+    let marker = format!("\"{key}\"");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the shared fixture is missing key {key:?}"));
+    let rest = &text[start + marker.len()..];
+    let colon = rest
+        .find(':')
+        .unwrap_or_else(|| panic!("fixture key {key:?} must be followed by ':'"));
+    let after = rest[colon + 1..].trim_start();
+    let open = after
+        .find('[')
+        .unwrap_or_else(|| panic!("fixture key {key:?} must hold an array"));
+    let array = &after[open..];
+    let close = array
+        .find(']')
+        .unwrap_or_else(|| panic!("fixture key {key:?} array is not terminated"));
+    let inner = &array[1..close];
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            let value = item
+                .strip_prefix('"')
+                .unwrap_or_else(|| panic!("fixture key {key:?} must hold an array of strings"));
+            let end = value
+                .find('"')
+                .unwrap_or_else(|| panic!("fixture key {key:?} array string is not terminated"));
+            value[..end].to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn crate_defaults_match_the_shared_fixture() {
+    let text = fixture_text();
+    let threshold = fixture_number(&text, "repeat_signature_threshold");
+    let window_secs = fixture_number(&text, "burn_rate_window_secs");
+    let max_tokens_in = fixture_number(&text, "burn_rate_max_tokens_in");
+    let max_turn_span = fixture_number(&text, "no_progress_max_turn_span");
+    let max_tool_span = fixture_number(&text, "no_progress_max_tool_span");
+
+    // The crate's constructors accept the fixture's defaults: the values the
+    // tree carries today pass the crate's own validation rules.
+    let repeat = RepeatSignatureDetector::new(threshold as usize, "p".into(), None).unwrap();
+    let burn = BurnRateDetector::new(
+        Duration::from_secs(window_secs),
+        max_tokens_in,
+        "p".into(),
+        None,
+    )
+    .unwrap();
+    let no_progress =
+        NoProgressDetector::new(max_turn_span, max_tool_span, "p".into(), None).unwrap();
+
+    // repeat-signature: threshold-1 consecutive signatures stay observe; the
+    // threshold-th one injects.
+    let run: Vec<Signal> = (1..=threshold)
+        .map(|t| repeated(t, t * 10, 0xABCD, None))
+        .collect();
+    let at_threshold = repeat.evaluate(
+        &run[(threshold - 1) as usize],
+        &run[..(threshold - 1) as usize],
+    );
+    assert!(
+        matches!(&at_threshold.action, LoopAction::Inject { .. }),
+        "repeat-signature must inject at the fixture's threshold, got {:?}",
+        at_threshold.action
+    );
+    let below = repeat.evaluate(
+        &run[(threshold - 2) as usize],
+        &run[..(threshold - 2) as usize],
+    );
+    assert!(
+        below.is_observe(),
+        "repeat-signature must stay observe one signature below the fixture's threshold, got {:?}",
+        below.action
+    );
+
+    // burn-rate: the fixture's max tokens within the fixture's window inject;
+    // one token less stays observe.
+    let fired = burn.evaluate(&repeated(1, 10, 0xABCD, Some(max_tokens_in)), &[]);
+    assert!(
+        matches!(&fired.action, LoopAction::Inject { .. }),
+        "burn-rate must inject at the fixture's max tokens, got {:?}",
+        fired.action
+    );
+    let quiet = burn.evaluate(&repeated(1, 10, 0xABCD, Some(max_tokens_in - 1)), &[]);
+    assert!(
+        quiet.is_observe(),
+        "burn-rate must stay observe one token below the fixture's max, got {:?}",
+        quiet.action
+    );
+
+    // no-progress: a turn span of exactly the fixture's limit injects; one
+    // turn less stays observe (the tool span stays below its limit too).
+    let history = vec![repeated(1, 10, 0xABCD, None)];
+    let at_span = no_progress.evaluate(
+        &repeated(1 + max_turn_span, (1 + max_turn_span) * 10, 0xABCD, None),
+        &history,
+    );
+    assert!(
+        matches!(&at_span.action, LoopAction::Inject { .. }),
+        "no-progress must inject at the fixture's turn span, got {:?}",
+        at_span.action
+    );
+    let under = no_progress.evaluate(
+        &repeated(max_turn_span, max_turn_span * 10, 0xABCD, None),
+        &history,
+    );
+    assert!(
+        under.is_observe(),
+        "no-progress must stay observe one turn below the fixture's span, got {:?}",
+        under.action
+    );
+}
+
+#[test]
+fn action_spellings_match_the_shared_fixture() {
+    let text = fixture_text();
+    let actions = fixture_string_array(&text, "actions");
+    // The crate's action contract is exactly the three LoopAction variants;
+    // their wire spellings are the variant names lowercased — the metric label
+    // and the X-Omlx-Loop-Guard header value both carry these.
+    let crate_actions: Vec<String> = [
+        stringify!(LoopAction::Observe),
+        stringify!(LoopAction::Inject),
+        stringify!(LoopAction::Stop),
+    ]
+    .iter()
+    .map(|name| {
+        name.split("::")
+            .nth(1)
+            .expect("stringify! yields LoopAction::Variant")
+            .to_lowercase()
+    })
+    .collect();
+    assert_eq!(
+        actions, crate_actions,
+        "the fixture's action values must be the crate's LoopAction variants in wire spelling"
+    );
+}
+
+#[test]
+fn break_prompt_flows_verbatim_into_inject_verdicts() {
+    let text = fixture_text();
+    let prompt = fixture_string(&text, "break_prompt");
+
+    // All three detectors carry the fixture's prompt verbatim into Inject.
+    let repeat = RepeatSignatureDetector::new(2, prompt.clone(), None).unwrap();
+    let history = vec![repeated(1, 10, 0xABCD, None)];
+    let v = repeat.evaluate(&repeated(2, 20, 0xABCD, None), &history);
+    assert!(
+        matches!(&v.action, LoopAction::Inject { prompt: p } if *p == prompt),
+        "repeat-signature must inject the fixture's break prompt verbatim, got {:?}",
+        v.action
+    );
+
+    let burn = BurnRateDetector::new(Duration::from_secs(60), 1_000, prompt.clone(), None).unwrap();
+    let v = burn.evaluate(&repeated(1, 10, 0xABCD, Some(1_000)), &[]);
+    assert!(
+        matches!(&v.action, LoopAction::Inject { prompt: p } if *p == prompt),
+        "burn-rate must inject the fixture's break prompt verbatim, got {:?}",
+        v.action
+    );
+
+    let no_progress = NoProgressDetector::new(10, 100, prompt.clone(), None).unwrap();
+    let history = vec![repeated(1, 10, 0xABCD, None)];
+    let v = no_progress.evaluate(&repeated(11, 110, 0xABCD, None), &history);
+    assert!(
+        matches!(&v.action, LoopAction::Inject { prompt: p } if *p == prompt),
+        "no-progress must inject the fixture's break prompt verbatim, got {:?}",
+        v.action
+    );
+}
