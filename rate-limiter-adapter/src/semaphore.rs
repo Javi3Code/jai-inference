@@ -72,6 +72,18 @@
 //! could admit someone is delivered (targeted signal or bounded park expiry),
 //! and no waiter can remain parked after the queue drains.
 //!
+//! # Constant per-waiter queue operations (S8)
+//!
+//! The ticket queue is an arena of waiter nodes with a ticket index and two
+//! linked orders — the global ticket-order list and one FIFO list per tier:
+//! registration, retirement, park marking, head and length reads are O(1)
+//! whatever the queue depth. The wake sweep is a per-tier merge that visits
+//! only admissible waiters (a class-blocked tier is never visited), the
+//! class-fairness check reads the per-tier fronts, and the lazy reclaim and
+//! the park-timeout computation read a lease-deadline min-heap instead of
+//! rescanning the active leases. No operation's cost scales with queue
+//! depth; the semantics above are unchanged.
+//!
 //! # Bounded waiter queue
 //!
 //! [`Pool::max_waiters`] caps the ticket queue: with `Some(n)` at most `n`
@@ -109,7 +121,7 @@
 //! lease may still be in flight. Enforcing a real timeout on the request is
 //! the caller's responsibility (see the crate docs).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -153,6 +165,9 @@ impl Slot {
             if lease.generation == self.generation {
                 if let Some(deadline) = lease.deadline.checked_add(extra) {
                     lease.deadline = deadline;
+                    // S8: the deadline heap follows the renewal (a renewal
+                    // only ever pushes a deadline later).
+                    state.deadlines.update_deadline(self.id, deadline);
                 }
             }
         }
@@ -226,6 +241,344 @@ struct Waiter {
     tier: usize,
 }
 
+/// One parked-waiter entry in the ticket queue: the waiter plus its place in
+/// two doubly linked lists — the global ticket-order list (arrival order;
+/// its head is the only waiter that may admit) and its tier's FIFO list
+/// (ticket order within the tier — the structure that lets the wake sweep
+/// and the class-fairness check skip a class-blocked run without visiting
+/// it). S8: entries live in an arena indexed by `usize`; retirement unlinks
+/// an entry in O(1) whatever its position, so no operation's cost scales
+/// with queue depth.
+struct WaiterNode {
+    waiter: Waiter,
+    /// Global ticket-order doubly linked list.
+    g_prev: Option<usize>,
+    g_next: Option<usize>,
+    /// The waiter's tier FIFO doubly linked list.
+    t_prev: Option<usize>,
+    t_next: Option<usize>,
+}
+
+/// The parked-waiter ticket queue (S8): an arena of [`WaiterNode`]s with a
+/// ticket index, the global ticket-order doubly linked list and one FIFO
+/// list per tier. Every operation the acquire paths run per waiter —
+/// register, retire, mark parked, read the head, read the length, resolve a
+/// ticket — is O(1) (the ticket index is a hash lookup); the wake sweep and
+/// the class-fairness check read the per-tier fronts. No operation's cost
+/// scales with queue depth.
+struct TicketQueue {
+    /// Arena of entries; `None` once the entry retired (its index goes to
+    /// `free` and is reused by a later registration).
+    nodes: Vec<Option<WaiterNode>>,
+    /// Free arena indices.
+    free: Vec<usize>,
+    /// Head and tail of the global ticket-order list.
+    head: Option<usize>,
+    back: Option<usize>,
+    /// Head and tail of each tier's FIFO list (index = tier).
+    tier_head: Vec<Option<usize>>,
+    tier_back: Vec<Option<usize>>,
+    /// Number of live entries.
+    len: usize,
+    /// Ticket -> arena index.
+    by_ticket: HashMap<u64, usize>,
+}
+
+impl TicketQueue {
+    fn new(tier_count: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            back: None,
+            tier_head: vec![None; tier_count],
+            tier_back: vec![None; tier_count],
+            len: 0,
+            by_ticket: HashMap::new(),
+        }
+    }
+
+    /// Append a waiter at the tail of the global ticket-order list and of
+    /// its tier's FIFO list. O(1).
+    fn push_back(&mut self, ticket: u64, waiter: Waiter) {
+        let tier = waiter.tier;
+        let idx = match self.free.pop() {
+            Some(idx) => idx,
+            None => self.nodes.len(),
+        };
+        let node = WaiterNode {
+            waiter,
+            g_prev: self.back,
+            g_next: None,
+            t_prev: self.tier_back[tier],
+            t_next: None,
+        };
+        match self.back {
+            Some(prev) => {
+                if let Some(node) = self.nodes[prev].as_mut() {
+                    node.g_next = Some(idx);
+                }
+            }
+            None => self.head = Some(idx),
+        }
+        self.back = Some(idx);
+        match self.tier_back[tier] {
+            Some(prev) => {
+                if let Some(node) = self.nodes[prev].as_mut() {
+                    node.t_next = Some(idx);
+                }
+            }
+            None => self.tier_head[tier] = Some(idx),
+        }
+        self.tier_back[tier] = Some(idx);
+        if idx < self.nodes.len() {
+            self.nodes[idx] = Some(node);
+        } else {
+            self.nodes.push(Some(node));
+        }
+        self.by_ticket.insert(ticket, idx);
+        self.len += 1;
+    }
+
+    /// Remove a waiter's entry (admission, timeout or exhaustion exit).
+    /// O(1): unlink from both lists, free the arena slot, drop the index.
+    /// A retired ticket is a no-op (the index is already gone), so a double
+    /// retirement can neither corrupt the lists nor leak an entry: the
+    /// queue shrinks by exactly one and stays in ticket order.
+    fn retire(&mut self, ticket: u64) {
+        let Some(idx) = self.by_ticket.remove(&ticket) else {
+            return;
+        };
+        let Some(node) = self.nodes[idx].take() else {
+            return;
+        };
+        let WaiterNode {
+            waiter,
+            g_prev,
+            g_next,
+            t_prev,
+            t_next,
+        } = node;
+        let tier = waiter.tier;
+        match g_prev {
+            Some(prev) => {
+                if let Some(node) = self.nodes[prev].as_mut() {
+                    node.g_next = g_next;
+                }
+            }
+            None => self.head = g_next,
+        }
+        match g_next {
+            Some(next) => {
+                if let Some(node) = self.nodes[next].as_mut() {
+                    node.g_prev = g_prev;
+                }
+            }
+            None => self.back = g_prev,
+        }
+        match t_prev {
+            Some(prev) => {
+                if let Some(node) = self.nodes[prev].as_mut() {
+                    node.t_next = t_next;
+                }
+            }
+            None => self.tier_head[tier] = t_next,
+        }
+        match t_next {
+            Some(next) => {
+                if let Some(node) = self.nodes[next].as_mut() {
+                    node.t_prev = t_prev;
+                }
+            }
+            None => self.tier_back[tier] = t_prev,
+        }
+        self.free.push(idx);
+        self.len -= 1;
+    }
+
+    /// Mark this waiter as having parked on its condvar at least once.
+    /// O(1) through the ticket index; a retired ticket is a no-op.
+    fn mark_parked(&mut self, ticket: u64) {
+        if let Some(idx) = self.by_ticket.get(&ticket) {
+            if let Some(node) = self.nodes[*idx].as_mut() {
+                node.waiter.parked = true;
+            }
+        }
+    }
+
+    /// Whether this waiter actually parked at least once. O(1) through the
+    /// ticket index; `false` for a retired or unknown ticket.
+    fn was_parked(&self, ticket: u64) -> bool {
+        self.by_ticket
+            .get(&ticket)
+            .and_then(|idx| self.nodes[*idx].as_ref())
+            .is_some_and(|node| node.waiter.parked)
+    }
+
+    /// The head of the global ticket-order list, if any.
+    fn head(&self) -> Option<&WaiterNode> {
+        self.head.and_then(|idx| self.nodes[idx].as_ref())
+    }
+
+    /// The head's ticket: the only ticket that may admit (strict FIFO).
+    fn head_ticket(&self) -> Option<u64> {
+        self.head().map(|node| node.waiter.ticket)
+    }
+
+    /// The head's wait-start instant (the `oldest_wait` snapshot source).
+    fn head_started_waiting_at(&self) -> Option<Instant> {
+        self.head().map(|node| node.waiter.started_waiting_at)
+    }
+
+    /// The front of a tier's FIFO list — its earliest waiter, the only one
+    /// of the tier that can stand ahead of any given ticket.
+    fn tier_front(&self, tier: usize) -> Option<&WaiterNode> {
+        self.tier_head[tier].and_then(|idx| self.nodes[idx].as_ref())
+    }
+
+    /// The arena index of a tier's FIFO front (the wake sweep's cursor seed).
+    fn tier_front_idx(&self, tier: usize) -> Option<usize> {
+        self.tier_head[tier]
+    }
+
+    /// The entry at an arena index (the wake sweep's per-tier cursors).
+    fn node(&self, idx: usize) -> Option<&WaiterNode> {
+        self.nodes[idx].as_ref()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// One deadline-heap entry: a live lease's expiry, its id and generation.
+type LeaseDeadlineEntry = (Instant, usize, u64);
+
+/// Min-heap of live lease deadlines with an exact position index (S8): the
+/// earliest deadline is an O(1) peek, a renewal moves the entry in
+/// O(log n), and a release or reclaim removes it in O(log n) — so the lazy
+/// reclaim inside every acquire costs O(reclaimed x log active) and the
+/// blocking paths' wake deadline is an O(1) peek, never a rescan of the
+/// active leases. The position map holds exactly the live leases, so no
+/// stale entry survives a release or reclaim and the heap size equals the
+/// live-lease count.
+struct DeadlineHeap {
+    /// Min-heap by `(deadline, id, generation)`; index 0 is the earliest.
+    heap: Vec<LeaseDeadlineEntry>,
+    /// Lease id -> heap index, for the live leases only.
+    pos: HashMap<usize, usize>,
+}
+
+impl DeadlineHeap {
+    fn new() -> Self {
+        Self {
+            heap: Vec::new(),
+            pos: HashMap::new(),
+        }
+    }
+
+    /// The earliest live deadline, O(1).
+    fn peek(&self) -> Option<&LeaseDeadlineEntry> {
+        self.heap.first()
+    }
+
+    /// Insert a live lease's entry. O(log n).
+    fn push(&mut self, entry: LeaseDeadlineEntry) {
+        let (deadline, id, generation) = entry;
+        self.pos.insert(id, self.heap.len());
+        self.heap.push((deadline, id, generation));
+        self.sift_up(self.heap.len() - 1);
+    }
+
+    /// Move a live lease's deadline. A renewal only ever pushes a deadline
+    /// later; both sift directions are handled so any change stays exact.
+    /// O(log n). A missing entry is a no-op: the caller checks the
+    /// generation on the lease itself.
+    fn update_deadline(&mut self, id: usize, deadline: Instant) {
+        if let Some(&idx) = self.pos.get(&id) {
+            let entry = &mut self.heap[idx];
+            if entry.1 == id {
+                let old = entry.0;
+                entry.0 = deadline;
+                if deadline < old {
+                    self.sift_up(idx);
+                } else {
+                    self.sift_down(idx);
+                }
+            }
+        }
+    }
+
+    /// Remove a live lease's entry (release or reclaim). O(log n); the
+    /// displaced element's position is repaired.
+    fn remove_lease(&mut self, id: usize) -> Option<LeaseDeadlineEntry> {
+        let idx = self.pos.remove(&id)?;
+        Some(self.remove_at(idx))
+    }
+
+    /// Pop the earliest entry (the reclaim loop). O(log n).
+    fn pop_min(&mut self) -> Option<LeaseDeadlineEntry> {
+        let entry = *self.heap.first()?;
+        self.pos.remove(&entry.1);
+        Some(self.remove_at(0))
+    }
+
+    /// Remove the element at `idx`, returning it and repairing the heap and
+    /// the position map. O(log n).
+    fn remove_at(&mut self, idx: usize) -> LeaseDeadlineEntry {
+        let removed = self.heap.swap_remove(idx);
+        if idx < self.heap.len() {
+            // The displaced last element took `idx`; repair its position
+            // and restore the heap order around it.
+            let moved = self.heap[idx];
+            self.pos.insert(moved.1, idx);
+            self.sift_down(idx);
+            self.sift_up(idx);
+        }
+        removed
+    }
+
+    fn sift_up(&mut self, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.heap[idx] < self.heap[parent] {
+                self.heap.swap(idx, parent);
+                self.pos.insert(self.heap[idx].1, idx);
+                self.pos.insert(self.heap[parent].1, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.heap.len();
+        loop {
+            let mut target = idx;
+            let left = 2 * idx + 1;
+            if left < len && self.heap[left] < self.heap[target] {
+                target = left;
+            }
+            let right = 2 * idx + 2;
+            if right < len && self.heap[right] < self.heap[target] {
+                target = right;
+            }
+            if target == idx {
+                break;
+            }
+            self.heap.swap(idx, target);
+            self.pos.insert(self.heap[idx].1, idx);
+            self.pos.insert(self.heap[target].1, target);
+            idx = target;
+        }
+    }
+}
+
 /// State protected by one mutex.
 struct PoolState {
     /// Free slot ids available for reuse.
@@ -254,12 +607,19 @@ struct PoolState {
     rpm: Option<crate::window::SlidingWindow>,
     /// Monotonic lease generation; invalidates stale `Slot` keys.
     next_generation: u64,
-    /// Parked waiters (ticket + own signal) in arrival order. Tickets are
-    /// handed out monotonically under this same lock, so the queue is always
-    /// sorted by ticket and its front is the head waiter — the only waiter
-    /// that may admit (strict FIFO). An entry leaves the queue when its
-    /// waiter admits, times out or is refused, signal included.
-    queue: VecDeque<Waiter>,
+    /// Parked waiters (ticket + own signal) in arrival order (S8: the
+    /// [`TicketQueue`] — an arena of nodes with a ticket index, the global
+    /// ticket-order list and one FIFO list per tier; every per-waiter
+    /// operation is O(1)). Tickets are handed out monotonically under this
+    /// same lock, so the queue is always sorted by ticket and its front is
+    /// the head waiter — the only waiter that may admit (strict FIFO). An
+    /// entry leaves the queue when its waiter admits, times out or is
+    /// refused, signal included.
+    queue: TicketQueue,
+    /// S8: min-heap of live lease deadlines with an exact position index —
+    /// the lazy reclaim and the blocking paths' wake deadline read it
+    /// instead of rescanning `active`.
+    deadlines: DeadlineHeap,
     /// Monotonic ticket counter; the next ticket handed to a waiter.
     next_ticket: u64,
 }
@@ -395,7 +755,8 @@ impl Pool {
                 tier_in_use: vec![0; tier_count],
                 tier_reserved,
                 next_generation: 0,
-                queue: VecDeque::new(),
+                queue: TicketQueue::new(tier_count),
+                deadlines: DeadlineHeap::new(),
                 next_ticket: 0,
                 rpm,
             }),
@@ -445,14 +806,17 @@ impl Pool {
         state.next_ticket += 1;
         let cvar = Arc::new(Condvar::new());
         let started_waiting_at = Instant::now();
-        state.queue.push_back(Waiter {
+        state.queue.push_back(
             ticket,
-            cvar: Arc::clone(&cvar),
-            started_waiting_at,
-            parked: false,
-            cost,
-            tier,
-        });
+            Waiter {
+                ticket,
+                cvar: Arc::clone(&cvar),
+                started_waiting_at,
+                parked: false,
+                cost,
+                tier,
+            },
+        );
         (ticket, cvar, started_waiting_at)
     }
 
@@ -462,10 +826,8 @@ impl Pool {
     /// in ticket order, so the queue can neither leak a stale ticket nor
     /// stall behind one.
     fn retire_ticket_locked(state: &mut PoolState, ticket: u64) {
-        if let Some(pos) = state.queue.iter().position(|w| w.ticket == ticket) {
-            state.queue.remove(pos);
-            state.queue.make_contiguous();
-        }
+        // S8: O(1) unlink whatever the entry's position in the queue.
+        state.queue.retire(ticket);
     }
 
     /// Mark this waiter as having parked on its condvar at least once.
@@ -473,9 +835,8 @@ impl Pool {
     /// to `wait_nanos_total`; a waiter registered and admitted immediately
     /// (capacity was free) never parks and contributes zero.
     fn mark_parked_locked(state: &mut PoolState, ticket: u64) {
-        if let Some(waiter) = state.queue.iter_mut().find(|w| w.ticket == ticket) {
-            waiter.parked = true;
-        }
+        // S8: O(1) through the ticket index.
+        state.queue.mark_parked(ticket);
     }
 
     /// R8/S5: resolve a class name to its tier index (`1 + declaration
@@ -517,17 +878,24 @@ impl Pool {
     /// blocked only by its own class's share (skippable), and `ticket` is
     /// still in the queue. A waiter ahead whose class rule holds holds the
     /// head position (capacity- or rate-blocked) and no waiter behind it
-    /// may admit. Caller holds the lock.
+    /// may admit.
+    ///
+    /// S8: evaluated through the per-tier fronts — a tier's FIFO list is in
+    /// ticket order, so its front is its earliest waiter, and an admissible
+    /// waiter can stand ahead of `ticket` only if some tier's front ticket
+    /// is below `ticket` and that tier's class rule holds. O(tiers), never
+    /// a scan of the queue ahead of the caller. Caller holds the lock.
     fn ahead_all_class_blocked(&self, state: &PoolState, ticket: u64) -> bool {
-        for waiter in state.queue.iter() {
-            if waiter.ticket == ticket {
-                return true;
-            }
-            if self.class_rule_holds(state, waiter.tier) {
+        for tier in 0..state.tier_reserved.len() {
+            let ahead = state
+                .queue
+                .tier_front(tier)
+                .is_some_and(|front| front.waiter.ticket < ticket);
+            if ahead && self.class_rule_holds(state, tier) {
                 return false;
             }
         }
-        false
+        true
     }
 
     /// Signal exactly the parked waiters that could now proceed — never a
@@ -546,9 +914,26 @@ impl Pool {
     /// queue. Callers: release, reclaim, admission, retirement, and a lazy
     /// reclaim inside an acquire loop (which may free capacity for the head
     /// even when this caller is not the head). Caller holds the lock.
+    ///
+    /// S8: the sweep is a per-tier merge, never a scan of the queue. A
+    /// waiter's class-blocked status depends only on its tier (the class
+    /// rule reads `in_use`, the tier counters and the reserves — all pool
+    /// state, none waiter-specific), so each tier is admissible or blocked
+    /// as a whole; the merge visits only the admissible tiers' waiters, in
+    /// global ticket order, through one cursor per tier advanced in O(1).
+    /// The signalled set is exactly the pre-S8 global scan's; the cost is
+    /// O(signalled waiters x tiers), independent of queue depth — a deep
+    /// class-blocked run is never visited at all.
     fn wake_admissible(&self, state: &PoolState, now: Instant) {
         if state.queue.is_empty() {
             return;
+        }
+        let tier_count = state.tier_reserved.len();
+        // A tier's admissibility is pool state, not waiter state: compute it
+        // once per sweep (O(tiers^2), at most 17 tiers).
+        let mut tier_ok = vec![false; tier_count];
+        for tier in 0..tier_count {
+            tier_ok[tier] = self.class_rule_holds(state, tier);
         }
         let mut capacity_left = self
             .max_concurrent
@@ -558,16 +943,44 @@ impl Pool {
             Some(window) => window.remaining(now),
             None => usize::MAX,
         };
-        for waiter in state.queue.iter() {
+        // One cursor per admissible tier: the next un-signalled waiter of
+        // that tier in ticket order. Blocked tiers get no cursor — their
+        // waiters are never visited.
+        let mut cursor: Vec<Option<usize>> = vec![None; tier_count];
+        for tier in 0..tier_count {
+            if tier_ok[tier] {
+                cursor[tier] = state.queue.tier_front_idx(tier);
+            }
+        }
+        loop {
             if capacity_left == 0 {
                 break;
             }
-            if !self.class_rule_holds(state, waiter.tier) {
-                // R8/S5: blocked only by its own class's share — skipped by
-                // later admissible waiters; it holds no head position.
-                continue;
+            // The admissible waiter with the lowest ticket: the merge step,
+            // O(tiers).
+            let mut best: Option<(usize, usize)> = None; // (tier, node)
+            for tier in 0..tier_count {
+                let Some(idx) = cursor[tier] else {
+                    continue;
+                };
+                let better = match best {
+                    Some((_, best_idx)) => {
+                        let node = state.queue.node(idx).expect("cursor node");
+                        let best = state.queue.node(best_idx).expect("cursor node");
+                        node.waiter.ticket < best.waiter.ticket
+                    }
+                    None => true,
+                };
+                if better {
+                    best = Some((tier, idx));
+                }
             }
-            let cost = waiter.cost.get() as usize;
+            let Some((tier, idx)) = best else {
+                // Every admissible tier is exhausted.
+                break;
+            };
+            let node = state.queue.node(idx).expect("cursor node stands");
+            let cost = node.waiter.cost.get() as usize;
             if budget_left < cost {
                 // Head-of-line: this waiter's cost does not fit the budget;
                 // it holds the head position and no waiter behind it can
@@ -576,7 +989,8 @@ impl Pool {
             }
             capacity_left -= 1;
             budget_left -= cost;
-            waiter.cvar.notify_one();
+            node.waiter.cvar.notify_one();
+            cursor[tier] = node.t_next;
         }
     }
 
@@ -584,25 +998,41 @@ impl Pool {
     /// to the free list so the pool stays bounded. Returns the count.
     /// Caller must hold the lock.
     ///
+    /// S8: the deadline heap exposes the earliest deadline in O(1) and the
+    /// loop pops only the expired leases — cost O(reclaimed x log active),
+    /// never a rescan of `active`: a full pool of live leases answers
+    /// "nothing expired" in one peek.
+    ///
     /// A reclaimed lease is **not** proof the underlying request stopped:
     /// reclaim frees *logical* capacity only. The caller owns the real
     /// timeout of its HTTP request (S5).
     fn reclaim_expired_locked(state: &mut PoolState, now: Instant) -> usize {
         let mut reclaimed = 0;
-        for (id, slot) in state.active.iter_mut().enumerate() {
-            if let Some(lease) = slot {
-                if lease.deadline <= now {
-                    let tier = lease.tier;
-                    // R8/S3: the reclaimed lease's tier in_use returns
-                    // exactly once (a stale drop after this is a no-op).
-                    state.tier_in_use[tier] -= 1;
-                    *slot = None;
-                    state.free.push_back(id);
-                    reclaimed += 1;
+        while let Some(&(deadline, id, generation)) = state.deadlines.peek() {
+            if deadline > now {
+                // The earliest live deadline is still in the future: no
+                // zombie exists.
+                break;
+            }
+            state.deadlines.pop_min();
+            if let Some(slot) = state.active.get_mut(id) {
+                if let Some(lease) = slot.as_mut() {
+                    if lease.generation == generation && lease.deadline == deadline {
+                        let tier = lease.tier;
+                        // R8/S3: the reclaimed lease's tier in_use returns
+                        // exactly once (a stale drop after this is a no-op).
+                        state.tier_in_use[tier] -= 1;
+                        *slot = None;
+                        state.free.push_back(id);
+                        state.in_use -= 1;
+                        reclaimed += 1;
+                    }
+                    // Any mismatch is a stale entry the exact heap
+                    // maintenance should not produce; discarding it costs
+                    // nothing and touches no counter.
                 }
             }
         }
-        state.in_use -= reclaimed;
         reclaimed
     }
 
@@ -661,22 +1091,26 @@ impl Pool {
         // R8/S3: the admission counts its slot in its tier for the lease
         // lifetime; release (drop or reclaim) decrements it exactly once.
         state.tier_in_use[tier] += 1;
+        let deadline = deadline_after(now, ttl);
         let lease = Lease {
-            deadline: deadline_after(now, ttl),
+            deadline,
             generation,
             tier,
         };
-        match state.free.pop_front() {
+        let id = match state.free.pop_front() {
             Some(id) => {
                 state.active[id] = Some(lease);
-                (id, generation)
+                id
             }
             None => {
                 let id = state.active.len();
                 state.active.push(Some(lease));
-                (id, generation)
+                id
             }
-        }
+        };
+        // S8: the lease enters the deadline heap with its exact position.
+        state.deadlines.push((deadline, id, generation));
+        (id, generation)
     }
 
     /// Release a lease. Stale keys (already reclaimed) are no-ops.
@@ -690,6 +1124,10 @@ impl Pool {
                 // R8/S3: the tier's in_use returns exactly once.
                 state.tier_in_use[tier] -= 1;
                 state.free.push_back(id);
+                // S8: the lease leaves the deadline heap exactly once (a
+                // stale drop never reaches here — the generation check
+                // above already refused it).
+                state.deadlines.remove_lease(id);
                 // Signal exactly the waiters that could now proceed — each
                 // through its own signal — instead of notifying an
                 // arbitrary one on a shared condvar.
@@ -1005,7 +1443,7 @@ impl Pool {
             // class's share is skipped by later admissible waiters, while a
             // waiter blocked by total capacity or by the rate budget still
             // holds the head position.
-            let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
+            let is_head = state.queue.head_ticket().is_some_and(|t| t == ticket);
             let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
@@ -1021,11 +1459,7 @@ impl Pool {
                     // retiring its entry (the entry leaves the queue with
                     // the admission). An immediate admit (capacity was
                     // free) never parked and contributes zero parked time.
-                    let was_parked = state
-                        .queue
-                        .iter()
-                        .find(|w| w.ticket == ticket)
-                        .is_some_and(|w| w.parked);
+                    let was_parked = state.queue.was_parked(ticket);
                     // Admitted as the head: retire this waiter's own entry
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
@@ -1154,7 +1588,7 @@ impl Pool {
             // own class's share is skipped by later admissible waiters;
             // a waiter blocked by total capacity or by the rate budget
             // still holds the head position.
-            let is_head = state.queue.front().is_some_and(|w| w.ticket == ticket);
+            let is_head = state.queue.head_ticket().is_some_and(|t| t == ticket);
             let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
@@ -1170,11 +1604,7 @@ impl Pool {
                     // retiring its entry (the entry leaves the queue with
                     // the admission). An immediate admit (capacity was
                     // free) never parked and contributes zero parked time.
-                    let was_parked = state
-                        .queue
-                        .iter()
-                        .find(|w| w.ticket == ticket)
-                        .is_some_and(|w| w.parked);
+                    let was_parked = state.queue.was_parked(ticket);
                     // Admitted as the head: retire this waiter's own entry
                     // (its signal leaves the queue with it).
                     Self::retire_ticket_locked(&mut state, ticket);
@@ -1242,13 +1672,10 @@ impl Pool {
     /// exists (permanently exhausted configuration, or the budget already
     /// fits the cost — a capacity-bound waiter then rechecks on its short
     /// bounded park).
+    /// S8: the lease side is the deadline heap's O(1) peek, never a rescan
+    /// of `active`.
     fn next_wake(state: &PoolState, now: Instant, cost: NonZeroU32) -> Option<Instant> {
-        let lease_wait = state
-            .active
-            .iter()
-            .flatten()
-            .map(|lease| lease.deadline)
-            .min();
+        let lease_wait = state.deadlines.peek().map(|&(deadline, _, _)| deadline);
         let rpm_wait = state
             .rpm
             .as_ref()
@@ -1365,8 +1792,8 @@ impl Pool {
         // under the same pool lock — `None` when nobody is parked.
         let oldest_wait = state
             .queue
-            .front()
-            .map(|waiter| now.saturating_duration_since(waiter.started_waiting_at));
+            .head_started_waiting_at()
+            .map(|started| now.saturating_duration_since(started));
         let (rpm_used, rpm_remaining, rpm_limit) = match &state.rpm {
             Some(window) => {
                 // R2/S4: `rpm_used` is the summed weight of the grants still
@@ -1605,6 +2032,254 @@ impl Semaphore {
         value: Option<usize>,
     ) -> Result<(), crate::ConfigError> {
         self.pool.set_max_requests_per_minute(value)
+    }
+}
+
+#[cfg(test)]
+mod queue_cost_probe {
+    //! S8 (F4) queue-depth probe: the per-operation cost of the waiter queue
+    //! is independent of queue depth.
+    //!
+    //! The public-API deep-queue dimension cannot be measured safely on this
+    //! host: thousands of parked threads kernel-panicked it twice (see
+    //! `tests/benchmarks.rs`), so this probe builds the deep queue through
+    //! the pool's own registration path — queue entries without parked
+    //! threads, the host thread budget untouched — and pins the per-operation
+    //! cost of the four operations the audit (finding F4) flagged:
+    //! retirement (`retire_ticket_locked`), park marking
+    //! (`mark_parked_locked`), the wake sweep (`wake_admissible`) and the lazy
+    //! reclaim scan inside every acquire (`reclaim_expired_locked`). Each
+    //! phase asserts a generous order-of-magnitude bound: the pre-S8
+    //! implementation is quadratic in the queue depth (seconds to minutes at
+    //! these sizes) and fails every bound; the post-S8 implementation runs
+    //! each phase in milliseconds, far inside every bound.
+    //!
+    //! The wake semantics stay pinned by the public suite (`fairness_tests.rs`,
+    //! `class_tests.rs`, `weighted_cost_tests.rs`); this probe pins cost only,
+    //! plus the structural invariants an operation must not disturb.
+    use super::*;
+    use std::time::Instant;
+
+    /// Queue depth every phase builds: 100,000 entries.
+    const DEPTH: usize = 100_000;
+    /// Wake rounds over the deep class-blocked run (phase 3).
+    const WAKE_ROUNDS: usize = 5_000;
+    /// Refusing acquires over the full deep pool (phase 4).
+    const REFUSE_ROUNDS: usize = 20_000;
+    /// Lease capacity of the deep pool (phase 4).
+    const DEEP_CAPACITY: usize = 100_000;
+
+    /// The cost-1 grant every pre-cost API call uses (R2/S3).
+    fn cost_one() -> NonZeroU32 {
+        NonZeroU32::new(1).expect("1 is a valid NonZeroU32")
+    }
+
+    /// Build `depth` queue entries through the pool's own registration path
+    /// (`Pool::register_waiter_locked`): entries only, no thread parks on
+    /// them, so the host thread budget stays untouched.
+    fn build_deep_queue(pool: &Pool, tier: usize, depth: usize) -> Vec<u64> {
+        let mut state = Pool::lock_state(&pool.state);
+        (0..depth)
+            .map(|_| {
+                let (ticket, _cvar, _started) =
+                    Pool::register_waiter_locked(&mut state, cost_one(), tier);
+                ticket
+            })
+            .collect()
+    }
+
+    /// Phase 1 — retirement churn: retiring the whole deep queue must be
+    /// constant per entry, in the worst retirement order. The pre-S8 queue
+    /// located each ticket with a linear scan and shifted the deque on removal
+    /// (`VecDeque::remove` + `make_contiguous`); retiring in reverse order —
+    /// a realistic worst case: timed-out tail waiters retire first — made
+    /// every retirement scan the whole queue (O(depth²) for the drain).
+    /// The post-S8 queue unlinks each entry in O(1) whatever the order.
+    #[test]
+    fn retiring_the_whole_deep_queue_is_constant_per_entry() {
+        let sem = Semaphore::new(
+            4,
+            Duration::from_secs(300),
+            None,
+            Duration::from_secs(60),
+            None,
+            crate::Mode::Enforce,
+            1000,
+            vec![],
+        );
+        let tickets = build_deep_queue(&sem.pool, TIER_SHARED, DEPTH);
+
+        let start = Instant::now();
+        {
+            let mut state = Pool::lock_state(&sem.pool.state);
+            for ticket in tickets.iter().rev() {
+                Pool::retire_ticket_locked(&mut state, *ticket);
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("retiring {DEPTH} queue entries: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "retiring {DEPTH} queue entries took {elapsed:?}; the per-entry \n\
+             cost must be independent of queue depth (S8/F4)"
+        );
+
+        // The queue drained exactly: every entry gone, nothing leaked.
+        let state = Pool::lock_state(&sem.pool.state);
+        assert!(state.queue.is_empty(), "the queue must drain exactly");
+        assert_eq!(state.queue.len(), 0);
+    }
+
+    /// Phase 2 — park-marking churn: marking the whole deep queue parked must
+    /// be constant per entry. The pre-S8 queue found each waiter with a
+    /// linear scan (O(depth) per mark); the post-S8 queue indexes tickets.
+    #[test]
+    fn marking_the_whole_deep_queue_parked_is_constant_per_entry() {
+        let sem = Semaphore::new(
+            4,
+            Duration::from_secs(300),
+            None,
+            Duration::from_secs(60),
+            None,
+            crate::Mode::Enforce,
+            1000,
+            vec![],
+        );
+        let tickets = build_deep_queue(&sem.pool, TIER_SHARED, DEPTH);
+
+        let start = Instant::now();
+        {
+            let mut state = Pool::lock_state(&sem.pool.state);
+            for ticket in &tickets {
+                Pool::mark_parked_locked(&mut state, *ticket);
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("marking {DEPTH} queue entries parked: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "marking {DEPTH} queue entries parked took {elapsed:?}; the \n\
+             per-entry cost must be independent of queue depth (S8/F4)"
+        );
+
+        // Every entry stands: marking never removes anything.
+        let state = Pool::lock_state(&sem.pool.state);
+        assert_eq!(state.queue.len(), DEPTH);
+    }
+
+    /// Phase 3 — wake sweep over a deep class-blocked run: a wake must skip a
+    /// whole run of class-blocked waiters without visiting it. max_concurrent
+    /// 10, class "a" reserves 500‰ -> 5 slots; the reserve is filled, so
+    /// capacity is free (5 of 10) but every tier-"a" waiter is class-blocked
+    /// (5 + 1 + unused shared reserve 5 = 11 > 10). The pre-S8 sweep rescanned
+    /// the whole queue on every wake; the post-S8 sweep never visits a
+    /// class-blocked tier.
+    #[test]
+    fn waking_over_a_deep_class_blocked_run_is_constant_per_round() {
+        let sem = Semaphore::new(
+            10,
+            Duration::from_secs(300),
+            None,
+            Duration::from_secs(60),
+            None,
+            crate::Mode::Enforce,
+            1000,
+            vec![crate::ClassSpec {
+                name: "a".to_string(),
+                reserved_permille: 500,
+            }],
+        );
+        let tier = sem.class_tier("a").expect("class a");
+        // Fill the class reserve: the held leases keep every tier-"a"
+        // waiter class-blocked while capacity stays free.
+        let mut held: Vec<Slot> = (0..5)
+            .map(|_| {
+                sem.try_acquire_class(tier, cost_one())
+                    .expect("class a slot")
+            })
+            .collect();
+        assert_eq!(held.len(), 5);
+        let _tickets = build_deep_queue(&sem.pool, tier, DEPTH);
+
+        let start = Instant::now();
+        {
+            let state = Pool::lock_state(&sem.pool.state);
+            for _ in 0..WAKE_ROUNDS {
+                Pool::wake_admissible(&sem.pool, &state, Instant::now());
+            }
+        }
+        let elapsed = start.elapsed();
+        println!("{WAKE_ROUNDS} wake rounds over a {DEPTH}-deep class-blocked run: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{WAKE_ROUNDS} wake rounds over a {DEPTH}-deep class-blocked run \n\
+             took {elapsed:?}; a wake must not scan a class-blocked run \n\
+             proportional to its depth (S8/F4)"
+        );
+
+        // Semantics intact: nobody admitted, nobody left the queue, the
+        // reserve leases stand.
+        {
+            let state = Pool::lock_state(&sem.pool.state);
+            assert_eq!(state.queue.len(), DEPTH, "the blocked run stands");
+            assert_eq!(state.in_use, 5, "the class reserve is untouched");
+        }
+
+        // Free one reserve slot: the head waiter becomes admissible and the
+        // release's wake signals it — the run is no longer skipped wholesale.
+        // (No thread parks on these entries, so the signal is unobserved;
+        // the structural invariant is that the queue stands until admission.)
+        // The guard above is scoped: the release re-locks the pool.
+        drop(held.pop());
+        let state = Pool::lock_state(&sem.pool.state);
+        assert_eq!(state.in_use, 4, "the released slot returned");
+        assert_eq!(state.queue.len(), DEPTH, "entries leave only on admission");
+    }
+
+    /// Phase 4 — the lazy reclaim inside acquire: with a full pool of live
+    /// leases (nothing expired), the reclaim every acquire path runs must
+    /// answer "nothing expired" in constant time — the deadline heap's peek —
+    /// instead of rescanning every active lease. The pre-S8 code scanned the
+    /// whole `active` vec on every acquire; the post-S8 code peeks the heap.
+    #[test]
+    fn the_lazy_reclaim_inside_acquire_is_constant_when_nothing_expired() {
+        let sem = Semaphore::new(
+            DEEP_CAPACITY,
+            Duration::from_secs(300),
+            None,
+            Duration::from_secs(60),
+            None,
+            crate::Mode::Enforce,
+            1000,
+            vec![],
+        );
+        let held: Vec<Slot> = (0..DEEP_CAPACITY)
+            .map(|_| sem.try_acquire(cost_one()).expect("deep pool slot"))
+            .collect();
+        assert_eq!(held.len(), DEEP_CAPACITY);
+
+        let start = Instant::now();
+        for _ in 0..REFUSE_ROUNDS {
+            // Capacity is full: every refusing acquire runs the lazy reclaim
+            // (the operation under measurement) before the capacity check.
+            assert!(sem.try_acquire(cost_one()).is_none(), "capacity is full");
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "{REFUSE_ROUNDS} refusing acquires over a {DEEP_CAPACITY}-deep live pool: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{REFUSE_ROUNDS} refusing acquires over a {DEEP_CAPACITY}-deep \n\
+             live pool took {elapsed:?}; the lazy reclaim must not rescan \n\
+             every active lease per acquire (S8/F4)"
+        );
+
+        assert_eq!(sem.stats().active, DEEP_CAPACITY, "the pool stands");
+        // The deep pool drains: every release is exact (generation guard and
+        // the deadline heap stay consistent across 100k leases).
+        drop(held);
+        assert_eq!(sem.stats().active, 0, "every lease released exactly");
     }
 }
 

@@ -1,16 +1,19 @@
-//! S5 (F5) differential pins: the window's weight sum is kept as a running
+//! S5 (F5) running-sum pins: the window's weight sum is kept as a running
 //! sum maintained on grant and expiry, and every public read of it —
 //! `stats().rpm_used` / `rpm_remaining`, `rate_limit_snapshot()`,
-//! `admission()` and the `try_acquire_cost` refusals — must report exactly
-//! the values the pre-S5 full-deque sum reported.
+//! `admission()` and the `try_acquire_cost` refusals — reports the values a
+//! full-deque sum would report.
 //!
-//! The sequences below are the differential harness the feature document
-//! names (weighted grants, expiries, refusals, zero/limit edges): the same
-//! sequences run against the previous implementation (base commit) and the
-//! running-sum implementation and must produce identical outputs. Every
-//! assertion goes through the public API — nothing under `src/` is reached
-//! into. Tests that let the real clock slide the window use generous
-//! margins, exactly like `weighted_cost_tests.rs`.
+//! What this file actually pins (S8 correction: the header once claimed a
+//! differential harness against the previous implementation lived here; it
+//! does not, and a committed test never reads git history): every sequence
+//! below is a behaviour-level pin through the public API — weighted grants,
+//! expiries, refusals, zero/limit edges and runtime limit changes — with the
+//! expected sum written out explicitly at each step, so a regression of the
+//! running sum (a missed add, a missed subtract, a stale read) changes an
+//! observed value. Every assertion goes through the public API — nothing
+//! under `src/` is reached into. Tests that let the real clock slide the
+//! window use generous margins, exactly like `weighted_cost_tests.rs`.
 
 use jai_inference_rate_limiter_adapter::{AcquireError, Admission, Config, RateLimiter};
 use std::num::NonZeroU32;
