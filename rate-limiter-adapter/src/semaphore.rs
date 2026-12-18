@@ -932,8 +932,8 @@ impl Pool {
         // A tier's admissibility is pool state, not waiter state: compute it
         // once per sweep (O(tiers^2), at most 17 tiers).
         let mut tier_ok = vec![false; tier_count];
-        for tier in 0..tier_count {
-            tier_ok[tier] = self.class_rule_holds(state, tier);
+        for (tier, slot) in tier_ok.iter_mut().enumerate() {
+            *slot = self.class_rule_holds(state, tier);
         }
         let mut capacity_left = self
             .max_concurrent
@@ -947,9 +947,9 @@ impl Pool {
         // that tier in ticket order. Blocked tiers get no cursor — their
         // waiters are never visited.
         let mut cursor: Vec<Option<usize>> = vec![None; tier_count];
-        for tier in 0..tier_count {
-            if tier_ok[tier] {
-                cursor[tier] = state.queue.tier_front_idx(tier);
+        for (tier, (ok, cur)) in tier_ok.iter().zip(cursor.iter_mut()).enumerate() {
+            if *ok {
+                *cur = state.queue.tier_front_idx(tier);
             }
         }
         loop {
@@ -959,8 +959,8 @@ impl Pool {
             // The admissible waiter with the lowest ticket: the merge step,
             // O(tiers).
             let mut best: Option<(usize, usize)> = None; // (tier, node)
-            for tier in 0..tier_count {
-                let Some(idx) = cursor[tier] else {
+            for (tier, cur) in cursor.iter().enumerate() {
+                let Some(idx) = *cur else {
                     continue;
                 };
                 let better = match best {
