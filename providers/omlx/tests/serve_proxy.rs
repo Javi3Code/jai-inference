@@ -172,14 +172,31 @@ fn free_port() -> u16 {
 /// barrier — it prints once the listener is bound, so no sleep is needed.
 /// The stderr stream keeps being collected afterwards for failure messages.
 fn start_proxy(stub_port: u16, home: &std::path::Path) -> (Child, u16, Arc<Mutex<Vec<String>>>) {
+    start_proxy_with_env(stub_port, home, &[])
+}
+
+/// Like `start_proxy`, with extra environment variables layered on top (a
+/// later `env` wins over the defaults): the S9/S10 tests need different
+/// limits or a `serve` object. The readiness barrier and the stderr
+/// collector are the same code path as `start_proxy`.
+fn start_proxy_with_env(
+    stub_port: u16,
+    home: &std::path::Path,
+    extra_env: &[(&str, String)],
+) -> (Child, u16, Arc<Mutex<Vec<String>>>) {
     let proxy_port = free_port();
-    let mut child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .env_clear()
         .env("HOME", home)
         .env("OMLX_SETTINGS_PATH", home.join("missing-settings.json"))
         .env("OMLX_BASE_URL", format!("http://127.0.0.1:{stub_port}/v1"))
         .env("OMLX_API_KEY", "proxy-key")
-        .env("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#)
+        .env("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#);
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let mut child = command
         .args(["serve", "--port", &proxy_port.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -356,6 +373,299 @@ fn serve_enforces_the_qwen4_context_cap() {
         seen.body.contains("fake-small"),
         "the non-qwen4 body passes through unchanged"
     );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The per-connection outcome of the bounded-waiter probe (S9/F3).
+#[derive(Debug)]
+enum WaiterProbe {
+    /// The request reached the upstream and holds the only slot.
+    Held,
+    /// The proxy parked the request: no response within the read timeout.
+    Parked,
+    /// The proxy shed the request: the 503 overload shape.
+    Shed(Vec<(String, String)>),
+}
+
+/// One parked-waiter probe: POST a small chat body and read the response
+/// head. A timeout means the proxy parked the request (no lease, no shed);
+/// 503 means the bounded queue shed it; anything else means it reached the
+/// stub. Connection-level failures fold into `Parked` — loopback connects
+/// to a live listener do not fail, and the strict counts validate the whole
+/// shape anyway.
+fn waiter_probe(port: u16) -> WaiterProbe {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return WaiterProbe::Parked;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let body = r#"{"model":"fake-small","messages":[{"role":"user","content":"hi"}]}"#;
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    if stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .is_err()
+    {
+        return WaiterProbe::Parked;
+    }
+    let mut reader = BufReader::new(stream.try_clone().expect("the probe clones"));
+    let mut line = String::new();
+    let mut first = true;
+    let mut status = 0u16;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return WaiterProbe::Parked,
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        } else if let Some((name, value)) = trimmed.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    if first {
+        // Closed before the head: no answer, treat as parked.
+        return WaiterProbe::Parked;
+    }
+    if status == 503 {
+        WaiterProbe::Shed(headers)
+    } else {
+        WaiterProbe::Held
+    }
+}
+
+/// S9 (F3), ODD resilience-efficiency-2 T7: the parked waiter queue is
+/// bounded by default. `max_concurrent` 1 with the stub holding the only
+/// slot (its chat stream is gated): every further request parks — up to
+/// the proxy's documented default bound (128 parked waiters, mirroring
+/// `config::DEFAULT_MAX_WAITERS` in `src/serve.rs`) — and the callers
+/// beyond it are shed with 503 + `Retry-After: 1` instead of parking an
+/// unbounded number of threads.
+#[test]
+fn serve_bounds_the_parked_waiter_queue_by_default() {
+    let (stub_port, _requests, _gate_tx) = start_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-waiter-bound-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
+    );
+
+    // 1 slot holder + the default bound parked + the callers beyond it.
+    const BOUND: usize = 128;
+    const TOTAL: usize = BOUND + 3;
+    let (tx, rx) = channel::<WaiterProbe>();
+    for _ in 0..TOTAL {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(waiter_probe(proxy_port));
+        });
+    }
+    drop(tx);
+
+    let mut held = 0;
+    let mut parked = 0;
+    let mut shed = 0;
+    for _ in 0..TOTAL {
+        match rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("every probe reports")
+        {
+            WaiterProbe::Held => held += 1,
+            WaiterProbe::Parked => parked += 1,
+            WaiterProbe::Shed(headers) => {
+                shed += 1;
+                assert_eq!(
+                    header_of(&headers, "retry-after"),
+                    Some("1"),
+                    "the shed carries the retry hint"
+                );
+            }
+        }
+    }
+    assert_eq!(held, 1, "exactly the one slot is held by the gated stream");
+    assert_eq!(parked, BOUND, "the queue parks exactly the default bound");
+    assert_eq!(
+        shed,
+        TOTAL - 1 - BOUND,
+        "the callers beyond the bound are shed, not parked"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A chat body padded to exactly `total` bytes: the budget arithmetic is
+/// byte-exact, so the test pins the sizes instead of eyeballing them.
+fn padded_chat_body(total: usize) -> String {
+    let shell = r#"{"model":"fake-small","messages":[{"role":"user","content":""}]}"#;
+    let body = format!(
+        r#"{{"model":"fake-small","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(total - shell.len())
+    );
+    assert_eq!(body.len(), total, "the padding arithmetic is exact");
+    body
+}
+
+/// POST a chat body and read the response head, keeping the connection
+/// open: the gated-stream phases need the frame (and its budget hold) alive
+/// while a later request probes the bound.
+fn post_chat_keep(port: u16, body: &str) -> (u16, TcpStream) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    let mut reader = BufReader::new(stream.try_clone().expect("the client clones"));
+    let mut line = String::new();
+    let mut status = 0u16;
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the response head"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the response head: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        }
+    }
+    (status, stream)
+}
+
+/// S10 (F10), ODD resilience-efficiency-2 T7: the aggregate in-flight
+/// request-body budget, shrunk to 300 bytes. A body beyond the whole budget
+/// is refused 503 before it is read (a single small request still passes —
+/// one request within the caps is unchanged); two concurrent bodies that
+/// each fit the whole budget but not the aggregate are refused while the
+/// first holds its bytes. The default (256 MiB — four concurrent bodies at
+/// the 64 MiB cap) keeps today's single-large-request behaviour.
+#[test]
+fn serve_refuses_bodies_beyond_the_inflight_budget() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-body-budget-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"max_inflight_body_bytes": 300}"#.to_string(),
+        )],
+    );
+
+    // Phase 1: a 400-byte body — beyond the whole 300-byte budget — is
+    // refused 503 before it is read, and never reaches the upstream.
+    let (status, _headers, resp) = post_chat(proxy_port, &padded_chat_body(400));
+    assert_eq!(status, 503, "the over-budget body is refused: {resp}");
+    assert!(
+        resp.contains("in-flight body budget"),
+        "the refusal names the budget: {resp}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a refused body never reaches the upstream"
+    );
+
+    // Phase 2: a 100-byte body fits the budget — a single request within
+    // the caps is unchanged: the answer head is 200.
+    let (status, stream) = post_chat_keep(proxy_port, &padded_chat_body(100));
+    assert_eq!(status, 200, "a body within the budget passes");
+    drop(stream);
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the phase-2 request was forwarded");
+    assert!(
+        seen.line.starts_with("POST /v1/chat/completions"),
+        "{}",
+        seen.line
+    );
+
+    // Phase 3: the aggregate. A 200-byte body fits the whole budget but
+    // holds 200 bytes for its whole frame (its stub stream is gated); a
+    // second 200-byte body — it would fit an empty budget — is refused 503
+    // while the first holds the aggregate.
+    let (status_a, stream_a) = post_chat_keep(proxy_port, &padded_chat_body(200));
+    assert_eq!(status_a, 200, "the first body takes the budget and passes");
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first body was forwarded");
+    assert!(
+        seen.body.contains("fake-small"),
+        "the first body passes through unchanged"
+    );
+    let (status_b, _headers, resp_b) = post_chat(proxy_port, &padded_chat_body(200));
+    assert_eq!(
+        status_b, 503,
+        "the aggregate refuses the second body: {resp_b}"
+    );
+    assert!(
+        resp_b.contains("in-flight body budget"),
+        "the refusal names the budget: {resp_b}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "the refused second body never reaches the upstream"
+    );
+    drop(stream_a);
 
     // Teardown: the test owns the child and its own temp directory.
     let _ = child.kill();

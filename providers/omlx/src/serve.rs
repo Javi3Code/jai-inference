@@ -137,7 +137,18 @@ new key is refused at startup naming the key.
 bounds the concurrent connections the proxy accepts: beyond it a
 connection is answered 503 in the overload shape instead of spawning
 another thread; unset keeps the unbounded one-thread-per-connection
-behaviour. /healthz answers locally, unthrottled. /stats answers locally
+behaviour. Admission waits and body memory are finite by default
+(S9/S10): the parked waiter queue caps at `limits.max_waiters` — unset is
+this layer's \"unconfigured\" marker and the proxy applies the finite
+default of 128 parked waiters, shedding a caller beyond a full queue with
+503 + `Retry-After: 1` — and a blocked token admission gives up at the
+`serve.token_wait_secs` deadline (default 30 s), admitted unreserved
+exactly like the never-fit case. Every serving-surface body read takes its
+bytes from the `serve.max_inflight_body_bytes` aggregate (default 256 MiB —
+four concurrent bodies at the 64 MiB cap); a take the aggregate cannot
+cover is refused 503 before a byte is read, and the admin surface is
+exempt. A request within the caps behaves exactly as before.
+/healthz answers locally, unthrottled. /stats answers locally
 the same way
 with live observability: requests served, errors, TTFT (ms from the
 request fully read to the first upstream response body byte) and
@@ -234,19 +245,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let port = port.unwrap_or(config.serve.port);
     // The limiter validates its configuration up front: degenerate limits
     // (e.g. `max_concurrent` of 0) surface as an actionable startup failure
-    // naming the key and its accepted range, never a panic at startup.
+    // naming the key and its accepted range, never a panic at startup. The
+    // waiter bound is applied here (S9/F3): the config layer's `None` means
+    // "unconfigured", and the proxy bounds its parked queue at the finite
+    // default so a flood or a disconnect can never park unbounded threads.
     let limiter = Arc::new(RateLimiter::new(
-        config
-            .limits
-            .try_adapter_config()
+        effective_adapter_config(&config)
             .map_err(|err| format!("cannot start the proxy: {err}"))?,
     ));
     // Token-aware admission is opt-in: a budget only exists when the limits
     // name one (OMLX_LIMITS_JSON > config file > default disabled). The
-    // window and the re-check poll are configured under `serve` (S4/T4).
+    // window, the re-check poll and the wait deadline are configured under
+    // `serve` (S4/T4, S9/F3).
     let token_budget = config.limits.max_tokens_per_minute.map(|max| {
         Arc::new(
-            TokenBudget::new(max).with_timings(config.serve.token_window, config.serve.token_poll),
+            TokenBudget::new(max)
+                .with_timings(config.serve.token_window, config.serve.token_poll)
+                .with_wait_deadline(config.serve.token_wait),
         )
     });
     // The request log is best effort: a path that cannot be opened warns and
@@ -336,12 +351,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // The aggregate in-flight body budget (S10/F10) is attached here: every
+    // serving-surface body read takes its bytes from it, so concurrent
+    // large bodies cannot exhaust memory. The admin surface is exempt.
     let stats = Arc::new(
         ProxyStats::new(token_budget.clone(), Arc::clone(&limiter))
             .with_stats_window(config.serve.stats_window)
             .with_adaptive(adaptive.clone())
             .with_loop_guard(loop_guard)
-            .with_request_log(request_log.clone()),
+            .with_request_log(request_log.clone())
+            .with_body_budget(Arc::new(BodyBudget::new(
+                config.serve.max_inflight_body_bytes,
+            ))),
     );
     // Optional connection bound: when set, connections beyond the limit are
     // refused with 503 instead of spawning unbounded threads. Unset keeps
@@ -351,7 +372,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .max_connections
         .map(|max| Arc::new(ConnGate::new(max)));
     eprintln!(
-        "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}{}{})",
+        "omlx-client: proxying http://127.0.0.1:{port} -> {} (max {} concurrent{}{}{}{})",
         config.base_url,
         config.limits.max_concurrent,
         config
@@ -365,7 +386,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         config
             .serve
             .max_connections
-            .map_or(String::new(), |max| format!(", max {max} connections"))
+            .map_or(String::new(), |max| format!(", max {max} connections")),
+        format!(
+            ", max {} parked waiters",
+            config
+                .limits
+                .max_waiters
+                .unwrap_or(config::DEFAULT_MAX_WAITERS)
+        )
     );
 
     // One thread per connection: requests are long-lived streams, and the
@@ -517,8 +545,18 @@ fn route(
         controller.tick(stats);
     }
 
-    let body = match read_request_body(&mut reader, &head, config.serve.max_body_bytes) {
-        Ok(body) => body,
+    // S10 (F10): the body read takes its bytes from the aggregate in-flight
+    // budget; the guard holds them until this frame ends, on every path. A
+    // take the budget cannot cover is refused 503 here, before a byte is
+    // read.
+    let (body, _body_guard) = match read_request_body(
+        &mut reader,
+        &head,
+        config.serve.max_body_bytes,
+        stats.body_budget(),
+    ) {
+        Ok(Some((bytes, guard))) => (Some(bytes), guard),
+        Ok(None) => (None, None),
         Err(failure) => {
             let _ = write_json_headers(
                 client,
@@ -811,8 +849,11 @@ fn handle_admin(
         let _ = write_json(client, 405, &json!({"error": {"message": message}}));
         return Err(message);
     }
-    let body = match read_request_body(reader, head, config.serve.max_body_bytes) {
-        Ok(body) => body,
+    // The admin body is exempt from the in-flight budget (S10/F10): these
+    // are local control operations — an operator tuning limits during an
+    // overload must never be refused because client bodies hold the budget.
+    let body = match read_request_body(reader, head, config.serve.max_body_bytes, None) {
+        Ok(read) => read.map(|(bytes, _guard)| bytes),
         Err(failure) => {
             let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
             return Err(failure.1);
@@ -1074,6 +1115,11 @@ struct ProxyStats {
     /// is attached. `None` (the default) keeps /stats byte-identical to a
     /// build without it: no section, no counters.
     request_log: Option<Arc<RequestLog>>,
+    /// The aggregate in-flight request-body budget (S10/F10), when the
+    /// proxy enforces one: every serving-surface body read takes its bytes
+    /// from it, bounding concurrent body memory globally. `None` (the
+    /// unit-test default) leaves body reads unbounded.
+    body_budget: Option<Arc<BodyBudget>>,
 }
 
 impl ProxyStats {
@@ -1094,6 +1140,7 @@ impl ProxyStats {
             adaptive: None,
             loop_guard: None,
             request_log: None,
+            body_budget: None,
         }
     }
 
@@ -1119,6 +1166,18 @@ impl ProxyStats {
     fn with_request_log(mut self, request_log: Option<Arc<RequestLog>>) -> Self {
         self.request_log = request_log;
         self
+    }
+
+    /// Attach the aggregate in-flight body budget (S10/F10). Additive: the
+    /// serving surface enforces it only when attached.
+    fn with_body_budget(mut self, body_budget: Arc<BodyBudget>) -> Self {
+        self.body_budget = Some(body_budget);
+        self
+    }
+
+    /// The attached body budget (S10/F10), read per request frame.
+    fn body_budget(&self) -> Option<&BodyBudget> {
+        self.body_budget.as_deref()
     }
 
     /// Set the size of the bounded recent window (S4/T4 config drift):
@@ -2151,6 +2210,10 @@ struct TokenBudget {
     /// How often a blocked admission re-checks the window (S4/T4:
     /// `serve.token_poll_ms`, default 25 ms).
     poll: Duration,
+    /// How long a blocked admission may wait for the budget before the
+    /// deadline admits it unreserved (S9/F3: `serve.token_wait_secs`,
+    /// default 30 s).
+    wait: Duration,
 }
 
 impl TokenBudget {
@@ -2161,6 +2224,7 @@ impl TokenBudget {
             next_id: AtomicU64::new(1),
             window: config::DEFAULT_TOKEN_WINDOW,
             poll: config::DEFAULT_TOKEN_POLL,
+            wait: config::DEFAULT_TOKEN_WAIT,
         }
     }
 
@@ -2172,15 +2236,27 @@ impl TokenBudget {
         self
     }
 
+    /// Set the wait deadline (S9/F3 config drift); the default equals the
+    /// documented finite literal.
+    fn with_wait_deadline(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
     /// Block until `estimate` fits the sliding one-minute window, then
     /// reserve it. `None` means no reservation was made: an estimate of
     /// zero has nothing to reserve, an estimate that could never fit the
-    /// whole window is forwarded unreserved rather than blocked forever,
-    /// and a poisoned budget never hangs the proxy.
+    /// whole window is forwarded unreserved rather than blocked forever, a
+    /// wait that outlives the deadline (`serve.token_wait_secs`, S9/F3) is
+    /// admitted unreserved the same way — the budget fails open under
+    /// sustained pressure instead of parking the thread forever — and a
+    /// poisoned budget never hangs the proxy. A free slot never reaches the
+    /// deadline: the first fit returns immediately.
     fn reserve(&self, estimate: u64) -> Option<Reservation<'_>> {
         if estimate == 0 || estimate as usize >= self.max_tokens_per_minute {
             return None;
         }
+        let deadline = Instant::now() + self.wait;
         loop {
             let mut entries = match self.entries.lock() {
                 Ok(entries) => entries,
@@ -2199,6 +2275,9 @@ impl TokenBudget {
                 });
             }
             drop(entries);
+            if now >= deadline {
+                return None;
+            }
             std::thread::sleep(self.poll);
         }
     }
@@ -3049,6 +3128,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// The adapter config the proxy builds at startup (S9/F3): the configured
+/// limits, plus the finite waiter bound the config layer deliberately
+/// leaves unset. `limits.max_waiters` `None` means "unconfigured" — the
+/// proxy applies [`config::DEFAULT_MAX_WAITERS`] so a flood or a disconnect
+/// can never park unbounded threads — while a configured bound passes
+/// through untouched, including the deliberate `Some(0)` ("never park").
+fn effective_adapter_config(
+    config: &Config,
+) -> Result<jai_inference_rate_limiter_adapter::Config, String> {
+    let mut built = config.limits.try_adapter_config()?;
+    if built.max_waiters.is_none() {
+        built.max_waiters = Some(config::DEFAULT_MAX_WAITERS);
+    }
+    Ok(built)
+}
+
 /// Acquire a rate-limit lease for forwarding one request. Blocks while the
 /// limiter is at capacity (backpressure). `Err` carries a [`LeaseRefusal`]:
 /// the limiter's `AcquireError` rendered to text, answered with 503 in the
@@ -3137,18 +3232,82 @@ impl Drop for ConnGuard {
     }
 }
 
+/// S10 (F10): the aggregate in-flight request-body budget. Every request
+/// body the proxy buffers takes its bytes from this shared bound, so N
+/// concurrent bodies cost at most `max` bytes resident instead of N × the
+/// per-request cap. Lock-free, like the connection gate: a take is one
+/// atomic fetch against the bound, and the guard releases the bytes when
+/// the request frame ends, on every path. A take the remaining budget
+/// cannot cover is refused — the request is answered 503, never queued — so
+/// a flood of large bodies cannot exhaust memory.
+struct BodyBudget {
+    live: AtomicUsize,
+    max: usize,
+}
+
+impl BodyBudget {
+    fn new(max: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Take `bytes` worth of budget, or `None` when the aggregate would
+    /// exceed the bound. The guard carries its own borrow, so it can live
+    /// in the request frame.
+    fn try_take(&self, bytes: usize) -> Option<BodyGuard<'_>> {
+        let before = self.live.fetch_add(bytes, Ordering::Relaxed);
+        if before + bytes <= self.max {
+            Some(BodyGuard {
+                budget: self,
+                bytes,
+            })
+        } else {
+            // Give the bytes back: a refused take holds nothing.
+            self.live.fetch_sub(bytes, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Bytes held right now; the tests read it.
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+}
+
+/// Releases one request's body bytes when the frame ends, on every path.
+struct BodyGuard<'a> {
+    budget: &'a BodyBudget,
+    bytes: usize,
+}
+
+impl Drop for BodyGuard<'_> {
+    fn drop(&mut self) {
+        self.budget.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// A client-side failure the proxy can still answer with a status code.
 type ClientError = (u16, String);
 
 /// Read an inbound request body by `Content-Length`. Loopback clients (curl,
 /// SDKs) always send one; chunked uploads are refused rather than misparsed.
 /// `max_body` is the configured cap (S4/T4: `serve.max_body_bytes`); a body
-/// beyond it is refused with 413.
-fn read_request_body<R: BufRead>(
+/// beyond it is refused with 413. `budget` is the aggregate in-flight body
+/// budget (S10/F10: `serve.max_inflight_body_bytes`): the announced bytes
+/// are taken from it before the buffer is allocated, and a take the budget
+/// cannot cover is refused with 503 — a body is never read past the
+/// aggregate bound. The returned guard holds the bytes until the request
+/// frame ends; `None` (the admin surface, and the unit-test default) reads
+/// unbounded.
+fn read_request_body<'a, R: BufRead>(
     reader: &mut R,
     head: &http::RequestHead,
     max_body: usize,
-) -> Result<Option<Vec<u8>>, ClientError> {
+    budget: Option<&'a BodyBudget>,
+) -> Result<Option<(Vec<u8>, Option<BodyGuard<'a>>)>, ClientError> {
     if let Some(encoding) = head.header("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
             let message = "chunked request bodies are not supported".to_string();
@@ -3163,7 +3322,7 @@ fn read_request_body<R: BufRead>(
         .parse()
         .map_err(|_| (400u16, format!("invalid Content-Length {raw:?}")))?;
     if length == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), None)));
     }
     if length > max_body {
         return Err((
@@ -3171,11 +3330,29 @@ fn read_request_body<R: BufRead>(
             format!("request body of {length} bytes exceeds the {max_body}-byte limit"),
         ));
     }
+    // S10 (F10): the aggregate budget is taken before the allocation — a
+    // body the bound cannot cover is refused, never buffered.
+    let guard = match budget {
+        Some(budget) => match budget.try_take(length) {
+            Some(guard) => Some(guard),
+            None => {
+                return Err((
+                    503,
+                    format!(
+                        "request body of {length} bytes exceeds the in-flight body budget \
+                         ({} bytes in aggregate); retry shortly",
+                        budget.max
+                    ),
+                ));
+            }
+        },
+        None => None,
+    };
     let mut buffer = vec![0u8; length];
     reader
         .read_exact(&mut buffer)
         .map_err(|err| (400u16, format!("reading the request body: {err}")))?;
-    Ok(Some(buffer))
+    Ok(Some((buffer, guard)))
 }
 
 /// Backpressure hints carried on every response that reached the limiter:
@@ -7123,5 +7300,103 @@ mod tests {
             fallback.tool_count, 2,
             "the fallback is not a declared tool call"
         );
+    }
+
+    /// S9 (F3): the proxy applies the finite waiter bound at startup — the
+    /// config layer's `None` means "unconfigured", never "unbounded" in
+    /// effect: a flood or a disconnect can never park unbounded threads,
+    /// and a configured bound (including the deliberate zero, "never
+    /// park") passes through untouched.
+    #[test]
+    fn the_proxy_bounds_the_waiter_queue_by_default() {
+        let config = test_config(1);
+        let built = effective_adapter_config(&config).expect("the default limits build");
+        assert_eq!(
+            built.max_waiters,
+            Some(config::DEFAULT_MAX_WAITERS),
+            "the unset waiter bound gets the finite default"
+        );
+        assert!(
+            config::DEFAULT_MAX_WAITERS > 0,
+            "the default bound is finite"
+        );
+
+        let mut configured = test_config(1);
+        configured.limits.max_waiters = Some(0);
+        assert_eq!(
+            effective_adapter_config(&configured)
+                .expect("valid")
+                .max_waiters,
+            Some(0),
+            "the deliberate never-park setting passes through"
+        );
+
+        let mut configured = test_config(1);
+        configured.limits.max_waiters = Some(5);
+        assert_eq!(
+            effective_adapter_config(&configured)
+                .expect("valid")
+                .max_waiters,
+            Some(5),
+            "a configured bound passes through"
+        );
+    }
+
+    /// S9 (F3): the token wait is bounded. A blocked reserve gives up at
+    /// the deadline and is admitted unreserved — the budget fails open
+    /// under sustained pressure, exactly like the never-fit case — instead
+    /// of parking the thread forever; a timed-out reserve takes nothing.
+    #[test]
+    fn the_token_wait_deadline_bounds_a_blocked_reservation() {
+        let budget = TokenBudget::new(1000).with_wait_deadline(Duration::from_millis(120));
+        let held = budget
+            .reserve(800)
+            .expect("a free budget admits immediately");
+        let started = Instant::now();
+        let timed_out = budget.reserve(400);
+        assert!(
+            timed_out.is_none(),
+            "the deadline admits the request unreserved"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "it waited out the deadline before giving up"
+        );
+        assert_eq!(budget.reserved(), 800, "the timed-out reserve took nothing");
+        drop(held);
+        // The freed budget admits again right after the drop.
+        let next = budget.reserve(400).expect("admitted after the drop");
+        drop(next);
+    }
+
+    /// S10 (F10): the aggregate in-flight body budget. A take the remaining
+    /// budget cannot cover is refused — never queued — and leaves the
+    /// budget untouched; a dropped guard frees its bytes for the next
+    /// request. No sleeps involved.
+    #[test]
+    fn the_inflight_body_budget_bounds_aggregate_bytes_and_frees_on_drop() {
+        let budget = BodyBudget::new(300);
+        let first = budget.try_take(200).expect("the first take fits");
+        assert!(
+            budget.try_take(200).is_none(),
+            "400 bytes exceed the 300-byte budget"
+        );
+        assert_eq!(
+            budget.live(),
+            200,
+            "a refused take leaves the budget untouched"
+        );
+        drop(first);
+        assert_eq!(budget.live(), 0, "the dropped guard frees its bytes");
+        let second = budget
+            .try_take(200)
+            .expect("the dropped guard frees the bytes");
+        assert!(budget.try_take(101).is_none(), "101 exceeds what is left");
+        assert_eq!(budget.live(), 200);
+        drop(second);
+        // A body beyond the whole budget can never fit: always refused.
+        let whole = BodyBudget::new(100);
+        assert!(whole.try_take(101).is_none());
+        assert_eq!(whole.live(), 0);
     }
 }

@@ -41,6 +41,18 @@ pub const DEFAULT_COMPLETION_RESERVE: u64 = 1024;
 pub const DEFAULT_TOKEN_WINDOW: Duration = Duration::from_secs(60);
 /// How often a blocked admission re-checks the token window.
 pub const DEFAULT_TOKEN_POLL: Duration = Duration::from_millis(25);
+/// How long a blocked token admission may wait for the budget before the
+/// deadline admits it unreserved (S9/F3): finite and documented — a
+/// disconnect or a flood can never park the thread forever — overridable
+/// via `serve.token_wait_secs`.
+pub const DEFAULT_TOKEN_WAIT: Duration = Duration::from_secs(30);
+/// The aggregate in-flight request-body budget (S10/F10): the bound on the
+/// total request-body bytes the proxy buffers across all connections, so N
+/// concurrent bodies cannot cost N × `DEFAULT_MAX_BODY_BYTES` resident. The
+/// default covers four concurrent bodies at the per-request cap; a single
+/// large request is unchanged. Overridable via
+/// `serve.max_inflight_body_bytes`.
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// How long one adaptive sampler call may block the control loop.
 pub const DEFAULT_SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The adaptive controller's signal weights, in `PressureSignals` field
@@ -96,6 +108,13 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// The finite default waiter bound the proxy applies when
+/// `limits.max_waiters` is unset (S9/F3): the config layer keeps `None` =
+/// "unconfigured", and the proxy bounds its parked queue at this value, so
+/// a flood or a disconnect can never park unbounded threads. A configured
+/// bound — including `Some(0)`, "never park" — passes through untouched.
+pub const DEFAULT_MAX_WAITERS: usize = 128;
+
 /// Concurrency and rate limits for the proxy, layered like the rest:
 /// environment (`OMLX_LIMITS_JSON`) > config file > defaults. The defaults
 /// protect a local OMLX server without throttling a single user: bounded
@@ -113,8 +132,11 @@ pub struct Limits {
     /// How long a lease may be held before reclamation.
     pub slot_ttl: Duration,
     /// Bound on the parked waiter queue (R4). `None` (the default) is
-    /// unbounded; `Some(n)` sheds a caller that would have to park into a
-    /// full queue with 503 + `Retry-After: 1`; `Some(0)` never parks.
+    /// unbounded at this layer; `Some(n)` sheds a caller that would have to
+    /// park into a full queue with 503 + `Retry-After: 1`; `Some(0)` never
+    /// parks. S9/F3: the proxy applies [`DEFAULT_MAX_WAITERS`] when unset —
+    /// `None` is this layer's "unconfigured" marker, never an unbounded
+    /// queue in effect.
     pub max_waiters: Option<usize>,
     /// Enforcement mode (R6): `"enforce"` (the default) or `"shadow"`.
     /// An unknown value is rejected by [`Limits::try_adapter_config`]
@@ -745,6 +767,15 @@ pub struct ServeConfig {
     /// How often a blocked admission re-checks the token window (S4/T4).
     /// Default [`DEFAULT_TOKEN_POLL`].
     pub token_poll: Duration,
+    /// How long a blocked token admission may wait for the budget before
+    /// the deadline admits it unreserved (S9/F3). Default
+    /// [`DEFAULT_TOKEN_WAIT`].
+    pub token_wait: Duration,
+    /// Aggregate in-flight request-body budget (S10/F10): the bound on the
+    /// total request-body bytes buffered across all connections, so
+    /// concurrent large bodies cannot exhaust memory. Default
+    /// [`DEFAULT_MAX_INFLIGHT_BODY_BYTES`].
+    pub max_inflight_body_bytes: usize,
 }
 
 impl Default for ServeConfig {
@@ -759,6 +790,8 @@ impl Default for ServeConfig {
             default_completion_reserve: DEFAULT_COMPLETION_RESERVE,
             token_window: DEFAULT_TOKEN_WINDOW,
             token_poll: DEFAULT_TOKEN_POLL,
+            token_wait: DEFAULT_TOKEN_WAIT,
+            max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
         }
     }
 }
@@ -771,8 +804,9 @@ impl Default for ServeConfig {
 /// The pre-existing keys keep the layer's historical style: an out-of-range
 /// value is ignored and the default kept. The S4/T4 mechanics keys
 /// (`max_body_bytes`, `log_tail_bytes`, `stats_window`,
-/// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`) are
-/// stricter: a value that is set but invalid is refused with an error
+/// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`) and
+/// the S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`)
+/// are stricter: a value that is set but invalid is refused with an error
 /// naming the key, never silently defaulted (audit #8 discipline).
 fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> Result<ServeConfig, String> {
     let mut serve = ServeConfig::default();
@@ -840,6 +874,14 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
     }
     if let Some(n) = value.get("token_poll_ms") {
         serve.token_poll = Duration::from_millis(positive_serve_u64(n, "token_poll_ms")?);
+    }
+    // The S9/S10 admission keys: the same discipline — set-but-invalid is
+    // refused, never defaulted.
+    if let Some(n) = value.get("token_wait_secs") {
+        serve.token_wait = Duration::from_secs(positive_serve_u64(n, "token_wait_secs")?);
+    }
+    if let Some(n) = value.get("max_inflight_body_bytes") {
+        serve.max_inflight_body_bytes = positive_serve_u64(n, "max_inflight_body_bytes")? as usize;
     }
     Ok(())
 }
@@ -2379,6 +2421,90 @@ mod tests {
         let env = json!({"max_body_bytes": 0});
         let err = decide_serve(Some(&env), None).unwrap_err();
         assert!(err.contains("max_body_bytes"), "{err}");
+    }
+
+    /// S9 (F3): `serve.token_wait_secs` is set-but-invalid refused with an
+    /// error naming the key, like the other mechanics keys — never silently
+    /// defaulted. The finite default and the layering are pinned by
+    /// `the_token_wait_deadline_layers_like_the_mechanics_keys`.
+    #[test]
+    fn the_token_wait_deadline_is_refused_when_set_but_invalid() {
+        for bad in [json!(0), json!(-1), json!("soon"), json!(null)] {
+            let file = json!({"serve": {"token_wait_secs": bad}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains("token_wait_secs"), "{bad}: {err}");
+        }
+    }
+
+    /// S10 (F10): `serve.max_inflight_body_bytes` is set-but-invalid refused
+    /// with an error naming the key — never silently defaulted. The finite
+    /// default and the layering are pinned by
+    /// `the_inflight_body_budget_layers_like_the_mechanics_keys`.
+    #[test]
+    fn the_inflight_body_budget_is_refused_when_set_but_invalid() {
+        for bad in [json!(0), json!(-1), json!("big"), json!(null)] {
+            let file = json!({"serve": {"max_inflight_body_bytes": bad}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains("max_inflight_body_bytes"), "{bad}: {err}");
+        }
+    }
+
+    /// S9 (F3): the token-wait deadline defaults finite, layers env > file
+    /// > defaults like the rest — a fine adapter moves the deadline
+    /// without a rebuild.
+    #[test]
+    fn the_token_wait_deadline_layers_like_the_mechanics_keys() {
+        let serve = decide_serve(None, None).unwrap();
+        assert_eq!(serve.token_wait, DEFAULT_TOKEN_WAIT);
+        assert!(
+            serve.token_wait <= Duration::from_secs(60),
+            "the default is finite"
+        );
+        let file = json!({"serve": {"token_wait_secs": 5}});
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().token_wait,
+            Duration::from_secs(5)
+        );
+        let env = json!({"token_wait_secs": 2});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file)).unwrap().token_wait,
+            Duration::from_secs(2),
+            "the env beats the file"
+        );
+    }
+
+    /// S10 (F10): the aggregate in-flight body budget defaults finite —
+    /// at least one full per-request body cap, so a single large request
+    /// is unchanged — layers env > file > defaults, and a configured value
+    /// shrinks or grows it without a rebuild.
+    #[test]
+    fn the_inflight_body_budget_layers_like_the_mechanics_keys() {
+        let serve = decide_serve(None, None).unwrap();
+        assert_eq!(
+            serve.max_inflight_body_bytes,
+            DEFAULT_MAX_INFLIGHT_BODY_BYTES
+        );
+        assert!(
+            serve.max_inflight_body_bytes >= DEFAULT_MAX_BODY_BYTES,
+            "the default budget covers at least one full body cap: a single large request is unchanged"
+        );
+        let file = json!({"serve": {"max_inflight_body_bytes": 1048576}});
+        assert_eq!(
+            decide_serve(None, Some(&file))
+                .unwrap()
+                .max_inflight_body_bytes,
+            1048576
+        );
+        let env = json!({"max_inflight_body_bytes": 524288});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file))
+                .unwrap()
+                .max_inflight_body_bytes,
+            524288,
+            "the env beats the file"
+        );
     }
 
     /// S4/T4 config drift: the adaptive controller's tunables (sampler
