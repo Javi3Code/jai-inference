@@ -204,9 +204,12 @@ func run(args []string, stdout io.Writer) error {
 	// override; the relay itself is untouched by the configuration.
 	telemetry.SetCaptureLimit(capture)
 
-	// The retry path and the two upstream timeouts are opt-in: unset keeps
-	// today's one-attempt, unbounded behaviour. A value that is set but
-	// unreadable stops the process, like every other stated limit.
+	// The retry path and the two upstream timeouts are configured here: unset
+	// keeps the one-attempt retry path and the relay's stated defaults for the
+	// timeouts — the header wait is finite by default (S7/F2: a header-less
+	// upstream releases its slot) while the request deadline stays unbounded.
+	// A value that is set but unreadable stops the process, like every other
+	// stated limit.
 	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", 0)
 	if err != nil {
 		return err
@@ -261,7 +264,7 @@ func run(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "nan-proxy: limits override %s in force: %s\n", *limitsPath, describeLimits(gate.Limits))
 	}
 	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
-	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrUnset(responseHeaderTimeout), durationOrUnset(requestTimeout))
+	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrStatedDefault(responseHeaderTimeout, relay.DefaultResponseHeaderTimeout), durationOrUnset(requestTimeout))
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine(sweepInterval, sweepMaxIdle))
 	if loopGuard != nil {
 		// The same fact omlx states when its guard enables: the provider key and
@@ -833,6 +836,16 @@ func durationOrUnset(d time.Duration) string {
 		return "unset"
 	}
 	return d.String()
+}
+
+// durationOrStatedDefault states a duration in force: the stated value when
+// set, or the fallback the relay takes when it is unset — an operator reading
+// the startup line must see the bounded default, not an unbounded silence.
+func durationOrStatedDefault(d, fallback time.Duration) string {
+	if d > 0 {
+		return d.String()
+	}
+	return fmt.Sprintf("unset (default %s)", fallback)
 }
 
 // budgetStatePath is where the counters live: an explicit path wins, otherwise

@@ -111,8 +111,10 @@ type Config struct {
 	// ResponseHeaderTimeout bounds the time from sending a request to receiving
 	// the response headers, so a hung upstream cannot hold a slot until the
 	// slot TTL fires. It applies to the relay's own default transport only; a
-	// caller-supplied Transport owns its own timeout. Zero (the default) means
-	// unbounded, which is today's behaviour.
+	// caller-supplied Transport owns its own timeout. Zero (the default) takes
+	// DefaultResponseHeaderTimeout: a header-less upstream is bounded and the
+	// slot returns. The bound covers the headers only — a streaming answer
+	// that starts headers promptly is never cut off by it.
 	ResponseHeaderTimeout time.Duration
 	// RequestTimeout is the overall deadline for one forwarded request, applied
 	// per request through its context. Zero (the default) means no deadline,
@@ -152,6 +154,15 @@ const (
 	// closing it after an early client exit, so the connection can return to
 	// the keep-alive pool without holding a megabyte.
 	maxDrainBytes = 8 << 10
+	// DefaultResponseHeaderTimeout is the stated default for the upstream
+	// response-header wait: how long the relay waits for the response headers
+	// before aborting the attempt, so an upstream that accepts and never
+	// answers releases its slot within a bounded wait instead of holding it
+	// forever (S7/F2). A behaviour default, not a measured limit: it covers
+	// slow legitimate first bytes, and NAN_PROXY_RESPONSE_HEADER_TIMEOUT
+	// overrides it. The bound covers the headers only — a streaming answer
+	// that starts headers promptly runs to its end however long it takes.
+	DefaultResponseHeaderTimeout = 60 * time.Second
 	// modelPeekBytes bounds the request-body prefix read to learn which model
 	// a request names for per-model slot selection: the same bounded peek the
 	// telemetry capture uses, never a second full body read.
@@ -303,6 +314,16 @@ func New(cfg Config) (*Server, error) {
 
 	transport := cfg.Transport
 	if transport == nil {
+		// The header wait is bounded by default (S7/F2): an unset value takes
+		// the stated default instead of serving unbounded, so an upstream that
+		// accepts and never answers releases its slot within a known wait.
+		// An explicit value — the environment override — wins. A
+		// caller-supplied Transport owns its own timeout and is never touched
+		// here.
+		responseHeaderTimeout := cfg.ResponseHeaderTimeout
+		if responseHeaderTimeout <= 0 {
+			responseHeaderTimeout = DefaultResponseHeaderTimeout
+		}
 		transport = &http.Transport{
 			Proxy:               nil,
 			MaxIdleConnsPerHost: 8,
@@ -311,10 +332,11 @@ func New(cfg Config) (*Server, error) {
 			// and the provider's models endpoint reproducibly answered 400
 			// on that hop while the same request over HTTP/2 answered 200.
 			ForceAttemptHTTP2: true,
-			// Streaming must not be held back by a client-side timeout; the
-			// configured response-header timeout and the gate's slot TTL are
-			// what bound a hung upstream. Unset means unbounded, as before.
-			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
+			// Streaming must not be held back by a client-side timeout: the
+			// bound covers the response headers only, so a stream that starts
+			// headers promptly runs to its end; what bounds a header-less
+			// upstream is this wait and the gate's slot TTL.
+			ResponseHeaderTimeout: responseHeaderTimeout,
 			DisableCompression:    true,
 		}
 	}
