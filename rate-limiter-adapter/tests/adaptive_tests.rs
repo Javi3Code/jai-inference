@@ -491,6 +491,71 @@ fn the_adaptive_limit_never_exceeds_max_concurrent_under_the_runtime_setter() {
     );
 }
 
+// ── S13: the runtime setter keeps the adaptive limit inside
+//    [min(min_concurrency, max_concurrent), max_concurrent] ──
+
+#[test]
+fn lowering_max_concurrent_below_the_adaptive_floor_keeps_the_limit_inside_the_new_bounds() {
+    let rl = adaptive_rl(8, spec());
+    rl.observe_latency(Duration::from_micros(100)); // seed
+    rl.observe_latency(Duration::from_millis(1)); // limit -> 2 (the floor)
+    assert_eq!(
+        rl.effective_concurrency(),
+        2,
+        "the spike shrank the limit to the floor"
+    );
+
+    // Lowering below min_concurrency: the floor clamps to the new max, so
+    // the reported limit is the new max (1) — never below it.
+    rl.set_max_concurrent(1).expect("1 is a valid limit");
+    assert_eq!(
+        rl.effective_concurrency(),
+        1,
+        "below the floor the limit reports the new max (the floor never exceeds the new max)"
+    );
+    assert_eq!(rl.stats().concurrency_limit, 1);
+    assert_eq!(rl.stats().max_concurrent, 1);
+
+    // Admission is intact at the clamped limit: exactly one lease fits,
+    // the next refuses, and in_use never exceeds the new max_concurrent.
+    let held = rl
+        .try_acquire()
+        .expect("the clamped limit admits one lease");
+    assert!(
+        rl.try_acquire().is_none(),
+        "in_use == limit: the next try_acquire refuses"
+    );
+    let s = rl.stats();
+    assert_eq!(s.active, 1);
+    assert!(
+        s.active <= s.max_concurrent,
+        "in_use <= max_concurrent holds after the lowering"
+    );
+    drop(held);
+
+    // Raising back: the limit stays inside [min_concurrency, new max] —
+    // the floor is restored, never left below it.
+    rl.set_max_concurrent(8).expect("8 is a valid limit");
+    let limit = rl.effective_concurrency();
+    assert_eq!(limit, 2, "raising the max back restores the adaptive floor");
+    assert!(
+        (2..=8).contains(&limit),
+        "the limit stays inside [min_concurrency, max_concurrent], got {limit}"
+    );
+    assert_eq!(rl.stats().concurrency_limit, 2);
+
+    // Admission at the restored limit: two leases fit, the third refuses.
+    let held: Vec<_> = (0..2)
+        .map(|_| rl.try_acquire().expect("slots up to the restored limit"))
+        .collect();
+    assert_eq!(held.len(), 2);
+    assert!(
+        rl.try_acquire().is_none(),
+        "admissions stop at the restored limit"
+    );
+    drop(held);
+}
+
 // ── S10: config validation errors naming `adaptive` ──
 
 fn expect_invalid_adaptive(builder: Builder, why: &str) {

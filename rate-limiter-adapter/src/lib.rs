@@ -1396,7 +1396,11 @@ impl RateLimiter {
     /// pool simply stops admitting new leases until `in_use` falls below
     /// the new limit (`available` saturates to 0). Raising it signals
     /// exactly the parked waiters the new capacity admits. Priority-class
-    /// reserves (R8) are recomputed from the effective limit. The effective
+    /// reserves (R8) are recomputed from the effective limit. With
+    /// [`Config::adaptive`] configured, the adaptive limit is kept inside
+    /// `[min(min_concurrency, value), value]` (S13): the floor never
+    /// exceeds the new max, the limit never exceeds `max_concurrent`, and
+    /// raising the max back restores the floor. The effective
     /// limit is observable through [`Stats::max_concurrent`].
     pub fn set_max_concurrent(&self, value: usize) -> Result<(), ConfigError> {
         self.semaphore.set_max_concurrent(value)

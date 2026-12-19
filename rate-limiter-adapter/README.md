@@ -196,7 +196,10 @@ non-queuing samples the limit climbs by one slot, up to
 `max_concurrent` — a recovery signals exactly the parked waiters the
 recovered capacity admits. Enforced admission parks at `in_use ==
 limit`; the limit never exceeds `max_concurrent` (the runtime
-`set_max_concurrent` clamps it), so `in_use <= max_concurrent` still
+`set_max_concurrent` clamps it) and stays inside
+`[min(min_concurrency, max_concurrent), max_concurrent]` — the floor never
+exceeds the new max and raising the max back restores it (S13) — so
+`in_use <= max_concurrent` still
 holds in enforced mode — shadow admissions still exceed it, and
 `shadow_blocked_total` counts the enforced decision, which reads the
 adaptive limit. Class reserves (R8) stay computed from `max_concurrent`.

@@ -604,7 +604,11 @@ impl DeadlineHeap {
 struct AdaptiveState {
     /// The current effective admission limit: starts at `max_concurrent`
     /// and moves with the observed latencies (S7). Never exceeds
-    /// `max_concurrent` — the S4 runtime setter clamps it.
+    /// `max_concurrent` — the S4 runtime setter clamps it — and stays at
+    /// or above `min_concurrency` whenever the floor is reachable: the
+    /// setter keeps it inside
+    /// `[min(min_concurrency, new max), new max]` (S13), so the floor
+    /// never exceeds the new max and raising the max back restores it.
     limit: usize,
     /// The lowest latency sample seen so far, in nanos (`None` before the
     /// first sample).
@@ -1392,7 +1396,10 @@ impl Pool {
     /// saturates to 0. Raising signals exactly the parked waiters the new
     /// capacity admits (no lost wake). Class reserves (R8/S3) are
     /// recomputed from the effective limit, and a hand-built degenerate
-    /// config can be healed here.
+    /// config can be healed here. With adaptive configured, the adaptive
+    /// limit is kept inside `[min(min_concurrency, value), value]` (S13):
+    /// the floor never exceeds the new max, the limit never exceeds
+    /// `max_concurrent`, and raising the max back restores the floor.
     fn set_max_concurrent(&self, value: usize) -> Result<(), crate::ConfigError> {
         if value == 0 {
             return Err(crate::ConfigError::ZeroMaxConcurrent);
@@ -1401,11 +1408,19 @@ impl Pool {
         self.max_concurrent.store(value, Ordering::Relaxed);
         // R8/S3: the class reserves follow the effective limit.
         state.tier_reserved = compute_tier_reserved(value, &self.class_permille);
-        // R9/S8: the adaptive limit never exceeds the effective max —
-        // clamp it to the new value (the controller re-climbs from here on
-        // non-queuing samples).
+        // R9/S8 + S13: the adaptive limit stays inside
+        // [min(min_concurrency, value), value] — the floor never exceeds
+        // the new max, the limit never exceeds max_concurrent, and raising
+        // the max back restores the floor (the controller re-climbs from
+        // here on non-queuing samples). With adaptive off this branch
+        // never runs, so nothing changes.
         if let Some(adaptive) = state.adaptive.as_mut() {
-            adaptive.limit = adaptive.limit.min(value);
+            let floor = self
+                .adaptive_spec
+                .as_ref()
+                .map_or(0, |spec| spec.min_concurrency)
+                .min(value);
+            adaptive.limit = adaptive.limit.clamp(floor, value);
         }
         // The setter rejects zero values, so this can only clear a
         // hand-built degenerate config (a zero RPM limit).
