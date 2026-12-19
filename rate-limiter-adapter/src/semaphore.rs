@@ -1348,8 +1348,8 @@ impl Pool {
         // and the shrink formula both read the updated floor.
         let min_rtt = min_rtt.min(n);
         adaptive.min_rtt = Some(min_rtt);
-        adaptive.short = (adaptive.short.saturating_mul(3) + n) / 4;
-        adaptive.long = (adaptive.long.saturating_mul(63) + n) / 64;
+        adaptive.short = (adaptive.short.saturating_mul(3).saturating_add(n)) / 4;
+        adaptive.long = (adaptive.long.saturating_mul(63).saturating_add(n)) / 64;
         // queuing = short > min_rtt + min_rtt * tolerance / 1000 (u128:
         // no overflow for any sample or tolerance).
         let tolerance = u128::from(spec.queue_tolerance_permille);
