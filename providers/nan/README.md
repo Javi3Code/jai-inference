@@ -528,6 +528,24 @@ job and waits for `/healthz`; `--dry-run` reports the same and writes nothing.
 A link to the live file counts as the live file itself — the judgement is
 canonical-path equality, not string equality.
 
+Reinstalling is fine canary: a reinstall over a running job never leaves the
+port closed nor the old binary silently running. The candidate is verified
+before the live binary is replaced — the canary boots it against the artifacts
+this install will place, on a spare loopback port, and requires its `/healthz`
+(bounded: `NAN_INSTALL_CANARY_ATTEMPTS`, default 10) — so a candidate that
+cannot boot never touches the installation. The replacement is atomic (the
+candidate lands beside the binary and is renamed into place), and the previous
+binary, plist and limits copy are kept as `.prev` beside themselves. The job
+restarts bootout-then-bootstrap — bootout is a no-op when the job is not
+loaded, and a failed bootstrap (bootstrapping over a still-loaded job is the
+"Bootstrap failed: 5" the live reinstall showed) stops the job again and
+retries, bounded to 3 — and the install waits for `/healthz` on the job
+(bounded: `NAN_INSTALL_HEALTH_ATTEMPTS`, default 15). A job that does not
+answer rolls back to the previous binary + plist + limits copy and restarts
+them, so the port answers again; the install still exits failing, naming the
+cause and the manual `launchctl bootout … && launchctl bootstrap …` restart.
+`--uninstall` removes the rollback backups with the job.
+
 Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`, `NAN_PROXY_REQUEST_TIMEOUT`,
 `NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
@@ -553,9 +571,10 @@ refreshed once during the install. Rotate the artifact by re-rendering it and
 running the installer again with the new file.
 
 Uninstall: `bash scripts/install-gentle-shell.sh --uninstall [--unwire-pi]`
-stops the job and removes the plist, the binary and the limits copy the installed
-job names; the budget state file is left alone. `--unwire-pi` restores the
-previous `baseUrl` and, with `--uninstall`, also removes the daily refresh job.
+stops the job and removes the plist, the binary, the limits copy the installed
+job names and the rollback backups (`.prev`); the budget state file is left
+alone. `--unwire-pi` restores the previous `baseUrl` and, with `--uninstall`,
+also removes the daily refresh job.
 
 ## Refresh the Pi model list
 
@@ -651,6 +670,7 @@ bash scripts/tests/pi-wire.sh
 bash scripts/tests/limits-wiring.sh
 bash scripts/tests/same-file-artifacts.sh
 bash scripts/tests/model-sync.sh
+bash scripts/tests/reinstall-safety.sh
 ```
 
 Tests never dial the real provider: every upstream is an `httptest` server, and

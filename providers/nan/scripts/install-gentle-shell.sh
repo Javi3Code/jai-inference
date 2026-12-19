@@ -11,6 +11,20 @@
 # header stays with the caller, the gates artifact carries no secret, and
 # models.json is never echoed.
 #
+# Reinstall safety — the fine canary (S8): reinstalling over a running job
+# never leaves the port closed nor the old binary silently running. The
+# candidate is built, then canary-verified BEFORE the live binary is replaced:
+# it boots against the artifacts this install will place on a spare loopback
+# port and must answer /healthz. The installed binary is then replaced
+# atomically, keeping the previous binary, plist and limits copy as .prev
+# beside themselves. The job restarts bootout-then-bootstrap — bootout is a
+# no-op when the job is not loaded, and a bootstrap that fails (a still-loaded
+# job is the 2026-12-19 "Bootstrap failed: 5: Input/output error") stops the
+# job again and retries, bounded. The install waits for /healthz on the job; a
+# job that does not answer rolls back to the previous binary + plist + limits
+# copy and restarts them, so the port answers again, and the install still
+# exits failing, naming the cause.
+#
 # The launchd job it writes is only written while that job runs the binary this
 # installer installs: the label is fixed, so a plist at that path running another
 # binary is somebody else's job. It is refused and left byte-identical, the same
@@ -85,6 +99,16 @@
 #                          seconds the one refresh after wiring may take
 #                          (default 20); on expiry the refresh is stopped, the
 #                          wiring stays and the install still succeeds
+#     NAN_INSTALL_HEALTH_ATTEMPTS
+#                          bounded /healthz attempts the install gives the
+#                          restarted job (default 15, one per second); when a
+#                          previous version was kept and the job does not
+#                          answer, the install rolls back to it instead of
+#                          failing with the port closed
+#     NAN_INSTALL_CANARY_ATTEMPTS
+#                          bounded /healthz attempts the fine canary gives the
+#                          candidate on its spare loopback port (default 10,
+#                          one per second)
 #     NAN_PROXY_RETRIES, NAN_PROXY_RESPONSE_HEADER_TIMEOUT,
 #     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_BUDGET_STATE,
 #     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; NAN_PROXY_USAGE_LOG
@@ -363,6 +387,24 @@ case "$SYNC_INSTALL_TIMEOUT" in
     '' | *[!0-9]* | 0)
         printf 'install: NAN_SYNC_INSTALL_TIMEOUT must be a whole number of seconds above zero; using 20\n' >&2
         SYNC_INSTALL_TIMEOUT=20
+        ;;
+esac
+
+# The bounded /healthz wait the install gives the restarted job, and the
+# bounded /healthz wait the fine canary gives the candidate on its spare
+# loopback port. Both are one attempt per second.
+HEALTH_ATTEMPTS="${NAN_INSTALL_HEALTH_ATTEMPTS:-15}"
+CANARY_ATTEMPTS="${NAN_INSTALL_CANARY_ATTEMPTS:-10}"
+case "$HEALTH_ATTEMPTS" in
+    '' | *[!0-9]* | 0)
+        printf 'install: NAN_INSTALL_HEALTH_ATTEMPTS must be a whole number above zero; using 15\n' >&2
+        HEALTH_ATTEMPTS=15
+        ;;
+esac
+case "$CANARY_ATTEMPTS" in
+    '' | *[!0-9]* | 0)
+        printf 'install: NAN_INSTALL_CANARY_ATTEMPTS must be a whole number above zero; using 10\n' >&2
+        CANARY_ATTEMPTS=10
         ;;
 esac
 
@@ -675,6 +717,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
             would "remove the limits override at $LIMITS_REF"
         fi
         would "remove $BIN"
+        would "remove the rollback backups ($BIN.prev, $PLIST.prev)"
         if [ "$UNWIRE_PI" -eq 1 ]; then
             if [ "$PLIST_SYNC_OURS" -eq 1 ] && [ -f "$PLIST_SYNC" ]; then
                 would "stop the launchd job $LABEL_SYNC"
@@ -692,11 +735,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
         launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
         did "stopped the launchd job $LABEL (if it was loaded)"
         if [ -f "$PLIST" ]; then rm -f "$PLIST" && did "removed $PLIST"; fi
+        if [ -f "$PLIST.prev" ]; then rm -f "$PLIST.prev" && did "removed the previous-plist backup $PLIST.prev"; fi
     else
         say "install: left $PLIST alone (it runs ${PLIST_OWNER:-an unreadable path}, not $BIN)"
     fi
     if [ -f "$LIMITS_REF" ]; then rm -f "$LIMITS_REF" && did "removed the limits override at $LIMITS_REF"; fi
+    if [ -n "$LIMITS_REF" ] && [ -f "$LIMITS_TARGET.prev" ]; then
+        rm -f "$LIMITS_TARGET.prev" && did "removed the previous limits-copy backup $LIMITS_TARGET.prev"
+    fi
     if [ -f "$BIN" ]; then rm -f "$BIN" && did "removed $BIN"; fi
+    if [ -f "$BIN.prev" ]; then rm -f "$BIN.prev" && did "removed the previous-binary backup $BIN.prev"; fi
     if [ "$UNWIRE_PI" -eq 1 ]; then
         if [ "$PLIST_SYNC_OURS" -eq 1 ] && [ -f "$PLIST_SYNC" ]; then
             launchctl bootout "gui/$(id -u)/$LABEL_SYNC" 2>/dev/null || true
@@ -987,10 +1035,79 @@ run_after_wire() {
     return 0
 }
 
+# ------------------------------------------------------------ fine canary ---
+
+# The port the canary boots the candidate on: a free loopback port chosen by
+# the kernel, so the canary never fights the live job for its address.
+free_loopback_port() {
+    python3 - <<'PY'
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+finally:
+    sock.close()
+PY
+}
+
+# Stop the canary candidate: SIGTERM first — the relay shuts down gracefully
+# on it — a bounded wait, then SIGKILL. The wait never outlives the bound.
+stop_process() {
+    local pid="$1" waited=0
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge 3 ]; then
+            kill -KILL "$pid" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || true
+}
+
+# The fine canary (S8): prove the candidate binary boots and answers
+# /healthz against the artifacts this install will place — the same gates and
+# limits arguments the job will get — on a spare loopback port, BEFORE the
+# live binary is replaced. A candidate that cannot boot never touches the
+# installation: the failure names the port, shows the candidate's own output,
+# and the previous version stays in place.
+canary_check() {
+    local args=(--gates "$GATES" --listen "127.0.0.1:$CANARY_PORT")
+    local pid attempts=0
+    if [ -n "$LIMITS" ]; then
+        args=(--gates "$GATES" --limits "$LIMITS" --listen "127.0.0.1:$CANARY_PORT")
+    fi
+    say "install: canary: booting the candidate on 127.0.0.1:$CANARY_PORT against the artifacts this install will place"
+    "$BUILT" "${args[@]}" >"$CANARY_LOG" 2>&1 &
+    pid=$!
+    while [ "$attempts" -lt "$CANARY_ATTEMPTS" ]; do
+        if curl -fsS -o /dev/null "http://127.0.0.1:$CANARY_PORT/healthz"; then
+            stop_process "$pid"
+            did "the canary passed: the candidate answers /healthz on 127.0.0.1:$CANARY_PORT"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -lt "$CANARY_ATTEMPTS" ]; then
+            sleep 1
+        fi
+    done
+    stop_process "$pid"
+    printf 'install: the canary failed: the candidate binary did not answer /healthz on 127.0.0.1:%s within %s attempts; the live installation was left untouched\n' \
+        "$CANARY_PORT" "$CANARY_ATTEMPTS" >&2
+    printf 'install: the candidate said:\n' >&2
+    tail -n 20 "$CANARY_LOG" >&2 || true
+    return 1
+}
+
 # ---------------------------------------------------------------- install ---
 
 if [ "$DRY_RUN" -eq 1 ]; then
+    would "run the fine canary: boot the candidate on a spare loopback port against the artifacts this install will place, and wait for its /healthz"
     would "copy the binary to $BIN"
+    would "keep the previous binary, plist and limits copy for rollback (as .prev beside each)"
     if same_file "$GATES" "$GATES_TARGET"; then
         say "install: the gates artifact at $GATES_TARGET is already in place"
     else
@@ -1022,8 +1139,41 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
+# The canary runs before anything is written (S8): a candidate that cannot
+# boot against the artifacts this install places never reaches the live
+# installation.
+CANARY_PORT="$(free_loopback_port)" || {
+    printf 'install: the canary needs python3 to choose a free loopback port; nothing was installed\n' >&2
+    exit 1
+}
+CANARY_LOG="$(mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null; mktemp "${TMPDIR:-/tmp}/nan-proxy-canary.XXXXXX")" || exit 1
+if ! canary_check; then
+    rm -f "$CANARY_LOG"
+    exit 1
+fi
+rm -f "$CANARY_LOG"
+
 mkdir -p "$PREFIX" || exit 1
-install -m 755 "$BUILT" "$BIN" || exit 1
+
+# Keep the previous version for the rollback (S8): the binary, the plist and
+# the limits copy go beside themselves as .prev, so a restarted job that does
+# not answer /healthz rolls back to exactly what answered before. The next
+# install overwrites them; --uninstall removes them with the job.
+if [ -f "$BIN" ]; then
+    cp -p "$BIN" "$BIN.prev" || exit 1
+fi
+if [ -f "$PLIST" ]; then
+    cp -p "$PLIST" "$PLIST.prev" || exit 1
+fi
+if [ -f "$LIMITS_TARGET" ]; then
+    cp -p "$LIMITS_TARGET" "$LIMITS_TARGET.prev" || exit 1
+fi
+
+# Replace the installed binary atomically: the candidate lands beside it and
+# is renamed into place, so no reader ever sees a half-written binary and the
+# previous bytes live on in $BIN.prev until the rollback or the next install.
+install -m 755 "$BUILT" "$BIN.new" || exit 1
+mv -f "$BIN.new" "$BIN" || exit 1
 did "installed $BIN"
 
 mkdir -p "$(dirname "$GATES_TARGET")" || exit 1
@@ -1053,31 +1203,126 @@ mkdir -p "$PLIST_DIR" || exit 1
 plist_text >"$PLIST" || exit 1
 did "wrote $PLIST (label $LABEL, listen $LISTEN)"
 
-# Replace any previous job before bootstrapping: one plist, one instance.
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST" || {
-    printf 'install: launchctl bootstrap failed; check %s\n' "$PLIST" >&2
+# ------------------------------------------------------- restart and health ---
+
+# Bootstrap retries after a failed bootstrap: bootstrapping over a still-loaded
+# job is the failure this reinstall contract exists for (2026-12-19: "Bootstrap
+# failed: 5: Input/output error" left the old job serving the old binary while
+# the install failed), so a failed bootstrap stops the job again and retries,
+# bounded, instead of giving up on the first error.
+RESTART_ATTEMPTS=3
+
+# Bootout is a no-op when the job is not loaded; its failure never stops the
+# install on its own — the bootstrap after it is what proves the job runs.
+job_bootout() {
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+}
+
+# Restart the job bootout-then-bootstrap: one plist, one instance, and never a
+# bootstrap over a job that is still loaded.
+restart_job() {
+    local attempt=1
+    job_bootout
+    while [ "$attempt" -le "$RESTART_ATTEMPTS" ]; do
+        if launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+            did "started the launchd job $LABEL"
+            return 0
+        fi
+        printf 'install: launchctl bootstrap failed for %s (attempt %s of %s); stopping the job again and retrying\n' \
+            "$PLIST" "$attempt" "$RESTART_ATTEMPTS" >&2
+        job_bootout
+        attempt=$((attempt + 1))
+        if [ "$attempt" -le "$RESTART_ATTEMPTS" ]; then
+            sleep 1
+        fi
+    done
+    return 1
+}
+
+# Roll the install back to the version that answered before it (S8): the
+# previous binary, plist and limits copy go back beside themselves, the job is
+# restarted bootout-then-bootstrap, and /healthz must answer again. Returns 0
+# only when the port answers again; a rollback that cannot restore service
+# prints the manual restart here.
+rollback_job() {
+    local restored=""
+    if [ -f "$BIN.prev" ]; then
+        mv -f "$BIN.prev" "$BIN" && restored="${restored:+$restored, }binary"
+    fi
+    if [ -f "$PLIST.prev" ]; then
+        mv -f "$PLIST.prev" "$PLIST" && restored="${restored:+$restored, }plist"
+    fi
+    if [ -f "$LIMITS_TARGET.prev" ]; then
+        mv -f "$LIMITS_TARGET.prev" "$LIMITS_TARGET" && restored="${restored:+$restored, }limits copy"
+    fi
+    printf 'install: rolled back the previous version (%s) and restarting the job...\n' "$restored" >&2
+    if ! restart_job; then
+        printf 'install: the rollback could not restart the job; restore it by hand:\n' >&2
+        printf '  launchctl bootout gui/%s/%s\n' "$(id -u)" "$LABEL" >&2
+        printf '  launchctl bootstrap gui/%s %s\n' "$(id -u)" "$PLIST" >&2
+        return 1
+    fi
+    local attempts=0
+    while [ "$attempts" -lt "$HEALTH_ATTEMPTS" ]; do
+        if curl -fsS -o /dev/null "http://$LISTEN/healthz"; then
+            did "the rolled-back relay answers /healthz on http://$LISTEN"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -lt "$HEALTH_ATTEMPTS" ]; then
+            sleep 1
+        fi
+    done
+    printf 'install: the rolled-back job still does not answer /healthz within %s attempts; check the log:\n' "$HEALTH_ATTEMPTS" >&2
+    printf '  tail -n 50 %s\n' "$LOG" >&2
+    return 1
+}
+
+# One exit for every failed install: the cause by name, the rollback when a
+# previous version was kept, and the manual restart the operator's note
+# carries. A failed reinstall never passes silently.
+handle_failed_install() {
+    printf 'install: %s\n' "$1" >&2
+    if [ -f "$BIN.prev" ] || [ -f "$PLIST.prev" ]; then
+        if rollback_job; then
+            printf 'install: the reinstall failed, but the previous version answers /healthz again on http://%s\n' "$LISTEN" >&2
+        fi
+    else
+        printf 'install: no previous version was kept; the log and the job state carry the diagnosis:\n' >&2
+        printf '  tail -n 50 %s\n' "$LOG" >&2
+        # shellcheck disable=SC2016  # the literal $(id -u) is what the operator types
+        printf '  launchctl print gui/$(id -u)/%s\n' "$LABEL" >&2
+    fi
+    printf 'install: to restart the job by hand:\n' >&2
+    printf '  launchctl bootout gui/%s/%s && launchctl bootstrap gui/%s %s\n' \
+        "$(id -u)" "$LABEL" "$(id -u)" "$PLIST" >&2
     exit 1
 }
-did "started the launchd job $LABEL"
 
-# ------------------------------------------------------------- health wait ---
+if ! restart_job; then
+    handle_failed_install "launchctl bootstrap failed after $RESTART_ATTEMPTS attempts; the job was not started"
+fi
 
+# The restarted job must answer /healthz on the listen address, bounded
+# (NAN_INSTALL_HEALTH_ATTEMPTS, one attempt per second). A job that does not
+# answer never passes silently: with a previous version kept the install rolls
+# back to it and the port answers again; without one the failure names the
+# cause, the log and the manual restart.
 healthy=0
-for _ in $(seq 1 15); do
+attempts=0
+while [ "$attempts" -lt "$HEALTH_ATTEMPTS" ]; do
     if curl -fsS -o /dev/null "http://$LISTEN/healthz"; then
         healthy=1
         break
     fi
-    sleep 1
+    attempts=$((attempts + 1))
+    if [ "$attempts" -lt "$HEALTH_ATTEMPTS" ]; then
+        sleep 1
+    fi
 done
 
 if [ "$healthy" -ne 1 ]; then
-    printf 'install: the relay did not answer /healthz within 15s; check the log:\n' >&2
-    printf '  tail -n 50 %s\n' "$LOG" >&2
-    # shellcheck disable=SC2016  # the literal $(id -u) is what the operator types
-    printf '  launchctl print gui/$(id -u)/%s\n' "$LABEL" >&2
-    exit 1
+    handle_failed_install "the new job did not answer /healthz on http://$LISTEN within $HEALTH_ATTEMPTS attempts"
 fi
 did "the relay answers /healthz on http://$LISTEN"
 
