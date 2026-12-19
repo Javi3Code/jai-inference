@@ -124,6 +124,41 @@ func (l Limits) Empty() bool {
 		len(l.MaxConcurrentPerModel) == 0
 }
 
+// UnmeteredRefusal is the startup guard (T2) as one named rule: it reports the
+// refusal a gate must meet when running it would serve unmetered traffic —
+// unlimited concurrency, slotsMax 0 admitting every request — or nil when the
+// gate starts as before. The guard is additive: it fires only on an enforcing
+// rate-limit/concurrency gate with no usable numbers in force and no --limits
+// override, and it answers with exactly one refusal per defect shape:
+//
+//   - empty limits: every field unstated — the relay would serve unlimited
+//     concurrency, and the only fix is stating numbers (an override or a
+//     render into the manifest).
+//   - a stated maxConcurrent below 1: set but invalid, refused by its own
+//     name — never as empty limits. An explicit 0 is a statement, not an
+//     absence, so Empty() cannot see it; validation refuses the number on
+//     every path that loads it, and this is the guard's own named answer for
+//     the shape, so the two defects are never conflated.
+//
+// A gate explicitly disabled (enforced: false) is never refused by this guard,
+// whatever its limits say: the operator stated "do not meter this upstream",
+// and the relay answers that with its own named refusal ("declared but not
+// enforcing") — the empty-limits guard naming "empty limits" there would name
+// the wrong defect. An explicit valid override states the numbers and wins, and
+// a gate that is not a rate-limit kind stays out of the guard's way.
+func UnmeteredRefusal(gate Gate, overrideSupplied bool) error {
+	if overrideSupplied || !gate.Enforcing() || !IsRateLimitKind(gate.Kind) {
+		return nil
+	}
+	if gate.Limits.MaxConcurrent != nil && *gate.Limits.MaxConcurrent < 1 {
+		return fmt.Errorf("gate %s states maxConcurrent %d: a stated concurrency limit must be >= 1 — set but invalid, refused by name; fix the number in the manifest artifact or pass --limits <file> with a valid maxConcurrent", gate.ID, *gate.Limits.MaxConcurrent)
+	}
+	if gate.Limits.Empty() {
+		return fmt.Errorf("gate %s is a %s gate with empty limits: the relay would serve unlimited concurrency; pass --limits <file> with the numbers, or render limits into the manifest artifact", gate.ID, gate.Kind)
+	}
+	return nil
+}
+
 // Capabilities reports the capability flags these limits state: one flag per
 // metering dimension, true when the artifact states a number for it and false
 // when it left the dimension unstated — an unstated dimension is unmetered,

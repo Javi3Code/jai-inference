@@ -151,10 +151,14 @@ func run(args []string, stdout io.Writer) error {
 	// The startup guard (T2): a rate-limit gate with empty limits and no local
 	// override would serve unlimited concurrency — slotsMax 0 admits every
 	// request — the unmetered traffic this process exists to refuse. The guard
-	// is additive: a gate that is not a rate-limit kind starts as before, and
-	// an explicit --limits override states the numbers and wins.
-	if *limitsPath == "" && gates.IsRateLimitKind(gate.Kind) && gate.Limits.Empty() {
-		return fmt.Errorf("gate %s is a %s gate with empty limits: the relay would serve unlimited concurrency; pass --limits <file> with the numbers, or render limits into the manifest artifact", gate.ID, gate.Kind)
+	// is the named rule gates.UnmeteredRefusal, and it is additive: a gate that
+	// is not a rate-limit kind starts as before, a gate explicitly disabled
+	// (enforced: false) is refused above as "declared but not enforcing" and
+	// never by this guard, an explicit --limits override states the numbers and
+	// wins, and an explicit maxConcurrent below 1 is refused by name as
+	// set-but-invalid, never as empty limits.
+	if err := gates.UnmeteredRefusal(gate, *limitsPath != ""); err != nil {
+		return err
 	}
 
 	// The image budget is resolved before anything binds: an unusable limit or a
@@ -175,9 +179,12 @@ func run(args []string, stdout io.Writer) error {
 
 	// Telemetry is opt-in: NAN_PROXY_USAGE_LOG names the JSONL file a separate
 	// local tool reads to compute tokens per second and failure rates. Unset
-	// (the default) records nothing and changes no behaviour.
+	// (the default) records nothing and changes no behaviour. The off switch
+	// (off, 0, false, no — case-insensitive) says "off" explicitly: nothing is
+	// recorded and no file is created, while the installer default stays on
+	// for everyone who does not set it.
 	var usageLog *telemetry.Logger
-	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" {
+	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" && !usageLogOff(path) {
 		maxBytes, err := usageLogMaxBytes()
 		if err != nil {
 			return err
@@ -963,6 +970,19 @@ func positiveDurationEnv(name string, fallback time.Duration) (time.Duration, er
 		return 0, fmt.Errorf("%s=%q is not a positive duration: a stated interval is a limit, never a guess", name, value)
 	}
 	return parsed, nil
+}
+
+// usageLogOff reports whether NAN_PROXY_USAGE_LOG carries the documented
+// off-switch value: off, 0, false or no — case-insensitive, surrounding
+// whitespace ignored, the same negative family the listen opt-in uses. An off
+// value records nothing and creates no file; any other value is the log's
+// path, exactly as before.
+func usageLogOff(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
 }
 
 // usageLogMaxBytes reads the optional cap on the usage log. Zero (unset) means

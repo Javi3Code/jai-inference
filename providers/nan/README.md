@@ -70,7 +70,13 @@ rate-limit gate (`kind` `rate-limit` or `concurrency`) with an empty `limits`
 object and no `--limits` override stops the process with a named error — the
 relay would otherwise serve unlimited concurrency (`slotsMax` 0 admits every
 request). The guard is additive: a gate that is not a rate-limit kind starts as
-before, and an explicit valid override always wins.
+before, and an explicit valid override always wins. The guard is the named rule
+`gates.UnmeteredRefusal`, and two shapes it must not confuse: a gate explicitly
+disabled (`enforced: false`) is refused as "declared but not enforcing", never
+as empty limits — the guard never fires on it; and an explicit
+`maxConcurrent: 0` (or any stated value below 1) is refused by name as
+set-but-invalid — a stated concurrency limit must be >= 1 — never as empty
+limits, because an explicit 0 is a statement, not an absence.
 
 ## Routes
 
@@ -236,7 +242,12 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it (default 64 MiB): past the bound the
 file rotates to `<path>.1`. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
-becomes the package default (audit #8). Unset records nothing. `cached_tokens` is the
+becomes the package default (audit #8). Unset records nothing, and
+`NAN_PROXY_USAGE_LOG=off` (also `0`, `false`, `no`; case-insensitive,
+surrounding whitespace ignored) is the documented off switch: the value records
+nothing and creates no file, so an operator can turn the log off explicitly —
+the installer default stays on for everyone who does not set it. Any other
+value is the log's path, exactly as before. `cached_tokens` is the
 upstream's own cached-token count, a **subset** of `prompt_tokens`, never an
 addition to it, and absent — never zero — when the answer did not report it.
 `reasoning_tokens` is the upstream's reasoning-token count
@@ -490,7 +501,9 @@ takes `~/Library/Logs/nan-proxy-usage.jsonl` when the environment does not set
 it, so per-request status codes are on disk for diagnosis — the evidence the
 relay's own stdout log does not carry. The relay opens the file 0600 and
 rotates it at `NAN_PROXY_USAGE_LOG_MAX_BYTES` (default 64 MiB); setting
-`NAN_PROXY_USAGE_LOG` at install time points the job elsewhere.
+`NAN_PROXY_USAGE_LOG` at install time points the job elsewhere, and the off
+switch (`off`, `0`, `false`, `no`, case-insensitive) turns it off — the relay
+records nothing and creates no file.
 
 After editing the installed limits copy, reload the running job in place with
 `kill -HUP <pid>`. Wire Gentle Shell / Pi: the nan provider's base URL is

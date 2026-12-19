@@ -562,3 +562,91 @@ func TestLimitsEmpty(t *testing.T) {
 		}
 	}
 }
+
+// TestUnmeteredRefusalRefusesAnEnabledEmptyRateGate pins the startup guard (T2)
+// as the named rule it is: an enforcing rate-limit/concurrency gate that states
+// no limits and runs without a --limits override would serve unlimited
+// concurrency, so the guard refuses it with the same named, actionable error
+// the inline guard has always produced — the extraction changes no wording.
+func TestUnmeteredRefusalRefusesAnEnabledEmptyRateGate(t *testing.T) {
+	enforced := true
+	for _, kind := range []string{"rate-limit", "concurrency"} {
+		gate := Gate{ID: "nan-limit", Kind: kind, Enforced: &enforced, Limits: Limits{}}
+		err := UnmeteredRefusal(gate, false)
+		if err == nil {
+			t.Fatalf("kind %q with empty limits must refuse startup: it would serve unlimited concurrency", kind)
+		}
+		for _, want := range []string{"nan-limit", "empty limits", "--limits", "manifest artifact"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("the refusal must name %q so the operator can act on it, got %q", want, err)
+			}
+		}
+	}
+}
+
+// TestUnmeteredRefusalNeverRefusesADisabledGate is advisory 1: a gate the
+// operator explicitly disabled (enforced: false) is never refused by the
+// empty-limits guard whatever its limits say. The relay still answers such a
+// gate with its own named refusal ("declared but not enforcing") — the guard
+// naming "empty limits" there would name the wrong defect, and the guard's
+// predicate alone (kind + Empty) matches a disabled gate, so the rule lives in
+// the guard itself, not in the ordering of the checks around it.
+func TestUnmeteredRefusalNeverRefusesADisabledGate(t *testing.T) {
+	disabled := false
+	for _, kind := range []string{"rate-limit", "concurrency"} {
+		for name, limits := range map[string]Limits{
+			"empty":    {},
+			"stated":   {MaxConcurrent: intPtr(5)},
+			"zero cap": {MaxConcurrentUnlisted: intPtr(0)},
+		} {
+			gate := Gate{ID: "nan-limit", Kind: kind, Enforced: &disabled, Limits: limits}
+			if err := UnmeteredRefusal(gate, false); err != nil {
+				t.Fatalf("kind %q with %s limits must never meet the guard on a disabled gate, got %v", kind, name, err)
+			}
+		}
+	}
+}
+
+// TestUnmeteredRefusalNamesSetButInvalidMaxConcurrent is advisory 2: an
+// explicit maxConcurrent below 1 is a set-but-invalid limit, refused by name —
+// never as empty limits. Empty() cannot see it (a stated 0 is a statement, not
+// an absence), so without this rule the operator would be sent to render
+// limits into the manifest when the real defect is the number itself.
+func TestUnmeteredRefusalNamesSetButInvalidMaxConcurrent(t *testing.T) {
+	enforced := true
+	for _, stated := range []int{0, -2} {
+		gate := Gate{ID: "nan-limit", Kind: "rate-limit", Enforced: &enforced, Limits: Limits{MaxConcurrent: intPtr(stated)}}
+		err := UnmeteredRefusal(gate, false)
+		if err == nil {
+			t.Fatalf("maxConcurrent %d must be refused by name, never passed through", stated)
+		}
+		for _, want := range []string{"nan-limit", "maxConcurrent", ">= 1", "set but invalid"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("the refusal must name %q so the operator can act on it, got %q", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "empty limits") {
+			t.Fatalf("a set-but-invalid number must never be reported as empty limits, got %q", err)
+		}
+	}
+}
+
+// TestUnmeteredRefusalStaysOutOfGatesItMustNotJudge pins the guard's additive
+// contract: an explicit override states the numbers and wins, a gate that is
+// not a rate-limit kind is out of the guard's way, and an enforcing gate with
+// usable numbers starts as before.
+func TestUnmeteredRefusalStaysOutOfGatesItMustNotJudge(t *testing.T) {
+	enforced := true
+	empty := Gate{ID: "nan-limit", Kind: "rate-limit", Enforced: &enforced, Limits: Limits{}}
+	if err := UnmeteredRefusal(empty, true); err != nil {
+		t.Errorf("an explicit override must win over the guard, got %v", err)
+	}
+	audit := Gate{ID: "nan-audit", Kind: "audit", Enforced: &enforced, Limits: Limits{}}
+	if err := UnmeteredRefusal(audit, false); err != nil {
+		t.Errorf("a non-rate-limit gate must never meet the guard, got %v", err)
+	}
+	metered := Gate{ID: "nan-limit", Kind: "rate-limit", Enforced: &enforced, Limits: Limits{MaxConcurrent: intPtr(5)}}
+	if err := UnmeteredRefusal(metered, false); err != nil {
+		t.Errorf("an enforcing gate with usable numbers must start as before, got %v", err)
+	}
+}

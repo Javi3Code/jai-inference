@@ -951,6 +951,97 @@ func TestNonRateGateWithEmptyLimitsStarts(t *testing.T) {
 	}
 }
 
+// TestDisabledRateLimitGateWithEmptyLimitsIsRefusedAsNotEnforcing pins
+// advisory 1 end to end: a rate-limit gate the operator explicitly disabled
+// (enforced: false) with empty limits is refused for being disabled — the
+// relay's own named refusal — and never by the empty-limits guard, whose
+// remediation would name the wrong defect.
+func TestDisabledRateLimitGateWithEmptyLimitsIsRefusedAsNotEnforcing(t *testing.T) {
+	isolateState(t)
+	var out bytes.Buffer
+	err := run([]string{"--gates", writeArtifact(t, "false", `{}`), "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil {
+		t.Fatal("a gate declared but not enforcing must stop the process")
+	}
+	if !strings.Contains(err.Error(), "declared but not enforcing") {
+		t.Fatalf("the refusal must name the gap, got %q", err)
+	}
+	if strings.Contains(err.Error(), "empty limits") {
+		t.Fatalf("a disabled gate is refused for being disabled, never as empty limits, got %q", err)
+	}
+}
+
+// TestSetButInvalidMaxConcurrentIsRefusedByNameNeverAsEmptyLimits pins
+// advisory 2 end to end: an explicit maxConcurrent: 0 is a set-but-invalid
+// limit, refused by name (>= 1), and the empty-limits guard's remediation
+// never answers it — an explicit 0 is a statement, not an absence.
+func TestSetButInvalidMaxConcurrentIsRefusedByNameNeverAsEmptyLimits(t *testing.T) {
+	isolateState(t)
+	var out bytes.Buffer
+	err := run([]string{"--gates", artifactWithLimits(t, `{"maxConcurrent":0}`), "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil {
+		t.Fatal("an explicit maxConcurrent: 0 must stop the process")
+	}
+	for _, want := range []string{"maxConcurrent", ">= 1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal must name %q, got %q", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "empty limits") {
+		t.Fatalf("a set-but-invalid number must never be reported as empty limits, got %q", err)
+	}
+}
+
+// TestUsageLogOffSwitchRecordsNothing pins advisory 3: NAN_PROXY_USAGE_LOG
+// carries a documented off switch (off, 0, false, no — case-insensitive). The
+// value records nothing and creates no file — before the switch the relay
+// opened a file literally named "off" — while startup proceeds exactly as
+// with the log unset. The installer default stays on: unset takes its own
+// default path.
+func TestUsageLogOffSwitchRecordsNothing(t *testing.T) {
+	for _, value := range []string{"off", "0", "false", "no", "OFF"} {
+		t.Run(value, func(t *testing.T) {
+			isolateState(t)
+			dir := t.TempDir()
+			t.Chdir(dir)
+			t.Setenv("NAN_PROXY_USAGE_LOG", value)
+			var out bytes.Buffer
+			// The invalid listen keeps run from blocking after startup: the
+			// point is that the off switch let it proceed, like an unset log.
+			err := run([]string{"--gates", artifactWithLimits(t, `{"maxConcurrent":5}`), "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil || !strings.Contains(err.Error(), "listen on 127.0.0.1:99999") {
+				t.Fatalf("the off switch must let startup proceed past the usage log to the bind, got %v", err)
+			}
+			entries, readErr := os.ReadDir(dir)
+			if readErr != nil {
+				t.Fatalf("read the working dir: %v", readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("NAN_PROXY_USAGE_LOG=%s must create no file, found %d in the working dir", value, len(entries))
+			}
+		})
+	}
+}
+
+// TestUsageLogPathStillOpensTheFile preserves the on path through run(): a
+// value that is not the off switch is the log's path exactly as before — the
+// file is created at startup and startup proceeds.
+func TestUsageLogPathStillOpensTheFile(t *testing.T) {
+	isolateState(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	logPath := filepath.Join(dir, "usage.jsonl")
+	t.Setenv("NAN_PROXY_USAGE_LOG", logPath)
+	var out bytes.Buffer
+	err := run([]string{"--gates", artifactWithLimits(t, `{"maxConcurrent":5}`), "--listen", "127.0.0.1:99999"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "listen on 127.0.0.1:99999") {
+		t.Fatalf("a log path must let startup proceed past the usage log to the bind, got %v", err)
+	}
+	if _, statErr := os.Stat(logPath); statErr != nil {
+		t.Fatalf("the usage log file must be opened at startup: %v", statErr)
+	}
+}
+
 // TestStartupLineStatesTheImageBudget makes the two limits visible to the
 // operator, defaults included: a budget nobody can read off the startup line is
 // a budget nobody checks.

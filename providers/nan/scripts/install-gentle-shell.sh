@@ -90,8 +90,11 @@
 #     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; NAN_PROXY_USAGE_LOG
 #                          unset takes the default
 #                          ~/Library/Logs/nan-proxy-usage.jsonl, so the installed
-#                          job records per-request status codes; the other knobs'
-#                          proxy defaults apply when unset
+#                          job records per-request status codes; the off switch
+#                          NAN_PROXY_USAGE_LOG=off (also 0, false, no,
+#                          case-insensitive) is forwarded too and the job records
+#                          nothing; the other knobs' proxy defaults apply when
+#                          unset
 #
 # Pi wiring: the relay is only used once Pi talks to it, and a plain install
 # leaves models.json pointing at the metered upstream. --wire-pi rewrites
@@ -800,6 +803,16 @@ if [ -z "${NAN_PROXY_USAGE_LOG:-}" ]; then
     NAN_PROXY_USAGE_LOG="$HOME/Library/Logs/nan-proxy-usage.jsonl"
 fi
 
+# The documented off switch (the relay honours off, 0, false and no,
+# case-insensitive): an operator who set one of these turns the job's usage log
+# off explicitly. The default above stays on for everyone who did not, and the
+# off value is forwarded to the job like any operator-set value — the relay
+# records nothing and creates no file.
+USAGE_LOG_OFF=0
+case "$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | tr '[:upper:]' '[:lower:]')" in
+    off | 0 | false | no) USAGE_LOG_OFF=1 ;;
+esac
+
 ENV_XML=""
 FORWARDED=""
 for name in $PASS_THROUGH; do
@@ -1097,7 +1110,11 @@ if [ -n "$LIMITS" ]; then
 else
     say "  limits:            only from $GATES_TARGET"
 fi
-say "  usage log:         $NAN_PROXY_USAGE_LOG (per-request status codes; the relay opens it 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES, default 64 MiB)"
+if [ "$USAGE_LOG_OFF" -eq 1 ]; then
+    say "  usage log:         off (explicitly disabled; unset would take the default $HOME/Library/Logs/nan-proxy-usage.jsonl)"
+else
+    say "  usage log:         $NAN_PROXY_USAGE_LOG (per-request status codes; the relay opens it 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES, default 64 MiB)"
+fi
 say ""
 say "install: to rotate the limits, re-render the artifact in jai_full_agent"
 say "  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>"
