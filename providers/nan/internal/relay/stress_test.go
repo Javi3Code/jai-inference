@@ -25,30 +25,39 @@ import (
 // the relay is idle.
 //
 // Determinism: every observation is an event (an upstream arrival, a queue
-// state, a recorder, a usage record), never a sleep. The wave outcome counts
-// are interleaving-independent by construction (each wave fires one request
-// more than the free global token can serve, the queue holds exactly one
-// waiter and nothing frees during a wave), and the cancellation is pre-armed
-// so its select has exactly one ready case. The only real timers are the
-// short queue wait the limits state themselves, and every wait is bounded by
-// a test deadline so a regression fails instead of hanging.
+// state, a recorder, a usage record), never a sleep. Waves fire in an
+// event-ordered sequence: the single waiter joins the queue and the queue
+// state is observed, the per-model shed against the full queue is collected,
+// the last free global token is claimed and awaited as an upstream arrival,
+// the rest shed against the full queue and are collected one by one, and the
+// waiter's declared wait expiry is the final event collected before any
+// release — so no arrival can land after the expiry and reopen the queue
+// into a second expiry, and no release can land before the admitted request
+// has reached the upstream. The cancellation is pre-armed so its select has
+// exactly one ready case. The only real timers are the short queue wait the
+// limits state themselves, and every wait is bounded by a test deadline so a
+// regression fails instead of hanging.
 
 const (
 	stressMaxConcurrent = 2
 	stressPerModelCap   = 1
 	stressMaxQueued     = 1
 	// stressQueueWaitMs is the wait window a bound-full request endures before
-	// its expiry refusal: short enough to keep the suite fast, long enough to
-	// dominate every event-driven observation below.
+	// its expiry refusal: short enough to keep the suite fast. It is the
+	// limits' declared wait and the wave's expiry is awaited as its own event,
+	// never a margin the outcome counts rest on.
 	stressQueueWaitMs = 500
 )
 
 // stressUpstream is a test upstream that holds every request of the current
 // generation until the test releases it, and records the in-flight peaks
 // globally and per normalized model name — the event-based proof of how many
-// requests the relay was actually forwarding at once. Releasing installs a
-// fresh generation, so a later phase's requests are held again: a wave's
-// holders are released without letting the next phase's setup slip through.
+// requests the relay was actually forwarding at once. Each per-model count
+// is decremented when its request leaves, exactly like the global in-flight
+// count, so every peak measures concurrent forwarding and never cumulative
+// arrivals. Releasing installs a fresh generation, so a later phase's
+// requests are held again: a wave's holders are released without letting the
+// next phase's setup slip through.
 type stressUpstream struct {
 	server *httptest.Server
 
@@ -91,6 +100,9 @@ func newStressUpstream(t *testing.T) *stressUpstream {
 
 		upstream.mu.Lock()
 		upstream.inFlight--
+		if model != "" {
+			upstream.perModel[model]--
+		}
 		upstream.mu.Unlock()
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -239,47 +251,93 @@ type waveResult struct {
 	recorder *httptest.ResponseRecorder
 }
 
-// runWave fires every body at once. The admitted request is held at the
-// barrier, so its result is the last to land: reading len(bodies)-1 results
-// collects exactly the refusals (each answered before the release), and the
-// release collects the admitted one. The counts are interleaving-independent:
-// the wave fires one request more than the free global token can serve, the
-// queue holds exactly one waiter and nothing frees during the wave, so every
-// interleaving answers one admission, one wait expiry and the rest queue-full
-// sheds.
+// runWave fires every body in an event-ordered sequence, so the outcome
+// counts are forced by the construction and never rest on the queue wait
+// dominating a concurrent arrival spread. The body convention follows the
+// waves: bodies[0] and bodies[1] name models whose bucket the setup holder
+// already spent, bodies[2] names a model the wave can admit, and the rest
+// race the full global bound.
+//
+//  1. the first body joins the queue — the wave's single waiter, since its
+//     model's bucket is full — and the test observes the queue state, an
+//     event, before firing anything else;
+//  2. the second body of the same full model sheds at once against the full
+//     queue, and the test collects the refusal, an event;
+//  3. the third body claims the last free global token and is held at the
+//     upstream barrier: the test waits for its arrival, an event, before
+//     firing anything else, so it can never reach the upstream only after a
+//     later releaseHeld installs a fresh blocking generation;
+//  4. the remaining bodies race the full global bound with the queue full —
+//     exactly the state step 1 established and nothing frees in between —
+//     and every one sheds at once whatever their order: the test collects
+//     each refusal, an event;
+//  5. the single waiter's declared wait expires — nothing freed and nothing
+//     new arrived while it waited — and the test collects the expiry as the
+//     final event before releasing.
+//
+// The admitted request is held at the upstream barrier until the release, so
+// its result is collected last.
 func runWave(t *testing.T, server *Server, upstream *stressUpstream, bodies []string, ids []string) ([]waveResult, waveResult) {
 	t.Helper()
-	start := make(chan struct{})
+	if len(bodies) < 4 {
+		t.Fatalf("a wave needs at least four bodies — one queue entrant, one per-model shed, one admission, one shed — got %d", len(bodies))
+	}
 	results := make(chan waveResult, len(bodies))
-	for i := range bodies {
-		go func(i int) {
-			<-start
+	fire := func(i int) {
+		go func() {
 			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(bodies[i]))
 			request.Header.Set("X-Request-Id", ids[i])
 			recorder := httptest.NewRecorder()
 			server.ServeHTTP(recorder, request)
 			results <- waveResult{id: ids[i], recorder: recorder}
-		}(i)
+		}()
 	}
-	close(start)
-
-	refusals := make([]waveResult, 0, len(bodies)-1)
-	for i := 0; i < len(bodies)-1; i++ {
+	collect := func(what string) waveResult {
+		t.Helper()
 		select {
 		case result := <-results:
-			refusals = append(refusals, result)
+			return result
 		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for wave refusal %d of %d", i+1, len(bodies)-1)
+			t.Fatalf("timed out waiting for %s", what)
+			return waveResult{}
 		}
 	}
-	upstream.releaseHeld()
-	select {
-	case admitted := <-results:
-		return refusals, admitted
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the admitted request to answer")
-		return nil, waveResult{}
+
+	// Step 1: the first full-model body joins the queue — the wave's single
+	// waiter — and the queue state is observed before anything else fires.
+	fire(0)
+	waitUntil(t, "the wave's single waiter to join the queue", 5*time.Second, func() bool {
+		return server.queuedWaiters() == 1
+	})
+
+	// Step 2: the second body of the same full model sheds against the full
+	// queue, while the waiter is provably in it.
+	fire(1)
+	refusals := []waveResult{collect("the per-model shed against the full queue")}
+
+	// Step 3: the last free global token is claimed and held at the upstream
+	// barrier — awaited as an arrival event before anything else fires.
+	baseline := upstream.count()
+	fire(2)
+	waitUntil(t, "the wave admission to reach the upstream", 5*time.Second, func() bool {
+		return upstream.count() > baseline
+	})
+
+	// Step 4: the rest race the full global bound with the queue full: every
+	// one sheds at once, whatever their order.
+	for i := 3; i < len(bodies); i++ {
+		fire(i)
 	}
+	for i := 3; i < len(bodies); i++ {
+		refusals = append(refusals, collect(fmt.Sprintf("a queue-full shed (%d of %d)", i-2, len(bodies)-3)))
+	}
+
+	// Step 5: the single waiter's declared wait expires — nothing freed and
+	// nothing new arrived while it waited — awaited as the final refusal.
+	refusals = append(refusals, collect("the queued waiter's wait expiry"))
+
+	upstream.releaseHeld()
+	return refusals, collect("the admitted request to answer")
 }
 
 // findStressRecord reports the usage record of one request id, or nil when the
@@ -348,12 +406,12 @@ func TestStressAdmissionUnderConcurrentWaves(t *testing.T) {
 	sampler := newStressSampler(server)
 
 	// --- Wave A: the mixed concurrent wave. One request holds the hot model's
-	// bucket and one global token; six requests race the last global token.
-	// Every interleaving answers exactly one admission, one wait expiry and
-	// four queue-full sheds, with at least one per-model and one global
-	// instant refusal among the sheds: the two hot requests can never be
-	// admitted (their bucket is full), so at least one is an instant shed, and
-	// the sheds left over are all bounded by the full global queue.
+	// bucket and one global token; the event-ordered wave answers exactly one
+	// admission, one wait expiry and four queue-full sheds, with at least one
+	// per-model and one global instant refusal among the sheds: the two hot
+	// requests can never be admitted (their bucket is full), so the one that
+	// sheds against the full queue is a per-model refusal, and the sheds left
+	// over are all bounded by the full global queue.
 	setupA := holdStress(t, server, upstream, `{"model":"hot-model"}`, "stress-wa-setup")
 	bodies := []string{
 		`{"model":"hot-model"}`,
@@ -479,8 +537,8 @@ func TestStressAdmissionUnderConcurrentWaves(t *testing.T) {
 	assertStressIdle(t, server, "phase C")
 
 	// --- Wave D: the alias wave. Two spellings of one model share a bucket,
-	// which the setup holder already spent: the same interleaving-independent
-	// counts as wave A, with the alias class standing in for the hot model.
+	// which the setup holder already spent: the same event-ordered counts as
+	// wave A, with the alias class standing in for the hot model.
 	setupD := holdStress(t, server, upstream, `{"model":"gemma4-flash"}`, "stress-wd-setup")
 	bodiesD := []string{
 		`{"model":"Gemma4-Flash"}`,
@@ -549,4 +607,40 @@ func TestStressAdmissionUnderConcurrentWaves(t *testing.T) {
 		t.Fatalf("three requests waited in the admission queue (two expiries and one cancellation), Queued = %d", got)
 	}
 	assertStressIdle(t, server, "the idle relay")
+}
+
+// TestPeakModelHelperReportsConcurrentPeak pins the per-model peak helper's
+// contract: the peak is the most concurrent in-flight requests of one model,
+// never its cumulative arrivals. Two sequential same-model requests never
+// overlap, so the honest peak is 1 — the cumulative-arrival shape would
+// report 2 here.
+func TestPeakModelHelperReportsConcurrentPeak(t *testing.T) {
+	upstream := newStressUpstream(t)
+	for i := 0; i < 2; i++ {
+		baseline := upstream.count()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			request, err := http.NewRequest(http.MethodPost, upstream.server.URL, strings.NewReader(`{"model":"dup-model"}`))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+		}()
+		waitUntil(t, "the duplicate-model request to reach the upstream", 5*time.Second, func() bool {
+			return upstream.count() > baseline
+		})
+		upstream.releaseHeld()
+		<-done
+	}
+	if got := upstream.peakModel("dup-model"); got != 1 {
+		t.Fatalf("two sequential same-model requests never overlap, so the per-model peak must be 1, got %d", got)
+	}
 }
