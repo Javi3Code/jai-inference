@@ -107,7 +107,9 @@ func TestReloadRefusesInvalidLimitsAndKeepsPreviousInForce(t *testing.T) {
 		want []string
 	}{
 		{"non-positive limit", `{"maxConcurrent":0}`, []string{"maxConcurrent", "0"}},
-		{"per-model sum above maxConcurrent", `{"maxConcurrent":2,"maxConcurrentPerModel":{"a":2,"b":1}}`, []string{"sums to 3", "maxConcurrent 2"}},
+		{"per-model cap above maxConcurrent", `{"maxConcurrent":2,"maxConcurrentPerModel":3}`, []string{"maxConcurrentPerModel", "above maxConcurrent 2"}},
+		{"the old map form", `{"maxConcurrentPerModel":{"glm5.3":2}}`, []string{"maxConcurrentPerModel", "as an object"}},
+		{"the removed key", `{"maxConcurrentUnlisted":2}`, []string{"maxConcurrentUnlisted", "removed"}},
 		{"unknown field", `{"maxConcurrency":9}`, []string{"maxConcurrency"}},
 	}
 	for _, tc := range cases {
@@ -358,6 +360,88 @@ func TestReloadLineStatesQueueFieldChanges(t *testing.T) {
 	}
 	if limits.MaxQueued == nil || *limits.MaxQueued != 7 {
 		t.Fatalf("a refused reload must keep maxQueued 7 in force, got %v", limits.MaxQueued)
+	}
+}
+
+// TestStartupLineStatesThePerModelCap pins S2's startup-line form: the uniform
+// per-model cap is stated as `maxConcurrentPerModel <n>` next to the other
+// numbers when the limits state one, and the line states nothing about the
+// dimension when it is unstated — no per-model cap is in force.
+func TestStartupLineStatesThePerModelCap(t *testing.T) {
+	t.Run("stated", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		_ = run([]string{"--gates", artifactWithLimits(t, `{"maxConcurrent":10,"maxConcurrentPerModel":4}`), "--listen", "127.0.0.1:99999"}, &out)
+		line := out.String()
+		if !strings.Contains(line, "maxConcurrentPerModel 4") {
+			t.Fatalf("the startup line must state the per-model cap, got %q", line)
+		}
+		if strings.Contains(line, "maxConcurrentUnlisted") {
+			t.Fatalf("the startup line must not state the removed key, got %q", line)
+		}
+	})
+	t.Run("unstated states nothing about the dimension", func(t *testing.T) {
+		isolateState(t)
+		var out bytes.Buffer
+		_ = run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+		line := out.String()
+		if strings.Contains(line, "maxConcurrentPerModel") {
+			t.Fatalf("an unstated per-model cap must not appear on the startup line, got %q", line)
+		}
+		if strings.Contains(line, "maxConcurrentUnlisted") {
+			t.Fatalf("the removed key must not appear on the startup line, got %q", line)
+		}
+	})
+}
+
+// TestReloadLineStatesThePerModelCapChange pins S2's reload-line form: a changed
+// maxConcurrentPerModel is stated as a change next to the other numbers, and a
+// refused reload keeps the prior cap in force.
+func TestReloadLineStatesThePerModelCapChange(t *testing.T) {
+	isolateState(t)
+	upstream := instantUpstream(t)
+	gatesPath := artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":60}`)
+	limitsPath := filepath.Join(t.TempDir(), "limits.json")
+	writeLimits(t, limitsPath, `{"maxConcurrentPerModel":2}`)
+	service, declared := reloadFixture(t, gatesPath, limitsPath, upstream)
+
+	var out bytes.Buffer
+	reloader := &limitsReloader{
+		gatesPath: gatesPath, limitsPath: limitsPath, provider: "nan",
+		declared: declared, service: service, out: &out,
+	}
+
+	writeLimits(t, limitsPath, `{"maxConcurrentPerModel":4}`)
+	reloader.reload()
+	line := out.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("one reload must log exactly one line, got %q", line)
+	}
+	for _, want := range []string{"maxConcurrentPerModel 2 -> 4", "maxConcurrentPerModel 4"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the reload line must state %q, got %q", want, line)
+		}
+	}
+	limits := service.Limits()
+	if limits.MaxConcurrentPerModel == nil || *limits.MaxConcurrentPerModel != 4 {
+		t.Fatalf("the reloaded per-model cap must be 4, got %v", limits.MaxConcurrentPerModel)
+	}
+
+	// A cap above maxConcurrent is refused, keeping the prior cap in force.
+	writeLimits(t, limitsPath, `{"maxConcurrentPerModel":9}`)
+	var refused bytes.Buffer
+	reloader.out = &refused
+	reloader.reload()
+	line = refused.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("one refused reload must log exactly one line, got %q", line)
+	}
+	if !strings.Contains(line, "refused") || !strings.Contains(line, "maxConcurrentPerModel") {
+		t.Fatalf("the refusal must be logged as a refusal naming maxConcurrentPerModel, got %q", line)
+	}
+	limits = service.Limits()
+	if limits.MaxConcurrentPerModel == nil || *limits.MaxConcurrentPerModel != 4 {
+		t.Fatalf("a refused reload must keep the per-model cap 4 in force, got %v", limits.MaxConcurrentPerModel)
 	}
 }
 

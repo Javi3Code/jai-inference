@@ -209,7 +209,7 @@ func TestQueuedRequestWaitsAndIsAdmittedAfterRelease(t *testing.T) {
 	seven := 7
 	gate := enforcing(gates.Limits{
 		MaxConcurrent:         &seven,
-		MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": two},
+		MaxConcurrentPerModel: &two,
 	})
 	server := serverWith(t, barrier.server, gate, nil)
 
@@ -415,7 +415,7 @@ func TestModelBlockedWaiterDoesNotBlockAnotherModel(t *testing.T) {
 	gate := enforcing(gates.Limits{
 		MaxConcurrent:         &four,
 		QueueWaitMs:           &longWait,
-		MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": two},
+		MaxConcurrentPerModel: &two,
 	})
 	server := serverWith(t, barrier.server, gate, nil)
 
@@ -484,12 +484,12 @@ func TestCancelledWaiterLeavesTheQueueWithoutLeaking(t *testing.T) {
 	barrier := newSlotBarrier(t)
 	one := 1
 	two := 2
-	// The named model's pool mirrors the global bound, so the waiter waits with
-	// a model token at stake — the leak check then covers the model count too.
+	// The named model's bucket mirrors the global bound, so the waiter waits with
+	// a bucket token at stake — the leak check then covers the model count too.
 	gate := enforcing(gates.Limits{
 		MaxConcurrent:         &one,
 		RequestsPerMinute:     &two,
-		MaxConcurrentPerModel: map[string]int{"gemma4": 1},
+		MaxConcurrentPerModel: &one,
 	})
 	server := serverWith(t, barrier.server, gate, nil)
 
@@ -556,7 +556,7 @@ func TestSatisfiableWaitersAreAdmittedInArrivalOrder(t *testing.T) {
 	gate := enforcing(gates.Limits{
 		MaxConcurrent:         &four,
 		QueueWaitMs:           &longWait,
-		MaxConcurrentPerModel: map[string]int{"fifo-model": one},
+		MaxConcurrentPerModel: &one,
 	})
 	server := serverWith(t, barrier.server, gate, nil)
 

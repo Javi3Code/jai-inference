@@ -24,10 +24,10 @@ budget, a token bucket refilled continuously), `slotTtlSecs` (the hard ceiling o
 a held slot), `queueWaitMs` and `maxQueued` (the bounded slot wait — how long a
 request may wait for a full bound and how many requests may wait at once; the
 only dimensions with relay-side stated defaults, below),
-`maxConcurrentPerModel` (an optional per-model subdivision of `maxConcurrent`,
-never extra capacity on top of it), and `maxConcurrentUnlisted` (the bounded
-share every model absent from the per-model map is capped to — the strict
-policy, below). An empty `limits` object means that
+`maxConcurrentPerModel` (an optional uniform per-model subdivision of
+`maxConcurrent`: one whole number >= 1 applying to every model name a request
+names, each with its own dynamically created bucket — never extra capacity on top
+of the whole, and never a map; below). An empty `limits` object means that
 dimension is not metered: this process never substitutes a default for a
 measured number, and it refuses to start when no gate is in force (a gate with
 `enforced: false` counts as intent without a proxy, also refused). The one
@@ -40,20 +40,17 @@ can be copied without translation:
 
 ```json
 { "maxConcurrent": 7, "requestsPerMinute": 60, "slotTtlSecs": 600,
-  "queueWaitMs": 30000, "maxQueued": 32, "maxConcurrentUnlisted": 2,
-  "maxConcurrentPerModel": { "glm5.3-flash": 3, "mimo-v2.6-flash": 2 } }
+  "queueWaitMs": 30000, "maxQueued": 32, "maxConcurrentPerModel": 4 }
 ```
 
 - **Absent, nothing changes**; a stated field wins, an omitted field keeps what
-  the gate declared. Omitting `maxConcurrentPerModel` keeps the gate's model
-  pools; stating `"maxConcurrentPerModel": {}` replaces them with an empty map.
-  Omitting `maxConcurrentUnlisted` keeps the gate's value (the relay's stated
-  default applies when neither states one); stating one replaces it.
+  the gate declared. Omitting `maxConcurrentPerModel` leaves every model bounded
+  by the global queue alone; stating one integer replaces the gate's cap.
 - **Validated before binding, by the gate's own rules**: every stated number at
-  least 1 (an explicit `maxConcurrentUnlisted: 0` is refused by name — a zero
-  cap would stall every unlisted model), a per-model map may only subdivide a
-  stated `maxConcurrent` without summing above it, per-model keys that
-  normalize to the same model are refused, and unknown fields are rejected.
+  least 1, `maxConcurrentPerModel` may only subdivide a stated `maxConcurrent`
+  without exceeding it, the removed shapes `maxConcurrentUnlisted` and a
+  `maxConcurrentPerModel` object are refused by name with the new shape, and
+  unknown fields are rejected.
 - **Reloadable on SIGHUP**: `kill -HUP <pid>` re-reads the limits source the
   relay was started with. An invalid file is refused and the running limits stay
   in force; a valid change applies without dropping the listener or in-flight
@@ -101,30 +98,31 @@ written.
 
 ## Per-model concurrency
 
-The `maxConcurrentPerModel` map is a **cap on the models it names**, never a
-reservation and never extra capacity on top of the whole: every request holds one
-token of the global queue (`maxConcurrent`), so the total in flight never exceeds
-it; a request naming a model in the map **also** holds one token of that model's
-own pool.
+`maxConcurrentPerModel` is a **uniform cap on every model name**, never a
+reservation and never extra capacity on top of the whole: one whole number >= 1
+stated in the limits, applying to every model a request names. It is one integer,
+not a map — the limits carry no model knowledge. Every request holds one token of
+the global queue (`maxConcurrent`), so the total in flight never exceeds it; a
+request naming a model **also** holds one token of that model's own bucket, which
+the relay creates dynamically the first time it sees the model.
 
-### Unlisted models: a bounded share, never the whole pool
+### Every model gets a bucket; none is privileged
 
-A request for a model absent from the map holds the global queue token **and**
-spends the bounded unlisted share — `maxConcurrentUnlisted` when the limits
-state one, otherwise the stated default `2` clamped to `maxConcurrent` (so
-`maxConcurrent` 7 gives every unlisted model 2 slots, never the whole 7). The
-share is per unlisted model name, so a burst of one unlisted model can never
-occupy global capacity a named model needs; the global queue stays the hard
-total and refuses first when it is full. A request whose body names no readable
-model holds a queue token alone, as before. With no `maxConcurrent` stated there
-is no share to derive and no unlisted bound (the empty-limits case). The usage
-log records `concurrency:unlisted` when the share is full.
+There is no curated list and no "unlisted" concept: a request for any model name
+holds the global queue token **and** spends that model's bucket, capped at
+`maxConcurrentPerModel`. The cap is per normalized model name, so a burst of one
+model can never occupy global capacity another model needs; the global queue stays
+the hard total and refuses first when it is full. A request whose body names no
+readable model holds a queue token alone, bounded by the global cap only. With no
+`maxConcurrentPerModel` stated, every model is bounded by the global queue alone —
+there is no per-model cap at all. The usage log records
+`concurrency:<normalized-model>` when a model's bucket is full.
 
-### Model matching: exact first, then normalization
+### Model matching: normalization picks the bucket
 
-The model is read from a bounded 16 KiB peek of the request body. A request hits
-the pool it names by **exact match first**, then by the documented normalization
-applied identically to request names and map keys:
+The model is read from a bounded 16 KiB peek of the request body. The bucket a
+request spends is chosen by the documented normalization applied to the request's
+model name, so aliases of a model share one bucket:
 
 | Rule | Example |
 | --- | --- |
@@ -135,29 +133,26 @@ applied identically to request names and map keys:
 | `-v<digits>` version marker stripped | `deepseek-v4-flash-v2` → `deepseek-v4-flash` |
 
 Normalization never guesses model identities: a trailing segment that is not a
-known marker stays (`glm5.3-flash-2` stays itself). Two map keys that normalize
-together are a configuration defect, refused by name (`both normalize to`)
-instead of silently merged.
+known marker stays (`glm5.3-flash-2` stays itself).
 
-**DeepSeek example.** With `{"maxConcurrent": 7, "maxConcurrentPerModel":
-{"deepseek-v4-flash": 2}}`, a request naming `DeepSeek-V4-Flash-20250605` hits
-the `deepseek-v4-flash` pool (exact match misses, normalization lands on the
-key) and is capped at 2; a request naming `deepseek-v4-pro` is unlisted and
-capped at the share, 2 — not the whole 7.
+**DeepSeek example.** With `{"maxConcurrent": 7, "maxConcurrentPerModel": 2}`, a
+request naming `DeepSeek-V4-Flash-20250605` normalizes to `deepseek-v4-flash` and
+spends that bucket, capped at 2; a request naming `deepseek-v4-pro` spends its own
+bucket, also capped at 2 — never the whole 7.
 
 A refusal names the bound that refused; a spent bound is waited on first, not
-answered at once by default: a request that finds its model's cap, the global
-queue or the unlisted share full waits up to `queueWaitMs` (default `30000`,
-`0` keeps instant refusal) for a slot, and at most `maxQueued` requests may wait
-at once (default `32`, `0` means no queueing — a request arriving when the queue
-is full is refused at once). A negative value in either field is an invalid
-config, refused at startup and at reload like every other stated number. A
-refusal keeps the same `429` shape and adds a `Retry-After` header (whole
-seconds, at least 1) and refunds the caller's rate token; the usage log records
-`concurrency:<model>` when the model's own pool is full, `concurrency:unlisted`
-when the unlisted share is full, and `concurrency` when the global queue is.
-The relay refuses to start when a map value is below 1, when `maxConcurrent` is
-not stated, or when the values sum above `maxConcurrent`.
+answered at once by default: a request that finds its model's bucket or the global
+queue full waits up to `queueWaitMs` (default `30000`, `0` keeps instant refusal)
+for a slot, and at most `maxQueued` requests may wait at once (default `32`, `0`
+means no queueing — a request arriving when the queue is full is refused at once).
+A negative value in either field is an invalid config, refused at startup and at
+reload like every other stated number. A refusal keeps the same `429` shape and
+adds a `Retry-After` header (whole seconds, at least 1) and refunds the caller's
+rate token; the usage log records `concurrency:<normalized-model>` when a model's
+bucket is full and `concurrency` when the global queue is. The relay refuses to
+start when a stated `maxConcurrentPerModel` is below 1, when it is stated without
+`maxConcurrent`, when it exceeds `maxConcurrent`, or when the removed shapes
+`maxConcurrentUnlisted` or a `maxConcurrentPerModel` object are stated.
 
 ## Rate limiting, retries, timeouts
 
@@ -478,11 +473,9 @@ The answer is one JSON object:
 - `provider`: the gate's provider — `id` and its `models`.
 - `routes`: every route the relay serves (the relay's own `Paths` declaration).
 - `limits`: the numbers in force — `maxConcurrent`, `requestsPerMinute`,
-  `slotTtlSecs`, `queueWaitMs`, `maxQueued`, `maxConcurrentPerModel`,
-  `maxConcurrentUnlisted`; `null`
-  for a dimension the artifact left unstated, the stated defaults for the
-  queue dimensions, and the unlisted share in force (`0` when no bound is in
-  force).
+  `slotTtlSecs`, `queueWaitMs`, `maxQueued`, `maxConcurrentPerModel`; `null`
+  for a dimension the artifact left unstated, and the stated defaults for the
+  queue dimensions.
 - `capabilities`: one boolean per metering dimension — `true` when the
   artifact states a number for it; `queueWaitMs`, `maxQueued` and
   `imageBudget` are always `true` (the relay states defaults for the queue
@@ -569,9 +562,10 @@ with `--wire-pi`, the installed model refresh at
 local.
 
 A `--limits` file is validated with the relay's own rules before anything is
-copied or written — every stated number at least 1, `maxConcurrentUnlisted`
-included — so an incoherent override is refused here by name, never left to fail
-at launchd startup behind a closed port.
+copied or written — every stated number at least 1, the uniform per-model cap
+subdividing `maxConcurrent`, and the removed shapes `maxConcurrentUnlisted` and
+a `maxConcurrentPerModel` object refused by name — so an incoherent override is
+refused here by name, never left to fail at launchd startup behind a closed port.
 
 Passing the live artifact paths back as the source is accepted and idempotent:
 when the gates file (or the `--limits` file) already is its own copy target, the

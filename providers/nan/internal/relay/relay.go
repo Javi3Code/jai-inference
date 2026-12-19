@@ -201,11 +201,6 @@ const (
 	// DefaultMaxQueued is how many requests may wait for a slot at once when the
 	// limits state no maxQueued. A stated 0 means no queueing.
 	DefaultMaxQueued = 32
-	// DefaultMaxConcurrentUnlisted is the in-flight cap for every model the
-	// per-model map does not name when the limits state no
-	// maxConcurrentUnlisted: the strict policy's stated default, clamped to
-	// maxConcurrent. A behaviour choice, never a measured limit.
-	DefaultMaxConcurrentUnlisted = 2
 )
 
 // queueWaitMsInForce is the queue wait in force: the stated value when the
@@ -290,25 +285,18 @@ type Server struct {
 	// queueing): the stated defaults apply when the limits state neither.
 	queueWaitMs int
 	maxQueued   int
-	// perModel caps the models it names inside the global queue. It reserves
-	// nothing: a model absent from it is bounded by the unlisted share and the
-	// global queue.
-	perModel map[string]int
-	// perModelByNormalized indexes the per-model map by normalized name so an
-	// alias or suffixed request hits the pool it names. Validation refuses
-	// colliding keys, so every normalized name has exactly one canonical key.
-	perModelByNormalized map[string]string
-	// unlistedCap is the in-flight cap for every model the per-model map does
-	// not name (0 = no unlisted bound: no maxConcurrent stated to derive a
-	// share from and no value stated). unlistedHeld counts the in-flight
-	// requests per normalized unlisted model name.
-	unlistedCap  int
-	unlistedHeld map[string]int
-	// globalHeld and modelHeld count requests currently holding a token. The
-	// model count is tracked even for unlisted models so a reload that adds a
-	// cap counts requests already in flight for that model.
+	// perModelCap is the uniform per-model cap in force (0 = no per-model cap:
+	// every model is bounded by the global queue alone). It reserves nothing: a
+	// request naming a model holds one token of that model's dynamically created
+	// bucket AND one queue token, so the global queue stays the hard total.
+	perModelCap int
+	// modelHeld counts the in-flight requests per normalized model name, the
+	// dynamic bucket the uniform cap is enforced on. The count is tracked even
+	// while no cap is in force, so a reload that states a cap counts requests
+	// already in flight for that model.
+	modelHeld map[string]int
+	// globalHeld counts the requests currently holding a global token.
 	globalHeld int
-	modelHeld  map[string]int
 
 	// waiters are the requests that found their bounds full and are waiting
 	// for a slot instead of being refused at once, in arrival order. waiterSeq
@@ -392,8 +380,8 @@ func New(cfg Config) (*Server, error) {
 	limits := cloneLimits(cfg.Gate.Limits)
 	// The per-model subdivision travels with the gate, like every other limit:
 	// it may only subdivide the declared global gate, never exceed it. A request
-	// for a named model holds one token of that pool and one global token, so the
-	// whole stays the hard bound on what is forwarded upstream.
+	// naming a model holds one token of that model's bucket and one global token,
+	// so the whole stays the hard bound on what is forwarded upstream.
 	if err := validateLimits(limits); err != nil {
 		return nil, err
 	}
@@ -405,7 +393,7 @@ func New(cfg Config) (*Server, error) {
 		limits:            limits,
 		slotsMax:          limitOrZero(limits.MaxConcurrent),
 		slotTTL:           slotTTL(limits.SlotTTLSecs),
-		perModel:          clonePerModel(limits.MaxConcurrentPerModel),
+		perModelCap:       limitOrZero(limits.MaxConcurrentPerModel),
 		modelHeld:         make(map[string]int),
 		queueWaitMs:       queueWaitMsInForce(limits.QueueWaitMs),
 		maxQueued:         maxQueuedInForce(limits.MaxQueued),
@@ -415,9 +403,6 @@ func New(cfg Config) (*Server, error) {
 		warn:              cfg.Warn,
 		afterTTL:          defaultAfterTTL,
 	}
-	server.perModelByNormalized = indexPerModel(limits.MaxConcurrentPerModel)
-	server.unlistedCap = UnlistedCapInForce(limits)
-	server.unlistedHeld = make(map[string]int)
 	if server.warn == nil {
 		server.warn = log.Printf
 	}
@@ -427,10 +412,10 @@ func New(cfg Config) (*Server, error) {
 	return server, nil
 }
 
-// validateLimits applies the rules a complete limits object must satisfy: every
-// stated number and per-model pool is at least 1, a per-model map needs a stated
-// maxConcurrent, and it may not sum above it. New and ApplyLimits share it so a
-// reloaded object is held to exactly the startup rules.
+// validateLimits applies the rules a complete limits object must satisfy:
+// every stated number is at least 1, and a stated per-model cap needs a stated
+// maxConcurrent it may not exceed. New and ApplyLimits share it so a reloaded
+// object is held to exactly the startup rules.
 func validateLimits(limits gates.Limits) error {
 	fields := []struct {
 		name  string
@@ -439,7 +424,7 @@ func validateLimits(limits gates.Limits) error {
 		{"maxConcurrent", limits.MaxConcurrent},
 		{"requestsPerMinute", limits.RequestsPerMinute},
 		{"slotTtlSecs", limits.SlotTTLSecs},
-		{"maxConcurrentUnlisted", limits.MaxConcurrentUnlisted},
+		{"maxConcurrentPerModel", limits.MaxConcurrentPerModel},
 	}
 	for _, field := range fields {
 		if field.value != nil && *field.value < 1 {
@@ -461,31 +446,19 @@ func validateLimits(limits gates.Limits) error {
 			return fmt.Errorf("limit %s must be >= 0, got %d", field.name, *field.value)
 		}
 	}
-	perModel := limits.MaxConcurrentPerModel
-	if len(perModel) > 0 {
-		slotsMax := limitOrZero(limits.MaxConcurrent)
-		total := 0
-		for model, limit := range perModel {
-			if limit < 1 {
-				return fmt.Errorf("per-model concurrency for %s must be >= 1, got %d", model, limit)
-			}
-			total += limit
+	if limits.MaxConcurrentPerModel != nil {
+		if limits.MaxConcurrent == nil {
+			return errors.New("maxConcurrentPerModel requires the gate to state maxConcurrent: a subdivision needs the whole it subdivides")
 		}
-		if slotsMax == 0 {
-			return errors.New("per-model concurrency requires the gate to state maxConcurrent: a subdivision needs the whole it subdivides")
+		if *limits.MaxConcurrentPerModel > *limits.MaxConcurrent {
+			return fmt.Errorf("maxConcurrentPerModel %d is above the gate's maxConcurrent %d: a subdivision may not exceed the whole it subdivides", *limits.MaxConcurrentPerModel, *limits.MaxConcurrent)
 		}
-		if total > slotsMax {
-			return fmt.Errorf("per-model concurrency sums to %d, above the gate's maxConcurrent %d", total, slotsMax)
-		}
-	}
-	if err := gates.PerModelNameCollisions(perModel); err != nil {
-		return err
 	}
 	return nil
 }
 
 // cloneLimits copies a limits object so a caller cannot mutate the numbers in
-// force through a shared pointer or map.
+// force through a shared pointer.
 func cloneLimits(limits gates.Limits) gates.Limits {
 	cloned := limits
 	cloned.MaxConcurrent = cloneInt(limits.MaxConcurrent)
@@ -493,10 +466,7 @@ func cloneLimits(limits gates.Limits) gates.Limits {
 	cloned.SlotTTLSecs = cloneInt(limits.SlotTTLSecs)
 	cloned.QueueWaitMs = cloneInt(limits.QueueWaitMs)
 	cloned.MaxQueued = cloneInt(limits.MaxQueued)
-	if limits.MaxConcurrentPerModel != nil {
-		cloned.MaxConcurrentPerModel = clonePerModel(limits.MaxConcurrentPerModel)
-	}
-	cloned.MaxConcurrentUnlisted = cloneInt(limits.MaxConcurrentUnlisted)
+	cloned.MaxConcurrentPerModel = cloneInt(limits.MaxConcurrentPerModel)
 	return cloned
 }
 
@@ -506,43 +476,6 @@ func cloneInt(value *int) *int {
 	}
 	copied := *value
 	return &copied
-}
-
-func clonePerModel(perModel map[string]int) map[string]int {
-	if perModel == nil {
-		return make(map[string]int)
-	}
-	copied := make(map[string]int, len(perModel))
-	for model, limit := range perModel {
-		copied[model] = limit
-	}
-	return copied
-}
-
-// indexPerModel maps each normalized per-model key to its canonical key. The
-// map is validated collision-free, so every normalized name has exactly one
-// canonical key.
-func indexPerModel(perModel map[string]int) map[string]string {
-	indexed := make(map[string]string, len(perModel))
-	for model := range perModel {
-		indexed[gates.NormalizeModelName(model)] = model
-	}
-	return indexed
-}
-
-// UnlistedCapInForce is the unlisted-model bound in force: the stated value
-// when the limits state one, the stated default clamped to maxConcurrent when
-// the limits state a global gate and no value, and 0 (no bound) when they
-// state no maxConcurrent to derive a share from — the empty-limits case the
-// startup guard refuses.
-func UnlistedCapInForce(limits gates.Limits) int {
-	if limits.MaxConcurrentUnlisted != nil {
-		return *limits.MaxConcurrentUnlisted
-	}
-	if limits.MaxConcurrent == nil {
-		return 0
-	}
-	return min(*limits.MaxConcurrent, DefaultMaxConcurrentUnlisted)
 }
 
 // Limits reports the numbers currently in force, as a copy.
@@ -559,23 +492,20 @@ func (s *Server) Limits() gates.Limits {
 // Concurrency accounting is a count of held tokens, not fixed-size channels, so
 // a reload has one explicit rule for tokens held across a change: already-held
 // tokens are honoured to completion and keep counting against the new bounds.
-// If maxConcurrent or a per-model cap is lowered below the number of requests
+// If maxConcurrent or the per-model cap is lowered below the number of requests
 // already in flight, no new request is admitted on that bound until enough
 // in-flight requests finish to bring the held count below the new cap. That
 // keeps every admission made under the new bound within it without dropping a
 // request already forwarded. Raising a bound takes effect at once.
 //
-// Entries removed from maxConcurrentPerModel become unlisted: in-flight requests
-// keep their global token and no model token is required. Entries added start
-// enforcing immediately, counting requests already in flight for that model
-// against the new pool. A changed maxConcurrentUnlisted — or a changed
-// maxConcurrent the unlisted share derives from — applies to requests arriving
-// from now on; the unlisted share held by in-flight requests keeps counting
-// against the new bound. A changed requestsPerMinute installs a fresh limiter (so
-// each caller starts with a full bucket under the new budget); an unchanged rate
-// keeps the existing limiter and its buckets. A new slot TTL applies to requests
-// admitted after the reload; tokens already held keep the TTL they were
-// admitted with.
+// A reload that states no maxConcurrentPerModel leaves every model bounded by
+// the global queue alone; a reload that states a cap starts enforcing
+// immediately, counting requests already in flight for each model against its
+// bucket (the bucket count is tracked even while no cap is in force). A changed
+// requestsPerMinute installs a fresh limiter (so each caller starts with a full
+// bucket under the new budget); an unchanged rate keeps the existing limiter and
+// its buckets. A new slot TTL applies to requests admitted after the reload;
+// tokens already held keep the TTL they were admitted with.
 func (s *Server) ApplyLimits(limits gates.Limits) error {
 	limits = cloneLimits(limits)
 	if err := validateLimits(limits); err != nil {
@@ -588,9 +518,7 @@ func (s *Server) ApplyLimits(limits gates.Limits) error {
 	s.limits = limits
 	s.slotsMax = limitOrZero(limits.MaxConcurrent)
 	s.slotTTL = slotTTL(limits.SlotTTLSecs)
-	s.perModel = clonePerModel(limits.MaxConcurrentPerModel)
-	s.perModelByNormalized = indexPerModel(limits.MaxConcurrentPerModel)
-	s.unlistedCap = UnlistedCapInForce(limits)
+	s.perModelCap = limitOrZero(limits.MaxConcurrentPerModel)
 	s.queueWaitMs = queueWaitMsInForce(limits.QueueWaitMs)
 	s.maxQueued = maxQueuedInForce(limits.MaxQueued)
 	if oldRPM != newRPM {
@@ -640,9 +568,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The model is derived from a bounded peek of the body before the slot is
-	// taken, so a per-model pool or the unlisted share can be chosen without a
-	// second full body read. With neither a per-model map nor an unlisted bound
-	// nothing is peeked and the global pool serves.
+	// taken, so the model's dynamic bucket can be chosen without a second full
+	// body read. With no per-model cap in force nothing is peeked and the global
+	// pool serves every request.
 	model := ""
 	if s.needsModelPeek() && r.Body != nil {
 		model, r.Body = peekModel(r)
@@ -737,18 +665,18 @@ type slotBound struct {
 // acquireSlot is the non-blocking admission attempt: it takes the concurrency
 // one request needs when its bounds are satisfiable right now, and refuses at
 // once when they are not. There is one physical queue of maxConcurrent tokens,
-// and the per-model map is a cap on the models it names, never a reservation: a
-// model named in the map holds one token of its own pool AND one queue token,
-// while any other model — including one whose body named no readable model —
-// holds one queue token and, when it names a model, spends the bounded
-// unlisted share on top. The queue token therefore keeps total in flight at or
-// below the whole, and the unlisted share keeps a burst of unlisted traffic
-// from occupying global capacity a named model needs.
+// and the uniform per-model cap is a cap on every model name, never a
+// reservation: a request naming a model holds one token of that model's
+// dynamically created bucket AND one queue token, while any other model —
+// including one whose body named no readable model — holds one queue token
+// alone. The queue token therefore keeps total in flight at or below the whole,
+// and one model's bucket keeps a burst of that model from occupying global
+// capacity another model needs.
 //
 // ServeHTTP's bounded path is admitSlot: this attempt first, and the queue the
-// attempt's refusal opened when a bound is full. The model token is taken first
-// so a refusal by the model's own pool never spends a queue token, and a queue
-// refusal hands the model token back. The TTL guarantees every token comes back
+// attempt's refusal opened when a bound is full. The bucket token is taken first
+// so a refusal by the model's own cap never spends a queue token, and a queue
+// refusal hands the bucket token back. The TTL guarantees every token comes back
 // even if the upstream never finishes, and release is idempotent, so the TTL and
 // the request's own deferred release return the same tokens exactly once.
 func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
@@ -762,20 +690,18 @@ func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
 
 // fullBoundLocked reports the bound that is full for model, or nil when every
 // bound it may use is satisfiable. The bounds are checked in order: the model's
-// own pool (a named model — exact or normalized — spends its own cap first),
+// own bucket (a named model spends its cap first, whenever a cap is in force),
 // then the global queue (the second bound every request must pass, named or
-// not), then the unlisted share (the last bound an unlisted model passes, and
-// only when the global queue has room). Checking every bound before counting
-// anything means a refusal never spends a token of any pool.
+// not). Checking every bound before counting anything means a refusal never
+// spends a token of any pool. A request naming no model passes the global queue
+// alone.
 func (s *Server) fullBoundLocked(model string) *slotBound {
-	listed := false
-	if model != "" {
-		canonical, ok := s.resolveModelLocked(model)
-		listed = ok
-		if ok && s.modelHeld[canonical] >= s.perModel[canonical] {
+	if model != "" && s.perModelCap > 0 {
+		normalized := gates.NormalizeModelName(model)
+		if s.modelHeld[normalized] >= s.perModelCap {
 			return &slotBound{
-				reason:  "concurrency:" + canonical,
-				message: fmt.Sprintf("up to %d concurrent requests for model %s", s.perModel[canonical], canonical),
+				reason:  "concurrency:" + normalized,
+				message: fmt.Sprintf("up to %d concurrent requests for model %s", s.perModelCap, normalized),
 			}
 		}
 	}
@@ -785,57 +711,25 @@ func (s *Server) fullBoundLocked(model string) *slotBound {
 			message: fmt.Sprintf("up to %d requests may run at once", s.slotsMax),
 		}
 	}
-	if model != "" && !listed && s.unlistedCap > 0 && s.unlistedHeld[gates.NormalizeModelName(model)] >= s.unlistedCap {
-		return &slotBound{
-			reason:  "concurrency:unlisted",
-			message: fmt.Sprintf("up to %d concurrent requests for unlisted models", s.unlistedCap),
-		}
-	}
 	return nil
 }
 
-// resolveModelLocked reports the per-model pool a request's model names: the
-// exact key when the map names it, the canonical key when normalization maps
-// the request's name onto one, and false when the model is unlisted. Exact
-// match is consulted first; the normalized index is the documented fallback.
-// It runs under slotsMu.
-func (s *Server) resolveModelLocked(model string) (string, bool) {
-	if _, listed := s.perModel[model]; listed {
-		return model, true
-	}
-	if canonical, listed := s.perModelByNormalized[gates.NormalizeModelName(model)]; listed {
-		return canonical, true
-	}
-	return "", false
-}
-
-// countAdmissionLocked counts one admission — the global token, the model
-// token when a model was named and listed, and the unlisted share when the
-// named model is unlisted — and arms the slot TTL for it. The model count is
-// tracked even while the model is unlisted so a reload that later lists it
+// countAdmissionLocked counts one admission — the global token, and the bucket
+// token when a model was named — and arms the slot TTL for it. The bucket count
+// is tracked even while no cap is in force, so a reload that later states a cap
 // counts requests already in flight. The release it returns is idempotent and
 // wakes the queue, so a request's own deferred release, a TTL expiry and a
 // repeated release return the same tokens exactly once and never lose a wake.
 // It runs under slotsMu.
 func (s *Server) countAdmissionLocked(model string) func() {
 	s.globalHeld++
-	// A listed request — exact or normalized — spends its pool's token,
-	// counted against the canonical key so every alias of a pool spends the
-	// same count. An unlisted request keeps its raw count (so a reload that
-	// later lists it counts requests already in flight) and spends the
-	// normalized unlisted share. The resolution is captured at admission: a
-	// reload that changes the map never re-points a held request's tokens.
-	canonical := ""
-	unlistedKey := ""
+	// The bucket is keyed by the normalized model name, so every alias of a
+	// model spends the same count. The name is captured at admission: a reload
+	// never re-points a held request's tokens.
+	normalized := ""
 	if model != "" {
-		if resolved, listed := s.resolveModelLocked(model); listed {
-			canonical = resolved
-			s.modelHeld[canonical]++
-		} else {
-			s.modelHeld[model]++
-			unlistedKey = gates.NormalizeModelName(model)
-			s.unlistedHeld[unlistedKey]++
-		}
+		normalized = gates.NormalizeModelName(model)
+		s.modelHeld[normalized]++
 	}
 	ttl := s.slotTTL
 
@@ -847,25 +741,12 @@ func (s *Server) countAdmissionLocked(model string) func() {
 			if s.globalHeld > 0 {
 				s.globalHeld--
 			}
-			if canonical != "" {
-				if s.modelHeld[canonical] > 0 {
-					s.modelHeld[canonical]--
+			if normalized != "" {
+				if s.modelHeld[normalized] > 0 {
+					s.modelHeld[normalized]--
 				}
-				if s.modelHeld[canonical] == 0 {
-					delete(s.modelHeld, canonical)
-				}
-			} else if model != "" {
-				if s.modelHeld[model] > 0 {
-					s.modelHeld[model]--
-				}
-				if s.modelHeld[model] == 0 {
-					delete(s.modelHeld, model)
-				}
-				if s.unlistedHeld[unlistedKey] > 0 {
-					s.unlistedHeld[unlistedKey]--
-				}
-				if s.unlistedHeld[unlistedKey] == 0 {
-					delete(s.unlistedHeld, unlistedKey)
+				if s.modelHeld[normalized] == 0 {
+					delete(s.modelHeld, normalized)
 				}
 			}
 			s.wakeWaitersLocked()
@@ -1029,12 +910,12 @@ func (s *Server) removeWaiterLocked(waiter *slotWaiter) {
 }
 
 // needsModelPeek reports whether the body must be peeked for a model id: a
-// per-model map names a model, or an unlisted bound is in force. With neither,
-// every request is bounded by the global queue alone and nothing is peeked.
+// per-model cap is in force. With no cap, every request — named or not — is
+// bounded by the global queue alone and nothing is peeked.
 func (s *Server) needsModelPeek() bool {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
-	return len(s.perModel) > 0 || s.unlistedCap > 0
+	return s.perModelCap > 0
 }
 
 // slotWaitState is where one waiter stands in the queue.
@@ -1074,11 +955,12 @@ func (s *Server) globalInFlight() int {
 	return s.globalHeld
 }
 
-// modelInFlight reports how many requests currently hold a token for model.
+// modelInFlight reports how many requests currently hold a bucket token for
+// model, keyed by the normalized name the bucket is created under.
 func (s *Server) modelInFlight(model string) int {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
-	return s.modelHeld[model]
+	return s.modelHeld[gates.NormalizeModelName(model)]
 }
 
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), model string, requestID string, queueWaitMillis int) {

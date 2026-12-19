@@ -26,7 +26,6 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -406,10 +405,6 @@ func capabilitiesReport(service *relay.Server, op operatorContext) map[string]an
 	// The image budget is the one number the relay owns rather than the gate,
 	// so it is reported as a capability of its own.
 	flags["imageBudget"] = true
-	perModel := any(nil)
-	if len(limits.MaxConcurrentPerModel) > 0 {
-		perModel = limits.MaxConcurrentPerModel
-	}
 	return map[string]any{
 		"gate": map[string]any{
 			"id":       op.gate.ID,
@@ -428,10 +423,7 @@ func capabilitiesReport(service *relay.Server, op operatorContext) map[string]an
 			"slotTtlSecs":           limits.SlotTTLSecs,
 			"queueWaitMs":           queueWaitMsInForce(limits.QueueWaitMs),
 			"maxQueued":             maxQueuedInForce(limits.MaxQueued),
-			"maxConcurrentPerModel": perModel,
-			// The unlisted bound is a relay-side number like the queue defaults:
-			// the share in force, or 0 when no bound is in force.
-			"maxConcurrentUnlisted": relay.UnlistedCapInForce(limits),
+			"maxConcurrentPerModel": limits.MaxConcurrentPerModel,
 		},
 		"capabilities": flags,
 		"imageBudget": map[string]any{
@@ -706,17 +698,9 @@ func diffLimits(before, after gates.Limits) []string {
 	// change away from the default is.
 	addEffective("queueWaitMs", before.QueueWaitMs, after.QueueWaitMs, relay.DefaultQueueWaitMs)
 	addEffective("maxQueued", before.MaxQueued, after.MaxQueued, relay.DefaultMaxQueued)
-	// The unlisted bound compares the number in force — the stated value, the
-	// stated default clamped to maxConcurrent, or none when no global gate is
-	// stated — so a reload that changes maxConcurrent is reported through the
-	// share it moves.
-	beforeCap, afterCap := relay.UnlistedCapInForce(before), relay.UnlistedCapInForce(after)
-	if beforeCap != afterCap {
-		changes = append(changes, fmt.Sprintf("maxConcurrentUnlisted %s -> %s", describeUnlistedCap(beforeCap), describeUnlistedCap(afterCap)))
-	}
-	if !samePerModel(before.MaxConcurrentPerModel, after.MaxConcurrentPerModel) {
-		changes = append(changes, fmt.Sprintf("maxConcurrentPerModel %s -> %s", describePerModel(before.MaxConcurrentPerModel), describePerModel(after.MaxConcurrentPerModel)))
-	}
+	// The per-model cap compares the numbers as stated: unstated and stated are
+	// different statements, and the diff names both.
+	addInt("maxConcurrentPerModel", before.MaxConcurrentPerModel, after.MaxConcurrentPerModel)
 	return changes
 }
 
@@ -732,16 +716,6 @@ func describeLimitValue(value *int) string {
 		return "unstated"
 	}
 	return strconv.Itoa(*value)
-}
-
-// describeUnlistedCap states the unlisted bound in force: its number, or
-// "none" when no bound is in force (no maxConcurrent stated to derive a share
-// from and no value stated).
-func describeUnlistedCap(cap int) string {
-	if cap > 0 {
-		return strconv.Itoa(cap)
-	}
-	return "none"
 }
 
 // queueWaitMsInForce and maxQueuedInForce are the queue numbers in force: the
@@ -762,42 +736,12 @@ func maxQueuedInForce(value *int) int {
 	return *value
 }
 
-func samePerModel(a, b map[string]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for model, value := range a {
-		other, ok := b[model]
-		if !ok || other != value {
-			return false
-		}
-	}
-	return true
-}
-
-func describePerModel(perModel map[string]int) string {
-	if len(perModel) == 0 {
-		return "{}"
-	}
-	// Sort explicitly so the diff line is deterministic even before encoding.
-	models := make([]string, 0, len(perModel))
-	for model := range perModel {
-		models = append(models, model)
-	}
-	sort.Strings(models)
-	parts := make([]string, 0, len(models))
-	for _, model := range models {
-		parts = append(parts, fmt.Sprintf("%q:%d", model, perModel[model]))
-	}
-	return "{" + strings.Join(parts, ",") + "}"
-}
-
 // withLimitsOverride resolves the numbers in force. An empty path leaves the
 // gate untouched, which is what keeps a relay started exactly as before
 // behaving exactly as before. A supplied file goes through the same validation a
 // rendered gate gets and is merged field by field: a field the override states
-// wins, a field it omits keeps what the gate declared — including
-// maxConcurrentPerModel, whose explicit {} is the only way to clear it.
+// wins, a field it omits keeps what the gate declared — including the uniform
+// per-model cap, which an override states as one integer or leaves to the gate.
 func withLimitsOverride(gate gates.Gate, path string) (gates.Gate, error) {
 	if path == "" {
 		return gate, nil
@@ -948,15 +892,12 @@ func describeLimits(limits gates.Limits) string {
 	// line must see the wait in force even when the gate states nothing.
 	parts = append(parts, fmt.Sprintf("queueWaitMs %dms", queueWaitMsInForce(limits.QueueWaitMs)))
 	parts = append(parts, fmt.Sprintf("maxQueued %d", maxQueuedInForce(limits.MaxQueued)))
-	if len(limits.MaxConcurrentPerModel) > 0 {
-		// json.Marshal sorts map keys, so the startup line stays deterministic.
-		encoded, _ := json.Marshal(limits.MaxConcurrentPerModel)
-		parts = append(parts, "maxConcurrentPerModel "+string(encoded))
+	// The uniform per-model cap is stated next to the other numbers in one
+	// deterministic form when the limits state one; an unstated cap is no cap,
+	// and the line states nothing about the dimension.
+	if limits.MaxConcurrentPerModel != nil {
+		parts = append(parts, fmt.Sprintf("maxConcurrentPerModel %d", *limits.MaxConcurrentPerModel))
 	}
-	// The unlisted bound is a relay-side number like the queue defaults: an
-	// operator reading the line must see the share in force even when the
-	// gate states nothing.
-	parts = append(parts, "maxConcurrentUnlisted "+describeUnlistedCap(relay.UnlistedCapInForce(limits)))
 	encoded, _ := json.Marshal(parts)
 	return string(encoded)
 }

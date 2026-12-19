@@ -73,35 +73,38 @@ func TestRetriesAndTimeoutsAreWiredFromTheEnvironment(t *testing.T) {
 }
 
 // TestPerModelConcurrencyIsStatedAtStartup: an operator reading the startup
-// line can see the per-model subdivision, deterministically ordered.
+// line can see the uniform per-model cap, in one deterministic form.
 func TestPerModelConcurrencyIsStatedAtStartup(t *testing.T) {
 	isolateState(t)
-	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":true,"upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":10,"maxConcurrentPerModel":{"glm5.4-flash":4,"glm5.3":6}},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1"}}]}`
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":true,"upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":10,"maxConcurrentPerModel":6},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1"}}]}`
 	path := filepath.Join(t.TempDir(), "gates.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write artifact: %v", err)
 	}
 	var out bytes.Buffer
 	_ = run([]string{"--gates", path, "--listen", "127.0.0.1:99999"}, &out)
-	// The parts list is JSON-encoded into the startup line, so the map travels
-	// with escaped quotes.
-	if !strings.Contains(out.String(), `maxConcurrentPerModel {\"glm5.3\":6,\"glm5.4-flash\":4}`) {
-		t.Fatalf("the startup line must state the per-model map, got %q", out.String())
+	// The parts list is JSON-encoded into the startup line, so the cap travels
+	// as one stated number next to the other numbers.
+	if !strings.Contains(out.String(), `maxConcurrentPerModel 6`) {
+		t.Fatalf("the startup line must state the per-model cap, got %q", out.String())
+	}
+	if strings.Contains(out.String(), `maxConcurrentPerModel {`) {
+		t.Fatalf("the startup line must never state the removed map form, got %q", out.String())
 	}
 }
 
-// TestRetriesAboveTheGlobalGateRefuseToStart: the relay refuses a per-model
-// map that would sum above the gate's own concurrency limit.
-func TestRetriesAboveTheGlobalGateRefuseToStart(t *testing.T) {
+// TestPerModelCapAboveTheGlobalGateRefuseToStart: the relay refuses a per-model
+// cap above the gate's own concurrency limit.
+func TestPerModelCapAboveTheGlobalGateRefuseToStart(t *testing.T) {
 	isolateState(t)
-	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":true,"upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":2,"maxConcurrentPerModel":{"a":2,"b":1}},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1"}}]}`
+	body := `{"schema":"jai-full-agent.gates/v1","generatedFrom":{"manifest":"m","preset":"local-first"},"gates":[{"id":"nan-limit","kind":"rate-limit","upstream":"nan","enforced":true,"upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":2,"maxConcurrentPerModel":3},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1"}}]}`
 	path := filepath.Join(t.TempDir(), "gates.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write artifact: %v", err)
 	}
 	var out bytes.Buffer
 	err := run([]string{"--gates", path, "--listen", "127.0.0.1:99999"}, &out)
-	if err == nil || !strings.Contains(err.Error(), "sums to 3") {
-		t.Fatalf("a per-model map above the global gate must refuse to start, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "above maxConcurrent 2") {
+		t.Fatalf("a per-model cap above the global gate must refuse to start, got %v", err)
 	}
 }

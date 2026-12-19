@@ -661,7 +661,7 @@ func TestResponsesAndUsageRoutesPassThroughAndStayGated(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-2: per-model concurrency subdivides the global gate.
+// P1-2: the uniform per-model cap subdivides the global gate.
 
 func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 	started := make(chan struct{}, 1)
@@ -681,7 +681,8 @@ func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 
 	logger, path := logIn(t)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3": 1}, QueueWaitMs: ptr(0)})
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
 	server := serverWith(t, upstream, gate, func(cfg *Config) {
 		cfg.Usage = logger
 	})
@@ -705,10 +706,10 @@ func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 
 	sameModel := call("glm5.3")
 	if sameModel.Code != http.StatusTooManyRequests {
-		t.Fatalf("the model's own pool is spent, the second glm5.3 must be refused, got %d", sameModel.Code)
+		t.Fatalf("the model's own bucket is spent, the second glm5.3 must be refused, got %d", sameModel.Code)
 	}
 	if other := call("glm5.4"); other.Code != http.StatusOK {
-		t.Fatalf("another model has its own slot: got %d", other.Code)
+		t.Fatalf("another model has its own bucket: got %d", other.Code)
 	}
 	if global := call(""); global.Code != http.StatusOK {
 		t.Fatalf("a request naming no model uses the global pool: got %d", global.Code)
@@ -732,21 +733,22 @@ func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 	<-firstDone
 }
 
-func TestPerModelMapMustSubdivideTheGlobalGate(t *testing.T) {
+func TestPerModelCapMustSubdivideTheGlobalGate(t *testing.T) {
 	target, _ := url.Parse("http://127.0.0.1:1/v1")
 	cases := []struct {
 		name   string
 		limits gates.Limits
 		want   string
 	}{
-		{"sum above the global gate", gates.Limits{MaxConcurrent: ptr(2), MaxConcurrentPerModel: map[string]int{"a": 2, "b": 1}}, "sums to 3"},
-		{"no global gate stated", gates.Limits{MaxConcurrentPerModel: map[string]int{"a": 1}}, "requires the gate to state maxConcurrent"},
-		{"a zero-sized pool", gates.Limits{MaxConcurrent: ptr(4), MaxConcurrentPerModel: map[string]int{"a": 0}}, "must be >= 1"},
+		{"above the global gate", gates.Limits{MaxConcurrent: ptr(2), MaxConcurrentPerModel: ptr(3)}, "above the gate's maxConcurrent 2"},
+		{"no global gate stated", gates.Limits{MaxConcurrentPerModel: ptr(1)}, "requires the gate to state maxConcurrent"},
+		{"a zero cap", gates.Limits{MaxConcurrent: ptr(4), MaxConcurrentPerModel: ptr(0)}, "must be >= 1"},
+		{"a negative cap", gates.Limits{MaxConcurrent: ptr(4), MaxConcurrentPerModel: ptr(-1)}, "must be >= 1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := New(Config{Gate: enforcing(tc.limits), Upstream: target, Budget: testGuard(t)}); err == nil {
-				t.Fatal("the per-model map must be refused as a configuration defect")
+				t.Fatal("the per-model cap must be refused as a configuration defect")
 			} else if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("the refusal must name the defect (%q), got %q", tc.want, err)
 			}

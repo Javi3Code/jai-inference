@@ -656,15 +656,16 @@ test_install_help_documents_the_option() {
 
 # --- the pre-validation both writers do ----------------------------------
 
-# The valid override gains a per-model map that really subdivides maxConcurrent,
-# so a file carrying every field the relay understands is accepted here.
+# The valid override gains the uniform per-model cap that really subdivides
+# maxConcurrent, so a file carrying every field the relay understands is
+# accepted here.
 LIMITS_PER_MODEL_FIXTURE="$TMP/limits-per-model.json"
 cat >"$LIMITS_PER_MODEL_FIXTURE" <<'JSON'
 {
   "maxConcurrent": 7,
   "requestsPerMinute": 60,
   "slotTtlSecs": 600,
-  "maxConcurrentPerModel": {"nan-pro": 4, "nan-lite": 3}
+  "maxConcurrentPerModel": 4
 }
 JSON
 
@@ -758,11 +759,11 @@ test_start_accepts_a_valid_per_model_limits_file() {
         bash "$STAGED_START" "$GATES_FIXTURE" --limits "$LIMITS_PER_MODEL_FIXTURE" >"$dir/out" 2>"$dir/err"
     code=$?
     if [ "$code" -ne 0 ]; then
-        fail "start.sh: a valid limits object with a per-model map is accepted" \
+        fail "start.sh: a valid limits object with a uniform per-model cap is accepted" \
             "exit $code: $(cat "$dir/err")"
         return
     fi
-    check_argv "start.sh: a valid limits object with a per-model map is accepted" \
+    check_argv "start.sh: a valid limits object with a uniform per-model cap is accepted" \
         "$dir/argv" --gates "$GATES_FIXTURE" --limits "$LIMITS_PER_MODEL_FIXTURE" --listen "$RELAY_LISTEN"
 }
 
@@ -782,21 +783,31 @@ test_start_refuses_a_non_object() {
         "$dir" "$bad" "invalid limits override at $bad" "JSON object"
 }
 
-test_start_refuses_per_model_sum_above_max_concurrent() {
+test_start_refuses_per_model_cap_above_max_concurrent() {
     local dir bad
-    dir=$(case_dir start-sum)
-    bad=$(limits_fixture "$dir" sum '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 5, "nan-lite": 5}}')
-    expect_start_refusal "start.sh: a per-model sum above maxConcurrent is refused" \
+    dir=$(case_dir start-cap)
+    bad=$(limits_fixture "$dir" cap '{"maxConcurrent": 3, "maxConcurrentPerModel": 4}')
+    expect_start_refusal "start.sh: a per-model cap above maxConcurrent is refused" \
         "$dir" "$bad" "invalid limits override at $bad" \
-        "per-model concurrency sums to 10, above maxConcurrent 7"
+        "maxConcurrentPerModel 4" "above maxConcurrent 3"
 }
 
-test_start_refuses_a_per_model_entry_above_max_concurrent() {
+test_start_refuses_a_per_model_object() {
     local dir bad
-    dir=$(case_dir start-entry)
-    bad=$(limits_fixture "$dir" entry '{"maxConcurrent": 3, "maxConcurrentPerModel": {"nan-pro": 4}}')
-    expect_start_refusal "start.sh: a per-model entry above maxConcurrent is refused" \
-        "$dir" "$bad" "invalid limits override at $bad" "nan-pro" "4" "maxConcurrent 3"
+    dir=$(case_dir start-per-model-object)
+    bad=$(limits_fixture "$dir" per-model-object '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 4}}')
+    expect_start_refusal "start.sh: a maxConcurrentPerModel object is refused by name" \
+        "$dir" "$bad" "invalid limits override at $bad" \
+        "maxConcurrentPerModel" "stated as an object" "maxConcurrentPerModel: <n>"
+}
+
+test_start_refuses_max_concurrent_unlisted() {
+    local dir bad
+    dir=$(case_dir start-unlisted)
+    bad=$(limits_fixture "$dir" unlisted '{"maxConcurrent": 7, "maxConcurrentUnlisted": 2}')
+    expect_start_refusal "start.sh: a stated maxConcurrentUnlisted is refused by name" \
+        "$dir" "$bad" "invalid limits override at $bad" \
+        "maxConcurrentUnlisted" "is removed" "maxConcurrentPerModel: <n>"
 }
 
 test_start_refuses_a_non_positive_limit() {
@@ -807,12 +818,12 @@ test_start_refuses_a_non_positive_limit() {
         "$dir" "$bad" "invalid limits override at $bad" "maxConcurrent" "0"
 }
 
-test_start_refuses_a_non_positive_per_model_entry() {
+test_start_refuses_a_non_positive_per_model_cap() {
     local dir bad
     dir=$(case_dir start-zero-model)
-    bad=$(limits_fixture "$dir" zero-model '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 0}}')
-    expect_start_refusal "start.sh: a non-positive per-model entry is refused with its value" \
-        "$dir" "$bad" "invalid limits override at $bad" "nan-pro" "0"
+    bad=$(limits_fixture "$dir" zero-model '{"maxConcurrent": 7, "maxConcurrentPerModel": 0}')
+    expect_start_refusal "start.sh: a non-positive per-model cap is refused with its value" \
+        "$dir" "$bad" "invalid limits override at $bad" "maxConcurrentPerModel" "got 0"
 }
 
 test_start_help_mentions_the_validation() {
@@ -838,13 +849,13 @@ test_install_accepts_a_valid_per_model_limits_file() {
     plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
     limits_copy="$dir/home/configs/nan/limits.json"
     if [ "$code" -ne 0 ]; then
-        fail "installer: a valid limits object with a per-model map is accepted" \
+        fail "installer: a valid limits object with a uniform per-model cap is accepted" \
             "exit $code: $(cat "$dir/err")"
     elif ! cmp -s "$LIMITS_PER_MODEL_FIXTURE" "$limits_copy"; then
-        fail "installer: a valid limits object with a per-model map is accepted" \
+        fail "installer: a valid limits object with a uniform per-model cap is accepted" \
             "the copy at $limits_copy is not byte-identical to the source"
     else
-        check_plist_argv "installer: a valid limits object with a per-model map is accepted" \
+        check_plist_argv "installer: a valid limits object with a uniform per-model cap is accepted" \
             "$plist" \
             "$dir/home/.local/bin/nan-proxy" \
             --gates "$dir/home/configs/nan/gates.json" \
@@ -869,21 +880,22 @@ test_install_refuses_a_non_object() {
         "$dir" "$bad" "install: invalid limits override at $bad" "JSON object"
 }
 
-test_install_refuses_per_model_sum_above_max_concurrent() {
+test_install_refuses_per_model_cap_above_max_concurrent() {
     local dir bad
-    dir=$(case_dir install-sum)
-    bad=$(limits_fixture "$dir" sum '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 5, "nan-lite": 5}}')
-    expect_install_refusal "installer: a per-model sum above maxConcurrent is refused" \
+    dir=$(case_dir install-cap)
+    bad=$(limits_fixture "$dir" cap '{"maxConcurrent": 3, "maxConcurrentPerModel": 4}')
+    expect_install_refusal "installer: a per-model cap above maxConcurrent is refused" \
         "$dir" "$bad" "install: invalid limits override at $bad" \
-        "per-model concurrency sums to 10, above maxConcurrent 7"
+        "maxConcurrentPerModel 4" "above maxConcurrent 3"
 }
 
-test_install_refuses_a_per_model_entry_above_max_concurrent() {
+test_install_refuses_a_per_model_object() {
     local dir bad
-    dir=$(case_dir install-entry)
-    bad=$(limits_fixture "$dir" entry '{"maxConcurrent": 3, "maxConcurrentPerModel": {"nan-pro": 4}}')
-    expect_install_refusal "installer: a per-model entry above maxConcurrent is refused" \
-        "$dir" "$bad" "install: invalid limits override at $bad" "nan-pro" "4" "maxConcurrent 3"
+    dir=$(case_dir install-per-model-object)
+    bad=$(limits_fixture "$dir" per-model-object '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 4}}')
+    expect_install_refusal "installer: a maxConcurrentPerModel object is refused by name" \
+        "$dir" "$bad" "install: invalid limits override at $bad" \
+        "maxConcurrentPerModel" "stated as an object" "maxConcurrentPerModel: <n>"
 }
 
 test_install_refuses_a_non_positive_limit() {
@@ -894,37 +906,13 @@ test_install_refuses_a_non_positive_limit() {
         "$dir" "$bad" "install: invalid limits override at $bad" "requestsPerMinute" "0"
 }
 
-test_install_refuses_a_non_positive_max_concurrent_unlisted() {
+test_install_refuses_max_concurrent_unlisted() {
     local dir bad
-    dir=$(case_dir install-unlisted-zero)
-    bad=$(limits_fixture "$dir" unlisted-zero '{"maxConcurrent": 7, "maxConcurrentUnlisted": 0}')
-    expect_install_refusal "installer: a non-positive maxConcurrentUnlisted is refused with its value" \
-        "$dir" "$bad" "install: invalid limits override at $bad" "maxConcurrentUnlisted" "0"
-}
-
-test_install_accepts_a_valid_max_concurrent_unlisted() {
-    local dir code good limits_copy plist
-    dir=$(case_dir install-unlisted-valid)
-    mkdir -p "$dir/home"
-    good=$(limits_fixture "$dir" unlisted-valid '{"maxConcurrent": 7, "maxConcurrentUnlisted": 2}')
-    install_run "$dir" --limits "$good" >"$dir/out" 2>"$dir/err"
-    code=$?
-    limits_copy="$dir/home/configs/nan/limits.json"
-    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
-    if [ "$code" -ne 0 ]; then
-        fail "installer: a valid maxConcurrentUnlisted is accepted" \
-            "exit $code: $(cat "$dir/err")"
-    elif ! cmp -s "$good" "$limits_copy"; then
-        fail "installer: a valid maxConcurrentUnlisted is accepted" \
-            "the copy at $limits_copy is not byte-identical to the source"
-    else
-        check_plist_argv "installer: a valid maxConcurrentUnlisted is accepted" \
-            "$plist" \
-            "$dir/home/.local/bin/nan-proxy" \
-            --gates "$dir/home/configs/nan/gates.json" \
-            --limits "$limits_copy" \
-            --listen "$RELAY_LISTEN"
-    fi
+    dir=$(case_dir install-unlisted)
+    bad=$(limits_fixture "$dir" unlisted '{"maxConcurrent": 7, "maxConcurrentUnlisted": 2}')
+    expect_install_refusal "installer: a stated maxConcurrentUnlisted is refused by name" \
+        "$dir" "$bad" "install: invalid limits override at $bad" \
+        "maxConcurrentUnlisted" "is removed" "maxConcurrentPerModel: <n>"
 }
 
 test_install_refusal_leaves_the_copy_and_the_plist_untouched() {
@@ -941,13 +929,13 @@ test_install_refusal_leaves_the_copy_and_the_plist_untouched() {
     plist_before=$(shasum -a 1 "$plist" | cut -d' ' -f1)
     copy_before=$(shasum -a 1 "$limits_copy" | cut -d' ' -f1)
     calls_before=$(stub_calls "$dir/stub.log" launchctl)
-    bad=$(limits_fixture "$dir" sum '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 5, "nan-lite": 5}}')
+    bad=$(limits_fixture "$dir" cap '{"maxConcurrent": 3, "maxConcurrentPerModel": 4}')
     install_run "$dir" --limits "$bad" >"$dir/out" 2>"$dir/err"
     code=$?
     if [ "$code" -ne 2 ]; then
         fail "installer: a refused limits file leaves the installed copy and the plist untouched" \
             "exit $code, expected 2: $(cat "$dir/err")"
-    elif ! grep -qF "per-model concurrency sums to 10, above maxConcurrent 7" "$dir/err"; then
+    elif ! grep -qF "maxConcurrentPerModel 4 is above maxConcurrent 3" "$dir/err"; then
         fail "installer: a refused limits file leaves the installed copy and the plist untouched" \
             "message: $(cat "$dir/err")"
     elif [ "$(shasum -a 1 "$plist" | cut -d' ' -f1)" != "$plist_before" ]; then
@@ -968,13 +956,13 @@ test_install_dry_run_reports_the_refusal() {
     local dir code bad
     dir=$(case_dir install-dry-run-refusal)
     mkdir -p "$dir/home"
-    bad=$(limits_fixture "$dir" sum '{"maxConcurrent": 7, "maxConcurrentPerModel": {"nan-pro": 5, "nan-lite": 5}}')
+    bad=$(limits_fixture "$dir" cap '{"maxConcurrent": 3, "maxConcurrentPerModel": 4}')
     install_run "$dir" --limits "$bad" --dry-run >"$dir/out" 2>"$dir/err"
     code=$?
     if [ "$code" -ne 2 ]; then
         fail "installer --dry-run: an invalid limits file is reported as a refusal" \
             "exit $code, expected 2: $(cat "$dir/err")"
-    elif ! grep -qF "per-model concurrency sums to 10, above maxConcurrent 7" "$dir/err"; then
+    elif ! grep -qF "maxConcurrentPerModel 4 is above maxConcurrent 3" "$dir/err"; then
         fail "installer --dry-run: an invalid limits file is reported as a refusal" \
             "message: $(cat "$dir/err")"
     elif grep -qF 'would copy the limits override' "$dir/out"; then
@@ -1243,22 +1231,22 @@ test_install_help_documents_the_option
 test_start_accepts_a_valid_per_model_limits_file
 test_start_refuses_invalid_json
 test_start_refuses_a_non_object
-test_start_refuses_per_model_sum_above_max_concurrent
-test_start_refuses_a_per_model_entry_above_max_concurrent
+test_start_refuses_per_model_cap_above_max_concurrent
+test_start_refuses_a_per_model_object
+test_start_refuses_max_concurrent_unlisted
 test_start_refuses_a_non_positive_limit
-test_start_refuses_a_non_positive_per_model_entry
+test_start_refuses_a_non_positive_per_model_cap
 test_start_help_mentions_the_validation
 test_install_accepts_a_valid_per_model_limits_file
 test_install_refuses_invalid_json
 test_install_refuses_a_non_object
-test_install_refuses_per_model_sum_above_max_concurrent
-test_install_refuses_a_per_model_entry_above_max_concurrent
+test_install_refuses_per_model_cap_above_max_concurrent
+test_install_refuses_a_per_model_object
 test_install_refuses_a_non_positive_limit
 test_install_refusal_leaves_the_copy_and_the_plist_untouched
 test_install_dry_run_reports_the_refusal
 test_install_help_mentions_the_validation
-test_install_refuses_a_non_positive_max_concurrent_unlisted
-test_install_accepts_a_valid_max_concurrent_unlisted
+test_install_refuses_max_concurrent_unlisted
 test_install_summary_states_off_for_a_whitespace_padded_off_value
 test_install_summary_states_off_for_a_bare_off_value
 test_install_summary_states_the_path_for_a_path_value

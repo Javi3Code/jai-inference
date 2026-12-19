@@ -25,7 +25,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 )
@@ -54,22 +53,16 @@ type Limits struct {
 	// once with 429 concurrency_limit. Unstated takes the relay's own stated
 	// default (relay.DefaultMaxQueued), for the same reason QueueWaitMs does.
 	MaxQueued *int `json:"maxQueued,omitempty"`
-	// MaxConcurrentPerModel optionally subdivides MaxConcurrent per model: a
-	// request naming a model in the map takes a slot from that model's own
-	// pool instead of the global one, because upstream meters concurrency per
-	// model. The map may only subdivide what the gate declares: every value
-	// must be >= 1, MaxConcurrent must be stated, and the values must not sum
-	// above it. An absent map means today's single global pool.
-	MaxConcurrentPerModel map[string]int `json:"maxConcurrentPerModel,omitempty"`
-	// MaxConcurrentUnlisted caps the in-flight count of every model the
-	// per-model map does not name — the strict policy for unlisted traffic:
-	// an unlisted model never falls into an unlimited shared pool. The bound
-	// is per unlisted model name. When the limits state no value, the relay
-	// applies its own stated default (relay.DefaultMaxConcurrentUnlisted,
-	// clamped to MaxConcurrent) — a behaviour choice, never a measured number
-	// this package would invent. A stated value must be >= 1: an explicit 0 is
-	// refused by name, because a zero cap would stall every unlisted model.
-	MaxConcurrentUnlisted *int `json:"maxConcurrentUnlisted,omitempty"`
+	// MaxConcurrentPerModel is the uniform per-model cap: one positive integer
+	// applying to EVERY model name a request names, in a bucket created
+	// dynamically per normalized model name (gates.NormalizeModelName groups
+	// aliases into the same bucket). The limits carry no model knowledge: no
+	// config field names a model. A stated value must be >= 1 and <=
+	// MaxConcurrent — a subdivision of the declared global cap — and is refused
+	// by name otherwise, at startup and at SIGHUP reload alike. An absent value
+	// means no per-model cap: every model is bounded by the global cap alone. A
+	// request naming no model is bounded by the global cap only.
+	MaxConcurrentPerModel *int `json:"maxConcurrentPerModel,omitempty"`
 }
 
 // Gate meters one upstream through one local proxy.
@@ -110,18 +103,16 @@ func IsRateLimitKind(kind string) bool {
 }
 
 // Empty reports whether the limits object states nothing at all: every field
-// unstated and no per-model map. An explicitly empty per-model map states
-// nothing and stays empty. This is the shape the startup guard refuses on a
-// rate-limit gate: with no numbers the relay would serve unlimited
-// concurrency, which is the unmetered traffic this package exists to prevent.
+// unstated. This is the shape the startup guard refuses on a rate-limit gate:
+// with no numbers the relay would serve unlimited concurrency, which is the
+// unmetered traffic this package exists to prevent.
 func (l Limits) Empty() bool {
 	return l.MaxConcurrent == nil &&
 		l.RequestsPerMinute == nil &&
 		l.SlotTTLSecs == nil &&
 		l.QueueWaitMs == nil &&
 		l.MaxQueued == nil &&
-		l.MaxConcurrentUnlisted == nil &&
-		len(l.MaxConcurrentPerModel) == 0
+		l.MaxConcurrentPerModel == nil
 }
 
 // UnmeteredRefusal is the startup guard (T2) as one named rule: it reports the
@@ -174,7 +165,7 @@ func (l Limits) Capabilities() map[string]bool {
 		"slotTtlSecs":           l.SlotTTLSecs != nil,
 		"queueWaitMs":           true,
 		"maxQueued":             true,
-		"maxConcurrentPerModel": len(l.MaxConcurrentPerModel) > 0,
+		"maxConcurrentPerModel": l.MaxConcurrentPerModel != nil,
 	}
 }
 
@@ -201,6 +192,23 @@ func Load(path string) (*Document, error) {
 // the relay must not paper over: serving with a document it does not
 // understand would mean serving with limits nobody stated.
 func Parse(raw []byte) (*Document, error) {
+	// The shapes the model-agnostic contract removed are refused by name
+	// before anything else reads them: a stated maxConcurrentUnlisted or a
+	// maxConcurrentPerModel object is never silently accepted or ignored.
+	var shadow struct {
+		Gates []struct {
+			ID     string          `json:"id"`
+			Limits json.RawMessage `json:"limits"`
+		} `json:"gates"`
+	}
+	if err := json.Unmarshal(raw, &shadow); err != nil {
+		return nil, fmt.Errorf("parse gates artifact: %w", err)
+	}
+	for _, gate := range shadow.Gates {
+		if err := rejectRemovedLimitsShapes(gate.Limits, "gate "+gate.ID); err != nil {
+			return nil, err
+		}
+	}
 	var doc Document
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse gates artifact: %w", err)
@@ -259,6 +267,9 @@ func ParseLimits(raw []byte, source string) (Limits, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
+	if err := rejectRemovedLimitsShapes(trimmed, "limits override "+source); err != nil {
+		return Limits{}, err
+	}
 	var limits Limits
 	if err := decoder.Decode(&limits); err != nil {
 		return Limits{}, fmt.Errorf("parse limits override %s: %w", source, err)
@@ -275,13 +286,11 @@ func ParseLimits(raw []byte, source string) (Limits, error) {
 // Override merges an operator-supplied override into these limits and returns
 // the numbers in force. A field the override states wins; a field it leaves out
 // keeps what the gate declared, so a local override never silently drops a
-// limit the manifest stated. An explicit empty maxConcurrentPerModel is a
-// stated replacement and clears the gate's map: absent and empty are different
-// statements.
+// limit the manifest stated.
 //
 // The merged result is validated with the same rules a rendered gate gets, on
 // the merged numbers: an override that shrinks maxConcurrent below the gate's
-// per-model sum is refused instead of silently winning. source names the
+// per-model cap is refused instead of silently winning. source names the
 // override file in every error.
 func (l Limits) Override(override Limits, source string) (Limits, error) {
 	merged := l
@@ -302,9 +311,6 @@ func (l Limits) Override(override Limits, source string) (Limits, error) {
 	}
 	if override.MaxConcurrentPerModel != nil {
 		merged.MaxConcurrentPerModel = override.MaxConcurrentPerModel
-	}
-	if override.MaxConcurrentUnlisted != nil {
-		merged.MaxConcurrentUnlisted = override.MaxConcurrentUnlisted
 	}
 	if err := merged.validate("limits override " + source); err != nil {
 		return Limits{}, err
@@ -337,28 +343,24 @@ func (d *Document) Enforcing(upstream string) (Gate, error) {
 
 // validate applies every rule a complete limits object must satisfy: the
 // numbers themselves, and the subdivision rule, which needs the whole the
-// per-model map subdivides. It is what a rendered gate's limits go through.
+// per-model cap subdivides. It is what a rendered gate's limits go through.
 func (l Limits) validate(scope string) error {
 	if err := l.validateNumbers(scope); err != nil {
 		return err
 	}
-	if len(l.MaxConcurrentPerModel) > 0 {
+	if l.MaxConcurrentPerModel != nil {
 		if l.MaxConcurrent == nil {
-			return fmt.Errorf("%s states maxConcurrentPerModel without maxConcurrent: a subdivision needs the whole it subdivides", scope)
+			return fmt.Errorf("%s states maxConcurrentPerModel %d without maxConcurrent: a subdivision needs the whole it subdivides", scope, *l.MaxConcurrentPerModel)
 		}
-		total := 0
-		for _, value := range l.MaxConcurrentPerModel {
-			total += value
-		}
-		if total > *l.MaxConcurrent {
-			return fmt.Errorf("%s per-model concurrency sums to %d, above maxConcurrent %d", scope, total, *l.MaxConcurrent)
+		if *l.MaxConcurrentPerModel > *l.MaxConcurrent {
+			return fmt.Errorf("%s states maxConcurrentPerModel %d above maxConcurrent %d: a subdivision may not exceed the whole it subdivides", scope, *l.MaxConcurrentPerModel, *l.MaxConcurrent)
 		}
 	}
 	return nil
 }
 
 // validateNumbers applies the rules a limits object can be judged on alone:
-// every stated number is at least 1, including each per-model pool. A partial
+// every stated number is at least 1, including the per-model cap. A partial
 // override states only some of the object, so the subdivision rule cannot run
 // on it — the whole may come from the gate — and Override applies it to the
 // merged numbers instead.
@@ -367,15 +369,10 @@ func (l Limits) validateNumbers(scope string) error {
 		"maxConcurrent":         l.MaxConcurrent,
 		"requestsPerMinute":     l.RequestsPerMinute,
 		"slotTtlSecs":           l.SlotTTLSecs,
-		"maxConcurrentUnlisted": l.MaxConcurrentUnlisted,
+		"maxConcurrentPerModel": l.MaxConcurrentPerModel,
 	} {
 		if value != nil && *value < 1 {
 			return fmt.Errorf("%s limit %s must be >= 1, got %d", scope, name, *value)
-		}
-	}
-	for model, value := range l.MaxConcurrentPerModel {
-		if value < 1 {
-			return fmt.Errorf("%s per-model concurrency for %s must be >= 1, got %d", scope, model, value)
 		}
 	}
 	// queueWaitMs states a duration and maxQueued a queue size: 0 is a
@@ -392,10 +389,29 @@ func (l Limits) validateNumbers(scope string) error {
 			return fmt.Errorf("%s limit %s must be >= 0, got %d", scope, field.name, *field.value)
 		}
 	}
-	// The normalization collision rule is a property of the map alone, so it
-	// runs here too: a partial override is judged on the map it states.
-	if err := PerModelNameCollisions(l.MaxConcurrentPerModel); err != nil {
-		return fmt.Errorf("%s %w", scope, err)
+	return nil
+}
+
+// rejectRemovedLimitsShapes refuses the limits shapes the model-agnostic
+// contract removed, by name and with a message naming the new shape: a stated
+// maxConcurrentUnlisted (the "unlisted" concept is gone — with no curated list
+// there is nothing unlisted) and a maxConcurrentPerModel object (the cap is one
+// uniform positive integer, never a map). Never silently accepted or ignored.
+// A limits object that is not a JSON object is left to the decode path, which
+// refuses it with its own message.
+func rejectRemovedLimitsShapes(raw []byte, scope string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	if _, stated := fields["maxConcurrentUnlisted"]; stated {
+		return fmt.Errorf("%s states maxConcurrentUnlisted: the key is removed — the per-model cap is one uniform positive integer (maxConcurrentPerModel: <n>) applying to every model name a request names; remove maxConcurrentUnlisted", scope)
+	}
+	if perModel, stated := fields["maxConcurrentPerModel"]; stated {
+		trimmed := bytes.TrimSpace(perModel)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			return fmt.Errorf("%s states maxConcurrentPerModel as an object: the map is removed — the cap is one uniform positive integer (maxConcurrentPerModel: <n>) and every model name gets its own dynamically created bucket with it; state the integer", scope)
+		}
 	}
 	return nil
 }
@@ -409,13 +425,13 @@ var (
 	modelVersionSuffix = regexp.MustCompile(`-v\d{1,3}$`)
 )
 
-// NormalizeModelName is the documented normalization the per-model lookup falls
-// back to after an exact match: lowercase, trim, strip the provider prefix
-// ("nan/"), and strip the known draft/version suffixes (-draft, -preview,
-// -latest, a date-like -YYYYMMDD, and a -v<digits> version marker), repeatedly
-// so "x-draft-20250605" normalizes like "x". It normalizes strings only: it
-// never invents or fetches model identities, and a trailing segment that is not
-// a known marker stays.
+// NormalizeModelName is the documented normalization the dynamic per-model
+// bucket is keyed by: lowercase, trim, strip the provider prefix ("nan/"), and
+// strip the known draft/version suffixes (-draft, -preview, -latest, a date-like
+// -YYYYMMDD, and a -v<digits> version marker), repeatedly so "x-draft-20250605"
+// normalizes like "x". Aliases that normalize together share one bucket. It
+// normalizes strings only: it never invents or fetches model identities, and a
+// trailing segment that is not a known marker stays.
 //
 // The result is memoized by exact input name (S4): the relay calls this inside
 // the global slotsMu on every admission and waiter wake, and the strip loop runs
@@ -473,25 +489,4 @@ func normalizeModelNameUncached(name string) string {
 		}
 		normalized = stripped
 	}
-}
-
-// PerModelNameCollisions reports two distinct per-model keys that normalize to
-// the same model name: the relay would have to pick one pool for both, so the
-// map is refused with a named error instead of silently merged. Keys are
-// visited in sorted order, so the report is deterministic.
-func PerModelNameCollisions(perModel map[string]int) error {
-	models := make([]string, 0, len(perModel))
-	for model := range perModel {
-		models = append(models, model)
-	}
-	sort.Strings(models)
-	seen := make(map[string]string, len(perModel))
-	for _, model := range models {
-		normalized := NormalizeModelName(model)
-		if other, dup := seen[normalized]; dup {
-			return fmt.Errorf("per-model concurrency keys %q and %q both normalize to %q: name them distinctly", other, model, normalized)
-		}
-		seen[normalized] = model
-	}
-	return nil
 }

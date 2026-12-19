@@ -260,16 +260,18 @@ same_file() {
 
 # The rules the relay applies to a limits object when it loads it (the gate
 # schema in internal/gates): a JSON object whose stated numbers are whole
-# numbers >= 1, and a per-model map of whole numbers >= 1 that subdivides
-# maxConcurrent instead of exceeding it. Prints one reason and returns 1 when the
-# relay would refuse the file, prints nothing and returns 0 when it would accept
-# it. Run before anything is copied or written: an incoherent override installed
-# into the job would leave the relay failing at launchd startup instead, where
-# the operator sees the port closed and no explanation.
+# numbers >= 1, and a uniform per-model cap maxConcurrentPerModel — one whole
+# number >= 1 applying to every model name — that subdivides maxConcurrent
+# instead of exceeding it. The removed shapes maxConcurrentUnlisted and a
+# maxConcurrentPerModel object are refused by name. Prints one reason and returns
+# 1 when the relay would refuse the file, prints nothing and returns 0 when it
+# would accept it. Run before anything is copied or written: an incoherent
+# override installed into the job would leave the relay failing at launchd
+# startup instead, where the operator sees the port closed and no explanation.
 #
 # A partial override states only some of the object and the relay merges it over
 # the gate, so the subdivision rule runs only when this file states maxConcurrent
-# itself: without it the whole the map must fit under is the gate's, unknown here.
+# itself: without it the whole the cap must fit under is the gate's, unknown here.
 limits_problem() {
     if ! command -v python3 >/dev/null 2>&1; then
         printf 'cannot be validated: python3 is not on PATH\n'
@@ -307,34 +309,28 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
-for name in ("maxConcurrent", "requestsPerMinute", "slotTtlSecs", "maxConcurrentUnlisted"):
+if "maxConcurrentUnlisted" in data:
+    refuse(
+        "maxConcurrentUnlisted is removed: the per-model cap is one uniform whole "
+        "number (maxConcurrentPerModel: <n>) applying to every model name a request "
+        "names; remove maxConcurrentUnlisted"
+    )
+
+if "maxConcurrentPerModel" in data and isinstance(data["maxConcurrentPerModel"], dict):
+    refuse(
+        "maxConcurrentPerModel is stated as an object: the map is removed — the cap "
+        "is one uniform whole number (maxConcurrentPerModel: <n>) and every model "
+        "name gets its own dynamically created bucket with it; state the integer"
+    )
+
+for name in ("maxConcurrent", "requestsPerMinute", "slotTtlSecs", "maxConcurrentPerModel"):
     if name in data and not positive_int(data[name]):
         refuse("%s must be a whole number >= 1, got %s" % (name, json.dumps(data[name])))
 
-if "maxConcurrentPerModel" in data:
-    per_model = data["maxConcurrentPerModel"]
-    if not isinstance(per_model, dict):
-        refuse(
-            "maxConcurrentPerModel must be a JSON object of model -> whole number >= 1, got %s"
-            % json.dumps(per_model)
-        )
-    for model, value in per_model.items():
-        if not positive_int(value):
-            refuse(
-                "maxConcurrentPerModel[%s] must be a whole number >= 1, got %s"
-                % (json.dumps(model), json.dumps(value))
-            )
-    whole = data.get("maxConcurrent")
-    if positive_int(whole):
-        for model, value in per_model.items():
-            if value > whole:
-                refuse(
-                    "maxConcurrentPerModel[%s] is %d, above maxConcurrent %d"
-                    % (json.dumps(model), value, whole)
-                )
-        total = sum(per_model.values())
-        if total > whole:
-            refuse("per-model concurrency sums to %d, above maxConcurrent %d" % (total, whole))
+whole = data.get("maxConcurrent")
+per_model = data.get("maxConcurrentPerModel")
+if positive_int(whole) and positive_int(per_model) and per_model > whole:
+    refuse("maxConcurrentPerModel %d is above maxConcurrent %d" % (per_model, whole))
 ' "$1"
 }
 

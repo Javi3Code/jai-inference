@@ -764,7 +764,7 @@ func TestCapabilityFlagsNameTheMeteredDimensions(t *testing.T) {
 		MaxConcurrent:         ptrInt(5),
 		RequestsPerMinute:     ptrInt(60),
 		SlotTTLSecs:           ptrInt(300),
-		MaxConcurrentPerModel: map[string]int{"glm5.3": 2},
+		MaxConcurrentPerModel: ptrInt(2),
 	}
 	for name, want := range stated.Capabilities() {
 		if !want {
@@ -1334,10 +1334,10 @@ func TestInvalidOverrideStopsStartup(t *testing.T) {
 			`unknown field "maxConcurrency"`,
 		},
 		{
-			"a per-model sum above the gates whole",
-			`{"maxConcurrent":2,"maxConcurrentPerModel":{"glm5.3":2}}`,
-			`{"maxConcurrentPerModel":{"glm5.3":5}}`,
-			"sums to 5, above maxConcurrent 2",
+			"a per-model cap above the gates whole",
+			`{"maxConcurrent":2,"maxConcurrentPerModel":2}`,
+			`{"maxConcurrentPerModel":5}`,
+			"above maxConcurrent 2",
 		},
 		{
 			"an array instead of a limits object",
@@ -1375,13 +1375,13 @@ func TestInvalidOverrideStopsStartup(t *testing.T) {
 	})
 }
 
-// TestOverrideKeepsTheGatesModelSpecificLimits: an override states the RPM and
-// says nothing about the per-model map, so the gate's two-slot glm5.3 pool must
-// still be the wall. Losing it would silently widen a limit the manifest stated.
-func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
+// TestOverrideKeepsTheGatesModelSpecificCap: an override states the RPM and
+// says nothing about the per-model cap, so the gate's two-slot cap must still
+// be the wall. Losing it would silently widen a limit the manifest stated.
+func TestOverrideKeepsTheGatesModelSpecificCap(t *testing.T) {
 	upstream := newBlockingUpstream(t)
 	mux := meteringMux(t,
-		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
+		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":2}`),
 		limitsOverrideFile(t, `{"requestsPerMinute":60,"queueWaitMs":0}`),
 		upstream.server)
 
@@ -1393,14 +1393,14 @@ func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
 
 	refused := sendWithin(t, mux)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the gate's two-slot glm5.3 pool must still refuse the third request, got %d and %q", refused.Code, refused.Body.String())
+		t.Fatalf("the gate's two-slot cap must still refuse the third request, got %d and %q", refused.Code, refused.Body.String())
 	}
 	code, message := openAIError(t, refused.Body.Bytes())
 	if code != "concurrency_limit" {
 		t.Fatalf("the refusal must name the concurrency limit, got %q", code)
 	}
 	if !strings.Contains(message, "up to 2 concurrent requests for model glm5.3") {
-		t.Fatalf("the refusal must name the model pool in force, got %q", message)
+		t.Fatalf("the refusal must name the cap in force, got %q", message)
 	}
 
 	upstream.unblock()
@@ -1411,48 +1411,42 @@ func TestOverrideKeepsTheGatesModelSpecificLimits(t *testing.T) {
 	}
 }
 
-// TestOverrideCanExplicitlyReplaceThePerModelLimits: an override that states an
-// empty maxConcurrentPerModel is a deliberate replacement, so the model leaves
-// its named pool and falls to the bounded unlisted share — not the whole global
-// pool. Absent and empty are different statements: the refusal names the
-// unlisted bound, which is what proves the map was cleared (the gate's own pool
-// for glm5.3 was also 2, but it would refuse with the model's name).
-// queueWaitMs 0 keeps the refusal at once — the bounded wait is covered by the
-// slot-queue tests, not here.
-func TestOverrideCanExplicitlyReplaceThePerModelLimits(t *testing.T) {
+// TestOverrideCanExplicitlyReplaceThePerModelCap: an override that states a new
+// maxConcurrentPerModel is a deliberate replacement, so the cap in force becomes
+// the override's — the refusal names the override's cap, which is what proves
+// the gate's cap was replaced (the gate's cap of 2 would have admitted the
+// second request). queueWaitMs 0 keeps the refusal at once — the bounded wait is
+// covered by the slot-queue tests, not here.
+func TestOverrideCanExplicitlyReplaceThePerModelCap(t *testing.T) {
 	upstream := newBlockingUpstream(t)
 	mux := meteringMux(t,
-		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`),
-		limitsOverrideFile(t, `{"maxConcurrentPerModel":{},"queueWaitMs":0}`),
+		artifactWithLimits(t, `{"maxConcurrent":5,"maxConcurrentPerModel":2}`),
+		limitsOverrideFile(t, `{"maxConcurrentPerModel":1,"queueWaitMs":0}`),
 		upstream.server)
 
-	// The unlisted share is min(maxConcurrent 5, default 2) = 2: the first two
-	// requests are admitted and held by the upstream.
-	held := make(chan *httptest.ResponseRecorder, 2)
-	for i := 0; i < 2; i++ {
-		go func() { held <- send(mux) }()
-		upstream.waitArrival(t)
-	}
+	// The override's cap of 1: the first request is admitted and held by the
+	// upstream.
+	held := make(chan *httptest.ResponseRecorder, 1)
+	go func() { held <- send(mux) }()
+	upstream.waitArrival(t)
 
-	// The third finds the share spent and is refused with the unlisted bound's
-	// message — never the model's pool, which the cleared map no longer names.
+	// The second finds the override's cap spent and is refused with the cap's
+	// message — never the gate's cap of 2, which the replacement removed.
 	refused := sendWithin(t, mux)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the third request must be refused by the unlisted share, got %d and %q", refused.Code, refused.Body.String())
+		t.Fatalf("the second request must be refused by the override's cap, got %d and %q", refused.Code, refused.Body.String())
 	}
 	code, message := openAIError(t, refused.Body.Bytes())
 	if code != "concurrency_limit" {
 		t.Fatalf("the refusal must name the concurrency limit, got %q", code)
 	}
-	if !strings.Contains(message, "up to 2 concurrent requests for unlisted models") {
-		t.Fatalf("the refusal must name the unlisted bound, got %q", message)
+	if !strings.Contains(message, "up to 1 concurrent requests for model glm5.3") {
+		t.Fatalf("the refusal must name the override's cap, got %q", message)
 	}
 
 	upstream.unblock()
-	for i := 0; i < 2; i++ {
-		if recorder := <-held; recorder.Code != http.StatusOK {
-			t.Fatalf("admitted request %d must finish, got %d and %q", i+1, recorder.Code, recorder.Body.String())
-		}
+	if recorder := <-held; recorder.Code != http.StatusOK {
+		t.Fatalf("the admitted request must finish, got %d and %q", recorder.Code, recorder.Body.String())
 	}
 }
 

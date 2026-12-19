@@ -148,10 +148,11 @@ func TestASelfProxyIsRejected(t *testing.T) {
 
 // TestLimitsOverrideMergesFieldByField pins the one thing the local override
 // must never do: drop a limit the gate declared. A stated field wins, an
-// omitted field keeps the gate's value, and an explicitly empty per-model map
-// is the only statement that clears it.
+// omitted field keeps the gate's value. The per-model cap is one uniform
+// positive integer like every other number: stating one replaces the gate's,
+// omitting it keeps the gate's — there is no map to clear.
 func TestLimitsOverrideMergesFieldByField(t *testing.T) {
-	gate := Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{"glm5.3": 2}}
+	gate := Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: intPtr(2)}
 
 	cases := []struct {
 		name     string
@@ -166,12 +167,12 @@ func TestLimitsOverrideMergesFieldByField(t *testing.T) {
 		{
 			"one stated field wins and the rest stay",
 			Limits{RequestsPerMinute: intPtr(10)},
-			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(10), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{"glm5.3": 2}},
+			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(10), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: intPtr(2)},
 		},
 		{
-			"an explicit empty map clears the model pools",
-			Limits{MaxConcurrentPerModel: map[string]int{}},
-			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: map[string]int{}},
+			"a stated per-model cap wins",
+			Limits{MaxConcurrentPerModel: intPtr(4)},
+			Limits{MaxConcurrent: intPtr(5), RequestsPerMinute: intPtr(60), SlotTTLSecs: intPtr(300), MaxConcurrentPerModel: intPtr(4)},
 		},
 	}
 	for _, tc := range cases {
@@ -189,13 +190,13 @@ func TestLimitsOverrideMergesFieldByField(t *testing.T) {
 
 // TestLimitsOverrideIsValidatedAgainstTheMergedNumbers: the override is judged
 // by a rendered gate's rules, and it is judged on the numbers that come out of
-// the merge — so shrinking maxConcurrent below a per-model sum the gate already
-// declared is refused, not silently preferred.
+// the merge — so shrinking maxConcurrent below the per-model cap the gate
+// already declared is refused, not silently preferred.
 func TestLimitsOverrideIsValidatedAgainstTheMergedNumbers(t *testing.T) {
-	gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentPerModel: map[string]int{"glm5.3": 4}}
+	gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentPerModel: intPtr(4)}
 	for name, override := range map[string]Limits{
 		"a whole below the gates subdivision": {MaxConcurrent: intPtr(2)},
-		"a pool the whole cannot hold":        {MaxConcurrentPerModel: map[string]int{"glm5.3": 6}},
+		"a cap the whole cannot hold":         {MaxConcurrentPerModel: intPtr(6)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := gate.Override(override, "/tmp/limits.json"); err == nil || !strings.Contains(err.Error(), "/tmp/limits.json") {
@@ -212,7 +213,9 @@ func TestParseLimitsRejectsWhatItCannotHonour(t *testing.T) {
 	cases := map[string]struct{ raw, want string }{
 		"a misspelt limit":  {`{"maxConcurrency":7}`, `unknown field "maxConcurrency"`},
 		"a zero limit":      {`{"maxConcurrent":0}`, "must be >= 1"},
-		"a zero pool":       {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":0}}`, "must be >= 1"},
+		"a zero cap":        {`{"maxConcurrent":5,"maxConcurrentPerModel":0}`, "maxConcurrentPerModel must be >= 1"},
+		"the old map form":  {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3":2}}`, "as an object"},
+		"the removed key":   {`{"maxConcurrent":5,"maxConcurrentUnlisted":2}`, "maxConcurrentUnlisted"},
 		"trailing data":     {`{"maxConcurrent":5}{"maxConcurrent":5}`, "trailing data"},
 		"not an object":     {`null`, "must be a JSON object"},
 		"an empty file":     {"", "must be a JSON object"},
@@ -283,59 +286,44 @@ func TestQueueFieldsAreValidatedAndMerged(t *testing.T) {
 	})
 }
 
-// TestMaxConcurrentUnlistedIsAdditiveAndValidated pins the new additive key of
-// the strict unlisted-model policy (S2a/S4): absent is unstated, a stated value
-// merges field by field like every other number, and a stated value below 1 —
-// including an explicit 0, which would stall every unlisted model — is refused
-// by name. There is no sentinel: 0 is refused, not reinterpreted.
-func TestMaxConcurrentUnlistedIsAdditiveAndValidated(t *testing.T) {
-	t.Run("an explicit zero is refused by name", func(t *testing.T) {
-		_, err := ParseLimits([]byte(`{"maxConcurrent":5,"maxConcurrentUnlisted":0}`), "/tmp/limits.json")
-		if err == nil || !strings.Contains(err.Error(), "maxConcurrentUnlisted must be >= 1") {
-			t.Fatalf("a zero unlisted cap must be refused by name, got %v", err)
-		}
-	})
-	t.Run("a negative value is refused by name", func(t *testing.T) {
-		_, err := ParseLimits([]byte(`{"maxConcurrentUnlisted":-2}`), "/tmp/limits.json")
-		if err == nil || !strings.Contains(err.Error(), "maxConcurrentUnlisted must be >= 1") {
-			t.Fatalf("a negative unlisted cap must be refused by name, got %v", err)
-		}
-	})
-	t.Run("a stated value merges field by field", func(t *testing.T) {
-		gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentUnlisted: intPtr(3)}
-		merged, err := gate.Override(Limits{MaxConcurrentUnlisted: intPtr(1)}, "/tmp/limits.json")
-		if err != nil {
-			t.Fatalf("a valid override must merge: %v", err)
-		}
-		if merged.MaxConcurrentUnlisted == nil || *merged.MaxConcurrentUnlisted != 1 {
-			t.Fatalf("the stated value must win, got %v", merged.MaxConcurrentUnlisted)
-		}
-		if merged.MaxConcurrent == nil || *merged.MaxConcurrent != 5 {
-			t.Fatalf("the omitted field must keep the gate's value, got %v", merged.MaxConcurrent)
-		}
-	})
-	t.Run("an omitted value keeps the gate's", func(t *testing.T) {
-		gate := Limits{MaxConcurrent: intPtr(5), MaxConcurrentUnlisted: intPtr(3)}
-		merged, err := gate.Override(Limits{RequestsPerMinute: intPtr(10)}, "/tmp/limits.json")
-		if err != nil {
-			t.Fatalf("a valid override must merge: %v", err)
-		}
-		if merged.MaxConcurrentUnlisted == nil || *merged.MaxConcurrentUnlisted != 3 {
-			t.Fatalf("the omitted value must keep the gate's, got %v", merged.MaxConcurrentUnlisted)
-		}
-	})
-	t.Run("an artifact stating the key parses", func(t *testing.T) {
+// TestMaxConcurrentUnlistedIsRemovedAndRefusedByName pins S2's removal: with
+// no curated list there is no "unlisted" concept, so a config that still states
+// maxConcurrentUnlisted — any value, in the override file or in a rendered
+// artifact — is refused by name with a message naming the new shape, never
+// silently accepted or ignored.
+func TestMaxConcurrentUnlistedIsRemovedAndRefusedByName(t *testing.T) {
+	for name, raw := range map[string]string{
+		"a zero":   `{"maxConcurrent":5,"maxConcurrentUnlisted":0}`,
+		"a valid":  `{"maxConcurrent":5,"maxConcurrentUnlisted":2}`,
+		"negative": `{"maxConcurrentUnlisted":-2}`,
+		"alone":    `{"maxConcurrentUnlisted":2}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseLimits([]byte(raw), "/tmp/limits.json")
+			if err == nil {
+				t.Fatalf("a stated maxConcurrentUnlisted must be refused: the key is removed")
+			}
+			for _, want := range []string{"maxConcurrentUnlisted", "removed", "maxConcurrentPerModel: <n>"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("the refusal must name %q and the new shape, got %q", want, err.Error())
+				}
+			}
+			if !strings.Contains(err.Error(), "/tmp/limits.json") {
+				t.Fatalf("the refusal must name the override file, got %q", err.Error())
+			}
+		})
+	}
+
+	t.Run("a rendered artifact stating the key is refused too", func(t *testing.T) {
 		gateJSON := `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":7,"maxConcurrentUnlisted":2},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
-		doc, err := Parse(artifact(t, gateJSON))
-		if err != nil {
-			t.Fatalf("a stated maxConcurrentUnlisted must parse: %v", err)
+		_, err := Parse(artifact(t, gateJSON))
+		if err == nil {
+			t.Fatal("an artifact stating maxConcurrentUnlisted must be refused: the key is removed")
 		}
-		gate, err := doc.Enforcing("nan")
-		if err != nil {
-			t.Fatalf("resolve: %v", err)
-		}
-		if gate.Limits.MaxConcurrentUnlisted == nil || *gate.Limits.MaxConcurrentUnlisted != 2 {
-			t.Fatalf("the stated value must survive parsing, got %v", gate.Limits.MaxConcurrentUnlisted)
+		for _, want := range []string{"maxConcurrentUnlisted", "removed", "maxConcurrentPerModel: <n>"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("the refusal must name %q and the new shape, got %q", want, err.Error())
+			}
 		}
 	})
 }
@@ -485,37 +473,6 @@ func TestNormalizeModelNameCacheIsBounded(t *testing.T) {
 	}
 }
 
-// TestPerModelNameCollisionsAreRefused: two distinct keys that normalize to the
-// same model name would have to share one pool, so the map is refused with a
-// named error instead of silently merged — in the override file and in a
-// rendered artifact alike.
-func TestPerModelNameCollisionsAreRefused(t *testing.T) {
-	cases := map[string]struct{ raw, want string }{
-		"a case-insensitive collision": {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"GLM5.3-FLASH":1}}`, "both normalize to"},
-		"a provider-prefix collision":  {`{"maxConcurrent":5,"maxConcurrentPerModel":{"deepseek-v4-flash":2,"nan/deepseek-v4-flash":1}}`, "both normalize to"},
-		"a draft-suffix collision":     {`{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"glm5.3-flash-draft":1}}`, "both normalize to"},
-		"a date-suffix collision":      {`{"maxConcurrent":5,"maxConcurrentPerModel":{"deepseek-v4-pro":2,"deepseek-v4-pro-20250605":1}}`, "both normalize to"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			_, err := ParseLimits([]byte(tc.raw), "/tmp/limits.json")
-			if err == nil {
-				t.Fatalf("%s must be rejected", name)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("the refusal must name the collision (%q), got %q", tc.want, err.Error())
-			}
-		})
-	}
-
-	t.Run("a rendered artifact is refused too", func(t *testing.T) {
-		gateJSON := `{"id":"nan-limit","kind":"rate-limit","upstream":"nan","upstreamBaseUrl":"https://api.nan.builders/v1","proxy":{"id":"nan-proxy","baseUrl":"http://127.0.0.1:8083/v1"},"limits":{"maxConcurrent":5,"maxConcurrentPerModel":{"glm5.3-flash":2,"GLM5.3-FLASH":1}},"provider":{"id":"nan","baseUrl":"https://api.nan.builders/v1","models":["glm5.3"]}}`
-		if _, err := Parse(artifact(t, gateJSON)); err == nil || !strings.Contains(err.Error(), "both normalize to") {
-			t.Fatalf("a rendered artifact with colliding keys must be refused, got %v", err)
-		}
-	})
-}
-
 // TestIsRateLimitKind: the startup guard (T2) fires on the gate kinds that
 // meter traffic. "rate-limit" is the kind the platform renders; "concurrency"
 // is the same contract under the other name. Anything else — including an
@@ -534,16 +491,12 @@ func TestIsRateLimitKind(t *testing.T) {
 }
 
 // TestLimitsEmpty: Empty reports whether the limits object states nothing at
-// all — the shape the startup guard refuses on a rate-limit gate. Every
-// stated field, including the queue dimensions and an empty-but-present
-// per-model map's absence, makes the object non-empty; the zero value and an
-// explicitly empty per-model map are empty.
+// all — the shape the startup guard refuses on a rate-limit gate. Every stated
+// field, including the queue dimensions, makes the object non-empty; the zero
+// value is empty.
 func TestLimitsEmpty(t *testing.T) {
 	if !(Limits{}).Empty() {
 		t.Error("the zero Limits must be empty")
-	}
-	if !(Limits{MaxConcurrentPerModel: map[string]int{}}).Empty() {
-		t.Error("an empty per-model map states nothing: the limits are still empty")
 	}
 	one := 1
 	zero := 0
@@ -553,8 +506,7 @@ func TestLimitsEmpty(t *testing.T) {
 		"slotTtlSecs":           func() Limits { return Limits{SlotTTLSecs: &one} },
 		"queueWaitMs":           func() Limits { return Limits{QueueWaitMs: &zero} },
 		"maxQueued":             func() Limits { return Limits{MaxQueued: &zero} },
-		"maxConcurrentUnlisted": func() Limits { return Limits{MaxConcurrentUnlisted: &one} },
-		"maxConcurrentPerModel": func() Limits { return Limits{MaxConcurrentPerModel: map[string]int{"glm5.3": one}} },
+		"maxConcurrentPerModel": func() Limits { return Limits{MaxConcurrentPerModel: &one} },
 	}
 	for name, build := range cases {
 		if build().Empty() {
@@ -597,7 +549,7 @@ func TestUnmeteredRefusalNeverRefusesADisabledGate(t *testing.T) {
 		for name, limits := range map[string]Limits{
 			"empty":    {},
 			"stated":   {MaxConcurrent: intPtr(5)},
-			"zero cap": {MaxConcurrentUnlisted: intPtr(0)},
+			"zero cap": {MaxConcurrentPerModel: intPtr(0)},
 		} {
 			gate := Gate{ID: "nan-limit", Kind: kind, Enforced: &disabled, Limits: limits}
 			if err := UnmeteredRefusal(gate, false); err != nil {

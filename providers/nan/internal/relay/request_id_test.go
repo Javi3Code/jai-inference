@@ -399,12 +399,12 @@ func TestRefusalRecordCarriesTheRequestedModel(t *testing.T) {
 	barrier := newSlotBarrier(t)
 	one := 1
 	waitMs := 200
-	// A per-model map is in force, so the admission path peeks the body: the
+	// A per-model cap is in force, so the admission path peeks the body: the
 	// refusal record must carry the model it read.
 	gate := enforcing(gates.Limits{
 		MaxConcurrent:         &one,
 		QueueWaitMs:           &waitMs,
-		MaxConcurrentPerModel: map[string]int{"gemma4": 1},
+		MaxConcurrentPerModel: &one,
 	})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) {

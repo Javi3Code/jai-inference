@@ -12,13 +12,14 @@ import (
 )
 
 // The invariant these tests pin: maxConcurrent is a hard bound on what the relay
-// forwards upstream, and the per-model map is a CAP on the models it names, not
-// a reservation. A request for a named model holds one token of its own pool AND
-// one global queue token; a request for any other model — an unlisted one —
-// holds the global queue token AND spends the bounded unlisted share
-// (maxConcurrentUnlisted, default min(maxConcurrent, 2)), so a burst of
-// unlisted traffic can never occupy global capacity a named model needs. The
-// global queue stays the hard total: in flight never exceeds maxConcurrent.
+// forwards upstream, and the uniform per-model cap (maxConcurrentPerModel, one
+// positive integer) is a CAP on every model name a request names, never a
+// reservation and never extra capacity on top of the whole: a request naming a
+// model holds one token of that model's dynamically created bucket AND one
+// global queue token, so a burst of one model can never occupy global capacity
+// another model needs. The global queue stays the hard total: in flight never
+// exceeds maxConcurrent. A request naming no model is bounded by the global cap
+// only.
 //
 // Every observation here is an event, never a duration: a request that reached
 // the test upstream is a request the relay is forwarding, so counting arrivals
@@ -237,22 +238,16 @@ func runConcurrent(t *testing.T, server *Server, barrier *concurrencyBarrier, bo
 	return int(arrived - baseline), statuses
 }
 
-// livePerModel is the per-model map in force on the running relay: the values sum
-// to exactly maxConcurrent 7, which caps the three named models; every unlisted
-// model falls to its bounded unlisted share, not the whole global pool.
-func livePerModel() map[string]int {
-	return map[string]int{"glm5.3-flash": 3, "mimo-v2.6-flash": 2, "deepseek-v4-flash": 2}
-}
-
-// TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest is S7's first case
-// under the strict policy (S2a): 8 concurrent requests to an unlisted model
-// admit exactly the stated default share (2) and refuse the rest — an unlisted
-// burst never fills the whole global pool. The global tokens the share left are
-// still there for named traffic, proven below.
-func TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest(t *testing.T) {
+// TestUniformCapBoundsEachNamedModelAndRefusesTheRest is S2's core case: with
+// the uniform per-model cap 2 and maxConcurrent 7, eight concurrent requests
+// naming one model admit exactly the cap (2) and refuse the rest — a burst of
+// one model never fills the whole global pool, and the refusal names the
+// model's own bucket, not the global bound.
+func TestUniformCapBoundsEachNamedModelAndRefusesTheRest(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 8)
 	seven := 7
-	server := serverWith(t, barrier.server, enforcing(gates.Limits{MaxConcurrent: &seven, QueueWaitMs: ptr(0)}), nil)
+	two := 2
+	server := serverWith(t, barrier.server, enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)}), nil)
 
 	bodies := make([]string, 8)
 	for i := range bodies {
@@ -261,10 +256,10 @@ func TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest(t *testing.T) {
 	admitted, refused := runConcurrent(t, server, barrier, bodies)
 
 	if admitted != 2 {
-		t.Fatalf("eight concurrent requests against the unlisted share 2 must forward exactly 2, got %d", admitted)
+		t.Fatalf("eight concurrent requests against the uniform cap 2 must forward exactly 2, got %d", admitted)
 	}
 	if len(refused) != 6 {
-		t.Fatalf("the six requests above the unlisted share must be refused, got %v", refused)
+		t.Fatalf("the six requests above the cap must be refused, got %v", refused)
 	}
 	for _, code := range refused {
 		if code != http.StatusTooManyRequests {
@@ -272,30 +267,32 @@ func TestUnlistedModelAdmitsExactlyItsShareAndRefusesTheRest(t *testing.T) {
 		}
 	}
 	if peak := barrier.heldPeak(); peak != 2 {
-		t.Fatalf("the relay forwarded %d requests upstream at once, want the share 2", peak)
+		t.Fatalf("the relay forwarded %d requests upstream at once, want the cap 2", peak)
 	}
 	if busy := server.Metrics.RejectedBusy.Load(); busy != 6 {
 		t.Fatalf("the refusals must be counted once each as concurrency refusals, got %d", busy)
 	}
 }
 
-// TestUnlistedModelRunsWhilePerModelMapSumsToMaxConcurrent is S13 and S15: the
-// exact case the user hit in production. With maxConcurrent 7 and a map summing
-// to 7 (3+2+2), a model absent from the map is limited by the global queue only
-// and runs whenever a global token is free — it is never refused for lack of a
-// reserved share, because there is no reserved share.
-func TestUnlistedModelRunsWhilePerModelMapSumsToMaxConcurrent(t *testing.T) {
+// TestIndependentModelBucketsEachRunUnderTheirOwnCap is S2's dynamic-bucket
+// case: two arbitrary model names each get the uniform cap in an independent
+// bucket — four requests across the two buckets (two each, under the cap) are
+// all admitted while the global queue has room, and no refusal is recorded.
+func TestIndependentModelBucketsEachRunUnderTheirOwnCap(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 0)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: livePerModel()})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: &two})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 
-	expectAdmitted(t, server, `{"model":"gemma4"}`)
-	expectAdmitted(t, server, `{"model":"qwen4"}`)
+	expectAdmitted(t, server, `{"model":"alpha-model"}`)
+	expectAdmitted(t, server, `{"model":"alpha-model"}`)
+	expectAdmitted(t, server, `{"model":"beta-model"}`)
+	expectAdmitted(t, server, `{"model":"beta-model"}`)
 
 	if busy := server.Metrics.RejectedBusy.Load(); busy != 0 {
-		t.Fatalf("an unlisted model must not be refused while the global queue is empty, %d refusals", busy)
+		t.Fatalf("two buckets under the uniform cap must not be refused while the global queue is empty, %d refusals", busy)
 	}
 	for _, record := range readLog(t, path) {
 		if strings.HasPrefix(record.Rejected, "concurrency") {
@@ -307,52 +304,51 @@ func TestUnlistedModelRunsWhilePerModelMapSumsToMaxConcurrent(t *testing.T) {
 	}
 }
 
-// TestUnlistedTrafficSharesTheGlobalQueueWithNamedModels is S13 and S14: with
-// the live map summing to maxConcurrent, unlisted traffic spends the same global
-// queue as the named pools, and the queue stays the single hard bound: six named
-// requests plus one unlisted fill the 7 tokens, and the next unlisted request is
-// refused by the global bound.
-func TestUnlistedTrafficSharesTheGlobalQueueWithNamedModels(t *testing.T) {
+// TestGlobalQueueStaysTheHardBoundAcrossModelBuckets is S13 and S14: every
+// model bucket spends the same global queue, and the queue stays the single
+// hard bound: six requests across three buckets plus one more fill the 7
+// global tokens, and the next request — any model, every bucket under its cap —
+// is refused by the global bound.
+func TestGlobalQueueStaysTheHardBoundAcrossModelBuckets(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 8)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: livePerModel(), QueueWaitMs: ptr(0)})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	for i := 0; i < 3; i++ {
-		hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
+	for i := 0; i < 2; i++ {
+		hold(t, server, barrier, `{"model":"alpha-model"}`)
 	}
 	for i := 0; i < 2; i++ {
-		hold(t, server, barrier, `{"model":"mimo-v2.6-flash"}`)
+		hold(t, server, barrier, `{"model":"beta-model"}`)
 	}
-	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`)
-	hold(t, server, barrier, `{"model":"gemma4"}`) // the seventh global token
+	for i := 0; i < 2; i++ {
+		hold(t, server, barrier, `{"model":"gamma-model"}`)
+	}
+	hold(t, server, barrier, `{"model":"delta-model"}`) // the seventh global token
 
-	refused := expectRefused(t, server, barrier, `{"model":"qwen4"}`)
+	refused := expectRefused(t, server, barrier, `{"model":"epsilon-model"}`)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the global queue is full, the next unlisted request must be refused with 429, got %d", refused.Code)
+		t.Fatalf("the global queue is full, the next request must be refused with 429, got %d", refused.Code)
 	}
 	if !strings.Contains(refused.Body.String(), "up to 7 requests may run at once") {
 		t.Fatalf("the refusal must name the global bound, got %s", refused.Body.String())
-	}
-	for _, wording := range []string{"unreserved", "reserved", "share"} {
-		if strings.Contains(refused.Body.String(), wording) {
-			t.Fatalf("a refusal must not mention a %q that does not exist, got %s", wording, refused.Body.String())
-		}
 	}
 	if peak := barrier.heldPeak(); peak != 7 {
 		t.Fatalf("the relay forwarded %d requests upstream at once, want 7", peak)
 	}
 }
 
-// TestGlobalBoundHoldsUnderMixedTraffic is S14: named and unlisted traffic
-// together never forward more than maxConcurrent requests at once. Three named
-// requests hold their pools as well as global tokens; the remaining two of the
-// five global tokens go to whichever other traffic arrives, so 7 requests admit
+// TestGlobalBoundHoldsUnderMixedTraffic is S14: traffic across model buckets
+// never forwards more than maxConcurrent requests at once. Two requests hold
+// the glm5.3 bucket as well as global tokens; the remaining three of the five
+// global tokens go to whichever other traffic arrives, so 7 requests admit
 // exactly 5 and refuse 2.
 func TestGlobalBoundHoldsUnderMixedTraffic(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 7)
 	five := 5
-	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 2, "mimo-v2.6-flash": 1}, QueueWaitMs: ptr(0)})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	bodies := []string{
@@ -382,16 +378,16 @@ func TestGlobalBoundHoldsUnderMixedTraffic(t *testing.T) {
 	}
 }
 
-// TestUnlistedBurstIsBoundedByItsShareNotTheGlobalGate is S13 under the strict
-// policy (S2a): an unlisted burst is capped by the unlisted share, not by
-// maxConcurrent alone. With maxConcurrent 4 and a named model capped at 3,
-// five concurrent unlisted requests admit 2 (the stated default share) and
-// refuse 3: the map reserves nothing away from them, but neither does the
-// global pool fall to them.
-func TestUnlistedBurstIsBoundedByItsShareNotTheGlobalGate(t *testing.T) {
+// TestUniformCapBoundsABurstToOneModel is S13 under the uniform cap: a burst of
+// one model is capped by the cap, not by maxConcurrent alone. With
+// maxConcurrent 4 and the uniform cap 2, five concurrent requests naming one
+// model admit 2 and refuse 3: the cap reserves nothing away from other models,
+// but the global pool does not fall to one model's burst either.
+func TestUniformCapBoundsABurstToOneModel(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 5)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	bodies := make([]string, 5)
@@ -401,23 +397,24 @@ func TestUnlistedBurstIsBoundedByItsShareNotTheGlobalGate(t *testing.T) {
 	admitted, refused := runConcurrent(t, server, barrier, bodies)
 
 	if admitted != 2 {
-		t.Fatalf("unlisted traffic is bounded by the unlisted share 2, forwarded %d at once", admitted)
+		t.Fatalf("traffic for one model is bounded by the uniform cap 2, forwarded %d at once", admitted)
 	}
 	if len(refused) != 3 || refused[0] != http.StatusTooManyRequests {
-		t.Fatalf("the three requests above the share must be refused with 429, got %v", refused)
+		t.Fatalf("the three requests above the cap must be refused with 429, got %v", refused)
 	}
 	if peak := barrier.heldPeak(); peak != 2 {
-		t.Fatalf("the relay forwarded %d unlisted requests upstream at once, want 2", peak)
+		t.Fatalf("the relay forwarded %d requests for one model upstream at once, want 2", peak)
 	}
 }
 
 // TestPerModelCapRefusesWhileGlobalTokensRemain is S13-S15's named-model case: a
-// named model's own cap still holds and refuses for itself, saying that model's
-// pool, while the global pool has room for other models and unlisted traffic.
+// model's own bucket still holds and refuses for itself, saying that model's
+// cap, while the global pool has room for other models and their traffic.
 func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 5)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
+	three := 3
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: &three, QueueWaitMs: ptr(0)})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 
@@ -432,7 +429,7 @@ func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 	if !strings.Contains(refusal.Body.String(), "up to 3 concurrent requests for model glm5.3-flash") {
 		t.Fatalf("the refusal must name the model's own bound, got %s", refusal.Body.String())
 	}
-	for _, wording := range []string{"unreserved", "reserved", "share"} {
+	for _, wording := range []string{"unreserved", "reserved", "share", "unlisted"} {
 		if strings.Contains(refusal.Body.String(), wording) {
 			t.Fatalf("a refusal must not mention a %q that does not exist, got %s", wording, refusal.Body.String())
 		}
@@ -458,19 +455,19 @@ func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 	}
 }
 
-// TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound is S16: a burst of
-// unlisted traffic can occupy global capacity a named model needs, and when it
-// does the refusal says the global bound refused it, not the model's own pool —
-// in the body and in telemetry. The model token taken before the queue refusal
-// is handed back, so nothing leaks.
+// TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound is S16: a burst of other
+// traffic can occupy global capacity a model needs, and when it does the refusal
+// says the global bound refused it, not the model's own bucket — in the body and
+// in telemetry. The bucket token taken before the queue refusal is handed back,
+// so nothing leaks.
 func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 4)
 	three := 3
-	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 3}, QueueWaitMs: ptr(0)})
+	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: &three, QueueWaitMs: ptr(0)})
 	logger, path := logIn(t)
 	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
 
-	// Unlisted traffic fills the whole global queue; the named pool is untouched.
+	// Other traffic fills the whole global queue; the named bucket is untouched.
 	hold(t, server, barrier, `{"model":"gemma4"}`)
 	hold(t, server, barrier, `{"model":"qwen4"}`)
 	hold(t, server, barrier, `{"model":"unlisted-c"}`)
@@ -482,9 +479,9 @@ func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 	if !strings.Contains(refusal.Body.String(), "up to 3 requests may run at once") {
 		t.Fatalf("the refusal must name the global bound, got %s", refusal.Body.String())
 	}
-	for _, wording := range []string{"glm5.3-flash", "pool", "share"} {
+	for _, wording := range []string{"glm5.3-flash", "pool", "share", "unlisted"} {
 		if strings.Contains(refusal.Body.String(), wording) {
-			t.Fatalf("a global-bound refusal must not blame the model's pool (%q), got %s", wording, refusal.Body.String())
+			t.Fatalf("a global-bound refusal must not blame the model's bucket (%q), got %s", wording, refusal.Body.String())
 		}
 	}
 	if held := server.modelInFlight("glm5.3-flash"); held != 0 {
@@ -511,37 +508,38 @@ func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 	}
 }
 
-// TestModelPoolRefusalSpendsNoGlobalToken is the R3 ordering rule: a request
-// refused by its own pool must spend no global token, so the global capacity
+// TestModelBucketRefusalSpendsNoGlobalToken is the R3 ordering rule: a request
+// refused by its own bucket must spend no global token, so the global capacity
 // stays exactly where it was for everyone else.
-func TestModelPoolRefusalSpendsNoGlobalToken(t *testing.T) {
+func TestModelBucketRefusalSpendsNoGlobalToken(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 4)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, QueueWaitMs: ptr(0)})
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	hold(t, server, barrier, `{"model":"glm5.3-flash"}`) // model 1/1, global 1/4
+	hold(t, server, barrier, `{"model":"glm5.3-flash"}`) // bucket 1/1, global 1/4
 
-	// Refused by its own pool; this must cost no global token.
+	// Refused by its own bucket; this must cost no global token.
 	capped := expectRefused(t, server, barrier, `{"model":"glm5.3-flash"}`)
 	if capped.Code != http.StatusTooManyRequests {
-		t.Fatalf("the model's own pool is spent, got %d", capped.Code)
+		t.Fatalf("the model's own bucket is spent, got %d", capped.Code)
 	}
 	if held := server.globalInFlight(); held != 1 {
-		t.Fatalf("the model-pool refusal spent a global token: %d are held, want 1", held)
+		t.Fatalf("the bucket refusal spent a global token: %d are held, want 1", held)
 	}
 
-	// All three remaining global tokens are still there for unlisted models.
+	// All three remaining global tokens are still there for other models.
 	hold(t, server, barrier, `{"model":"unlisted-a"}`)
 	hold(t, server, barrier, `{"model":"unlisted-b"}`)
 	hold(t, server, barrier, `{"model":"unlisted-c"}`)
 
 	spent := expectRefused(t, server, barrier, `{"model":"unlisted-d"}`)
 	if spent.Code != http.StatusTooManyRequests {
-		t.Fatalf("the fourth unlisted request exceeds the global bound, got %d", spent.Code)
+		t.Fatalf("the fourth request exceeds the global bound, got %d", spent.Code)
 	}
 	if !strings.Contains(spent.Body.String(), "up to 4 requests may run at once") {
-		t.Fatalf("the fourth unlisted request must be refused by the global bound, got %s", spent.Body.String())
+		t.Fatalf("the fourth request must be refused by the global bound, got %s", spent.Body.String())
 	}
 	if peak := barrier.heldPeak(); peak != 4 {
 		t.Fatalf("the relay forwarded %d requests upstream at once, want 4", peak)
@@ -549,15 +547,16 @@ func TestModelPoolRefusalSpendsNoGlobalToken(t *testing.T) {
 }
 
 // TestReleasedCapacityIsReusable is S7's reuse case: finishing a request returns
-// every token it held — the model pool and the global queue for a named model,
-// the global queue alone for an unlisted one.
+// every token it held — the model bucket and the global queue for a named model,
+// the global queue alone for a request naming no model.
 func TestReleasedCapacityIsReusable(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 2)
 	two := 2
-	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}})
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: &one})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	named := hold(t, server, barrier, `{"model":"glm5.3-flash"}`) // model token + global token
+	named := hold(t, server, barrier, `{"model":"glm5.3-flash"}`) // bucket token + global token
 	unlisted := hold(t, server, barrier, `{"model":"gemma4"}`)    // the second global token
 	barrier.unblock()
 	<-named
@@ -579,14 +578,15 @@ func TestReleasedCapacityIsReusable(t *testing.T) {
 	}
 }
 
-// TestTtlExpiryReturnsCapacityForNamedAndUnlistedRequests is S4 and S7's TTL
-// case: an expired lease returns every token of a hung request — the global
-// token and the model token for a named one, the global token for an unlisted
-// one — and the hung request's own release later returns nothing more.
-func TestTtlExpiryReturnsCapacityForNamedAndUnlistedRequests(t *testing.T) {
+// TestTtlExpiryReturnsCapacityForNamedRequests is S4 and S7's TTL case: an
+// expired lease returns every token of a hung request — the global token and the
+// bucket token for a named one — and the hung request's own release later
+// returns nothing more.
+func TestTtlExpiryReturnsCapacityForNamedRequests(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 2)
 	two := 2
-	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, SlotTTLSecs: ptr(1)})
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: &one, SlotTTLSecs: ptr(1)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	leases := make(chan func(), 4)
@@ -607,7 +607,7 @@ func TestTtlExpiryReturnsCapacityForNamedAndUnlistedRequests(t *testing.T) {
 		t.Fatalf("%d global tokens are held by the two hung requests, want 2", held)
 	}
 	if held := server.modelInFlight("glm5.3-flash"); held != 1 {
-		t.Fatalf("%d model tokens are held by the named hung request, want 1", held)
+		t.Fatalf("%d bucket tokens are held by the named hung request, want 1", held)
 	}
 
 	// The TTL is what returns the capacity; a second expiry is idempotent.
@@ -620,11 +620,11 @@ func TestTtlExpiryReturnsCapacityForNamedAndUnlistedRequests(t *testing.T) {
 		t.Fatalf("%d global tokens are held after the leases expired, want 0", held)
 	}
 	if held := server.modelInFlight("glm5.3-flash"); held != 0 {
-		t.Fatalf("%d model tokens are held after the lease expired, want 0", held)
+		t.Fatalf("%d bucket tokens are held after the lease expired, want 0", held)
 	}
 
 	// The capacity is genuinely usable: the named model runs again and so does
-	// an unlisted one.
+	// the other one.
 	expectAdmitted(t, server, `{"model":"glm5.3-flash"}`)
 	expectAdmitted(t, server, `{"model":"gemma4"}`)
 
@@ -637,25 +637,27 @@ func TestTtlExpiryReturnsCapacityForNamedAndUnlistedRequests(t *testing.T) {
 		t.Fatalf("%d global tokens leaked or over-returned after the hung requests finished, want 0", held)
 	}
 	if held := server.modelInFlight("glm5.3-flash"); held != 0 {
-		t.Fatalf("%d model tokens leaked or over-returned after the hung requests finished, want 0", held)
+		t.Fatalf("%d bucket tokens leaked or over-returned after the hung requests finished, want 0", held)
 	}
 	if busy := server.Metrics.RejectedBusy.Load(); busy != 0 {
 		t.Fatalf("no request must be refused once the leases expired, %d were", busy)
 	}
 }
 
-// TestModelPoolRefusalReturnsNoTokenOnQueueRefusal is the ordering rule's other
-// half: a named request refused by the shared queue must hand back the model
+// TestModelBucketRefusalReturnsNoTokenOnQueueRefusal is the ordering rule's other
+// half: a named request refused by the shared queue must hand back the bucket
 // token it already holds, so the refusal leaks nothing. The global queue is the
-// hard bound, so a spent queue can refuse a named model whose own pool has room.
-func TestModelPoolRefusalReturnsNoTokenOnQueueRefusal(t *testing.T) {
+// hard bound, so a spent queue can refuse a named model whose own bucket has
+// room.
+func TestModelBucketRefusalReturnsNoTokenOnQueueRefusal(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 0)
 	two := 2
-	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}})
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: &one})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	// Fill the physical queue to its bound, as two in-flight requests would,
-	// leaving every per-model pool untouched.
+	// leaving every per-model bucket untouched.
 	releaseOne, boundOne, ok := server.acquireSlot("filler-1")
 	if !ok {
 		t.Fatalf("filling the queue with the first request was refused: %+v", boundOne)
@@ -679,22 +681,22 @@ func TestModelPoolRefusalReturnsNoTokenOnQueueRefusal(t *testing.T) {
 		t.Fatalf("the queue refusal must name the whole bound, got %q", bound.message)
 	}
 	if held := server.modelInFlight("glm5.3-flash"); held != 0 {
-		t.Fatalf("the refused request kept %d model tokens, want 0", held)
+		t.Fatalf("the refused request kept %d bucket tokens, want 0", held)
 	}
 
-	// An unlisted request is refused by the same full queue, with the same reason.
-	if _, unlistedBound, ok := server.acquireSlot("gemma4"); ok || unlistedBound.reason != "concurrency" {
-		t.Fatalf("an unlisted request must be refused by the full queue, got ok=%v bound=%+v", ok, unlistedBound)
+	// A request for another model is refused by the same full queue, with the same reason.
+	if _, otherBound, ok := server.acquireSlot("gemma4"); ok || otherBound.reason != "concurrency" {
+		t.Fatalf("another model's request must be refused by the full queue, got ok=%v bound=%+v", ok, otherBound)
 	}
 	releaseOne()
-	release, unlistedBound, ok := server.acquireSlot("gemma4")
+	release, otherBound, ok := server.acquireSlot("gemma4")
 	if !ok {
-		t.Fatalf("an unlisted request must be admitted once a global token is free: %+v", unlistedBound)
+		t.Fatalf("a request for another model must be admitted once a global token is free: %+v", otherBound)
 	}
 	release()
 	releaseTwo()
 	if held := server.modelInFlight("glm5.3-flash"); held != 0 {
-		t.Fatalf("the model pool holds %d tokens, want 0", held)
+		t.Fatalf("the bucket holds %d tokens, want 0", held)
 	}
 }
 
@@ -734,4 +736,112 @@ func TestConcurrencyRefusalRefusesAtOnceAndSpendsNoRateBudget(t *testing.T) {
 			t.Fatalf("a concurrency refusal must not be reported as a rate refusal: %+v", record)
 		}
 	}
+}
+
+// TestNoModelRequestIsGlobalOnly pins S2's no-model case: a request that names
+// no model is bounded by the global cap alone. With a per-model cap in force, a
+// model's bucket can be full and still refuse a named request, while requests
+// naming no model never meet the per-model bound — they pass the global queue
+// only, and the global queue is the bound that refuses them when it is full.
+func TestNoModelRequestIsGlobalOnly(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 4)
+	three := 3
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	// The model's bucket holds its one token; a second named request is refused
+	// by the model's own bound.
+	hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
+	modelRefused := expectRefused(t, server, barrier, `{"model":"glm5.3-flash"}`)
+	if modelRefused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the model's bucket is full, the second named request must be refused, got %d", modelRefused.Code)
+	}
+	if !strings.Contains(modelRefused.Body.String(), "up to 1 concurrent requests for model glm5.3-flash") {
+		t.Fatalf("the refusal must name the model's bucket, got %s", modelRefused.Body.String())
+	}
+
+	// Requests naming no model are global-only: two more fill the global queue
+	// to its bound of 3, and the fourth is refused by the global bound.
+	hold(t, server, barrier, `{}`)
+	hold(t, server, barrier, `{}`)
+	globalRefused := expectRefused(t, server, barrier, `{}`)
+	if globalRefused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the global queue is full, the no-model request must be refused, got %d", globalRefused.Code)
+	}
+	if !strings.Contains(globalRefused.Body.String(), "up to 3 requests may run at once") {
+		t.Fatalf("the no-model refusal must name the global bound, got %s", globalRefused.Body.String())
+	}
+	if strings.Contains(globalRefused.Body.String(), "concurrent requests for model") {
+		t.Fatalf("a no-model request must never be refused by a model's bucket, got %s", globalRefused.Body.String())
+	}
+	barrier.unblock()
+}
+
+// TestUnstatedPerModelCapLeavesEveryModelGlobalOnly pins S2's unstated case:
+// with no maxConcurrentPerModel stated there is no per-model cap at all, so
+// every model — however hot — is bounded by the global queue alone.
+func TestUnstatedPerModelCapLeavesEveryModelGlobalOnly(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 3)
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, QueueWaitMs: ptr(0)})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	// The same model three times: the first two are admitted (the global queue
+	// has room and there is no per-model bound), the third is refused by the
+	// global bound, never by a per-model bound.
+	hold(t, server, barrier, `{"model":"hot-model"}`)
+	hold(t, server, barrier, `{"model":"hot-model"}`)
+	refused := expectRefused(t, server, barrier, `{"model":"hot-model"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the global queue is full, the third request must be refused, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 2 requests may run at once") {
+		t.Fatalf("the refusal must name the global bound, got %s", refused.Body.String())
+	}
+	if strings.Contains(refused.Body.String(), "concurrent requests for model") {
+		t.Fatalf("an unstated per-model cap must not invent a per-model bound, got %s", refused.Body.String())
+	}
+	barrier.unblock()
+}
+
+// TestPerModelRefusalReasonNamesTheNormalizedModel pins S2's refusal shape: the
+// usage-log reason is concurrency:<normalized model> — the model the request
+// named, normalized — and the message names the uniform cap and that model. An
+// alias and a suffixed name naming the same bucket refuse with the normalized
+// name, never the spelling the request carried.
+func TestPerModelRefusalReasonNamesTheNormalizedModel(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 1)
+	three := 3
+	one := 1
+	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
+	logger, path := logIn(t)
+	server := serverWith(t, barrier.server, gate, func(cfg *Config) { cfg.Usage = logger })
+
+	hold(t, server, barrier, `{"model":"DeepSeek-V4-Flash"}`)
+
+	refused := expectRefused(t, server, barrier, `{"model":"deepseek-v4-flash-draft"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the bucket is full, the alias request must be refused, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash") {
+		t.Fatalf("the message must name the uniform cap and the normalized model, got %s", refused.Body.String())
+	}
+	if strings.Contains(refused.Body.String(), "DeepSeek-V4-Flash") || strings.Contains(refused.Body.String(), "-draft") {
+		t.Fatalf("the refusal must name the normalized model, never the request's spelling, got %s", refused.Body.String())
+	}
+
+	found := false
+	for _, record := range readLog(t, path) {
+		if record.Rejected == "concurrency:deepseek-v4-flash" {
+			found = true
+			if record.Status != http.StatusTooManyRequests {
+				t.Fatalf("the per-model refusal carries status %d, want 429", record.Status)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the refusal must be recorded as concurrency:<normalized model>")
+	}
+	barrier.unblock()
 }

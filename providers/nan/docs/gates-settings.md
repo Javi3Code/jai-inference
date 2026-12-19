@@ -34,54 +34,46 @@ Replace the empty `"limits": {}` of the `nan-limit` gate with:
   "slotTtlSecs": 600,
   "queueWaitMs": 30000,
   "maxQueued": 32,
-  "maxConcurrentPerModel": {
-    "glm5.3-flash": 3,
-    "mimo-v2.6-flash": 2,
-    "deepseek-v4-flash": 2
-  }
+  "maxConcurrentPerModel": 4
 }
 ```
 
 Constraint from `internal/gates/gates.go` (`Limits.validate`): a
-`maxConcurrentPerModel` map may only subdivide a stated `maxConcurrent` —
-`maxConcurrent` must be present, every value must be >= 1, and the values must
-not sum above `maxConcurrent`. `Parse` rejects the gate otherwise
-("per-model concurrency sums to N, above maxConcurrent M"). `queueWaitMs` and
-`maxQueued` are judged on a different rule — >= 0, because 0 is a meaningful
-statement (instant refusal, no queueing) — and a negative value is refused at
-startup and at SIGHUP reload exactly like the other numbers. They are also the
-only fields with relay-side stated defaults (`queueWaitMs` 30000, `maxQueued`
-32, from `relay.DefaultQueueWaitMs`/`relay.DefaultMaxQueued`): an unstated field
-keeps that default, so the block above states them explicitly only to make the
-wait visible. That is why the
-block above fits the declared 7 slots instead of copying the API's per-model
-caps verbatim: the NaN API caps each model individually (7 for the frontier
-flash models, 5 for the others, per the official OpenAPI reference), but copying
-`7` and `5` into one map would sum to 12 and be refused. The map is a **cap on
-the models it names, not a reservation**: a model named in the map holds one
-token of its own pool plus one queue token, while a model absent from it holds
-only a queue token and falls to the shared global pool (`relay.acquireSlot`).
+`maxConcurrentPerModel` is one uniform positive integer applying to every model
+name — `maxConcurrent` must be present, the cap must be >= 1, and it must not
+exceed `maxConcurrent`. `Parse` rejects the gate otherwise (a stated cap above
+`maxConcurrent` is refused by name), and the removed shapes are refused too: a
+stated `maxConcurrentUnlisted` ("the key is removed …") and a
+`maxConcurrentPerModel` object ("stated as an object … the cap is one uniform
+positive integer"). `queueWaitMs` and `maxQueued` are judged on a different rule
+— >= 0, because 0 is a meaningful statement (instant refusal, no queueing) — and
+a negative value is refused at startup and at SIGHUP reload exactly like the
+other numbers. They are also the only fields with relay-side stated defaults
+(`queueWaitMs` 30000, `maxQueued` 32, from
+`relay.DefaultQueueWaitMs`/`relay.DefaultMaxQueued`): an unstated field keeps
+that default, so the block above states them explicitly only to make the wait
+visible. The cap is a **uniform cap on every model name, not a reservation**: a
+request naming a model holds one token of that model's dynamically created bucket
+plus one queue token, while a request naming no model holds only a queue token.
 The global queue is the single hard bound, so the total forwarded at once never
-exceeds `maxConcurrent`, and a refusal names the bound that refused — the model's
-own pool (usage log `rejected: "concurrency:<model>"`) or the global queue
-(`rejected: "concurrency"`). Adjust the map as routing changes, keeping the sum
-within `maxConcurrent`.
+exceeds `maxConcurrent`, and a refusal names the bound that refused — the
+model's bucket (usage log `rejected: "concurrency:<normalized-model>"`) or the
+global queue (`rejected: "concurrency"`). With no `maxConcurrentPerModel` stated,
+every model is bounded by `maxConcurrent` alone.
 
-**The map is configuration, not discovery.** The provider's `/v1/models`
+**The cap is configuration, not discovery.** The provider's `/v1/models`
 response carries no rpm, concurrency or credit field to read a number from, so
-no part of this map can be derived from it: the numbers come from the gate's
-declaration or an operator's `--limits` override, and a change reaches a
-running relay through a restart or a SIGHUP reload.
+the cap cannot be derived from it: the number comes from the gate's declaration
+or an operator's `--limits` override, and a change reaches a running relay
+through a restart or a SIGHUP reload.
 
-**Accepted consequence, stated plainly:** the map reserves nothing, so a burst
-of unlisted traffic can occupy global capacity a named model needs. With the
-block above (sum 7 of 7) an unlisted model runs whenever the global queue has
-room, and up to 7 requests are in flight in total; when unlisted traffic has
-filled those 7, a named model is refused by the global bound and the refusal
-says `up to 7 requests may run at once`, never blaming its own pool. To cap a
-model, name it in the map; on a premium plan (`maxConcurrent` 10) the map can be
-widened accordingly, e.g. `{"glm5.3-flash": 5, "mimo-v2.6-flash": 2,
-"deepseek-v4-flash": 2, "glm5.3": 1}`.
+**Accepted consequence, stated plainly:** the cap reserves nothing, so a burst
+of one model can occupy global capacity another model needs. With the block
+above (cap 4 of 7) a single model can hold at most 4 of the 7 slots, and up to 7
+requests are in flight in total; when the global queue has filled those 7, a
+request for any model is refused by the global bound and the refusal says `up to
+7 requests may run at once`, never blaming its own bucket. On a premium plan
+(`maxConcurrent` 10) the cap can be raised accordingly, e.g. `6`.
 
 ## Why each value
 
@@ -95,13 +87,13 @@ widened accordingly, e.g. `{"glm5.3-flash": 5, "mimo-v2.6-flash": 2,
   depends on the TTL; the TTL only reclaims zombie slots from an upstream that
   never answers. 600 s is comfortably above the longest legitimate generation,
   so it never competes with real work.
-- `maxConcurrentPerModel` — the API meters concurrency per model, so one model
-  can be capped while the global queue still bounds the whole; each named model
-  is capped at its value inside the same 7-slot queue — never a share on top of
-  them — while a model absent from the map falls to the shared global pool and
-  is bounded by `maxConcurrent` alone. The map reserves nothing, so a burst of
-  unlisted traffic can occupy global capacity a named model needs, and a named
-  model refused by the global bound says so.
+- `maxConcurrentPerModel` — the API meters concurrency per model, so a uniform
+  cap keeps one model from taking the whole queue while `maxConcurrent` still
+  bounds the total; every model name is capped at this one value inside the same
+  7-slot queue — never a share on top of it — and a request naming no model is
+  bounded by `maxConcurrent` alone. The cap reserves nothing, so a burst of one
+  model can occupy global capacity another model needs, and a model refused by
+  the global bound says so.
 - `queueWaitMs: 30000` — how long a request that finds its bound full may wait
   for a slot before the relay answers `429 concurrency_limit`. The user-facing
   defect this answers: several Pi clients overlapping on `deepseek-v4-flash`
@@ -112,13 +104,13 @@ widened accordingly, e.g. `{"glm5.3-flash": 5, "mimo-v2.6-flash": 2,
   when the queue is full is refused at once with the same `429` shape. `0`
   means no queueing.
 
-The wait only ever blocks the bounds a request needs — its model's cap when the
-model is listed, and the global cap — and nothing is consumed while waiting: a
-waiter blocked by its own model's cap never blocks a waiter for another model
-whose bounds are satisfiable, admission among satisfiable waiters is in arrival
-order, a client that leaves while queued leaves the queue without leaking a
-slot, a rate token or a count, and the slot TTL applies only to admitted
-requests. Every concurrency refusal — instant, queue-full or expired wait —
+The wait only ever blocks the bounds a request needs — its model's bucket when a
+model was named and a cap is in force, and the global cap — and nothing is
+consumed while waiting: a waiter blocked by its own model's bucket never blocks a
+waiter for another model whose bounds are satisfiable, admission among
+satisfiable waiters is in arrival order, a client that leaves while queued leaves
+the queue without leaking a slot, a rate token or a count, and the slot TTL
+applies only to admitted requests. Every concurrency refusal — instant, queue-full or expired wait —
 carries a `Retry-After` header (whole seconds, at least 1) next to the unchanged
 `429` body, and `/metrics` exposes `nan_proxy_queued_total` for the requests
 that had to wait at least once.
@@ -157,11 +149,7 @@ cat > <limits.json> <<'JSON'
   "maxConcurrent": 7,
   "requestsPerMinute": 60,
   "slotTtlSecs": 600,
-  "maxConcurrentPerModel": {
-    "glm5.3-flash": 3,
-    "mimo-v2.6-flash": 2,
-    "deepseek-v4-flash": 2
-  }
+  "maxConcurrentPerModel": 4
 }
 JSON
 
@@ -176,37 +164,39 @@ What the flag guarantees:
 2. **Field by field, never wholesale.** A field the file states wins; a field it
    omits keeps what the gate declared. That matters for
    `maxConcurrentPerModel`: it survives an override that only states the RPM,
-   and only an explicit `"maxConcurrentPerModel": {}` replaces it with an empty
-   map. Stating the whole block above therefore replaces every dimension, which
-   is what "copy these numbers" should mean.
+   and stating one integer replaces the gate's cap. Stating the whole block above
+   therefore replaces every dimension, which is what "copy these numbers" should
+   mean.
 3. **The gate's rules, on the merged numbers.** Every stated number must be at
-   least 1, every per-model pool at least 1, and the per-model values may not
-   sum above `maxConcurrent`; an override that shrinks `maxConcurrent` below the
-   gate's per-model sum is refused. Unknown fields are refused too, so a
+   least 1, and a stated `maxConcurrentPerModel` may not exceed `maxConcurrent`;
+   an override that shrinks `maxConcurrent` below the gate's cap is refused. The
+   removed shapes are refused by name too: a stated `maxConcurrentUnlisted` and a
+   `maxConcurrentPerModel` object. Unknown fields are refused too, so a
    misspelt `maxConcurrency` stops the process instead of leaving concurrency
    unmetered. Every refusal names the file and the rule.
 4. **Visible at startup.** The gate line keeps the gate's own declaration and a
    second line states what the merge produced, e.g.
 
    ```text
-   nan-proxy: limits override /etc/nan-proxy/limits.json in force: ["maxConcurrent 7","requestsPerMinute 60/min","slotTtl 600s","queueWaitMs 30000ms","maxQueued 32","maxConcurrentPerModel {\"deepseek-v4-flash\":2,\"glm5.3-flash\":3,\"mimo-v2.6-flash\":2}"]
+   nan-proxy: limits override /etc/nan-proxy/limits.json in force: ["maxConcurrent 7","requestsPerMinute 60/min","slotTtl 600s","queueWaitMs 30000ms","maxQueued 32","maxConcurrentPerModel 4"]
    ```
 
    The queue fields are always stated, stated defaults included: a gate that
    states no `queueWaitMs`/`maxQueued` shows `queueWaitMs 30000ms` and
    `maxQueued 32` on both lines, in that fixed order — after `slotTtl`, before
-   the per-model map.
+   the per-model cap. An unstated cap states nothing about the dimension.
 5. **Reloadable on SIGHUP, no restart.** `kill -HUP <pid>` re-reads the same
    source (the `--limits` file merged over the gate declaration captured at
    startup, or the gates artifact when no `--limits` is passed) and validates it
    with the same rules. A valid change applies without dropping the listener or
-   in-flight requests — per-model entries removed become unlisted (shared global
-   queue), entries added start enforcing, and a lowered `maxConcurrent` is never
-   exceeded by a new admission while requests admitted under the old bound
-   finish. An invalid file is refused: the running limits stay in force, one log
-   line names the offending value, and the process keeps serving. One log line
-   per reload states what changed or that nothing changed. SIGTERM and Interrupt
-   keep their existing shutdown behaviour.
+   in-flight requests — a reload that states no `maxConcurrentPerModel` leaves
+   every model bounded by the global queue alone, a reload that states a cap
+   starts enforcing immediately counting requests already in flight, and a
+   lowered `maxConcurrent` is never exceeded by a new admission while requests
+   admitted under the old bound finish. An invalid file is refused: the running
+   limits stay in force, one log line names the offending value, and the process
+   keeps serving. One log line per reload states what changed or that nothing
+   changed. SIGTERM and Interrupt keep their existing shutdown behaviour.
 
 The override replaces nothing else: the gate, its `upstreamBaseUrl` and the
 image budget are unaffected, and no credential or address is needed.
@@ -418,8 +408,8 @@ Where the numbers in this file meet that cadence:
   200. It therefore spends **none** of the caller's per-minute budget and holds
   **no** concurrency slot: at 04:17 it is one request against the vendor that
   this gate never sees, which is why nothing about the schedule needs a number
-  and why it changes no per-model pool — the documented baseline above keeps
-  `deepseek-v4-flash` at 2 and this job neither reads nor rewrites it
+  and why it changes no per-model cap — the documented baseline above keeps one
+  uniform cap and this job neither reads nor rewrites it
 - the relay need not be running for the refresh: a relay that is down does not
   affect it. The endpoint is the destination either way, and a failed, empty or
   malformed discovery never empties the file: `providers.nan.models` keeps

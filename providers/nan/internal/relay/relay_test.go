@@ -1095,21 +1095,21 @@ func TestAMultipartPromptIsNotReadAsACount(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The strict unlisted-model policy (S2a, T1): an unlisted model never falls
-// into an unlimited shared pool. Its in-flight count is capped to a documented
-// share of maxConcurrent — the stated maxConcurrentUnlisted when the limits
-// state one, the stated default (DefaultMaxConcurrentUnlisted) clamped to
-// maxConcurrent when they do not — and the bound is per unlisted model name.
-// The global queue stays the hard total and refuses first when it is full.
+// The uniform per-model cap (S2): one positive integer applies to every model
+// name a request presents, in a bucket created dynamically per normalized model
+// name. Aliases that normalize together share one bucket; a request naming no
+// model is bounded by the global cap only. The global queue stays the hard total
+// and refuses first when it is full.
 
-// TestUnlistedModelIsBoundedByTheStatedDefault pins the strict policy's core:
-// with maxConcurrent 7 and no maxConcurrentUnlisted, an unlisted model's
-// in-flight count is capped at the stated default 2 — not the whole global
-// pool — while a named model keeps running on its own pool.
-func TestUnlistedModelIsBoundedByTheStatedDefault(t *testing.T) {
+// TestUniformCapRefusesTheThirdRequestForOneModel pins the cap's core: with
+// maxConcurrent 7 and the uniform cap 2, a third request for one model is
+// refused by the cap — not the whole global pool — while a second model keeps
+// running in its own bucket.
+func TestUniformCapRefusesTheThirdRequestForOneModel(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 3)
 	seven := 7
-	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": 2}, QueueWaitMs: ptr(0)})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &seven, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
@@ -1117,26 +1117,27 @@ func TestUnlistedModelIsBoundedByTheStatedDefault(t *testing.T) {
 
 	refused := expectRefused(t, server, barrier, `{"model":"deepseek-v4-pro"}`)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the third unlisted request must be refused, got %d", refused.Code)
+		t.Fatalf("the third request for one model must be refused, got %d", refused.Code)
 	}
-	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for unlisted models") {
-		t.Fatalf("the refusal must name the unlisted bound, got %s", refused.Body.String())
+	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for model deepseek-v4-pro") {
+		t.Fatalf("the refusal must name the model's bucket, got %s", refused.Body.String())
 	}
 	if !strings.Contains(refused.Body.String(), "concurrency_limit") {
 		t.Fatalf("the refusal must keep the concurrency_limit code, got %s", refused.Body.String())
 	}
-	// The unlisted bound refused, not the global one: a named model still runs.
+	// The model's bucket refused, not the global one: another model still runs.
 	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`)
 	barrier.unblock()
 }
 
-// TestUnlistedBoundIsPerModelName: the share is per unlisted model name, not
-// one shared pool — a second unlisted model still runs while the first has
-// spent its share.
-func TestUnlistedBoundIsPerModelName(t *testing.T) {
+// TestModelBucketsAreIndependentPerModelName: the cap is per normalized model
+// name, not one shared pool — a second model still runs while the first has
+// spent its bucket.
+func TestModelBucketsAreIndependentPerModelName(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 3)
 	four := 4
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, QueueWaitMs: ptr(0)})
+	two := 2
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"unlisted-a"}`)
@@ -1144,26 +1145,26 @@ func TestUnlistedBoundIsPerModelName(t *testing.T) {
 
 	refused := expectRefused(t, server, barrier, `{"model":"unlisted-a"}`)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the third request for the same unlisted model must be refused, got %d", refused.Code)
+		t.Fatalf("the third request for the same model must be refused, got %d", refused.Code)
 	}
-	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for unlisted models") {
-		t.Fatalf("the refusal must name the unlisted bound, got %s", refused.Body.String())
+	if !strings.Contains(refused.Body.String(), "up to 2 concurrent requests for model unlisted-a") {
+		t.Fatalf("the refusal must name the model's bucket, got %s", refused.Body.String())
 	}
 
-	// A different unlisted model has its own share and the global queue has
-	// room: it is admitted.
+	// A different model has its own bucket and the global queue has room: it is
+	// admitted.
 	hold(t, server, barrier, `{"model":"unlisted-b"}`)
 	barrier.unblock()
 }
 
-// TestGlobalBoundRefusesBeforeTheUnlistedBound pins the bound order: the global
-// queue is the second bound every request passes, named or not, and it refuses
-// first when it is full — the unlisted share is the last bound a request
-// passes, and only when the global queue has room.
-func TestGlobalBoundRefusesBeforeTheUnlistedBound(t *testing.T) {
+// TestGlobalBoundRefusesWhileTheModelBucketHasRoom pins the bound order: the
+// per-model bucket is checked first, but the global queue is the hard bound and
+// refuses first when it is full — a model whose own bucket has room is still
+// refused by the global bound, and the refusal says the global bound.
+func TestGlobalBoundRefusesWhileTheModelBucketHasRoom(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 2)
 	two := 2
-	gate := enforcing(gates.Limits{MaxConcurrent: &two, QueueWaitMs: ptr(0)})
+	gate := enforcing(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: &two, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"unlisted-a"}`)
@@ -1179,39 +1180,39 @@ func TestGlobalBoundRefusesBeforeTheUnlistedBound(t *testing.T) {
 	barrier.unblock()
 }
 
-// TestStatedMaxConcurrentUnlistedReplacesTheDefault: an explicit value is the
-// cap in force, bounded by nothing but the global queue.
-func TestStatedMaxConcurrentUnlistedReplacesTheDefault(t *testing.T) {
+// TestStatedPerModelCapIsEnforcedPerModel: a stated cap is the cap in force for
+// every model name, bounded by nothing but the global queue.
+func TestStatedPerModelCapIsEnforcedPerModel(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 1)
 	five := 5
 	one := 1
-	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentUnlisted: &one, QueueWaitMs: ptr(0)})
+	gate := enforcing(gates.Limits{MaxConcurrent: &five, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"gemma4"}`)
 
 	refused := expectRefused(t, server, barrier, `{"model":"gemma4"}`)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the second unlisted request must be refused under a stated cap of 1, got %d", refused.Code)
+		t.Fatalf("the second request for one model must be refused under a stated cap of 1, got %d", refused.Code)
 	}
-	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for unlisted models") {
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model gemma4") {
 		t.Fatalf("the refusal must state the stated cap, got %s", refused.Body.String())
 	}
 	barrier.unblock()
 }
 
-// TestModelAliasHitsThePerModelCap pins the normalization lookup: exact match
-// first, then the documented normalization (case, provider prefix, draft and
-// date markers) so an alias or suffixed request hits the pool it names instead
-// of falling to the unlisted share.
+// TestModelAliasHitsThePerModelCap pins the normalization the dynamic bucket
+// is keyed by: a request hits the bucket its normalized name names — case,
+// provider prefix, draft and date markers all land on the same bucket — so an
+// alias or suffixed request spends the same cap as the name it normalizes to.
 func TestModelAliasHitsThePerModelCap(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 1)
 	four := 4
 	one := 1
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash": one}, QueueWaitMs: ptr(0)})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`) // the pool's one token
+	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`) // the bucket's one token
 
 	for _, alias := range []string{
 		"DeepSeek-V4-Flash",          // case-insensitive
@@ -1221,47 +1222,43 @@ func TestModelAliasHitsThePerModelCap(t *testing.T) {
 	} {
 		refused := expectRefused(t, server, barrier, `{"model":"`+alias+`"}`)
 		if refused.Code != http.StatusTooManyRequests {
-			t.Fatalf("the alias %q must hit the named pool, got %d", alias, refused.Code)
+			t.Fatalf("the alias %q must hit the bucket its name normalizes to, got %d", alias, refused.Code)
 		}
 		if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash") {
-			t.Fatalf("the alias %q must be refused by the pool it names, got %s", alias, refused.Body.String())
+			t.Fatalf("the alias %q must be refused by the bucket it normalizes to, got %s", alias, refused.Body.String())
 		}
 	}
 	barrier.unblock()
 }
 
-// TestExactMatchWinsOverTheNormalizedLookup: a request naming a key exactly is
-// served by that key's own pool even when the key's normalization differs from
-// its spelling — the exact match is consulted first and the refusal names the
-// key as written, never its normalization.
-func TestExactMatchWinsOverTheNormalizedLookup(t *testing.T) {
+// TestSuffixedNameSharesTheBucketOfTheNameItNormalizesTo is S2's alias case from
+// the bucket side: a suffixed name does not get a bucket of its own — it shares
+// the bucket of the name it normalizes to, so the second suffixed request is
+// refused by the cap the first already spent.
+func TestSuffixedNameSharesTheBucketOfTheNameItNormalizesTo(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 1)
 	four := 4
 	one := 1
-	// The key itself carries a marker: it normalizes to "deepseek-v4-flash",
-	// but a request naming the key exactly must hit the key, not the
-	// normalization of it.
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"deepseek-v4-flash-draft": one}, QueueWaitMs: ptr(0)})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: ptr(0)})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	hold(t, server, barrier, `{"model":"deepseek-v4-flash-draft"}`)
+	hold(t, server, barrier, `{"model":"deepseek-v4-flash"}`)
 
 	refused := expectRefused(t, server, barrier, `{"model":"deepseek-v4-flash-draft"}`)
 	if refused.Code != http.StatusTooManyRequests {
-		t.Fatalf("the second exact request must be refused by the key's pool, got %d", refused.Code)
+		t.Fatalf("the suffixed name must share the bucket, got %d", refused.Code)
 	}
-	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash-draft") {
-		t.Fatalf("the exact key must name itself, got %s", refused.Body.String())
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model deepseek-v4-flash") {
+		t.Fatalf("the refusal must name the shared bucket's normalized name, got %s", refused.Body.String())
 	}
 	barrier.unblock()
 }
 
 // TestEmptyLimitsServeUnlimitedConcurrency pins the hazard the startup guard
 // (T2) refuses: a relay built with a rate-limit gate that states no limits
-// admits every concurrent request — slotsMax 0 is no bound at all, and the
-// unlisted share derives from no maxConcurrent to clamp. The relay itself
-// stays additive; the guard lives at startup, where the operator can see it
-// and name the fix.
+// admits every concurrent request — slotsMax 0 is no bound at all, and no
+// per-model cap is in force. The relay itself stays additive; the guard lives
+// at startup, where the operator can see it and name the fix.
 func TestEmptyLimitsServeUnlimitedConcurrency(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 3)
 	server := serverWith(t, barrier.server, enforcing(gates.Limits{}), nil)

@@ -81,8 +81,8 @@ func TestInvalidReloadIsRefusedAndKeepsLimitsInForce(t *testing.T) {
 	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &zero}); err == nil {
 		t.Fatal("a non-positive maxConcurrent must be refused")
 	}
-	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: map[string]int{"a": 2, "b": 1}}); err == nil || !strings.Contains(err.Error(), "sums to 3") {
-		t.Fatalf("a per-model map above maxConcurrent must be refused by its sum, got %v", err)
+	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: ptr(3)}); err == nil || !strings.Contains(err.Error(), "above the gate's maxConcurrent 2") {
+		t.Fatalf("a per-model cap above maxConcurrent must be refused by name, got %v", err)
 	}
 	if got := server.Limits().MaxConcurrent; got == nil || *got != 1 {
 		t.Fatalf("a refused reload must keep maxConcurrent 1 in force, got %v", got)
@@ -98,11 +98,12 @@ func TestInvalidReloadIsRefusedAndKeepsLimitsInForce(t *testing.T) {
 	}
 }
 
-func TestReloadRemovingPerModelEntryMakesModelUnlisted(t *testing.T) {
+func TestReloadRemovingThePerModelCapFreesModelsToTheGlobalQueue(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 4)
 	four := 4
+	one := 1
 	zero := 0
-	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, QueueWaitMs: &zero})
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: &zero})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
@@ -111,23 +112,24 @@ func TestReloadRemovingPerModelEntryMakesModelUnlisted(t *testing.T) {
 		t.Fatalf("before the reload the model cap must refuse, got %s", capped.Body.String())
 	}
 
-	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{}}); err != nil {
-		t.Fatalf("the reload that removes the model entry must apply: %v", err)
+	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &four, QueueWaitMs: &zero}); err != nil {
+		t.Fatalf("the reload that removes the per-model cap must apply: %v", err)
 	}
-	// With the entry gone the model falls to the shared global queue, which has
-	// room: the same model is admitted now.
+	// With the cap gone every model is bounded by the global queue alone, which
+	// has room: the same model is admitted now.
 	hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
 }
 
-func TestReloadAddingPerModelEntryStartsEnforcing(t *testing.T) {
+func TestReloadAddingThePerModelCapStartsEnforcing(t *testing.T) {
 	barrier := newConcurrencyBarrier(t, 2)
 	four := 4
+	one := 1
 	zero := 0
 	gate := enforcing(gates.Limits{MaxConcurrent: &four, QueueWaitMs: &zero})
 	server := serverWith(t, barrier.server, gate, nil)
 
-	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, QueueWaitMs: &zero}); err != nil {
-		t.Fatalf("the reload that adds a model entry must apply: %v", err)
+	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: &zero}); err != nil {
+		t.Fatalf("the reload that states a per-model cap must apply: %v", err)
 	}
 	hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
 	capped := expectRefused(t, server, barrier, `{"model":"glm5.3-flash"}`)
@@ -137,7 +139,7 @@ func TestReloadAddingPerModelEntryStartsEnforcing(t *testing.T) {
 	if !strings.Contains(capped.Body.String(), "up to 1 concurrent requests for model glm5.3-flash") {
 		t.Fatalf("the new model cap must name itself, got %s", capped.Body.String())
 	}
-	// An unlisted model still runs while the named pool is spent.
+	// Another model still runs while the first bucket is spent.
 	hold(t, server, barrier, `{"model":"gemma4"}`)
 }
 
@@ -201,7 +203,7 @@ func TestConcurrentRequestsDuringReloadKeepTheirTokens(t *testing.T) {
 	three := 3
 	two := 2
 	zero := 0
-	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 2}, QueueWaitMs: &zero})
+	gate := enforcing(gates.Limits{MaxConcurrent: &three, MaxConcurrentPerModel: ptr(2), QueueWaitMs: &zero})
 	server := serverWith(t, barrier.server, gate, nil)
 
 	heldA := hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
@@ -225,7 +227,7 @@ func TestConcurrentRequestsDuringReloadKeepTheirTokens(t *testing.T) {
 	reloadErr := make(chan error, 1)
 	go func() {
 		<-start
-		reloadErr <- server.ApplyLimits(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: map[string]int{"glm5.3-flash": 1}, QueueWaitMs: &zero})
+		reloadErr <- server.ApplyLimits(gates.Limits{MaxConcurrent: &two, MaxConcurrentPerModel: ptr(1), QueueWaitMs: &zero})
 	}()
 	close(start)
 	wg.Wait()
@@ -252,7 +254,7 @@ func TestConcurrentRequestsDuringReloadKeepTheirTokens(t *testing.T) {
 		t.Fatalf("the two pre-reload requests must still hold their global tokens, got %d in flight", got)
 	}
 	if got := server.modelInFlight("glm5.3-flash"); got != 2 {
-		t.Fatalf("the two pre-reload named requests must still hold their model tokens, got %d", got)
+		t.Fatalf("the two pre-reload named requests must still hold their bucket tokens, got %d", got)
 	}
 
 	// With the new model cap 1 and two already in flight, a new named request
@@ -269,7 +271,7 @@ func TestConcurrentRequestsDuringReloadKeepTheirTokens(t *testing.T) {
 		t.Fatalf("%d global tokens remain held after the in-flight requests finished, want 0", got)
 	}
 	if got := server.modelInFlight("glm5.3-flash"); got != 0 {
-		t.Fatalf("%d model tokens remain held after the in-flight requests finished, want 0", got)
+		t.Fatalf("%d bucket tokens remain held after the in-flight requests finished, want 0", got)
 	}
 
 	first, bound, ok := server.acquireSlot("post-a")
