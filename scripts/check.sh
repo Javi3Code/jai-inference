@@ -9,7 +9,8 @@
 #   scripts/check.sh [rust|go|all] [--full]
 #
 #   component   rust | go | all (default: all)
-#   --full      include the test suites; without it, fast mode skips tests
+#   --full      include the test suites (Go relay tests run under the race
+#               detector, go test -race ./...); without it, fast mode skips tests
 #
 # Safety:
 #   This host kernel-panicked twice from the rate-limiter-adapter test
@@ -106,9 +107,9 @@ run_go() {
   run_step "go vet ./..." "providers/nan" go vet ./...
   run_step "go build ./..." "providers/nan" go build ./...
   if [ "$mode" = "full" ]; then
-    run_step "go test ./..." "providers/nan" go test ./...
+    run_step "go test -race ./..." "providers/nan" go test -race ./...
   else
-    skip_notice "go test ./..."
+    skip_notice "go test -race ./..."
   fi
 }
 

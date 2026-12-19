@@ -76,7 +76,7 @@ scripts/check.sh --full   # fast checks plus the test suites
 | Component | Fast mode | With `--full` |
 | --- | --- | --- |
 | Rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | plus `cargo test --all -- --test-threads=1` |
-| `providers/nan` | `gofmt -l .` (must be empty), `go vet ./...`, `go build ./...` | plus `go test ./...` |
+| `providers/nan` | `gofmt -l .` (must be empty), `go vet ./...`, `go build ./...` | plus `go test -race ./...` |
 
 Full mode refuses to run unless `JAI_ALLOW_HEAVY_CHECKS=1` is exported, and
 caps every Rust test invocation at two threads. The install paths have their
