@@ -104,9 +104,12 @@ type Config struct {
 	// image bill nobody has measured. A relay built without one would have to
 	// forward image routes blind, so it is not built at all.
 	Budget *budget.Guard
-	// Retry bounds the retry path for forwarded requests. MaxRetries is 0 by
-	// default, which disables retries entirely and preserves today's
-	// one-attempt behaviour.
+	// Retry bounds the retry path for forwarded requests. MaxRetries is the
+	// number of additional attempts after the first; 0 disables the retry path
+	// entirely. The command's stated default is 2 (NAN_PROXY_RETRIES), so an
+	// unconfigured relay retries transient upstream failures by default; the
+	// relay's own zero value stays "disabled" for an explicit one-attempt
+	// configuration.
 	Retry Retry
 	// ResponseHeaderTimeout bounds the time from sending a request to receiving
 	// the response headers, so a hung upstream cannot hold a slot until the
@@ -132,7 +135,7 @@ type Config struct {
 // debited once in ServeHTTP and a retry never re-admits it.
 type Retry struct {
 	// MaxRetries is the number of additional attempts after the first. 0
-	// disables the retry path entirely.
+	// disables the retry path entirely; the command's stated default is 2.
 	MaxRetries int
 	// RetryAfterCap bounds how long an upstream Retry-After may delay a retry.
 	// Zero picks defaultRetryAfterCap.
@@ -225,7 +228,17 @@ type Metrics struct {
 	// more. Terminal-by-design statuses (402, 404, and every other non-
 	// retryable 4xx) never count: the provider gave a final answer.
 	UpstreamErrorResponses atomic.Int64
-	StreamInterrupted      atomic.Int64
+	// UpstreamRetries counts retry decisions fired on forwarded requests: each
+	// retryable upstream failure (429, or a 5xx other than 501/505) that
+	// triggered another attempt. It counts decisions, not client requests, so a
+	// request that retries twice moves it twice.
+	UpstreamRetries atomic.Int64
+	// RetryExhausted counts requests answered with the relay's own classified
+	// upstream-failure error because the retry budget was spent, or because the
+	// retry could not be re-acquired under the gates. It never overlaps
+	// UpstreamErrorResponses, which counts the retryable responses themselves.
+	RetryExhausted    atomic.Int64
+	StreamInterrupted atomic.Int64
 	// StreamClientLeft counts responses whose stream ended because the
 	// caller left before the body did: a failed write to the caller, or an
 	// upstream read that failed after the caller's request context was
@@ -653,7 +666,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.forward(w, r, caller)
+	s.forward(w, r, caller, result.release, model)
 }
 
 // recordRefusal logs a request the relay refused before it reached the
@@ -1019,7 +1032,7 @@ func (s *Server) modelInFlight(model string) int {
 	return s.modelHeld[model]
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) {
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), model string) {
 	started := time.Now()
 	recorder := &telemetry.StatusRecorder{ResponseWriter: w, Status: http.StatusOK}
 
@@ -1035,6 +1048,18 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) 
 	}
 	upstreamFailed := false
 	streamInterrupted := false
+	retriesFired := 0
+	// The retry path takes the slot over: each attempt releases it before its
+	// wait and re-acquires it under the gates before the next attempt, and this
+	// defer returns the last one. ServeHTTP's own defer releases the original
+	// (idempotent), so the chain is returned exactly once.
+	currentRelease := release
+	tookOver := false
+	defer func() {
+		if tookOver {
+			currentRelease()
+		}
+	}()
 	defer func() {
 		if capture == nil {
 			return
@@ -1052,6 +1077,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) 
 			ReasoningTokens:   capture.ReasoningTokens(),
 			UsageSeen:         seen,
 			UpstreamError:     upstreamFailed,
+			Retries:           retriesFired,
 			Caller:            caller,
 			StreamInterrupted: streamInterrupted,
 		}
@@ -1135,6 +1161,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) 
 			wait := retryDelay(response, attempt, s.retry.RetryAfterCap)
 			drainBounded(response.Body, maxDrainBytes)
 			response.Body.Close()
+			// The attempt's slot is released before the wait: a retry must not
+			// hold concurrency capacity while it waits for the upstream.
+			currentRelease()
+			tookOver = true
+			retriesFired++
+			s.Metrics.UpstreamRetries.Add(1)
 			if wait > 0 {
 				timer := time.NewTimer(wait)
 				select {
@@ -1144,7 +1176,32 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string) 
 					return
 				}
 			}
+			// The next attempt re-acquires its slot under the gates instead of
+			// bypassing them — the bounded admission path, exactly like any other
+			// request. A client that left ends the request; a bound that is full
+			// ends it with the relay's own classified error.
+			result := s.admitSlot(model, ctx)
+			if result.cancelled {
+				return
+			}
+			if result.bound != nil {
+				upstreamFailed = true
+				s.Metrics.RetryExhausted.Add(1)
+				writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry could not be re-acquired under the gates")
+				return
+			}
+			currentRelease = result.release
 			continue
+		}
+		if s.retry.MaxRetries > 0 && retryableStatus(response.StatusCode) {
+			// The retry budget is spent: the relay answers with its own
+			// classified error, never the raw upstream body.
+			drainBounded(response.Body, maxDrainBytes)
+			response.Body.Close()
+			upstreamFailed = true
+			s.Metrics.RetryExhausted.Add(1)
+			writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry budget is spent")
+			return
 		}
 		break
 	}
@@ -1453,11 +1510,18 @@ func drainBounded(r io.Reader, limit int64) {
 	_, _ = io.CopyN(io.Discard, r, limit)
 }
 
-// retryableStatus is the whole retry rule: 429 and the 5xx range (which
-// covers 524), and never a 4xx client-side status such as 400, 401, 402, 403
-// or 404, which no amount of retrying would change.
+// retryableStatus is the whole retry rule: 429 and the 5xx range except 501
+// and 505 — the two 5xx that name a permanent defect (the server does not
+// implement the request, or does not speak the request's HTTP version), which
+// no amount of retrying would change — and never a 4xx client-side status such
+// as 400, 401, 402, 403 or 404.
 func retryableStatus(status int) bool {
-	return status == http.StatusTooManyRequests || (status >= 500 && status <= 599)
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	return status >= 500 && status <= 599 &&
+		status != http.StatusNotImplemented &&
+		status != http.StatusHTTPVersionNotSupported
 }
 
 // retryDelay decides how long to wait before the next attempt: an upstream
@@ -1578,6 +1642,30 @@ func slotTTL(seconds *int) time.Duration {
 		return 0
 	}
 	return time.Duration(*seconds) * time.Second
+}
+
+// writeUpstreamFailureError answers the relay's own classified error when the
+// retry path ended without a successful attempt: the OpenAI-shaped error names
+// the upstream status that caused it and the attempt count, never the raw
+// upstream body. A 429 cause keeps the rate-limit shape; any other retryable
+// cause is a 502 server error.
+func writeUpstreamFailureError(w http.ResponseWriter, upstreamStatus int, attempts int, reason string) {
+	status := http.StatusBadGateway
+	code := "upstream_error"
+	if upstreamStatus == http.StatusTooManyRequests {
+		status = http.StatusTooManyRequests
+		code = "upstream_rate_limit"
+	}
+	message := fmt.Sprintf("the upstream answered %d after %s; %s", upstreamStatus, attemptsPhrase(attempts), reason)
+	writeOpenAIError(w, status, code, message)
+}
+
+// attemptsPhrase renders the attempt count of an exhaustion message.
+func attemptsPhrase(n int) string {
+	if n == 1 {
+		return "1 attempt"
+	}
+	return fmt.Sprintf("%d attempts", n)
 }
 
 // writeOpenAIError answers in the shape an OpenAI client already parses, so a

@@ -1419,8 +1419,10 @@ func TestRetriesCountEveryErrorResponseAttempt(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
 
-	if recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status must pass through, got %d", recorder.Code)
+	// The retry budget is spent: the relay answers with its own classified
+	// error, never the raw upstream body (S6).
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("an exhausted retry must be answered with the relay's own 502, got %d", recorder.Code)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("the upstream was contacted %d times, want exactly 2", got)

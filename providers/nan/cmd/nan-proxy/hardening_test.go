@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-// TestRetriesAndTimeoutsAreWiredFromTheEnvironment: the new knobs are opt-in,
+// TestRetriesAndTimeoutsAreWiredFromTheEnvironment: the knobs are configurable,
 // a value that is set but unreadable stops the process, and the startup line
-// states what is in force.
+// states what is in force. Retries are enabled by default (S6): unset takes the
+// stated default of 2 additional attempts, and 0 still disables the retry path.
 func TestRetriesAndTimeoutsAreWiredFromTheEnvironment(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -19,9 +20,9 @@ func TestRetriesAndTimeoutsAreWiredFromTheEnvironment(t *testing.T) {
 		wantOut []string
 	}{
 		{
-			name:    "unset keeps today's behaviour",
+			name:    "unset takes the stated default",
 			vars:    nil,
-			wantOut: []string{"retries per request 0 (0 disables)", "response-header-timeout unset", "request-timeout unset"},
+			wantOut: []string{"retries per request 2 (0 disables)", "response-header-timeout unset", "request-timeout unset"},
 		},
 		{
 			name:    "configured values are stated",

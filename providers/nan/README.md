@@ -161,15 +161,31 @@ records the key under the neutral `caller` field (`cred:<fingerprint>`, or
 `ip:<address>` when no credential travelled), and a refused request refunds the
 caller's rate token.
 
-Retries are **disabled by default**: one client request means one attempt.
-`NAN_PROXY_RETRIES=<n>` enables up to `n` additional attempts per request:
-retry **only** `429` and `5xx`, never any other `4xx`; honour an upstream
-`Retry-After` header (seconds or HTTP-date), capped at 30 seconds — fixed in
-code, not configurable; when the header is absent or unreadable, wait a capped
-exponential backoff (250 ms base, 2 s cap) with full jitter; retry only a
-request whose body the relay still holds (with retries on, the body is buffered
-up to 1 MiB so every attempt gets a fresh reader); and **one retry budget per
-client request, never per hop**. Upstream error answers are never rewritten.
+Retries are **enabled by default**: an unconfigured relay makes up to 2
+additional attempts per request (3 attempts total) against transient upstream
+failures. `NAN_PROXY_RETRIES=<n>` sets the additional attempts; `0` disables
+the retry path and restores the one-attempt behaviour. The retry set is `429`
+and the `5xx` range **except 501 and 505** — the two 5xx that name a permanent
+defect (the server does not implement the request, or does not speak its HTTP
+version) — and never any other `4xx`, which keep propagating verbatim. An
+upstream `Retry-After` header (seconds or HTTP-date) is honoured, capped at 30
+seconds — fixed in code, not configurable; when the header is absent or
+unreadable, the relay waits a capped exponential backoff (250 ms base, 2 s cap)
+with full jitter. Only a request whose body the relay still holds is retried
+(with retries on, the body is buffered up to 1 MiB so every attempt gets a
+fresh reader; a body beyond the bound is forwarded byte for byte but never
+retried). Each attempt **releases its concurrency slot before the wait and
+re-acquires it under the gates** before the next attempt — the retry re-enters
+the bounded queue instead of bypassing it, and a retry that finds the bound
+full ends with the relay's own classified error. A stream that has already
+committed bytes to the client is never retried; the interrupted-stream
+behaviour stands. **One retry budget per client request, never per hop.** When
+the budget is spent the relay answers with **its own classified error, never
+the raw upstream body**: a 429 cause is answered `429` with code
+`upstream_rate_limit`, any other retryable cause `502` with code
+`upstream_error`, and the message names the upstream status and the attempt
+count. With the retry path disabled (`NAN_PROXY_RETRIES=0`), upstream error
+answers are still passed through untouched.
 
 Both timeouts are opt-in and a set-but-unreadable value stops the process.
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated default of 60 s,
@@ -188,13 +204,18 @@ protocol.
 
 Relay-generated errors keep the `code` that names the exact limit or failure
 (`rate_limit_exceeded`, `concurrency_limit`, `image_budget_exhausted`,
-`credit_budget_exhausted`, `budget_state_unavailable`, `unknown_path`), and the
+`credit_budget_exhausted`, `budget_state_unavailable`, `unknown_path`,
+`upstream_error`, `upstream_rate_limit`), and the
 `type` follows the status: `429` is `rate_limit_error`, any other `4xx` is
 `invalid_request_error`, and `5xx` is `server_error`. Rate and concurrency
 refusals carry a `Retry-After` header: the rate bucket's refill time, or the
 slot-wait window still ahead of the caller (whole seconds, at least 1) for a
-concurrency refusal — instant, queue-full or expired wait alike. Upstream error
-bodies are passed through untouched. When an upstream read fails **after** the status
+concurrency refusal — instant, queue-full or expired wait alike. An exhausted
+retry budget is answered with the relay's own classified error (`upstream_error`
+on `502`, `upstream_rate_limit` on `429`) naming the upstream status and the
+attempt count, never the raw upstream body. Non-retryable upstream answers
+(client errors, `501`/`505`, and everything the retry path is off for) are
+passed through untouched. When an upstream read fails **after** the status
 headers were already sent, the caller still receives the truncated stream, the
 usage record carries `stream_interrupted: true` and `upstream_error: true`, and
 `/metrics` exposes `nan_proxy_stream_interrupted_total`. Hop-by-hop headers are
@@ -238,7 +259,7 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 `NAN_PROXY_USAGE_LOG` names a JSONL file, one record per proxied request
 (`ts`, `path`, `status`, `duration_ms`, `model`, `prompt_tokens`,
 `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `images`, `caller`,
-`rejected`, `usage_seen`, `upstream_error`, `stream_interrupted`).
+`rejected`, `usage_seen`, `upstream_error`, `retries`, `stream_interrupted`).
 `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it (default 64 MiB): past the bound the
 file rotates to `<path>.1`. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
@@ -299,6 +320,11 @@ a timeout refusal or a client departure), `nan_proxy_rejected_rate_total`
 `nan_proxy_upstream_transport_failures_total` (forwarded attempts the upstream
 never answered), `nan_proxy_upstream_error_responses_total` (forwarded attempts
 answered with `429` or any `5xx`, not `402`/`404`),
+`nan_proxy_upstream_retries_total` (retry decisions fired on forwarded
+requests — each retryable upstream failure that triggered another attempt),
+`nan_proxy_retry_exhausted_total` (requests answered with the relay's own
+classified error because the retry budget was spent or the retry could not be
+re-acquired under the gates),
 `nan_proxy_stream_interrupted_total` (stream died after the status headers were
 sent with a live request context) and `nan_proxy_stream_client_left_total`
 (stream ended because the caller left before the body did).

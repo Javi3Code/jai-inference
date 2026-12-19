@@ -212,12 +212,13 @@ func run(args []string, stdout io.Writer) error {
 	telemetry.SetCaptureLimit(capture)
 
 	// The retry path and the two upstream timeouts are configured here: unset
-	// keeps the one-attempt retry path and the relay's stated defaults for the
-	// timeouts — the header wait is finite by default (S7/F2: a header-less
-	// upstream releases its slot) while the request deadline stays unbounded.
-	// A value that is set but unreadable stops the process, like every other
-	// stated limit.
-	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", 0)
+	// takes the retry path's stated default — 2 additional attempts (S6: a
+	// transient 5xx/429 is caught and retried by default, and NAN_PROXY_RETRIES=0
+	// still disables it) — and the relay's stated defaults for the timeouts: the
+	// header wait is finite by default (S7/F2: a header-less upstream releases
+	// its slot) while the request deadline stays unbounded. A value that is set
+	// but unreadable stops the process, like every other stated limit.
+	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", 2)
 	if err != nil {
 		return err
 	}
@@ -443,6 +444,13 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		// only on 429/5xx answers. Neither stands in for the other.
 		fmt.Fprintf(w, "nan_proxy_upstream_transport_failures_total %d\n", service.Metrics.UpstreamTransportFailures.Load())
 		fmt.Fprintf(w, "nan_proxy_upstream_error_responses_total %d\n", service.Metrics.UpstreamErrorResponses.Load())
+		// The retry telemetry (S6): each retryable upstream failure that triggered
+		// another attempt, and each request answered with the relay's own
+		// classified error because the retry budget was spent or the retry could
+		// not be re-acquired under the gates. Additive — every existing name keeps
+		// its own line.
+		fmt.Fprintf(w, "nan_proxy_upstream_retries_total %d\n", service.Metrics.UpstreamRetries.Load())
+		fmt.Fprintf(w, "nan_proxy_retry_exhausted_total %d\n", service.Metrics.RetryExhausted.Load())
 		fmt.Fprintf(w, "nan_proxy_stream_interrupted_total %d\n", service.Metrics.StreamInterrupted.Load())
 		// A client departure is not upstream distress: it moves its own
 		// counter and never nan_proxy_stream_interrupted_total.

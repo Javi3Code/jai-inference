@@ -49,6 +49,12 @@ type Record struct {
 	Rejected      string `json:"rejected,omitempty"`
 	UsageSeen     bool   `json:"usage_seen"`
 	UpstreamError bool   `json:"upstream_error,omitempty"`
+	// Retries is how many retries the relay fired for this request while the
+	// retry path was in force (0 when none): the attempts beyond the first. An
+	// exhausted request carries it together with the relay's own classified
+	// status and upstream_error true, so a log consumer can tell an exhausted
+	// request from a retried-and-succeeded one.
+	Retries int `json:"retries,omitempty"`
 	// Caller is the metering key the request was charged to: a short
 	// non-reversible fingerprint of the caller's credential, or the caller's
 	// address when no credential travelled. It is never the credential itself.

@@ -1,0 +1,83 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/Javi3Code/nan-proxy/internal/budget"
+	"github.com/Javi3Code/nan-proxy/internal/gates"
+	"github.com/Javi3Code/nan-proxy/internal/relay"
+)
+
+// retryMux builds the mux run() serves over a real relay pointed at an httptest
+// stub, with the retry path in force — the same registration path
+// meteringMuxWith uses, plus the retry configuration a resilience test needs.
+func retryMux(t *testing.T, upstream *httptest.Server, retries int) *http.ServeMux {
+	t.Helper()
+	isolateState(t)
+	doc, err := gates.Load(artifact(t, true))
+	if err != nil {
+		t.Fatalf("load the gates artifact: %v", err)
+	}
+	gate, err := doc.Enforcing("nan")
+	if err != nil {
+		t.Fatalf("resolve the gate: %v", err)
+	}
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	guard, err := budget.Open(budgetStatePath(), budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000})
+	if err != nil {
+		t.Fatalf("open the budget guard: %v", err)
+	}
+	service, err := relay.New(relay.Config{
+		Gate:      gate,
+		Upstream:  target,
+		Transport: upstream.Client().Transport,
+		Budget:    guard,
+		Retry:     relay.Retry{MaxRetries: retries},
+	})
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	return serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}})
+}
+
+// TestMetricsExposeTheRetryCounters: the retry telemetry is additive on the
+// operator surface — the two new counters appear next to every existing name,
+// and an exhausted request moves both.
+func TestMetricsExposeTheRetryCounters(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream","type":"server_error","code":"internal_error"}}`))
+	}))
+	defer upstream.Close()
+
+	mux := retryMux(t, upstream, 1)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("the exhausted request must be answered with the relay's own 502, got %d", recorder.Code)
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	for _, want := range []string{
+		"nan_proxy_upstream_retries_total 1\n",
+		"nan_proxy_retry_exhausted_total 1\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics must expose %q, got:\n%s", want, body)
+		}
+	}
+	// Additive: the pre-existing upstream counters keep their own lines.
+	if !strings.Contains(body, "nan_proxy_upstream_error_responses_total 2\n") {
+		t.Fatalf("the error-response counter must keep counting every attempt, got:\n%s", body)
+	}
+}
