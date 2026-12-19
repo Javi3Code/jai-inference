@@ -181,7 +181,9 @@ unreadable, the relay waits a capped exponential backoff (250 ms base, 2 s cap)
 with full jitter. Only a request whose body the relay still holds is retried
 (with retries on, the body is buffered up to 1 MiB so every attempt gets a
 fresh reader; a body beyond the bound is forwarded byte for byte but never
-retried). Each attempt **releases its concurrency slot before the wait and
+retried — and a retryable answer to it still ends with the relay's own
+classified error, named as a single attempt, never the raw upstream body, pinned
+by `TestUnbufferableRetryableAnswerEndsClassifiedInOneAttempt`). Each attempt **releases its concurrency slot before the wait and
 re-acquires it under the gates** before the next attempt — the retry re-enters
 the bounded queue instead of bypassing it, and a retry that finds the bound
 full ends with the relay's own classified error. A stream that has already
@@ -544,7 +546,11 @@ retries, bounded to 3 — and the install waits for `/healthz` on the job
 answer rolls back to the previous binary + plist + limits copy and restarts
 them, so the port answers again; the install still exits failing, naming the
 cause and the manual `launchctl bootout … && launchctl bootstrap …` restart.
-`--uninstall` removes the rollback backups with the job.
+A reinstall without `--limits` after an install that used one removes the
+limits copy the previous job named and its `.prev` backup instead of leaving it
+orphaned — the new job carries no `--limits` argument — the removal is reported
+like every other write and `--dry-run` plans it; the operator's source file is
+never touched. `--uninstall` removes the rollback backups with the job.
 
 Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`, `NAN_PROXY_REQUEST_TIMEOUT`,
@@ -559,7 +565,11 @@ relay's own stdout log does not carry. The relay opens the file 0600 and
 rotates it at `NAN_PROXY_USAGE_LOG_MAX_BYTES` (default 64 MiB); setting
 `NAN_PROXY_USAGE_LOG` at install time points the job elsewhere, and the off
 switch (`off`, `0`, `false`, `no`, case-insensitive, surrounding whitespace
-ignored — the same value the relay matches) turns it off — the relay records
+ignored — the same value the relay matches, and the installer's summary
+judgement trims the same Unicode whitespace family the relay's
+`strings.TrimSpace` does, via `python3`'s `str.strip()` — already an installer
+dependency — so a non-breaking-space-padded value is judged off in the summary
+too) turns it off — the relay records
 nothing and creates no file, and the installer summary reports the off switch
 instead of a path.
 
@@ -573,7 +583,8 @@ running the installer again with the new file.
 Uninstall: `bash scripts/install-gentle-shell.sh --uninstall [--unwire-pi]`
 stops the job and removes the plist, the binary, the limits copy the installed
 job names and the rollback backups (`.prev`); the budget state file is left
-alone. `--unwire-pi` restores the previous `baseUrl` and, with `--uninstall`,
+alone, and `--dry-run` plans all of it, naming the limits `.prev` backup it
+removes with the job. `--unwire-pi` restores the previous `baseUrl` and, with `--uninstall`,
 also removes the daily refresh job.
 
 ## Refresh the Pi model list

@@ -17,7 +17,10 @@
 # it boots against the artifacts this install will place on a spare loopback
 # port and must answer /healthz. The installed binary is then replaced
 # atomically, keeping the previous binary, plist and limits copy as .prev
-# beside themselves. The job restarts bootout-then-bootstrap — bootout is a
+# beside themselves. A reinstall without --limits after an install that used
+# one also removes the limits copy the previous job named and its .prev, so no
+# orphaned copy is left behind (planned in --dry-run too). The job restarts
+# bootout-then-bootstrap — bootout is a
 # no-op when the job is not loaded, and a bootstrap that fails (a still-loaded
 # job is the 2026-12-19 "Bootstrap failed: 5: Input/output error") stops the
 # job again and retries, bounded. The install waits for /healthz on the job; a
@@ -57,6 +60,12 @@
 #                    no --limits argument is written at all: the job stays
 #                    byte-identical to the one this installer has always
 #                    produced. --uninstall removes the copy the job names.
+#                    A reinstall without this flag after an install that used
+#                    one removes the limits copy the previous job named and its
+#                    .prev backup instead of leaving it orphaned — the new job
+#                    carries no --limits argument — and reports the removal;
+#                    --dry-run plans it too. The operator's source file is
+#                    never touched.
 #     --listen ADDR  listen address (default 127.0.0.1:8083)
 #     --wire-pi      point providers.nan.baseUrl in Pi's models.json at
 #                    http://<listen>/v1, after the relay answers /healthz,
@@ -79,7 +88,9 @@
 #                    no binary, no gates artifact, no launchd job
 #     --dry-run      print what it would write; change nothing
 #     --no-build     reuse the existing bin/nan-proxy
-#     --uninstall    stop the job, remove the plist and the installed binary
+#     --uninstall    stop the job, remove the plist, the installed binary and
+#                    the limits copy the job names (with its .prev backup; the
+#                    dry-run plan names all of them)
 #     -h, --help     this help
 #
 # Environment:
@@ -695,6 +706,18 @@ if [ -f "$PLIST_SYNC" ] && [ "$SYNC_OWNER" != "$SYNC_SCRIPT" ]; then
     PLIST_SYNC_OURS=0
 fi
 
+# A reinstall without --limits after an install that used one would leave the
+# limits copy the previous job named orphaned: the new job carries no --limits
+# argument and nothing reads that copy again. This install removes it and its
+# .prev backup — planned in --dry-run too, reported like every other write —
+# and never the source artifact the operator rendered. Only the copy the
+# previous job named goes: a copy no job names is left where it is, the same
+# ownership rule --uninstall follows.
+ORPHAN_LIMITS=""
+if [ -z "$LIMITS" ] && [ "$PLIST_OURS" -eq 1 ]; then
+    ORPHAN_LIMITS="$(plist_limits)"
+fi
+
 # --------------------------------------------------------------- uninstall ---
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -717,7 +740,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
             would "remove the limits override at $LIMITS_REF"
         fi
         would "remove $BIN"
-        would "remove the rollback backups ($BIN.prev, $PLIST.prev)"
+        if [ -n "$LIMITS_REF" ]; then
+            would "remove the rollback backups ($BIN.prev, $PLIST.prev, $LIMITS_TARGET.prev)"
+        else
+            would "remove the rollback backups ($BIN.prev, $PLIST.prev)"
+        fi
         if [ "$UNWIRE_PI" -eq 1 ]; then
             if [ "$PLIST_SYNC_OURS" -eq 1 ] && [ -f "$PLIST_SYNC" ]; then
                 would "stop the launchd job $LABEL_SYNC"
@@ -856,11 +883,24 @@ fi
 # these turns the job's usage log off explicitly. The default above stays on for
 # everyone who did not, and the off value is forwarded to the job like any
 # operator-set value — the relay records nothing and creates no file. The relay
-# trims surrounding whitespace before it matches (usageLogOff), so the summary
-# judges the same value: " off " is off here too and is never shown as a path
-# the relay would not open.
+# trims surrounding whitespace before it matches (usageLogOff, Go
+# strings.TrimSpace — the whole Unicode whitespace family, NBSP included), so
+# the summary judges the same value: " off " and a non-breaking-space pad are
+# off here too and are never shown as a path the relay would not open. python3
+# is already an installer dependency (the canary's free-port pick) and
+# str.strip() trims the same family; sed's [[:space:]] under the C locale trims
+# ASCII only and would judge a NBSP-padded value a path. The forwarded value is
+# the operator's own, untrimmed: the relay trims it itself.
 USAGE_LOG_OFF=0
-case "$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" in
+if command -v python3 >/dev/null 2>&1; then
+    USAGE_LOG_JUDGED="$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read().decode("utf-8", "replace").strip().lower())')"
+else
+    # No python3: the ASCII trim this installer used before. A real install
+    # cannot pass the canary without python3 either, so this fallback only
+    # ever shapes a summary on a host that cannot install anyway.
+    USAGE_LOG_JUDGED="$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+fi
+case "$USAGE_LOG_JUDGED" in
     off | 0 | false | no) USAGE_LOG_OFF=1 ;;
 esac
 
@@ -1121,6 +1161,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN, limits $LIMITS_TARGET)"
     else
+        if [ -n "$ORPHAN_LIMITS" ]; then
+            would "remove the orphaned limits copy at $ORPHAN_LIMITS (the previous job named it; this install runs without --limits)"
+            would "remove the orphaned limits backup at $ORPHAN_LIMITS.prev"
+        fi
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN)"
     fi
     would "restart the job with launchctl"
@@ -1152,6 +1196,23 @@ if ! canary_check; then
     exit 1
 fi
 rm -f "$CANARY_LOG"
+
+# The orphaned limits copy (S11 ii): a reinstall without --limits after an
+# install that used one leaves the copy the previous job named unread by any
+# job, so it and its .prev backup go with the install that orphaned them. The
+# removal runs before the .prev backups are taken, so a file already removed
+# here is never backed up again, and it is reported like every other write.
+# The operator's source artifact is never touched: nothing is copied from it
+# in this run.
+if [ -n "$ORPHAN_LIMITS" ]; then
+    if [ -f "$ORPHAN_LIMITS" ]; then
+        rm -f "$ORPHAN_LIMITS" &&
+            did "removed the orphaned limits copy at $ORPHAN_LIMITS (the previous job named it; this install runs without --limits)"
+    fi
+    if [ -f "$ORPHAN_LIMITS.prev" ]; then
+        rm -f "$ORPHAN_LIMITS.prev" && did "removed the orphaned limits backup at $ORPHAN_LIMITS.prev"
+    fi
+fi
 
 mkdir -p "$PREFIX" || exit 1
 

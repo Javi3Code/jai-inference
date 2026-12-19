@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -374,5 +375,70 @@ func TestRetryExhaustionRecordsTheAttemptCount(t *testing.T) {
 	}
 	if record.Retries != 2 {
 		t.Fatalf("record retries = %d, want 2", record.Retries)
+	}
+}
+
+// TestUnbufferableRetryableAnswerEndsClassifiedInOneAttempt pins the >1 MiB
+// unbufferable retryable-answer path (S11 iv): a request body beyond
+// maxRetryBodyBytes cannot be re-wrapped for a second attempt, so the retry
+// budget never opens for it — the body is still forwarded byte for byte, but a
+// retryable answer to it ends with the relay's own classified error, named as
+// a single attempt, and the raw upstream body never reaches the client.
+func TestUnbufferableRetryableAnswerEndsClassifiedInOneAttempt(t *testing.T) {
+	var calls atomic.Int64
+	var received atomic.Int64
+	const rawMarker = "raw-upstream-body-must-not-reach-the-client"
+	// A request body past the retry bound: the model stays readable in the
+	// bounded peek, and the padding pushes the whole body beyond 1 MiB.
+	payload := `{"model":"glm5.3","pad":"` + strings.Repeat("x", maxRetryBodyBytes) + `"}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		received.Store(int64(len(body)))
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"` + rawMarker + `","type":"server_error","code":"internal_error"}}`))
+	}))
+	defer upstream.Close()
+
+	server := serverWith(t, upstream, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Retry = Retry{MaxRetries: 2}
+	})
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload)))
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("the upstream was contacted %d times, want exactly 1: an unbufferable body is never retried", got)
+	}
+	if got := received.Load(); got != int64(len(payload)) {
+		t.Fatalf("the upstream received %d bytes of a %d-byte body: the unbufferable body must still be forwarded byte for byte",
+			got, len(payload))
+	}
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("a retryable answer to an unbufferable body must be answered with the relay's own 502, got %d: %s",
+			recorder.Code, recorder.Body.String())
+	}
+	body := recorder.Body.String()
+	if strings.Contains(body, rawMarker) {
+		t.Fatalf("the raw upstream error body must never reach the client, got %q", body)
+	}
+	if got := errorField(t, recorder.Body.Bytes(), "code"); got != "upstream_error" {
+		t.Fatalf("the answer must name the upstream failure, got code %q", got)
+	}
+	if got := errorField(t, recorder.Body.Bytes(), "type"); got != "server_error" {
+		t.Fatalf("a 502 answer must be a server_error, got %q", got)
+	}
+	message := errorField(t, recorder.Body.Bytes(), "message")
+	if !strings.Contains(message, "503") || !strings.Contains(message, "1 attempt") {
+		t.Fatalf("the message must name the cause and the single attempt, got %q", message)
+	}
+	if got := server.Metrics.UpstreamErrorResponses.Load(); got != 1 {
+		t.Fatalf("error responses counted = %d, want 1 (one attempt)", got)
+	}
+	if got := server.Metrics.UpstreamRetries.Load(); got != 0 {
+		t.Fatalf("retries counted = %d, want 0: an unbufferable body is never retried", got)
+	}
+	if got := server.Metrics.RetryExhausted.Load(); got != 1 {
+		t.Fatalf("exhausted counted = %d, want 1", got)
 	}
 }

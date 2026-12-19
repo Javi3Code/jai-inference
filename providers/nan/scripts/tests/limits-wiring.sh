@@ -1062,6 +1062,167 @@ test_install_summary_states_the_path_for_a_path_value() {
     fi
 }
 
+test_install_summary_states_off_for_a_non_ascii_padded_off_value() {
+    local dir code padded
+    dir=$(case_dir install-off-nbsp)
+    mkdir -p "$dir/home"
+    # A non-breaking space pad (U+00A0): the relay's strings.TrimSpace trims
+    # the whole Unicode whitespace family and records nothing, so the summary
+    # judgement must trim the same family — an ASCII-only trim would report a
+    # path the relay would never open.
+    padded="$(printf '\xc2\xa0off\xc2\xa0')"
+    install_with_usage_log "$dir" "$padded" >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer summary: a non-ASCII-padded off value is reported as off" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -qF "off (explicitly disabled" "$dir/out"; then
+        fail "installer summary: a non-ASCII-padded off value is reported as off" \
+            "the summary shows a path, not off: $(grep -F 'usage log:' "$dir/out")"
+    else
+        pass "installer summary: a non-ASCII-padded off value is reported as off"
+    fi
+}
+
+# --- the leftovers S11 closes ----------------------------------------------
+
+# test_uninstall_dry_run_names_the_limits_rollback_backup: the dry-run plan
+# must name the limits .prev backup --uninstall removes with the job, beside
+# the binary and plist backups it already names.
+test_uninstall_dry_run_names_the_limits_rollback_backup() {
+    local dir code limits_copy prev calls_before
+    if ! have_plutil; then
+        skip "installer --uninstall --dry-run: names the limits rollback backup (needs plutil)"
+        return
+    fi
+    dir=$(case_dir uninstall-dry-backups)
+    mkdir -p "$dir/home"
+    limits_copy="$dir/home/configs/nan/limits.json"
+    prev="$limits_copy.prev"
+    if ! install_run "$dir" --limits "$LIMITS_FIXTURE" >"$dir/install.out" 2>"$dir/install.err"; then
+        fail "installer --uninstall --dry-run: names the limits rollback backup" \
+            "the install failed: $(cat "$dir/install.err")"
+        return
+    fi
+    # As a previous reinstall would have left it: the backup of the copy.
+    cp -p "$limits_copy" "$prev"
+    calls_before=$(stub_calls "$dir/stub.log" launchctl)
+    uninstall_run "$dir" --dry-run >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer --uninstall --dry-run: names the limits rollback backup" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -F "remove the rollback backups" "$dir/out" | grep -qF "$prev"; then
+        fail "installer --uninstall --dry-run: names the limits rollback backup" \
+            "the plan does not name the limits .prev: $(cat "$dir/out")"
+    elif [ ! -f "$limits_copy" ] || [ ! -f "$prev" ]; then
+        fail "installer --uninstall --dry-run: names the limits rollback backup" \
+            "the dry run removed something"
+    elif [ "$(stub_calls "$dir/stub.log" launchctl)" != "$calls_before" ]; then
+        fail "installer --uninstall --dry-run: names the limits rollback backup" \
+            "launchctl was called by the dry run: $(tail -n +1 "$dir/stub.log")"
+    else
+        pass "installer --uninstall --dry-run: names the limits rollback backup"
+    fi
+}
+
+# test_install_dry_run_plans_the_orphaned_limits_removal: a reinstall without
+# --limits after an install that used one plans the removal of the limits copy
+# the previous job named and its .prev, and writes nothing.
+test_install_dry_run_plans_the_orphaned_limits_removal() {
+    local dir code limits_copy prev calls_before
+    if ! have_plutil; then
+        skip "installer --dry-run: plans the orphaned limits removal (needs plutil)"
+        return
+    fi
+    dir=$(case_dir reinstall-orphan-dry)
+    mkdir -p "$dir/home"
+    limits_copy="$dir/home/configs/nan/limits.json"
+    prev="$limits_copy.prev"
+    if ! install_run "$dir" --limits "$LIMITS_FIXTURE" >"$dir/install.out" 2>"$dir/install.err"; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "the install failed: $(cat "$dir/install.err")"
+        return
+    fi
+    cp -p "$limits_copy" "$prev"
+    calls_before=$(stub_calls "$dir/stub.log" launchctl)
+    install_run "$dir" --dry-run >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -qF "would remove the orphaned limits copy at $limits_copy" "$dir/out"; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "the plan does not name the orphaned copy: $(cat "$dir/out")"
+    elif ! grep -qF "would remove the orphaned limits backup at $prev" "$dir/out"; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "the plan does not name the orphaned backup: $(cat "$dir/out")"
+    elif [ ! -f "$limits_copy" ] || [ ! -f "$prev" ]; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "the dry run removed or wrote something"
+    elif [ "$(stub_calls "$dir/stub.log" launchctl)" != "$calls_before" ]; then
+        fail "installer --dry-run: plans the orphaned limits removal" \
+            "launchctl was called by the dry run: $(tail -n +1 "$dir/stub.log")"
+    else
+        pass "installer --dry-run: plans the orphaned limits removal"
+    fi
+}
+
+# test_reinstall_without_limits_removes_the_orphaned_limits_copy: the real
+# path — the copy the previous job named and its .prev are removed, reported,
+# the source artifact is never touched, and the new job carries no --limits.
+test_reinstall_without_limits_removes_the_orphaned_limits_copy() {
+    local dir code plist limits_copy prev gates_copy source_before
+    if ! have_plutil; then
+        skip "installer: a reinstall without --limits removes the orphaned limits copy (needs plutil)"
+        return
+    fi
+    dir=$(case_dir reinstall-orphan)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    limits_copy="$dir/home/configs/nan/limits.json"
+    prev="$limits_copy.prev"
+    gates_copy="$dir/home/configs/nan/gates.json"
+    if ! install_run "$dir" --limits "$LIMITS_FIXTURE" >"$dir/first.out" 2>"$dir/first.err"; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the first install failed: $(cat "$dir/first.err")"
+        return
+    fi
+    # As a previous reinstall would have left it: the backup of the copy.
+    cp -p "$limits_copy" "$prev"
+    cp "$LIMITS_FIXTURE" "$dir/source.snapshot"
+    install_run "$dir" >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "exit $code: $(cat "$dir/err")"
+    elif [ -e "$limits_copy" ]; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the orphaned limits copy survived at $limits_copy"
+    elif [ -e "$prev" ]; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the orphaned limits backup survived at $prev"
+    elif ! grep -qF "removed the orphaned limits copy at $limits_copy" "$dir/out"; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the removal was not reported: $(cat "$dir/out")"
+    elif ! grep -qF "removed the orphaned limits backup at $prev" "$dir/out"; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the backup removal was not reported: $(cat "$dir/out")"
+    elif ! cmp -s "$dir/source.snapshot" "$LIMITS_FIXTURE"; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the source artifact was touched"
+    elif [ ! -f "$gates_copy" ]; then
+        fail "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "the gates copy was removed too"
+    else
+        check_plist_argv "installer: a reinstall without --limits removes the orphaned limits copy" \
+            "$plist" \
+            "$dir/home/.local/bin/nan-proxy" \
+            --gates "$gates_copy" \
+            --listen "$RELAY_LISTEN"
+    fi
+}
+
 # --- run ------------------------------------------------------------------
 
 test_start_without_limits_is_the_argv_it_always_built
@@ -1101,6 +1262,10 @@ test_install_accepts_a_valid_max_concurrent_unlisted
 test_install_summary_states_off_for_a_whitespace_padded_off_value
 test_install_summary_states_off_for_a_bare_off_value
 test_install_summary_states_the_path_for_a_path_value
+test_install_summary_states_off_for_a_non_ascii_padded_off_value
+test_uninstall_dry_run_names_the_limits_rollback_backup
+test_install_dry_run_plans_the_orphaned_limits_removal
+test_reinstall_without_limits_removes_the_orphaned_limits_copy
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ -n "$FAILED" ] && printf 'failed:%s\n' "$FAILED"
