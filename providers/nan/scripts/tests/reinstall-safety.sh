@@ -19,6 +19,13 @@
 #     one `mktemp -d` directory that HOME points into, so the real
 #     ~/.local/bin, ~/Library/LaunchAgents and configs are never read or
 #     written.
+#   - the canary handshake is synchronous, never sleep-based luck: the
+#     candidate writes its argv atomically (temp file + rename, so the file
+#     appears only complete), and with FAKE_CURL_CANARY_ACK set the curl stub
+#     refuses /healthz while that file does not exist — exactly the proof a
+#     real relay gives it: the candidate cannot "answer" /healthz before it has
+#     run. The installer's SIGTERM after a passed poll therefore can never race
+#     the candidate's write.
 #
 # Usage: bash scripts/tests/reinstall-safety.sh
 set -uo pipefail
@@ -125,7 +132,16 @@ cat >"$STUB/curl" <<'SH'
 # Pattern-aware curl mock: every call is recorded; a call whose arguments
 # contain FAKE_CURL_FAIL_PATTERN fails — the first FAKE_CURL_FAIL_FIRST of
 # them, or all of them when FAKE_CURL_FAIL_FIRST is unset or empty.
+# With FAKE_CURL_CANARY_ACK set, a /healthz call fails while that ack file does
+# not exist: the candidate acks by writing it atomically, so the installer can
+# only pass the canary once the candidate has run and completed the write — the
+# same proof a real relay's /healthz gives, and what keeps the installer's
+# kill-after-pass from racing the candidate's write.
 printf 'curl %s\n' "$*" >>"${FAKE_LOG:?}"
+ack="${FAKE_CURL_CANARY_ACK:-}"
+if [ -n "$ack" ] && [[ $* == */healthz* ]] && [ ! -f "$ack" ]; then
+    exit 1
+fi
 pattern="${FAKE_CURL_FAIL_PATTERN:-}"
 if [ -n "$pattern" ] && [[ $* == *"$pattern"* ]]; then
     first="${FAKE_CURL_FAIL_FIRST:-}"
@@ -158,12 +174,19 @@ STAGED_INSTALLER="$STAGE_NAN/scripts/install-gentle-shell.sh"
 
 # fixture_relay <marker>: the candidate binary of one version. The installed
 # copy is this script verbatim, so the marker names the installed version; the
-# optional FAKE_CANARY_ARGV_LOG records the argv the canary ran it with.
+# optional FAKE_CANARY_ARGV_LOG records the argv the canary ran it with. The
+# record is written atomically (temp file + rename): the file appears only
+# complete, which is what lets the curl stub's ack gate (see the stub above)
+# promise the installer's kill-after-pass never races this write.
 fixture_relay() {
     local marker="$1"
     cat >"$STAGE_NAN/bin/nan-proxy" <<SH
 #!/usr/bin/env bash
-if [ -n "\${FAKE_CANARY_ARGV_LOG:-}" ]; then printf '%s\n' "\$@" >"\$FAKE_CANARY_ARGV_LOG"; fi
+if [ -n "\${FAKE_CANARY_ARGV_LOG:-}" ]; then
+    tmp="\$FAKE_CANARY_ARGV_LOG.tmp.\$\$"
+    printf '%s\n' "\$@" >"\$tmp"
+    mv -f "\$tmp" "\$FAKE_CANARY_ARGV_LOG"
+fi
 printf '%s\n' '$marker'
 SH
     chmod +x "$STAGE_NAN/bin/nan-proxy"
@@ -241,10 +264,14 @@ test_reinstall_over_a_loaded_job_succeeds_and_runs_the_new_binary() {
         return
     fi
     # The reinstall: a new candidate over the loaded job, with --limits so the
-    # canary must run the candidate against the override too.
+    # canary must run the candidate against the override too. The ack gate ties
+    # the canary's pass to the candidate's completed atomic argv write, so the
+    # argv assertions below read a file that provably exists by then.
     fixture_relay "relay-version-two"
     mv "$dir/stub.log" "$dir/stub-v1.log"
-    install_case "$dir" FAKE_CANARY_ARGV_LOG="$dir/canary.argv" \
+    install_case "$dir" \
+        FAKE_CANARY_ARGV_LOG="$dir/canary.argv" \
+        FAKE_CURL_CANARY_ACK="$dir/canary.argv" \
         -- --limits "$LIMITS_FIXTURE" >"$dir/out" 2>"$dir/err"
     code=$?
     plist=$(case_plist "$dir")
