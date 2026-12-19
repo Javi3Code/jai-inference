@@ -272,7 +272,7 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
-for name in ("maxConcurrent", "requestsPerMinute", "slotTtlSecs"):
+for name in ("maxConcurrent", "requestsPerMinute", "slotTtlSecs", "maxConcurrentUnlisted"):
     if name in data and not positive_int(data[name]):
         refuse("%s must be a whole number >= 1, got %s" % (name, json.dumps(data[name])))
 
@@ -804,12 +804,15 @@ if [ -z "${NAN_PROXY_USAGE_LOG:-}" ]; then
 fi
 
 # The documented off switch (the relay honours off, 0, false and no,
-# case-insensitive): an operator who set one of these turns the job's usage log
-# off explicitly. The default above stays on for everyone who did not, and the
-# off value is forwarded to the job like any operator-set value — the relay
-# records nothing and creates no file.
+# case-insensitive, surrounding whitespace ignored): an operator who set one of
+# these turns the job's usage log off explicitly. The default above stays on for
+# everyone who did not, and the off value is forwarded to the job like any
+# operator-set value — the relay records nothing and creates no file. The relay
+# trims surrounding whitespace before it matches (usageLogOff), so the summary
+# judges the same value: " off " is off here too and is never shown as a path
+# the relay would not open.
 USAGE_LOG_OFF=0
-case "$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | tr '[:upper:]' '[:lower:]')" in
+case "$(printf '%s' "${NAN_PROXY_USAGE_LOG:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" in
     off | 0 | false | no) USAGE_LOG_OFF=1 ;;
 esac
 

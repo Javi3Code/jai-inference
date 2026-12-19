@@ -58,7 +58,11 @@ can be copied without translation:
   relay was started with. An invalid file is refused and the running limits stay
   in force; a valid change applies without dropping the listener or in-flight
   requests, and reducing a cap below the in-flight count honours those requests
-  and refuses new admissions on the new bound.
+  and refuses new admissions on the new bound. The startup guard runs on reload
+  too: with no `--limits` override, a reloaded gate whose limits are now empty
+  is refused by name (`gates.UnmeteredRefusal`) and the limits in force stay
+  untouched — emptying the artifact's limits and reloading can never swap in
+  unlimited concurrency.
 
 Both launch paths carry the override: `scripts/start.sh` accepts `--limits
 <file>` or `NAN_PROXY_LIMITS` (the flag wins); the installer accepts `--limits
@@ -76,7 +80,10 @@ disabled (`enforced: false`) is refused as "declared but not enforcing", never
 as empty limits — the guard never fires on it; and an explicit
 `maxConcurrent: 0` (or any stated value below 1) is refused by name as
 set-but-invalid — a stated concurrency limit must be >= 1 — never as empty
-limits, because an explicit 0 is a statement, not an absence.
+limits, because an explicit 0 is a statement, not an absence. The same guard
+runs on every SIGHUP reload (with no `--limits` override), so emptying a gate's
+limits in the artifact and reloading is refused by name and keeps the limits in
+force rather than applying unlimited concurrency.
 
 ## Routes
 
@@ -509,6 +516,11 @@ with `--wire-pi`, the installed model refresh at
 `NAN_SYNC_DIR`) plus a launchd job that runs it at every load and daily at 04:17
 local.
 
+A `--limits` file is validated with the relay's own rules before anything is
+copied or written — every stated number at least 1, `maxConcurrentUnlisted`
+included — so an incoherent override is refused here by name, never left to fail
+at launchd startup behind a closed port.
+
 Passing the live artifact paths back as the source is accepted and idempotent:
 when the gates file (or the `--limits` file) already is its own copy target, the
 installer reports it as already in place and still writes the plist, restarts the
@@ -528,8 +540,10 @@ it, so per-request status codes are on disk for diagnosis — the evidence the
 relay's own stdout log does not carry. The relay opens the file 0600 and
 rotates it at `NAN_PROXY_USAGE_LOG_MAX_BYTES` (default 64 MiB); setting
 `NAN_PROXY_USAGE_LOG` at install time points the job elsewhere, and the off
-switch (`off`, `0`, `false`, `no`, case-insensitive) turns it off — the relay
-records nothing and creates no file.
+switch (`off`, `0`, `false`, `no`, case-insensitive, surrounding whitespace
+ignored — the same value the relay matches) turns it off — the relay records
+nothing and creates no file, and the installer summary reports the off switch
+instead of a path.
 
 After editing the installed limits copy, reload the running job in place with
 `kill -HUP <pid>`. Wire Gentle Shell / Pi: the nan provider's base URL is

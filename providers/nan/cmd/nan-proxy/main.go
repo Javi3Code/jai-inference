@@ -615,6 +615,16 @@ func (r *limitsReloader) resolve() (gates.Limits, error) {
 	if err != nil {
 		return gates.Limits{}, err
 	}
+	// The same guard the startup path applies (T6): a reload must not swap in
+	// empty limits. Emptying a gate's limits in the artifact and sending SIGHUP
+	// would apply unmetered numbers at the relay level — slotsMax 0 admits every
+	// request — so the named rule gates.UnmeteredRefusal runs here too, and a
+	// refused reload keeps the limits in force untouched. An explicit --limits
+	// override states the numbers and wins, exactly as it does at startup, so
+	// the guard stays out of that path.
+	if err := gates.UnmeteredRefusal(gate, false); err != nil {
+		return gates.Limits{}, err
+	}
 	return gate.Limits, nil
 }
 

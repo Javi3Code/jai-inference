@@ -150,6 +150,50 @@ func TestReloadRefusesInvalidLimitsAndKeepsPreviousInForce(t *testing.T) {
 	}
 }
 
+// TestReloadRefusesEmptyLimitsAndKeepsPreviousInForce pins the reload half of
+// the startup guard (T6): emptying a gate's limits in the artifact and sending
+// SIGHUP must not apply empty limits at the relay level — slotsMax 0 would
+// admit every request. The same named rule gates.UnmeteredRefusal runs before
+// the swap, so the reload is refused by name and the limits in force stay
+// untouched, exactly like every other refused reload.
+func TestReloadRefusesEmptyLimitsAndKeepsPreviousInForce(t *testing.T) {
+	isolateState(t)
+	upstream := instantUpstream(t)
+	gatesPath := filepath.Join(t.TempDir(), "gates.json")
+	artifactFileWithLimits(t, gatesPath, `{"maxConcurrent":5,"requestsPerMinute":60}`)
+	service, declared := reloadFixture(t, gatesPath, "", upstream)
+
+	var out bytes.Buffer
+	reloader := &limitsReloader{
+		gatesPath: gatesPath, limitsPath: "", provider: "nan",
+		declared: declared, service: service, out: &out,
+	}
+	// Empty the gate's limits in the artifact: the exact edit a SIGHUP would
+	// pick up. The guard must refuse the reload, never apply the empty limits.
+	artifactFileWithLimits(t, gatesPath, `{}`)
+	reloader.reload()
+
+	limits := service.Limits()
+	if limits.MaxConcurrent == nil || *limits.MaxConcurrent != 5 {
+		t.Fatalf("a refused reload must keep maxConcurrent 5 in force, got %v", limits.MaxConcurrent)
+	}
+	if limits.RequestsPerMinute == nil || *limits.RequestsPerMinute != 60 {
+		t.Fatalf("a refused reload must keep requestsPerMinute 60 in force, got %v", limits.RequestsPerMinute)
+	}
+	line := out.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("one refused reload must log exactly one line, got %q", line)
+	}
+	if !strings.Contains(line, "refused") {
+		t.Fatalf("the refusal must be logged as a refusal, got %q", line)
+	}
+	for _, want := range []string{"nan-limit", "empty limits", "unlimited concurrency"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the refusal must name the defect %q, got %q", want, line)
+		}
+	}
+}
+
 func TestReloadReportsNothingChanged(t *testing.T) {
 	isolateState(t)
 	upstream := instantUpstream(t)

@@ -366,6 +366,23 @@ uninstall_run() {
         bash "$STAGED_INSTALLER" --uninstall "$@"
 }
 
+# install_with_usage_log <case-dir> <usage-log-value>: a full install (staged
+# stubs, scratch HOME) with NAN_PROXY_USAGE_LOG set to the given value, so the
+# usage-log summary line the installer prints is observable. The value is
+# forwarded verbatim into the job; only the summary judgement is under test.
+install_with_usage_log() {
+    local dir="$1" value="$2"
+    env -i \
+        HOME="$dir/home" \
+        PATH="$STUB:$PATH" \
+        TMPDIR="$SCRATCH_TMP" \
+        FAKE_LOG="$dir/stub.log" \
+        NAN_INSTALL_PREFIX="$dir/home/.local/bin" \
+        NAN_GATES_PATH="$dir/home/configs/nan/gates.json" \
+        NAN_PROXY_USAGE_LOG="$value" \
+        bash "$STAGED_INSTALLER" --no-build --gates "$GATES_FIXTURE"
+}
+
 test_install_without_limits_changes_nothing() {
     local dir code plist limits_copy
     dir=$(case_dir install-plain)
@@ -877,6 +894,39 @@ test_install_refuses_a_non_positive_limit() {
         "$dir" "$bad" "install: invalid limits override at $bad" "requestsPerMinute" "0"
 }
 
+test_install_refuses_a_non_positive_max_concurrent_unlisted() {
+    local dir bad
+    dir=$(case_dir install-unlisted-zero)
+    bad=$(limits_fixture "$dir" unlisted-zero '{"maxConcurrent": 7, "maxConcurrentUnlisted": 0}')
+    expect_install_refusal "installer: a non-positive maxConcurrentUnlisted is refused with its value" \
+        "$dir" "$bad" "install: invalid limits override at $bad" "maxConcurrentUnlisted" "0"
+}
+
+test_install_accepts_a_valid_max_concurrent_unlisted() {
+    local dir code good limits_copy plist
+    dir=$(case_dir install-unlisted-valid)
+    mkdir -p "$dir/home"
+    good=$(limits_fixture "$dir" unlisted-valid '{"maxConcurrent": 7, "maxConcurrentUnlisted": 2}')
+    install_run "$dir" --limits "$good" >"$dir/out" 2>"$dir/err"
+    code=$?
+    limits_copy="$dir/home/configs/nan/limits.json"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    if [ "$code" -ne 0 ]; then
+        fail "installer: a valid maxConcurrentUnlisted is accepted" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! cmp -s "$good" "$limits_copy"; then
+        fail "installer: a valid maxConcurrentUnlisted is accepted" \
+            "the copy at $limits_copy is not byte-identical to the source"
+    else
+        check_plist_argv "installer: a valid maxConcurrentUnlisted is accepted" \
+            "$plist" \
+            "$dir/home/.local/bin/nan-proxy" \
+            --gates "$dir/home/configs/nan/gates.json" \
+            --limits "$limits_copy" \
+            --listen "$RELAY_LISTEN"
+    fi
+}
+
 test_install_refusal_leaves_the_copy_and_the_plist_untouched() {
     local dir code bad plist limits_copy plist_before copy_before calls_before
     dir=$(case_dir install-refusal-untouched)
@@ -955,6 +1005,63 @@ test_install_help_mentions_the_validation() {
     fi
 }
 
+# --- the installer's usage-log summary -----------------------------------
+
+test_install_summary_states_off_for_a_whitespace_padded_off_value() {
+    local dir code
+    dir=$(case_dir install-off-padded)
+    mkdir -p "$dir/home"
+    install_with_usage_log "$dir" " off " >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer summary: a whitespace-padded off value is reported as off" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -qF "off (explicitly disabled" "$dir/out"; then
+        fail "installer summary: a whitespace-padded off value is reported as off" \
+            "the summary shows a path, not off: $(grep -F 'usage log:' "$dir/out")"
+    else
+        pass "installer summary: a whitespace-padded off value is reported as off"
+    fi
+}
+
+test_install_summary_states_off_for_a_bare_off_value() {
+    local dir code
+    dir=$(case_dir install-off-bare)
+    mkdir -p "$dir/home"
+    install_with_usage_log "$dir" "off" >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer summary: a bare off value is still reported as off" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -qF "off (explicitly disabled" "$dir/out"; then
+        fail "installer summary: a bare off value is still reported as off" \
+            "the summary does not say off: $(grep -F 'usage log:' "$dir/out")"
+    else
+        pass "installer summary: a bare off value is still reported as off"
+    fi
+}
+
+test_install_summary_states_the_path_for_a_path_value() {
+    local dir code path
+    dir=$(case_dir install-usage-path)
+    mkdir -p "$dir/home"
+    path="$dir/home/logs/usage.jsonl"
+    install_with_usage_log "$dir" "$path" >"$dir/out" 2>"$dir/err"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        fail "installer summary: a path value is reported as the path" \
+            "exit $code: $(cat "$dir/err")"
+    elif ! grep -qF "$path (per-request" "$dir/out"; then
+        fail "installer summary: a path value is reported as the path" \
+            "the summary does not name the path: $(grep -F 'usage log:' "$dir/out")"
+    elif grep -qF "off (explicitly disabled" "$dir/out"; then
+        fail "installer summary: a path value is reported as the path" \
+            "a path value was reported as off"
+    else
+        pass "installer summary: a path value is reported as the path"
+    fi
+}
+
 # --- run ------------------------------------------------------------------
 
 test_start_without_limits_is_the_argv_it_always_built
@@ -989,6 +1096,11 @@ test_install_refuses_a_non_positive_limit
 test_install_refusal_leaves_the_copy_and_the_plist_untouched
 test_install_dry_run_reports_the_refusal
 test_install_help_mentions_the_validation
+test_install_refuses_a_non_positive_max_concurrent_unlisted
+test_install_accepts_a_valid_max_concurrent_unlisted
+test_install_summary_states_off_for_a_whitespace_padded_off_value
+test_install_summary_states_off_for_a_bare_off_value
+test_install_summary_states_the_path_for_a_path_value
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ -n "$FAILED" ] && printf 'failed:%s\n' "$FAILED"
