@@ -664,6 +664,66 @@ func TestReasoningTokensIsLoggedUnderItsOwnName(t *testing.T) {
 	}
 }
 
+// TestRequestIdIsAlwaysEmittedAndQueueWaitOnlyWhenPositive pins S7's wire
+// shape at the telemetry boundary: request_id is part of every record's
+// vocabulary (the relay always fills it, and the key never drops out), and
+// queue_wait_ms grows the key only when the request actually waited — absent
+// when it never did, never zero.
+func TestRequestIdIsAlwaysEmittedAndQueueWaitOnlyWhenPositive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	records := []Record{
+		{Path: "/v1/chat/completions", Status: 200},
+		{Path: "/v1/embeddings", Status: 429, Rejected: "concurrency"},
+		{Path: "/v1/chat/completions", Status: 200, RequestID: "req-abc_123", QueueWaitMillis: 12},
+	}
+	for _, record := range records {
+		if err := logger.Write(record); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3", len(lines))
+	}
+	for index, line := range lines {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("line %d is not JSON: %v", index, err)
+		}
+		if _, present := row["request_id"]; !present {
+			t.Fatalf("line %d: request_id is part of every record's vocabulary, keys: %v", index, row)
+		}
+		if index < 2 {
+			if _, present := row["queue_wait_ms"]; present {
+				t.Fatalf("line %d: a request that never waited must omit queue_wait_ms, got %v", index, row["queue_wait_ms"])
+			}
+		}
+	}
+	// The waited record carries its own id and a positive queue_wait_ms.
+	var waited map[string]any
+	if err := json.Unmarshal([]byte(lines[2]), &waited); err != nil {
+		t.Fatalf("line 2 is not JSON: %v", err)
+	}
+	if waited["request_id"] != "req-abc_123" {
+		t.Fatalf("request_id = %v, want req-abc_123", waited["request_id"])
+	}
+	if millis, ok := waited["queue_wait_ms"].(float64); !ok || millis != 12 {
+		t.Fatalf("queue_wait_ms = %v (ok=%v), want 12", waited["queue_wait_ms"], ok)
+	}
+}
+
 // TestNilLoggerRecordsNothing keeps telemetry off by default.
 func TestNilLoggerRecordsNothing(t *testing.T) {
 	var logger *Logger

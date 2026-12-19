@@ -13,6 +13,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -586,6 +587,11 @@ func defaultAfterTTL(d time.Duration, release func()) (cancel func()) {
 // ServeHTTP routes only the known paths and meters every one of them.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	// The correlation id is resolved once and travels on every answer the relay
+	// gives, relay-authored errors and forwarded answers alike. A forwarded
+	// answer re-sets it on top of the copied upstream headers in forward.
+	requestID := requestIDFor(r)
+	w.Header().Set("X-Request-Id", requestID)
 
 	if !isServed(r.URL.Path) {
 		writeOpenAIError(w, http.StatusNotFound, "unknown_path", fmt.Sprintf("%s is not proxied by this relay", r.URL.Path))
@@ -601,7 +607,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if header := retryAfterHeader(limiter.RetryAfter(caller)); header != "" {
 			w.Header().Set("Retry-After", header)
 		}
-		s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests, caller)
+		s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests, caller, requestID, "", 0)
 		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "per-minute budget for this caller is spent")
 		return
 	}
@@ -636,7 +642,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The refusal names the bound that refused: a model's own pool reads as
 		// that model (concurrency:<model>), and the global queue reads as the
 		// global bound (concurrency), whoever the request named.
-		s.recordRefusal(r, started, result.bound.reason, http.StatusTooManyRequests, caller)
+		s.recordRefusal(r, started, result.bound.reason, http.StatusTooManyRequests, caller, requestID, model, result.queueWaitMillis)
 		writeOpenAIError(w, http.StatusTooManyRequests, "concurrency_limit", result.bound.message)
 		return
 	}
@@ -653,36 +659,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// forwarded: a broken budget is a refusal, not a blind request.
 			s.Metrics.RejectedBudget.Add(1)
 			limiter.Refund(caller)
-			s.recordRefusal(r, started, "budget_state", http.StatusServiceUnavailable, caller)
+			s.recordRefusal(r, started, "budget_state", http.StatusServiceUnavailable, caller, requestID, model, result.queueWaitMillis)
 			writeOpenAIError(w, http.StatusServiceUnavailable, "budget_state_unavailable", fmt.Sprintf("the image budget cannot be recorded, so nothing was forwarded: %v", err))
 			return
 		}
 		if !decision.Allowed {
 			s.Metrics.RejectedBudget.Add(1)
 			limiter.Refund(caller)
-			s.recordRefusal(r, started, decision.Kind, http.StatusTooManyRequests, caller)
+			s.recordRefusal(r, started, decision.Kind, http.StatusTooManyRequests, caller, requestID, model, result.queueWaitMillis)
 			writeOpenAIError(w, http.StatusTooManyRequests, refusalCode(decision.Kind), decision.Message)
 			return
 		}
 	}
 
-	s.forward(w, r, caller, result.release, model)
+	s.forward(w, r, caller, result.release, model, requestID, result.queueWaitMillis)
 }
 
 // recordRefusal logs a request the relay refused before it reached the
 // upstream. A refusal is a failure with no tokens: leaving it out of the log
-// would understate the failure rate and hide the relay's own load.
-func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string, status int, caller string) {
+// would understate the failure rate and hide the relay's own load. The record
+// carries the request's correlation id, the milliseconds it spent in the
+// admission queue when it waited (0 when it never did, which omits the field),
+// and the model the admission path read from the body when it read one (""
+// omits the field).
+func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string, status int, caller string, requestID string, model string, queueWaitMillis int) {
 	if s.usage == nil {
 		return
 	}
 	_ = s.usage.Write(telemetry.Record{
-		Timestamp:      started.UTC(),
-		Path:           r.URL.Path,
-		Status:         status,
-		DurationMillis: time.Since(started).Milliseconds(),
-		Rejected:       reason,
-		Caller:         caller,
+		Timestamp:       started.UTC(),
+		Path:            r.URL.Path,
+		RequestID:       requestID,
+		Status:          status,
+		QueueWaitMillis: queueWaitMillis,
+		DurationMillis:  time.Since(started).Milliseconds(),
+		Model:           model,
+		Rejected:        reason,
+		Caller:          caller,
 	})
 }
 
@@ -854,6 +867,11 @@ type slotResult struct {
 	// full queueWaitMs of an instant or queue-full refusal, and 0 once the wait
 	// has expired.
 	retryAfterMs int
+	// queueWaitMillis is how many milliseconds the request spent in the
+	// admission queue before this admission or before the wait-expiry refusal
+	// that produced this result (0 when the request never waited). It is what
+	// the usage record carries as queue_wait_ms.
+	queueWaitMillis int
 }
 
 // admitSlot is the bounded admission path ServeHTTP uses: the non-blocking
@@ -893,6 +911,10 @@ func (s *Server) admitSlot(model string, ctx context.Context) slotResult {
 	s.waiters = append(s.waiters, waiter)
 	s.slotsMu.Unlock()
 	s.Metrics.Queued.Add(1)
+	// The wait is measured from the moment the request joined the queue, and
+	// rendered for the usage record on every outcome that leaves the queue
+	// through admission or wait expiry — the two paths a record is written for.
+	queuedAt := time.Now()
 
 	timer := time.NewTimer(time.Duration(queueWaitMs) * time.Millisecond)
 	defer timer.Stop()
@@ -900,7 +922,7 @@ func (s *Server) admitSlot(model string, ctx context.Context) slotResult {
 	case <-waiter.ready:
 		// ready is closed only on admission, under slotsMu, after the state and
 		// the release were set — so the admission is observed here exactly once.
-		return slotResult{release: waiter.release}
+		return slotResult{release: waiter.release, queueWaitMillis: waitedMillis(queuedAt)}
 	case <-timer.C:
 		s.slotsMu.Lock()
 		switch waiter.state {
@@ -908,13 +930,13 @@ func (s *Server) admitSlot(model string, ctx context.Context) slotResult {
 			waiter.state = slotRefused
 			s.removeWaiterLocked(waiter)
 			s.slotsMu.Unlock()
-			return slotResult{bound: waiter.bound}
+			return slotResult{bound: waiter.bound, queueWaitMillis: waitedMillis(queuedAt)}
 		case slotAdmitted:
 			// Admitted a moment before the window closed: the wait served its
 			// purpose, and the request is forwarded.
 			release := waiter.release
 			s.slotsMu.Unlock()
-			return slotResult{release: release}
+			return slotResult{release: release, queueWaitMillis: waitedMillis(queuedAt)}
 		default:
 			// The client left a moment earlier: the cancellation branch owns it.
 			s.slotsMu.Unlock()
@@ -1032,8 +1054,12 @@ func (s *Server) modelInFlight(model string) int {
 	return s.modelHeld[model]
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), model string) {
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), model string, requestID string, queueWaitMillis int) {
 	started := time.Now()
+	// queuedMillis accumulates every admission wait this request endured: the
+	// first admission before the forward, and any re-admission a retry fired
+	// under the gates. The record states the whole wait, never one slice of it.
+	queuedMillis := queueWaitMillis
 	recorder := &telemetry.StatusRecorder{ResponseWriter: w, Status: http.StatusOK}
 
 	var capture *telemetry.Capture
@@ -1068,7 +1094,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		record := telemetry.Record{
 			Timestamp:         started.UTC(),
 			Path:              r.URL.Path,
+			RequestID:         requestID,
 			Status:            recorder.Status,
+			QueueWaitMillis:   queuedMillis,
 			DurationMillis:    time.Since(started).Milliseconds(),
 			Model:             capture.Model(),
 			PromptTokens:      prompt,
@@ -1191,6 +1219,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 				return
 			}
 			currentRelease = result.release
+			queuedMillis += result.queueWaitMillis
 			continue
 		}
 		if s.retry.MaxRetries > 0 && retryableStatus(response.StatusCode) {
@@ -1208,6 +1237,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	defer response.Body.Close()
 
 	copyResponseHeaders(recorder.Header(), response.Header)
+	// The relay's own correlation id wins over any X-Request-Id the upstream
+	// echoed or the caller's headers carried: one request, one id — the one the
+	// record carries. Set replaces every value the copy may have added.
+	recorder.Header().Set("X-Request-Id", requestID)
 	recorder.WriteHeader(response.StatusCode)
 
 	// Every error status the upstream answered with marks the record (T15):
@@ -1588,6 +1621,44 @@ func concurrencyRetryAfter(waitMs int) string {
 		seconds = 1
 	}
 	return strconv.Itoa(seconds)
+}
+
+// validRequestIDPattern is the shape an inbound X-Request-Id must have to be
+// reused as received: 1..128 characters of [A-Za-z0-9._-]. Empty, longer, or
+// carrying any other character is replaced by a generated id.
+var validRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// requestIDFor resolves the request's correlation id: an inbound X-Request-Id
+// that matches the shape is reused as received — it already travels in the
+// caller's own headers — and anything else is 16 lowercase hex characters from
+// crypto/rand. A generated id never travels upstream: the outbound request
+// keeps carrying only the caller's own headers, exactly as before, so the id
+// loop in forward never adds it.
+func requestIDFor(r *http.Request) string {
+	if id := r.Header.Get("X-Request-Id"); validRequestIDPattern.MatchString(id) {
+		return id
+	}
+	var buf [8]byte
+	if _, err := cryptorand.Read(buf[:]); err != nil {
+		// crypto/rand fails only when the OS entropy source is broken; degrade
+		// to a time-derived id so a request is never left without one.
+		sum := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
+		return hex.EncodeToString(sum[:8])
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// waitedMillis renders how long a request waited in the admission queue for
+// the usage record: positive whenever it waited, because queue_wait_ms is a
+// positive integer when present — a wait shorter than a millisecond is
+// recorded as 1 rather than dropped into the omission rule, which covers only
+// requests that never waited.
+func waitedMillis(since time.Time) int {
+	waited := time.Since(since).Milliseconds()
+	if waited < 1 {
+		waited = 1
+	}
+	return int(waited)
 }
 
 // bufferForRetry reads at most maxRetryBodyBytes of the body and reports

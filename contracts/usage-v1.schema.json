@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "usage/v1",
-  "description": "One durable, append-only JSONL record per request, emitted by both proxies: omlx's request log and nan's telemetry log. The schema is the union of the two existing row shapes documented in docs/provider-contract.md section 5: the required keys are always part of the record's vocabulary, and the optional token breakdowns are present only when the upstream reported them. Absent means absent, never zero. `model` is NOT required: omlx emits it only when the request body parsed and named a model (providers/omlx/src/serve.rs:2531-2532, model_of at serve.rs:2556) and nan drops it when empty (providers/nan/internal/telemetry/telemetry.go:30, json:\"model,omitempty\") — a no-model row omits the key entirely, never carries null. Consumers MUST ignore keys this schema does not declare: each proxy's log MAY carry proxy-specific keys (omlx's wait_time_ms, nan's path, duration_ms, images, rejected, upstream_error, caller, stream_interrupted) that stay outside the standard.",
+  "description": "One durable, append-only JSONL record per request, emitted by both proxies: omlx's request log and nan's telemetry log. The schema is the union of the two existing row shapes documented in docs/provider-contract.md section 5: the required keys are always part of the record's vocabulary, and the optional token breakdowns are present only when the upstream reported them. Absent means absent, never zero. `model` is NOT required: omlx emits it only when the request body parsed and named a model (providers/omlx/src/serve.rs:2531-2532, model_of at serve.rs:2556) and nan drops it when empty (providers/nan/internal/telemetry/telemetry.go, json:\"model,omitempty\") — a no-model row omits the key entirely, never carries null. `request_id` and `queue_wait_ms` are declared below as nan-specific additions: nan emits `request_id` on every record and `queue_wait_ms` only when the request waited in the admission queue; omlx emits neither (its own wait time is `wait_time_ms`, which stays outside the standard). Consumers MUST ignore keys this schema does not declare: each proxy's log MAY carry proxy-specific keys (omlx's wait_time_ms, nan's path, duration_ms, images, rejected, upstream_error, caller, stream_interrupted) that stay outside the standard.",
   "type": "object",
   "required": ["ts", "status", "usage_seen"],
   "properties": {
@@ -11,7 +11,15 @@
     },
     "model": {
       "type": "string",
-      "description": "The model that served the request. Present when the proxy knows it; omitted when the request body or response did not name one (serve.rs:2531-2532, telemetry.go:30) — never invented, never null."
+      "description": "The model that served the request. Present when the proxy knows it; omitted when the request body or response did not name one (serve.rs:2531-2532, telemetry.go) — never invented, never null. nan also records it on refusal records when the admission path read one from the request body, and omits it when no body model was read."
+    },
+    "request_id": {
+      "type": "string",
+      "description": "The request's correlation id — a nan-specific addition; omlx emits neither this key nor its response header. nan emits it on every record it writes (forwarded, refused and upstream-failed alike): an inbound X-Request-Id header of 1..128 characters of [A-Za-z0-9._-] is reused as received, otherwise the relay generates 16 lowercase hex characters from crypto/rand. nan also answers every response with an X-Request-Id header carrying the same value; a generated id never travels upstream."
+    },
+    "queue_wait_ms": {
+      "type": "integer",
+      "description": "Milliseconds the request spent in nan's admission queue before admission or before a wait-expiry refusal — a nan-specific addition. Positive when present; omitted when the request never waited (instant admission or instant refusal), never 0. omlx's own wait time is wait_time_ms and stays outside this schema."
     },
     "status": {
       "type": "integer",

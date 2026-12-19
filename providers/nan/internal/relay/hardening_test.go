@@ -212,15 +212,27 @@ func TestForwardingHeadersNeverChangeThePerCallerBudget(t *testing.T) {
 	if records[2].Caller != wantBeta {
 		t.Fatalf("a different credential must get its own key, got %q, want %q", records[2].Caller, wantBeta)
 	}
-	// No forwarding or correlation header value may reach the log: the
-	// derivation reads the Authorization header and nothing else.
+	// S7 (odd/tasks/proxy-scope-observability-bench.md): the correlation
+	// header value is recorded — but only as request_id, never as part of the
+	// metering key or any other field. The derivation still reads the
+	// Authorization header and nothing else.
+	if records[0].RequestID != "req-aaa" || records[1].RequestID != "req-bbb" || records[2].RequestID != "req-ccc" {
+		t.Fatalf("the correlation value must be recorded as request_id, got %q, %q and %q", records[0].RequestID, records[1].RequestID, records[2].RequestID)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read the usage log: %v", err)
 	}
-	for _, leaked := range []string{"203.0.113.10", "203.0.113.11", "203.0.113.12", "198.51.100.7", "198.51.100.8", "192.0.2.44", "192.0.2.45", "req-aaa", "req-bbb", "req-ccc"} {
+	for _, leaked := range []string{"203.0.113.10", "203.0.113.11", "203.0.113.12", "198.51.100.7", "198.51.100.8", "192.0.2.44", "192.0.2.45"} {
 		if strings.Contains(string(raw), leaked) {
-			t.Fatalf("the forwarding/correlation value %q reached the usage log: the bucket key must come only from the credential", leaked)
+			t.Fatalf("the forwarding value %q reached the usage log: the bucket key must come only from the credential", leaked)
+		}
+	}
+	// Each correlation value appears in the log exactly once — its record's
+	// request_id field — and nowhere else.
+	for _, requestID := range []string{"req-aaa", "req-bbb", "req-ccc"} {
+		if got := strings.Count(string(raw), requestID); got != 1 {
+			t.Fatalf("the correlation value %q appears %d times in the log, want exactly 1 (the request_id field)", requestID, got)
 		}
 	}
 }

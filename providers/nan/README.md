@@ -266,10 +266,20 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 ## The usage log
 
 `NAN_PROXY_USAGE_LOG` names a JSONL file, one record per proxied request
-(`ts`, `path`, `status`, `duration_ms`, `model`, `prompt_tokens`,
-`completion_tokens`, `cached_tokens`, `reasoning_tokens`, `images`, `caller`,
-`rejected`, `usage_seen`, `upstream_error`, `retries`, `stream_interrupted`).
-`upstream_error` marks every record whose response status came from the
+(`ts`, `path`, `request_id`, `status`, `duration_ms`, `queue_wait_ms`, `model`,
+`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`,
+`images`, `caller`, `rejected`, `usage_seen`, `upstream_error`, `retries`,
+`stream_interrupted`). `request_id` is on every record: an inbound
+`X-Request-Id` of 1..128 `[A-Za-z0-9._-]` characters is reused as received,
+otherwise 16 lowercase hex characters are generated from `crypto/rand` — and a
+generated id never travels upstream. Every response the relay answers also
+carries an `X-Request-Id` header with that same value (a forwarded answer sets
+it on top of the copied upstream headers; relay-authored errors carry it too).
+`queue_wait_ms` is a positive integer and appears only when the request waited
+in the admission queue (queued admission or wait-expiry refusal); a request
+that never waited omits it. `model` appears on refusal records too when the
+admission path read one from the request body, and stays absent when no body
+model was read. `upstream_error` marks every record whose response status came from the
 upstream and is >= 400 — any forwarded error status (520, 503, 500, an upstream
 429, 501, a 4xx) is classifiable without guesswork — alongside the dead-upstream
 transport, spent retry budget and interrupted stream records. Local refusals

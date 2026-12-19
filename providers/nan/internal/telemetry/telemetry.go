@@ -24,13 +24,25 @@ import (
 
 // Record is one proxied request.
 type Record struct {
-	Timestamp        time.Time `json:"ts"`
-	Path             string    `json:"path"`
-	Status           int       `json:"status"`
-	DurationMillis   int64     `json:"duration_ms"`
-	Model            string    `json:"model,omitempty"`
-	PromptTokens     *int      `json:"prompt_tokens,omitempty"`
-	CompletionTokens *int      `json:"completion_tokens,omitempty"`
+	Timestamp time.Time `json:"ts"`
+	Path      string    `json:"path"`
+	// RequestID is the request's correlation id, present on every record the
+	// relay writes (forwarded, refused and upstream-failed alike): an inbound
+	// X-Request-Id of 1..128 [A-Za-z0-9._-] characters reused as received, or
+	// 16 lowercase hex characters the relay generated from crypto/rand. It is
+	// never a credential, never part of the caller's metering key, and a
+	// generated id never travels upstream.
+	RequestID string `json:"request_id"`
+	Status    int    `json:"status"`
+	// QueueWaitMillis is how many milliseconds the request spent in the
+	// admission queue before admission or before a wait-expiry refusal.
+	// Positive when present; omitted when the request never waited (instant
+	// admission or instant refusal), never zero.
+	QueueWaitMillis  int    `json:"queue_wait_ms,omitempty"`
+	DurationMillis   int64  `json:"duration_ms"`
+	Model            string `json:"model,omitempty"`
+	PromptTokens     *int   `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int   `json:"completion_tokens,omitempty"`
 	// CachedTokens is how many of PromptTokens the upstream reported as served
 	// from its own prompt cache (OpenAI's prompt_tokens_details.cached_tokens,
 	// which pi-ai exposes as cacheRead). It is a subset of PromptTokens, never
