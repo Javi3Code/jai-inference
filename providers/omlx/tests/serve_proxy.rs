@@ -480,12 +480,20 @@ fn waiter_probe(port: u16) -> WaiterProbe {
 }
 
 /// S9 (F3), ODD resilience-efficiency-2 T7: the parked waiter queue is
-/// bounded by default. `max_concurrent` 1 with the stub holding the only
-/// slot (its chat stream is gated): every further request parks — up to
-/// the proxy's documented default bound (128 parked waiters, mirroring
-/// `config::DEFAULT_MAX_WAITERS` in `src/serve.rs`) — and the callers
-/// beyond it are shed with 503 + `Retry-After: 1` instead of parking an
-/// unbounded number of threads.
+/// bounded by default. `max_concurrent` 1 with the test holding the only
+/// slot (a gated chat stream whose client stays connected for the whole
+/// phase): every further request parks — up to the proxy's documented
+/// default bound (128 parked waiters, mirroring `config::DEFAULT_MAX_WAITERS`
+/// in `src/serve.rs`) — and the callers beyond it are shed with 503 +
+/// `Retry-After: 1` instead of parking an unbounded number of threads.
+/// The holder is a live client waiting for the upstream, so this test also
+/// pins the ODD omlx-cancellation preservation (S4): the idle watch must
+/// NOT interrupt a live client — a spurious interruption would release the
+/// slot, admit a probe and turn it into a holder (`held == 0` fails).
+/// The old holder — a probe that read its head and dropped the socket —
+/// is gone on purpose: a client that leaves mid-stream now ends the
+/// upstream wait eagerly (S4), so a dropped-socket holder no longer holds
+/// the slot.
 #[test]
 fn serve_bounds_the_parked_waiter_queue_by_default() {
     let (stub_port, _requests, _gate_tx) = start_stub();
@@ -504,7 +512,15 @@ fn serve_bounds_the_parked_waiter_queue_by_default() {
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
 
-    // 1 slot holder + the default bound parked + the callers beyond it.
+    // The test holds the only slot: a gated stream whose client reads the
+    // head and keeps the connection open for the whole probe phase (the
+    // stub's gate holds chunk 2 well past it — the phase runs ~4 s, the
+    // gate safety net fires at 10 s).
+    let holder_body = r#"{"model":"fake-small","messages":[{"role":"user","content":"hi"}]}"#;
+    let (holder_status, holder) = post_chat_keep(proxy_port, holder_body);
+    assert_eq!(holder_status, 200, "the slot holder passes through");
+
+    // The default bound parked + the callers beyond it.
     const BOUND: usize = 128;
     const TOTAL: usize = BOUND + 3;
     let (tx, rx) = channel::<WaiterProbe>();
@@ -536,13 +552,17 @@ fn serve_bounds_the_parked_waiter_queue_by_default() {
             }
         }
     }
-    assert_eq!(held, 1, "exactly the one slot is held by the gated stream");
+    assert_eq!(
+        held, 0,
+        "no probe is admitted: the live holder keeps the only slot — a spurious interruption of the live client would release it and admit a probe here"
+    );
     assert_eq!(parked, BOUND, "the queue parks exactly the default bound");
     assert_eq!(
         shed,
-        TOTAL - 1 - BOUND,
+        TOTAL - BOUND,
         "the callers beyond the bound are shed, not parked"
     );
+    drop(holder);
 
     // Teardown: the test owns the child and its own temp directory.
     let _ = child.kill();
@@ -920,6 +940,348 @@ fn serve_bounds_client_writes_and_logs_interrupted_streams() {
         .expect("the healthy request was forwarded");
     assert!(seen.body.contains("fake-small"), "{}", seen.body);
     assert!(requests.try_recv().is_err(), "no further upstream request");
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What the disconnect stub saw on its own connection after streaming the
+/// first chunk (ODD omlx-cancellation T1, S5).
+#[derive(Debug)]
+enum DisconnectObservation {
+    /// The proxy closed the upstream connection — the stub's read hit EOF
+    /// or a socket error: the client disconnect was noticed while the proxy
+    /// waited for the upstream.
+    UpstreamClosed,
+    /// The bounded read timed out: the proxy never closed its end — the
+    /// disconnect was not noticed (the lazy behaviour this test removes).
+    StillOpen,
+    /// Data appeared where none can come from: a framing fault.
+    UnexpectedData,
+}
+
+/// Starts the disconnect stub (ODD omlx-cancellation T1, S5): a
+/// "disconnect-stream" body gets a two-chunk SSE answer whose second chunk
+/// never goes out — the proxy's forwarding thread waits for it — and the
+/// stub then observes its own connection: when the proxy notices the test
+/// client's disconnect it closes the upstream, and the read returns EOF (or
+/// an error). A bounded read timeout turns a proxy that never closes into a
+/// failure instead of a hang. Any other body gets a complete stream with a
+/// usage block — the same shape the gated stub streams, minus the gate — so
+/// the healthy follow-up request rides the same stub.
+fn start_disconnect_stub() -> (u16, Receiver<DisconnectObservation>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+    let port = listener.local_addr().expect("the stub port").port();
+    let (events_tx, events_rx) = channel::<DisconnectObservation>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let events_tx = events_tx.clone();
+            std::thread::spawn(move || {
+                serve_disconnect_connection(stream, &events_tx);
+            });
+        }
+    });
+    (port, events_rx)
+}
+
+fn serve_disconnect_connection(mut stream: TcpStream, events: &Sender<DisconnectObservation>) {
+    // Consume the request (head lines + the body by Content-Length) so the
+    // write side stays healthy, exactly like the main stub does.
+    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+    let mut line = String::new();
+    let mut content_length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    let _ = reader.read_exact(&mut body);
+    let body_text = String::from_utf8_lossy(&body).to_string();
+
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if body_text.contains("disconnect-stream") {
+        // The head + the first chunk: the proxy forwards them and then waits
+        // for the second — the wait the client disconnect must end eagerly.
+        let _ = stream.write_all(head);
+        let _ = write_chunk(
+            &mut stream,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+        );
+        let _ = stream.flush();
+        // Observe the connection: EOF or an error means the proxy closed it
+        // (the disconnect was noticed); the bounded timeout turns a proxy
+        // that never closes into a failure instead of a hang.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let mut byte = [0u8; 1];
+        let observation = match stream.read(&mut byte) {
+            Ok(0) => DisconnectObservation::UpstreamClosed,
+            Ok(_) => DisconnectObservation::UnexpectedData,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                DisconnectObservation::StillOpen
+            }
+            Err(_) => DisconnectObservation::UpstreamClosed,
+        };
+        let _ = events.send(observation);
+    } else {
+        // The healthy mode: a complete stream with the usage block, so the
+        // follow-up request only has to prove the lease was released.
+        let _ = stream.write_all(head);
+        let _ = write_chunk(
+            &mut stream,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+        );
+        let _ = write_chunk(
+            &mut stream,
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        );
+        let _ = write_chunk(&mut stream, b"data: [DONE]\n\n");
+        let _ = stream.write_all(b"0\r\n\r\n");
+        let _ = stream.flush();
+    }
+}
+
+/// Reads `limiter.in_use` from `/stats` once; `None` when the surface does
+/// not answer (the poll keeps going until the deadline).
+fn get_in_use(port: u16) -> Option<u64> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .ok()?;
+    let (status, _headers, body) = read_response(&stream);
+    if status != 200 {
+        return None;
+    }
+    let stats: serde_json::Value = serde_json::from_str(&body).ok()?;
+    stats["limiter"]["in_use"].as_u64()
+}
+
+/// Polls `/stats` until `limiter.in_use` reads 0. The disconnected frame's
+/// teardown (the lease release, the in_use decrement) races the upstream
+/// close by instructions; the bounded poll turns that race into a
+/// deterministic observation instead of a flaky read — failure happens only
+/// after the deadline, reporting the last value seen and the proxy stderr.
+fn wait_for_in_use_zero(port: u16, timeout: Duration, stderr: &Mutex<Vec<String>>) {
+    let start = std::time::Instant::now();
+    let deadline = start + timeout;
+    let mut last = "<no answer>".to_string();
+    while std::time::Instant::now() < deadline {
+        match get_in_use(port) {
+            Some(0) => return,
+            Some(value) => last = value.to_string(),
+            // No answer yet: the sentinel stays, and the loop keeps polling.
+            None => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "limiter.in_use never returned to 0 after {:?} (last: {last}); \
+         proxy stderr: {:?}",
+        start.elapsed(),
+        stderr.lock().expect("stderr lock")
+    );
+}
+
+/// ODD omlx-cancellation T1 (S4/S5): a real client disconnect mid-stream —
+/// the client closes its socket while the stub holds the second chunk and
+/// the proxy's forwarding thread waits for the upstream. The proxy must
+/// notice the FIN while waiting — bounded by the poll interval, orders of
+/// magnitude below the 600 s read timeout, and never dependent on the
+/// upstream producing another byte: the stub observes its connection closed,
+/// the interrupted stream lands in the usage/v1 log (the status the wire
+/// carried, `usage_seen` honest), and the lease and the reservation are
+/// released — `/stats` `in_use` back to 0, and a healthy request passes right
+/// after it under `max_concurrent` 1, where a leaked lease would park it.
+/// No sleeps: every wait is a channel barrier or a bounded poll with a
+/// deadline.
+#[test]
+fn serve_notices_a_client_disconnect_while_waiting_for_the_upstream() {
+    let (stub_port, events) = start_disconnect_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-disconnect-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    // One slot: the disconnected request must release it — a leaked lease
+    // would park the healthy follow-up instead of answering it.
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
+    );
+    // The durable default request log (S2b): HOME is the temp home.
+    let log_path = home.join(".omlx").join("omlx-requests.jsonl");
+
+    // Phase 1: the client sends a chat request, reads the response head and
+    // the first SSE event — proof the stream is flowing — and then closes its
+    // socket mid-stream. The stub holds its second chunk, so the proxy's
+    // forwarding thread waits for the upstream: this is the wait the
+    // disconnect must end eagerly.
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the head read is bounded");
+    let body = r#"{"model":"disconnect-stream","messages":[{"role":"user","content":"hi"}]}"#;
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    // Read the response head and the first event: both arrive while the stub
+    // still holds chunk 2 (this stub has no gate).
+    let mut reader = BufReader::new(stream.try_clone().expect("the client clones"));
+    let mut line = String::new();
+    let mut head_status = 0u16;
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the response head"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the response head: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            head_status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        }
+    }
+    assert_eq!(head_status, 200, "the stream head passes through");
+    let mut saw_event = false;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the first event"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the first event: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.starts_with("data:") {
+            assert!(
+                trimmed.contains("Hola"),
+                "the first delta arrived: {trimmed}"
+            );
+            saw_event = true;
+        } else if trimmed.is_empty() && saw_event {
+            break;
+        }
+    }
+    // The client is gone mid-stream: FIN. The proxy's forwarding thread is
+    // now blocked waiting for the stub's second chunk.
+    drop(reader);
+    drop(stream);
+
+    // The stub observed its connection closed: the proxy noticed the
+    // disconnect while waiting — the latency is bounded by the poll
+    // interval, orders of magnitude below the 600 s read timeout. A lazy
+    // proxy never closes: the stub's bounded read times out and the
+    // observation fails the test instead of hanging it.
+    match events
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the stub reports its observation")
+    {
+        DisconnectObservation::UpstreamClosed => {}
+        other => panic!(
+            "the proxy did not close the upstream connection eagerly: {other:?}; \
+             proxy stderr: {:?}",
+            *proxy_stderr.lock().expect("stderr lock")
+        ),
+    }
+
+    // The interrupted stream reached the usage/v1 log — the same row shape
+    // the write-bound interruption lands: the status the wire carried, an
+    // honest `usage_seen` false with the token keys absent, never
+    // zero-invented.
+    let rows = wait_for_log_rows(&log_path, Duration::from_secs(10), &proxy_stderr);
+    assert_eq!(rows.len(), 1, "exactly one row: the interrupted request");
+    let row = &rows[0];
+    assert_eq!(
+        row["status"], 200,
+        "the row carries the status the wire already carried"
+    );
+    assert_eq!(
+        row["usage_seen"], false,
+        "no usage block rode the interrupted stream"
+    );
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
+    }
+    assert_eq!(row["model"], "disconnect-stream");
+
+    // The lease and the reservation are released: /stats reports in_use 0,
+    // and the healthy follow-up passes right after it — under
+    // `max_concurrent` 1 a leaked lease would park it (the bounded head read
+    // fails instead of answering 200).
+    wait_for_in_use_zero(proxy_port, Duration::from_secs(10), &proxy_stderr);
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    let body = padded_chat_body(100);
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the healthy request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the healthy request body is sent");
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 200,
+        "a healthy request passes right after the disconnect"
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the healthy answer carries its usage"
+    );
+    drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
     let _ = child.kill();

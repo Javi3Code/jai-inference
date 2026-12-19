@@ -4,8 +4,9 @@
 //! response is streamed through a sink, which is what lets `chat` print SSE
 //! deltas as they arrive instead of buffering a whole generation.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use crate::config::{Endpoint, CONNECT_TIMEOUT, READ_TIMEOUT};
 use crate::errors::{self, Error};
@@ -82,6 +83,145 @@ impl Connection {
         read_to_vec_capped(&mut self.reader, self.framing, MAX_RESPONSE_BYTES)
             .map_err(|err| format!("reading response body: {err}"))
     }
+
+    /// Read the response body with eager client-disconnect watching (ODD
+    /// omlx-cancellation T1, S4/S5): while the upstream is idle the read
+    /// retries every `poll` and polls `disconnected`, so a client that left
+    /// fails the read at once — named as such — instead of waiting for the
+    /// next upstream byte or the whole budget. A genuinely idle upstream
+    /// with a live client keeps the historical `READ_TIMEOUT` semantics:
+    /// the read fails at `budget`, never earlier, and a slow-but-alive
+    /// stream is never spuriously interrupted. The framing, the sink and
+    /// the error text shape are exactly [`Connection::read_body`]'s.
+    pub fn read_body_watch(
+        &mut self,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        disconnected: &mut dyn FnMut() -> bool,
+        poll: Duration,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let framing = self.framing;
+        let mut watch = IdleWatch::arm(&mut self.reader, disconnected, poll, budget);
+        read_body(&mut watch, framing, sink).map_err(|err| format!("reading response body: {err}"))
+    }
+}
+
+/// The error text the idle watch carries when the client left (ODD
+/// omlx-cancellation T1, S4): it names the client, so the interrupted-stream
+/// log row and the stderr line attribute the interruption to the client
+/// leaving — never to an upstream fault.
+pub const CLIENT_DISCONNECTED: &str = "client disconnected while waiting for the upstream";
+
+/// The idle watch (ODD omlx-cancellation T1, S4/S5): a `BufRead` adapter
+/// that keeps a blocked upstream read from outlasting a client disconnect.
+///
+/// The forwarding thread waits for the upstream one read syscall at a time;
+/// with the poll read timeout armed (see [`IdleWatch::arm`]), an idle
+/// upstream fails the syscall with `WouldBlock` every `poll` instead of
+/// blocking for the whole budget. On every `WouldBlock` the watch polls
+/// `disconnected`: a client that left (FIN or RST) fails the read at once —
+/// the error names the client — and a genuinely idle upstream with a live
+/// client keeps the historical `READ_TIMEOUT` semantics, failing only once
+/// the consecutive idle wall time reaches `budget` (data arriving resets the
+/// count, so a slow-but-alive stream is never spuriously interrupted).
+///
+/// No second thread and no dependency: the forwarding thread polls its own
+/// client socket between upstream reads, and the predicate is race-free by
+/// construction (one thread owns both sockets).
+struct IdleWatch<'a> {
+    inner: &'a mut BufReader<TcpStream>,
+    disconnected: &'a mut dyn FnMut() -> bool,
+    budget: Duration,
+    /// Consecutive idle wall time accumulated across `WouldBlock` retries.
+    idle: Duration,
+    /// The bytes `fill_buf` hands out: the inner reader's buffer copied in,
+    /// so the returned slice borrows the watch, not the inner reader — a
+    /// borrow through the inner `&mut` cannot survive the retry loop.
+    buffer: Vec<u8>,
+}
+
+impl<'a> IdleWatch<'a> {
+    /// Arm the reader's poll read timeout and wrap it in the watch. The
+    /// poll timeout replaces whatever read timeout the stream carried (the
+    /// `READ_TIMEOUT` of a fresh upstream connection): the budget, not the
+    /// socket option, is what bounds a genuinely idle upstream from here on.
+    fn arm(
+        reader: &'a mut BufReader<TcpStream>,
+        disconnected: &'a mut dyn FnMut() -> bool,
+        poll: Duration,
+        budget: Duration,
+    ) -> Self {
+        let _ = reader.get_mut().set_read_timeout(Some(poll));
+        Self {
+            inner: reader,
+            disconnected,
+            budget,
+            idle: Duration::ZERO,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The retry decision after one idle poll: fail the read when the client
+    /// left (named as such) or the consecutive idle budget ran out (the
+    /// historical timeout shape); retry otherwise.
+    fn on_idle(&mut self, idle_elapsed: Duration) -> io::Result<()> {
+        if (self.disconnected)() {
+            return Err(io::Error::other(CLIENT_DISCONNECTED));
+        }
+        self.idle += idle_elapsed;
+        if self.idle >= self.budget {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        Ok(())
+    }
+}
+
+impl Read for IdleWatch<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let tick = Instant::now();
+            match self.inner.read(buf) {
+                Ok(count) => {
+                    self.idle = Duration::ZERO;
+                    return Ok(count);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.on_idle(tick.elapsed())?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl BufRead for IdleWatch<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        loop {
+            let tick = Instant::now();
+            match self.inner.fill_buf() {
+                Ok(buf) => {
+                    self.idle = Duration::ZERO;
+                    // Copy into the watch's own buffer: the returned slice
+                    // must not borrow the inner reader, or the retry loop
+                    // could not reborrow it on the next idle poll.
+                    self.buffer.clear();
+                    self.buffer.extend_from_slice(buf);
+                    return Ok(&self.buffer);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.on_idle(tick.elapsed())?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
 }
 
 /// Buffer a whole body, refusing to grow past `cap` bytes: the error names
@@ -105,7 +245,10 @@ fn read_to_vec_capped<R: BufRead>(
     Ok(buffer)
 }
 
-pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String> {
+/// Resolve the endpoint and open the upstream connection, arming the
+/// timeouts and nodelay. The error strings are the historical ones, so
+/// [`open`] and [`open_watched`] fail identically before a byte is sent.
+fn connect_upstream(endpoint: &Endpoint) -> Result<TcpStream, String> {
     // An IPv6 literal keeps its brackets in the URL and the Host header;
     // the resolver wants the bare address.
     let host = endpoint
@@ -119,7 +262,7 @@ pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String
         .next()
         .ok_or_else(|| format!("cannot resolve {}", endpoint.authority()))?;
 
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|err| {
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|err| {
         format!(
             "cannot reach {}: {err} (is OMLX running?)",
             endpoint.authority()
@@ -128,12 +271,55 @@ pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String> {
+    let mut stream = connect_upstream(endpoint)?;
 
     write_request(&mut stream, endpoint, request)
         .map_err(|err| format!("sending request to {}: {err}", endpoint.authority()))?;
 
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader).map_err(|err| format!("reading response head: {err}"))?;
+    let framing = framing_of(&head);
+    Ok(Connection {
+        reader,
+        head,
+        framing,
+    })
+}
+
+/// Like [`open`], but the wait for the response head watches for a client
+/// disconnect (ODD omlx-cancellation T1, S4/S5): the head read is the wait
+/// for the upstream's first output — for a non-streaming request, the whole
+/// generation — and a client that left must not make the proxy keep it
+/// waiting. The client is checked before the request goes upstream, and the
+/// head read itself runs under the idle watch: FIN or RST fails the wait at
+/// once, named as such, well below `budget`; a live client keeps the
+/// historical `READ_TIMEOUT` semantics.
+pub fn open_watched(
+    endpoint: &Endpoint,
+    request: &Request,
+    disconnected: &mut dyn FnMut() -> bool,
+    poll: Duration,
+    budget: Duration,
+) -> Result<Connection, String> {
+    let mut stream = connect_upstream(endpoint)?;
+    // The client may have left while the connection was being established:
+    // never send the request upstream for a client that is already gone.
+    if (disconnected)() {
+        return Err(format!("reading response head: {CLIENT_DISCONNECTED}"));
+    }
+
+    write_request(&mut stream, endpoint, request)
+        .map_err(|err| format!("sending request to {}: {err}", endpoint.authority()))?;
+
+    let mut reader = BufReader::new(stream);
+    let head = {
+        let mut watch = IdleWatch::arm(&mut reader, disconnected, poll, budget);
+        read_head(&mut watch).map_err(|err| format!("reading response head: {err}"))?
+    };
     let framing = framing_of(&head);
     Ok(Connection {
         reader,
@@ -467,6 +653,79 @@ mod tests {
     use super::*;
     use crate::errors::ErrorKind;
     use std::io::Cursor;
+    use std::net::TcpListener;
+
+    /// A loopback "upstream" that sends nothing and holds the connection:
+    /// the test side reads it idle. The holding thread ends when the test
+    /// drops its side (EOF on the stub's read).
+    fn idle_upstream() -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the upstream binds");
+        let port = listener.local_addr().expect("the upstream port").port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut sink = [0u8; 64];
+                let _ = stream.read(&mut sink);
+            }
+        });
+        TcpStream::connect(("127.0.0.1", port)).expect("the test connects to the upstream")
+    }
+
+    /// The idle watch (ODD omlx-cancellation T1, S4): a client that left
+    /// fails the read at once — named as such — well below the budget, and
+    /// no byte is ever delivered to the sink.
+    #[test]
+    fn the_idle_watch_fails_the_read_at_once_when_the_client_left() {
+        let upstream = idle_upstream();
+        let mut reader = BufReader::new(upstream);
+        let mut disconnected = || true;
+        let mut watch = IdleWatch::arm(
+            &mut reader,
+            &mut disconnected,
+            Duration::from_millis(20),
+            Duration::from_secs(60),
+        );
+        let start = Instant::now();
+        let mut collected = Vec::new();
+        let err = read_body(&mut watch, Framing::UntilEof, &mut |chunk| {
+            collected.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the disconnect failed the read at once, not at the budget"
+        );
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().contains("client disconnected"),
+            "the error names the client: {err}"
+        );
+        assert!(collected.is_empty(), "no byte rides a disconnected wait");
+    }
+
+    /// The idle watch (S4): a live client keeps the historical read-timeout
+    /// semantics — an idle upstream fails the read at the budget (the
+    /// `READ_TIMEOUT` shape), never at the first poll and never as a
+    /// disconnect.
+    #[test]
+    fn the_idle_watch_keeps_the_read_timeout_semantics_for_a_live_client() {
+        let upstream = idle_upstream();
+        let mut reader = BufReader::new(upstream);
+        let mut disconnected = || false;
+        let mut watch = IdleWatch::arm(
+            &mut reader,
+            &mut disconnected,
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+        );
+        let start = Instant::now();
+        let err = read_body(&mut watch, Framing::UntilEof, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            start.elapsed() >= Duration::from_millis(60),
+            "the idle upstream failed at the budget, not at the first poll"
+        );
+    }
 
     fn collect(input: &[u8], framing: Framing) -> (Vec<u8>, usize) {
         let mut reader = Cursor::new(input.to_vec());

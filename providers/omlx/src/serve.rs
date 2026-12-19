@@ -88,6 +88,19 @@ use loop_guard::{LoopAction, LoopPolicy, LoopVerdict, Signal};
 /// writer enforces it tightly per chunk — see [`FlushWriter`].
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The idle-watch poll interval (ODD omlx-cancellation T1, S4/S5): how
+/// often the upstream read retries while the upstream is idle, and how
+/// often the client-disconnect probe is polled. A client disconnect (FIN or
+/// RST) is noticed within one interval — bounded latency well below
+/// `config::READ_TIMEOUT` — without a second thread, without a dependency
+/// and without depending on the upstream producing another byte.
+const UPSTREAM_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The client-socket probe's read timeout: the probe's `peek` must return
+/// promptly when the client is alive and idle, so it never blocks the
+/// forwarding thread. One millisecond — the probe rides the same poll
+/// interval's slack.
+const CLIENT_PROBE_TIMEOUT: Duration = Duration::from_millis(1);
+
 const USAGE: &str = "\
 usage: omlx-client serve [--port N] [--request-log PATH]
 
@@ -596,6 +609,38 @@ fn route(
         }
     };
 
+    // The client-disconnect probe (ODD omlx-cancellation T1, S4/S5): a
+    // non-consuming `peek` on the request reader's socket clone, polled by
+    // the idle watch while the forwarding thread waits for the upstream —
+    // the response-head wait included. FIN or RST fails the upstream wait at
+    // once: the upstream connection closes and the lease and the reservation
+    // settle at that moment — bounded by `UPSTREAM_POLL_INTERVAL`, well
+    // below `config::READ_TIMEOUT`, and never dependent on the upstream
+    // producing another byte. The probe never consumes: unread client bytes
+    // stay out of the stream, and a live idle client (WouldBlock) keeps the
+    // wait going under the historical read-timeout budget. One thread owns
+    // both sockets: the probe is race-free by construction.
+    let probe = reader.into_inner();
+    let _ = probe.set_read_timeout(Some(CLIENT_PROBE_TIMEOUT));
+    let mut client_left = false;
+    let mut disconnected = || {
+        if client_left {
+            return true;
+        }
+        let mut byte = [0u8; 1];
+        match probe.peek(&mut byte) {
+            // FIN with nothing buffered: the client will send no more.
+            Ok(0) => client_left = true,
+            // Unread bytes: not a disconnect — they stay out of the stream.
+            Ok(_) => {}
+            // Idle probe: the client is alive.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            // RST or any other socket error: the client is gone.
+            Err(_) => client_left = true,
+        }
+        client_left
+    };
+
     // S6: one parse per request path — the model name, the token estimate
     // and the clamp decision all read from this one parse of the body. An
     // unparseable body has no parse: the model stays unknown (no model key
@@ -730,7 +775,13 @@ fn route(
         content_type: head.header("content-type"),
     };
 
-    let mut upstream = match http::open(&config.endpoint, &request) {
+    let mut upstream = match http::open_watched(
+        &config.endpoint,
+        &request,
+        &mut disconnected,
+        UPSTREAM_POLL_INTERVAL,
+        config::READ_TIMEOUT,
+    ) {
         Ok(connection) => connection,
         Err(err) => {
             stats.error();
@@ -774,19 +825,24 @@ fn route(
     let mut last_chunk: Option<Instant> = None;
     let mut body_bytes: u64 = 0;
     let mut ttft_ms: Option<u64> = None;
-    let forward_result = upstream.read_body(&mut |chunk| {
-        let now = Instant::now();
-        if first_chunk.is_none() {
-            first_chunk = Some(now);
-            ttft_ms = Some(t_start.elapsed().as_millis() as u64);
-        }
-        last_chunk = Some(now);
-        body_bytes += chunk.len() as u64;
-        writer.write_all(chunk)?;
-        writer.flush()?;
-        tail.push(chunk);
-        Ok(())
-    });
+    let forward_result = upstream.read_body_watch(
+        &mut |chunk| {
+            let now = Instant::now();
+            if first_chunk.is_none() {
+                first_chunk = Some(now);
+                ttft_ms = Some(t_start.elapsed().as_millis() as u64);
+            }
+            last_chunk = Some(now);
+            body_bytes += chunk.len() as u64;
+            writer.write_all(chunk)?;
+            writer.flush()?;
+            tail.push(chunk);
+            Ok(())
+        },
+        &mut disconnected,
+        UPSTREAM_POLL_INTERVAL,
+        config::READ_TIMEOUT,
+    );
     if let Err(err) = forward_result {
         stats.error();
         // Client disconnect or mid-stream failure: settle with the heuristic

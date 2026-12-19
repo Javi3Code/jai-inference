@@ -168,6 +168,17 @@ both counters are visible on `/stats` under `request_log`.
   cap clamp, which rewrites only `max_tokens` of a capped model's request). A
   client-supplied `priority` field is forwarded unchanged and inert (see
   [Priority field](#priority-field-reserved)).
+- **Client disconnect** (ODD omlx-cancellation T1, S4/S5): a client that
+  closes its socket mid-stream (FIN or RST) is noticed while the proxy waits
+  for the upstream — the response-head wait included — within one poll
+  interval (~250 ms), not at the next chunk write and never at the 600 s read
+  timeout: the upstream connection closes, the lease and the reservation
+  settle at that moment, and the interrupted stream lands in the request log
+  (the status the wire carried, `usage_seen` honest). The probe is a
+  non-consuming `peek` on the connection's read clone — it never consumes
+  client bytes and needs no second thread; a live client is never
+  interrupted spuriously: a genuinely idle upstream still fails only at the
+  read-timeout budget, and a slow-but-alive stream is untouched.
 - **Limits**: concurrency/RPM via `jai-inference-rate-limiter-adapter`, plus
   optional token-aware admission (`max_tokens_per_minute`): a chars/4 estimate
   plus `max_tokens` is reserved against a sliding one-minute budget **before**
