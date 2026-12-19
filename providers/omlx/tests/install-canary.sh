@@ -717,6 +717,129 @@ test_fresh_candidate_is_reused_without_cargo() {
     fi
 }
 
+# --- freshness surface (S12) -----------------------------------------------
+
+# make_fake_checkout <parent>: a minimal checkout under <parent>/checkout whose
+# Cargo.toml path-depends on <parent>/dep. Every file the fake checkout links is
+# dated 2020, so the fresh candidate (touched now by reset_run) is fresh there by
+# construction. The copied installer lets the freshness tests point the scanner at
+# these roots without touching the real repository.
+make_fake_checkout() {
+    local parent="$1" fake="$1/checkout"
+    mkdir -p "$fake/bash" "$fake/src" "$fake/assets" "$parent/dep/src"
+    cp "$INSTALL" "$fake/bash/install.sh"
+    cat >"$fake/Cargo.toml" <<'TOML'
+[package]
+name = "omlx-client"
+version = "0.1.0"
+
+[dependencies]
+rate-limiter-adapter = { path = "../dep" }
+TOML
+    printf 'fn main() {}\n' >"$fake/src/main.rs"
+    printf 'pub fn lib() {}\n' >"$parent/dep/src/lib.rs"
+    printf '[package]\nname = "rate-limiter-adapter"\nversion = "0.1.0"\n' >"$parent/dep/Cargo.toml"
+    printf 'asset\n' >"$fake/assets/config.txt"
+    touch -t 202001010000 "$fake/bash/install.sh" "$fake/Cargo.toml" \
+        "$fake/src/main.rs" "$fake/assets/config.txt" \
+        "$parent/dep/Cargo.toml" "$parent/dep/src/lib.rs"
+    printf '%s\n' "$fake"
+}
+
+# run_fake_install <fake_root> [ARGS...]: install.sh inside a fake checkout, with
+# the same isolated environment run_install uses.
+run_fake_install() {
+    local fake="$1"; shift
+    env \
+        HOME="$SCRATCH_HOME" \
+        PATH="$TMP/bin:$PATH" \
+        OMLX_INSTALL_PREFIX="$PREFIX" \
+        OMLX_RC_FILE="$SCRATCH_HOME/.zshrc" \
+        OMLX_GENTLE_DIR="$SCRATCH_HOME/.gentle-shell" \
+        OMLX_CONFIG="$CONFIG" \
+        OMLX_PLIST_DIR="$SCRATCH_HOME/Library/LaunchAgents" \
+        OMLX_LOG_DIR="$SCRATCH_HOME/Library/Logs" \
+        OMLX_REQUEST_LOG="$SCRATCH_HOME/omlx-requests.jsonl" \
+        OMLX_BUILD_BIN="$BUILD_BIN" \
+        OMLX_CANARY_PORT="$CANARY_PORT" \
+        OMLX_VERIFY_ATTEMPTS="40" \
+        OMLX_VERIFY_DELAY="0" \
+        STUB_SERVE_PORT="$SERVE_PORT" \
+        STUB_SERVED="$SERVED" \
+        STUB_SERVICE_OK="$SERVICE_OK" \
+        STUB_CANDIDATE_SILENT="$CANDIDATE_SILENT" \
+        bash "$fake/bash/install.sh" "$@"
+}
+
+# S12: the freshness scan covers every file under the linked roots, not only
+# *.rs and Cargo.toml — a non-source asset edited after the candidate must
+# trigger the rebuild, and a fresh candidate over an all-old tree is still
+# reused without cargo.
+test_non_source_file_newer_than_the_candidate_triggers_a_rebuild() {
+    local out="$TMP/out13" out2="$TMP/out13b" err="$TMP/err13" code fake
+    reset_run
+    : >"$CARGO_LOG"
+    fake="$(make_fake_checkout "$TMP/fresh-a")"
+
+    run_fake_install "$fake" --dry-run >"$out" 2>"$err"
+    code=$?
+    if [ "$code" -eq 0 ] && contains "$out" "binary already built" && [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: a fresh candidate is reused over an all-old fake checkout"
+    else
+        fail "freshness: a fresh candidate is reused over an all-old fake checkout" \
+            "exit $code: $(cat "$err") $(cat "$out")"
+        return
+    fi
+
+    # Neither .rs nor Cargo.toml: under the old *.rs-only scan this edit was
+    # invisible and the stale candidate would have shipped.
+    touch "$fake/assets/notes.md"
+    run_fake_install "$fake" --dry-run >"$out2" 2>"$err"
+    code=$?
+    if [ "$code" -eq 0 ] && contains "$out2" "workspace sources are newer than $ARTIFACT" \
+        && contains "$out2" "would build with cargo build --release"; then
+        pass "freshness: a non-.rs/non-Cargo.toml file newer than the candidate rebuilds"
+    else
+        fail "freshness: a non-.rs/non-Cargo.toml file newer than the candidate rebuilds" \
+            "exit $code: $(cat "$err") $(cat "$out2")"
+    fi
+    if [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: the dry-run rebuild decision never runs cargo"
+    else
+        fail "freshness: the dry-run rebuild decision never runs cargo" "$(cat "$CARGO_LOG")"
+    fi
+}
+
+# S12: find -newer is strict, so a source edited within the same second as the
+# candidate build was missed. A source whose mtime is not older than the
+# candidate (>=) counts as stale.
+test_same_second_source_edit_triggers_a_rebuild() {
+    local out="$TMP/out14" err="$TMP/err14" code fake ts
+    reset_run
+    : >"$CARGO_LOG"
+    fake="$(make_fake_checkout "$TMP/fresh-b")"
+
+    # Pin one source to the candidate's exact second (find -newer compares
+    # strictly, so only a >= comparison can see it).
+    ts="$(date -r "$ARTIFACT" +%Y%m%d%H%M.%S)"
+    touch -t "$ts" "$fake/src/main.rs"
+
+    run_fake_install "$fake" --dry-run >"$out" 2>"$err"
+    code=$?
+    if [ "$code" -eq 0 ] && contains "$out" "workspace sources are newer than $ARTIFACT" \
+        && contains "$out" "would build with cargo build --release"; then
+        pass "freshness: a source edited in the candidate's own second counts as stale"
+    else
+        fail "freshness: a source edited in the candidate's own second counts as stale" \
+            "exit $code: $(cat "$err") $(cat "$out")"
+    fi
+    if [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: the same-second dry-run decision never runs cargo"
+    else
+        fail "freshness: the same-second dry-run decision never runs cargo" "$(cat "$CARGO_LOG")"
+    fi
+}
+
 # --- run ------------------------------------------------------------------
 
 test_canary_passes_and_replaces_through_a_new_vnode
@@ -731,6 +854,8 @@ test_no_build_reuses_a_stale_candidate
 test_stale_candidate_triggers_a_rebuild
 test_stale_candidate_in_dry_run_would_rebuild
 test_fresh_candidate_is_reused_without_cargo
+test_non_source_file_newer_than_the_candidate_triggers_a_rebuild
+test_same_second_source_edit_triggers_a_rebuild
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ -n "$FAILED" ] && printf 'failed:%s\n' "$FAILED"

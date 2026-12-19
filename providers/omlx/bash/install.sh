@@ -16,7 +16,9 @@
 #                   com.javitxy.omlx-client-serve running `omlx-client serve`
 #     --no-build    reuse the existing release binary even when it is stale;
 #                   by default the build step rebuilds when the candidate is
-#                   missing or older than any source it links (S9)
+#                   missing or any file it links has an mtime not older than
+#                   the candidate's: every file under the linked crate roots
+#                   (target/ and .git pruned), same second included (S9/S12)
 #     --no-canary   skip the canary that proves the candidate; preflight, the
 #                   new-vnode replacement and the post-deploy check still run
 #     --prefix DIR  install prefix (same as OMLX_INSTALL_PREFIX)
@@ -110,16 +112,24 @@ linked_source_roots() {
     done < <(sed -n 's/.*path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest")
 }
 
-# True when any Rust source or manifest under the linked roots is newer than
-# the candidate: a deploy must never ship a binary older than the sources it
-# links (S9). Only --no-build reuses such a candidate.
+# True when any file under the linked roots has an mtime not older than the
+# candidate: a deploy must never ship a binary older than the sources it links
+# (S9). The scan covers every file under the roots (target/ and .git pruned),
+# not only *.rs and Cargo.toml, so no linked source or asset can change without
+# a rebuild (S12). The comparison is >= at second granularity, so a source
+# edited in the same second as the candidate build also counts as stale
+# (find -newer is strict and misses that corner, S12). Only --no-build reuses
+# such a candidate.
 candidate_is_stale() {
-    local built="$1" dir newer
+    local built="$1" dir newest built_mtime
+    built_mtime="$(stat -f '%m' "$built" 2>/dev/null)" || return 1
+    [ -n "$built_mtime" ] || return 1
     while IFS= read -r dir; do
         [ -d "$dir" ] || continue
-        newer="$(find "$dir" -type d \( -name target -o -name .git \) -prune -o \
-            -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$built" -print -quit 2>/dev/null)"
-        if [ -n "$newer" ]; then
+        newest="$(find "$dir" -type d \( -name target -o -name .git \) -prune -o \
+            -type f ! -samefile "$built" -exec stat -f '%m' {} + 2>/dev/null \
+            | sort -rn | head -n 1)"
+        if [ -n "$newest" ] && [ "$newest" -ge "$built_mtime" ]; then
             return 0
         fi
     done < <(linked_source_roots)

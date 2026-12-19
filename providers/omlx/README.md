@@ -26,10 +26,12 @@ omlx-client doctor        # is everything wired?
 | `--prefix DIR` | install prefix (default `~/.local/bin`) |
 
 It builds when needed: the build step rebuilds when the release candidate is
-missing **or older than any source it links** — the crate itself plus every
-path dependency in its `Cargo.toml` (e.g. `rate-limiter-adapter`,
-`loop-guard`) — so a deploy never ships a binary older than the crates it
-links; only `--no-build` reuses a stale candidate. It installs the binary,
+missing **or any file it links has an mtime not older than the candidate's** —
+every file under the crate itself plus every path dependency in its
+`Cargo.toml` (e.g. `rate-limiter-adapter`, `loop-guard`), with `target/` and
+`.git` pruned — so a deploy never ships a binary older than the crates it
+links, and a source edited in the same second as the candidate build also
+counts as stale; only `--no-build` reuses a stale candidate. It installs the binary,
 appends a sourced block to your
 shell rc (`~/.zshrc`, `OMLX_RC_FILE`), creates the client config if missing
 (`OMLX_CONFIG`), and installs the `omlx-docs` subagent when a Gentle install is
