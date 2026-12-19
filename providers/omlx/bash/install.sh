@@ -14,7 +14,9 @@
 #                   subagent and its routing key
 #     --launchd     install or refresh the launchd agent
 #                   com.javitxy.omlx-client-serve running `omlx-client serve`
-#     --no-build    reuse the existing release binary
+#     --no-build    reuse the existing release binary even when it is stale;
+#                   by default the build step rebuilds when the candidate is
+#                   missing or older than any source it links (S9)
 #     --no-canary   skip the canary that proves the candidate; preflight, the
 #                   new-vnode replacement and the post-deploy check still run
 #     --prefix DIR  install prefix (same as OMLX_INSTALL_PREFIX)
@@ -90,6 +92,39 @@ resolve_artifact() {
 }
 
 BUILT="$(resolve_artifact)"
+
+# The directories whose sources the binary links: the crate itself plus every
+# path dependency declared in its Cargo.toml, so a new linked workspace crate
+# (rate-limiter-adapter, loop-guard, ...) is covered without editing this
+# installer.
+linked_source_roots() {
+    local manifest="$ROOT/Cargo.toml" dep
+    printf '%s\n' "$ROOT"
+    [ -f "$manifest" ] || return 0
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        case "$dep" in
+            /*) printf '%s\n' "$dep" ;;
+            *) printf '%s\n' "$ROOT/$dep" ;;
+        esac
+    done < <(sed -n 's/.*path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest")
+}
+
+# True when any Rust source or manifest under the linked roots is newer than
+# the candidate: a deploy must never ship a binary older than the sources it
+# links (S9). Only --no-build reuses such a candidate.
+candidate_is_stale() {
+    local built="$1" dir newer
+    while IFS= read -r dir; do
+        [ -d "$dir" ] || continue
+        newer="$(find "$dir" -type d \( -name target -o -name .git \) -prune -o \
+            -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$built" -print -quit 2>/dev/null)"
+        if [ -n "$newer" ]; then
+            return 0
+        fi
+    done < <(linked_source_roots)
+    return 1
+}
 
 # Prints the header comment only: stop at the first non-comment line, so the
 # help can never leak source code the way a fixed line range did.
@@ -299,7 +334,12 @@ fi
 # ------------------------------------------------------------------- build ---
 
 if [ "$DO_BUILD" -eq 1 ]; then
-    if [ -x "$BUILT" ]; then
+    STALE=0
+    if [ -x "$BUILT" ] && candidate_is_stale "$BUILT"; then
+        STALE=1
+        say "install: workspace sources are newer than $BUILT; the candidate is stale"
+    fi
+    if [ -x "$BUILT" ] && [ "$STALE" -eq 0 ]; then
         say "install: binary already built"
     elif [ "$DRY_RUN" -eq 1 ]; then
         would "build with cargo build --release"

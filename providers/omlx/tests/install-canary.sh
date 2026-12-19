@@ -69,7 +69,8 @@ ARTIFACT="$TMP/artifact"
 CURL_LOG="$TMP/curl.log"
 LAUNCHCTL_LOG="$TMP/launchctl.log"
 ARTIFACT_LOG="$TMP/artifact.log"
-export CURL_LOG LAUNCHCTL_LOG ARTIFACT_LOG
+CARGO_LOG="$TMP/cargo.log"
+export CURL_LOG LAUNCHCTL_LOG ARTIFACT_LOG CARGO_LOG
 
 CANARY_PORT=18911
 SERVE_PORT=18099
@@ -168,7 +169,16 @@ cat >"$TMP/bin/lsof" <<'SH'
 exit 1
 SH
 
-chmod +x "$TMP/bin/curl" "$TMP/bin/launchctl" "$TMP/bin/lsof"
+# `cargo`: records every invocation and succeeds without building. A test that
+# expects the build step to run proves it by the recorded line; a test that
+# expects the existing binary to be reused proves it by an empty log.
+cat >"$TMP/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+printf 'cargo %s\n' "$*" >>"$CARGO_LOG"
+exit 0
+SH
+
+chmod +x "$TMP/bin/curl" "$TMP/bin/launchctl" "$TMP/bin/lsof" "$TMP/bin/cargo"
 
 # A client config, so the served port comes from serve.port exactly as it does
 # for a real install. Only the port is ever read by the installer.
@@ -227,6 +237,9 @@ reset_run() {
     mkdir -p "$SCRATCH_HOME/Library/LaunchAgents"
     rm -f "$PREFIX/.omlx-client.previous" "$PREFIX/.omlx-client.new"
     put_served "$OLD_BINARY"
+    # The artifact starts every run fresh (newer than any repo source), so the
+    # freshness check reuses it; the stale tests set an old mtime themselves.
+    touch "$ARTIFACT"
     BUILD_BIN="$ARTIFACT"
     CANDIDATE_SILENT=0
     SERVICE_OK="$CANDIDATE_MARKER"
@@ -593,6 +606,117 @@ test_uninstall_and_unknown_argument_still_work() {
     fi
 }
 
+# S9: --no-build is the explicit opt-out: even a stale candidate is reused and
+# cargo never runs.
+test_no_build_reuses_a_stale_candidate() {
+    local out="$TMP/out9" err="$TMP/err9" code
+    reset_run
+    : >"$CARGO_LOG"
+    touch -t 202001010000 "$ARTIFACT"
+
+    run_install --no-build --no-canary >"$out" 2>"$err"
+    code=$?
+
+    if [ "$code" -eq 0 ]; then
+        pass "freshness: --no-build reuses a stale candidate and succeeds"
+    else
+        fail "freshness: --no-build reuses a stale candidate and succeeds" \
+            "exit $code: $(cat "$err")"
+    fi
+    if [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: --no-build never runs cargo"
+    else
+        fail "freshness: --no-build never runs cargo" "$(cat "$CARGO_LOG")"
+    fi
+    if contains "$SERVED" "$CANDIDATE_MARKER"; then
+        pass "freshness: --no-build still installs the candidate"
+    else
+        fail "freshness: --no-build still installs the candidate" "$(cat "$SERVED")"
+    fi
+}
+
+# S9: a candidate older than the sources it links must trigger the rebuild —
+# the live defect deployed a stale release binary over changed crates.
+test_stale_candidate_triggers_a_rebuild() {
+    local out="$TMP/out10" err="$TMP/err10" code
+    reset_run
+    : >"$CARGO_LOG"
+    touch -t 202001010000 "$ARTIFACT"
+
+    run_install --no-canary >"$out" 2>"$err"
+    code=$?
+
+    if [ "$code" -eq 0 ]; then
+        pass "freshness: a stale candidate rebuilds and the install completes"
+    else
+        fail "freshness: a stale candidate rebuilds and the install completes" \
+            "exit $code: $(cat "$err")"
+    fi
+    if contains "$out" "workspace sources are newer than $ARTIFACT" \
+        && contains "$out" "building (cargo build --release)"; then
+        pass "freshness: it names the stale candidate and rebuilds"
+    else
+        fail "freshness: it names the stale candidate and rebuilds" "$(cat "$out")"
+    fi
+    if contains "$CARGO_LOG" "build --release --manifest-path $ROOT/Cargo.toml"; then
+        pass "freshness: cargo build --release actually ran"
+    else
+        fail "freshness: cargo build --release actually ran" "$(cat "$CARGO_LOG")"
+    fi
+    if contains "$SERVED" "$CANDIDATE_MARKER"; then
+        pass "freshness: the rebuilt candidate is the one served"
+    else
+        fail "freshness: the rebuilt candidate is the one served" "$(cat "$SERVED")"
+    fi
+}
+
+# S9: the dry-run plan shows the rebuild decision without running cargo.
+test_stale_candidate_in_dry_run_would_rebuild() {
+    local out="$TMP/out11" code
+    reset_run
+    : >"$CARGO_LOG"
+    touch -t 202001010000 "$ARTIFACT"
+
+    run_install --dry-run >"$out" 2>&1
+    code=$?
+
+    if [ "$code" -eq 0 ] && contains "$out" "workspace sources are newer than $ARTIFACT" \
+        && contains "$out" "would build with cargo build --release"; then
+        pass "freshness: dry-run names the stale candidate and would rebuild"
+    else
+        fail "freshness: dry-run names the stale candidate and would rebuild" \
+            "exit $code: $(cat "$out")"
+    fi
+    if [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: dry-run never runs cargo"
+    else
+        fail "freshness: dry-run never runs cargo" "$(cat "$CARGO_LOG")"
+    fi
+}
+
+# PRESERVE: a fresh candidate is still reused with "binary already built" and
+# cargo never runs — the historical behavior the freshness check must not break.
+test_fresh_candidate_is_reused_without_cargo() {
+    local out="$TMP/out12" code
+    reset_run
+    : >"$CARGO_LOG"
+
+    run_install --dry-run >"$out" 2>&1
+    code=$?
+
+    if [ "$code" -eq 0 ] && contains "$out" "binary already built"; then
+        pass "freshness: a fresh candidate is reused as before"
+    else
+        fail "freshness: a fresh candidate is reused as before" \
+            "exit $code: $(cat "$out")"
+    fi
+    if [ ! -s "$CARGO_LOG" ]; then
+        pass "freshness: a fresh candidate never runs cargo"
+    else
+        fail "freshness: a fresh candidate never runs cargo" "$(cat "$CARGO_LOG")"
+    fi
+}
+
 # --- run ------------------------------------------------------------------
 
 test_canary_passes_and_replaces_through_a_new_vnode
@@ -603,6 +727,10 @@ test_no_canary_skips_only_the_canary
 test_dry_run_prints_the_plan_and_changes_nothing
 test_help_documents_the_new_flags
 test_uninstall_and_unknown_argument_still_work
+test_no_build_reuses_a_stale_candidate
+test_stale_candidate_triggers_a_rebuild
+test_stale_candidate_in_dry_run_would_rebuild
+test_fresh_candidate_is_reused_without_cargo
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ -n "$FAILED" ] && printf 'failed:%s\n' "$FAILED"

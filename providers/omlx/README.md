@@ -19,13 +19,18 @@ omlx-client doctor        # is everything wired?
 | Flag (`bash bash/install.sh`) | Effect |
 | --- | --- |
 | `--dry-run` | print the whole plan, change nothing |
-| `--no-build` | skip `cargo build --release` |
+| `--no-build` | skip `cargo build --release` — the explicit opt-out that reuses the existing candidate even when it is stale |
 | `--no-canary` | skip the canary only; preflight, replace and verify still run |
 | `--launchd` | install or refresh a macOS launchd agent that runs `omlx-client serve` |
 | `--uninstall` | remove the binary, the rc block, the subagent and its routing key |
 | `--prefix DIR` | install prefix (default `~/.local/bin`) |
 
-It builds when needed, installs the binary, appends a sourced block to your
+It builds when needed: the build step rebuilds when the release candidate is
+missing **or older than any source it links** — the crate itself plus every
+path dependency in its `Cargo.toml` (e.g. `rate-limiter-adapter`,
+`loop-guard`) — so a deploy never ships a binary older than the crates it
+links; only `--no-build` reuses a stale candidate. It installs the binary,
+appends a sourced block to your
 shell rc (`~/.zshrc`, `OMLX_RC_FILE`), creates the client config if missing
 (`OMLX_CONFIG`), and installs the `omlx-docs` subagent when a Gentle install is
 present. Idempotent; `bash bash/init-config.sh` writes the config alone.
