@@ -196,6 +196,21 @@ the raw upstream body**: a 429 cause is answered `429` with code
 count. With the retry path disabled (`NAN_PROXY_RETRIES=0`), upstream error
 answers are still passed through untouched.
 
+A **transport failure** — the call died before the upstream answered
+(connection refused, reset, a dead connection) — is retried inside the same
+budget exactly like a retryable status: same slot release/re-acquire, same
+capped backoff, `retries` counted on the record. The one exception is the
+relay's own response-header deadline, which stays **single-attempt**: another
+attempt would triple the caller's wait on an upstream that only needs time.
+When the transport budget is spent the relay answers its own `502` with code
+`upstream_unavailable` naming the attempt count — `the upstream provider did
+not answer after N attempts` — and with `NAN_PROXY_RETRIES=0` the single-
+attempt message `the upstream provider did not answer` is unchanged. A
+retried-and-succeeded request carries `retries` > 0 and no `upstream_error`;
+an exhausted one carries `upstream_error` true and the classified cause in
+`upstream_failure` (`timeout`, `connect`, `reset`, `eof`, `other` — the
+response-header deadline reads as `timeout`).
+
 Both timeouts are opt-in and a set-but-unreadable value stops the process.
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated default of 60 s,
 `relay.DefaultResponseHeaderTimeout`,
@@ -205,9 +220,19 @@ answers releases its slot within a bounded wait; the bound covers the headers
 only — a stream that starts headers promptly runs to its end however long it
 takes — and the env var overrides the default. `NAN_PROXY_REQUEST_TIMEOUT`
 (unset) is the overall deadline for one forwarded request, applied through its
-context, and stays unbounded when unset. The relay's own transport forces
-HTTP/2; a caller-supplied `Transport` is used as given and owns its own
-protocol.
+context, and stays unbounded when unset. `NAN_PROXY_STREAM_IDLE_TIMEOUT`
+(unset → the stated default of 300 s, `relay.DefaultStreamIdleTimeout`)
+bounds a negotiated SSE stream that produces no byte: a stalled stream is
+aborted, classified exactly like a truncated stream (`stream_interrupted`),
+and releases its slot within the bounded wait; `0` (or `off`/`false`/`no`,
+case-insensitive) disables it, and a set-but-invalid or negative value stops
+the process naming the variable. Raise `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`
+when an upstream answers long **non-streaming** completions past the default
+60 s: a non-streaming answer computes its whole completion before its headers
+arrive, so the header wait bounds the generation's think time — a streaming
+answer that starts headers promptly is never cut off by it. The relay's own
+transport forces HTTP/2; a caller-supplied `Transport` is used as given and
+owns its own protocol.
 
 ## Errors answer in the OpenAI shape, typed by status
 
@@ -222,10 +247,14 @@ slot-wait window still ahead of the caller (whole seconds, at least 1) for a
 concurrency refusal — instant, queue-full or expired wait alike. An exhausted
 retry budget is answered with the relay's own classified error (`upstream_error`
 on `502`, `upstream_rate_limit` on `429`) naming the upstream status and the
-attempt count, never the raw upstream body. Non-retryable upstream answers
+attempt count, never the raw upstream body; a transport failure that never got
+an upstream answer keeps the `upstream_unavailable` code and names the attempt
+count once the retry path fired. Non-retryable upstream answers
 (client errors, `501`/`505`, and everything the retry path is off for) are
 passed through untouched. When an upstream read fails **after** the status
-headers were already sent, the caller still receives the truncated stream, the
+headers were already sent — or a negotiated SSE stream on the chat completions
+path ends cleanly without its terminal completion signal (`data: [DONE]` or a
+non-null `finish_reason`) — the caller still receives the truncated stream, the
 usage record carries `stream_interrupted: true` and `upstream_error: true`, and
 `/metrics` exposes `nan_proxy_stream_interrupted_total`. Hop-by-hop headers are
 filtered when upstream response headers are copied to the caller.
@@ -269,7 +298,7 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 (`ts`, `path`, `request_id`, `status`, `duration_ms`, `queue_wait_ms`, `model`,
 `prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`,
 `images`, `caller`, `rejected`, `usage_seen`, `upstream_error`, `retries`,
-`stream_interrupted`). `request_id` is on every record: an inbound
+`stream_interrupted`, `upstream_failure`). `request_id` is on every record: an inbound
 `X-Request-Id` of 1..128 `[A-Za-z0-9._-]` characters is reused as received,
 otherwise 16 lowercase hex characters are generated from `crypto/rand` — and a
 generated id never travels upstream. Every response the relay answers also
@@ -284,7 +313,12 @@ upstream and is >= 400 — any forwarded error status (520, 503, 500, an upstrea
 429, 501, a 4xx) is classifiable without guesswork — alongside the dead-upstream
 transport, spent retry budget and interrupted stream records. Local refusals
 never carry it: they never reach the upstream and have their own `rejected`
-field; 2xx records stay unmarked. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
+field; 2xx records stay unmarked. `upstream_failure` classifies a dead-upstream
+record's transport cause — `timeout` (the relay's own response-header deadline
+reads as timeout), `connect`, `reset`, `eof`, `other` — and appears only on the
+records the relay answers with its own `502` because the upstream never
+answered; a forwarded error status is already classifiable through
+`upstream_error` and carries no cause key. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
 (default 64 MiB): past the bound the file rotates to `<path>.1`. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
 becomes the package default (audit #8). Unset records nothing, and
@@ -350,7 +384,8 @@ requests — each retryable upstream failure that triggered another attempt),
 classified error because the retry budget was spent or the retry could not be
 re-acquired under the gates),
 `nan_proxy_stream_interrupted_total` (stream died after the status headers were
-sent with a live request context) and `nan_proxy_stream_client_left_total`
+sent with a live request context, ended without its terminal completion signal,
+or was aborted by the idle bound) and `nan_proxy_stream_client_left_total`
 (stream ended because the caller left before the body did).
 
 The common metric names (unified telemetry, ODD T5) are exposed next to them,
@@ -569,7 +604,8 @@ never touched. `--uninstall` removes the rollback backups with the job.
 
 Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`, `NAN_PROXY_REQUEST_TIMEOUT`,
-`NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
+`NAN_PROXY_STREAM_IDLE_TIMEOUT`, `NAN_PROXY_BUDGET_STATE`,
+`NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
 prints the plan without writing; `--listen` changes the address; `--no-build`
 reuses `bin/nan-proxy`; `--pi-only` does only the Pi step.
 

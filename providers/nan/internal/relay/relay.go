@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Javi3Code/nan-proxy/internal/budget"
@@ -125,6 +126,17 @@ type Config struct {
 	// which is today's behaviour: streaming answers are not held back by a
 	// client-side timeout.
 	RequestTimeout time.Duration
+	// StreamIdleTimeout bounds how long a negotiated SSE stream may produce no
+	// byte before the relay aborts it: a derived per-request context is
+	// cancelled, the blocked read fails, and the abort is classified exactly
+	// like a truncated stream. Zero (the relay's own default) disables the
+	// bound; the command's stated default is 300s
+	// (NAN_PROXY_STREAM_IDLE_TIMEOUT), so an unconfigured relay bounds idle
+	// streams by default and an explicit 0 stays an explicit opt-out. The
+	// bound covers the streamed body of the negotiated SSE answer only — the
+	// upstream call, every non-streaming body and the caller's own cancellation
+	// are untouched by it.
+	StreamIdleTimeout time.Duration
 	// Warn receives one low-level line per mid-stream failure. Nil (the
 	// default) logs through the standard logger. The line never carries
 	// headers, credentials or bodies.
@@ -167,6 +179,13 @@ const (
 	// overrides it. The bound covers the headers only — a streaming answer
 	// that starts headers promptly runs to its end however long it takes.
 	DefaultResponseHeaderTimeout = 60 * time.Second
+	// DefaultStreamIdleTimeout is the stated default for the streamed-answer
+	// idle bound: how long a negotiated SSE stream may produce no byte before
+	// the relay aborts it, so a stalled upstream releases its slot within a
+	// bounded wait instead of holding it until the slot TTL fires. A behaviour
+	// default, not a measured limit: NAN_PROXY_STREAM_IDLE_TIMEOUT overrides
+	// it and 0 (or the off family) disables the bound.
+	DefaultStreamIdleTimeout = 300 * time.Second
 	// modelPeekBytes bounds the request-body prefix read to learn which model
 	// a request names for per-model slot selection: the same bounded peek the
 	// telemetry capture uses, never a second full body read.
@@ -305,7 +324,11 @@ type Server struct {
 	budget         *budget.Guard
 	retry          Retry
 	requestTimeout time.Duration
-	warn           func(format string, args ...any)
+	// streamIdleTimeout bounds how long a negotiated SSE stream may produce no
+	// byte before the relay aborts it (0 = disabled). The command states the
+	// default; the relay's own zero value stays disabled, like Retry's.
+	streamIdleTimeout time.Duration
+	warn              func(format string, args ...any)
 	// afterTTL schedules the slot-TTL release. It is a field so a test can
 	// drive the TTL path deterministically instead of sleeping.
 	afterTTL func(d time.Duration, release func()) (cancel func())
@@ -358,6 +381,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Retry.MaxRetries < 0 {
 		return nil, fmt.Errorf("retry maxRetries must be >= 0, got %d", cfg.Retry.MaxRetries)
 	}
+	if cfg.StreamIdleTimeout < 0 {
+		return nil, fmt.Errorf("stream idle timeout must be >= 0, got %s", cfg.StreamIdleTimeout)
+	}
 	retry := cfg.Retry
 	if retry.RetryAfterCap <= 0 {
 		retry.RetryAfterCap = defaultRetryAfterCap
@@ -373,20 +399,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	server := &Server{
-		gate:           cfg.Gate,
-		upstream:       cfg.Upstream,
-		client:         &http.Client{Transport: transport},
-		limits:         limits,
-		slotsMax:       limitOrZero(limits.MaxConcurrent),
-		slotTTL:        slotTTL(limits.SlotTTLSecs),
-		perModel:       clonePerModel(limits.MaxConcurrentPerModel),
-		modelHeld:      make(map[string]int),
-		queueWaitMs:    queueWaitMsInForce(limits.QueueWaitMs),
-		maxQueued:      maxQueuedInForce(limits.MaxQueued),
-		retry:          retry,
-		requestTimeout: cfg.RequestTimeout,
-		warn:           cfg.Warn,
-		afterTTL:       defaultAfterTTL,
+		gate:              cfg.Gate,
+		upstream:          cfg.Upstream,
+		client:            &http.Client{Transport: transport},
+		limits:            limits,
+		slotsMax:          limitOrZero(limits.MaxConcurrent),
+		slotTTL:           slotTTL(limits.SlotTTLSecs),
+		perModel:          clonePerModel(limits.MaxConcurrentPerModel),
+		modelHeld:         make(map[string]int),
+		queueWaitMs:       queueWaitMsInForce(limits.QueueWaitMs),
+		maxQueued:         maxQueuedInForce(limits.MaxQueued),
+		retry:             retry,
+		requestTimeout:    cfg.RequestTimeout,
+		streamIdleTimeout: cfg.StreamIdleTimeout,
+		warn:              cfg.Warn,
+		afterTTL:          defaultAfterTTL,
 	}
 	server.perModelByNormalized = indexPerModel(limits.MaxConcurrentPerModel)
 	server.unlistedCap = UnlistedCapInForce(limits)
@@ -1073,6 +1100,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		images = telemetry.NewImageCount()
 	}
 	upstreamFailed := false
+	// upstreamFailure classifies the transport-level cause of a failed
+	// upstream call for the record: the closed set timeout/connect/reset/eof/
+	// other, set on every dead attempt and written only on the records the
+	// relay answers with its own 502 because the upstream never answered — a
+	// retried-and-succeeded request stays unmarked, exactly like upstream_error.
+	upstreamFailure := ""
 	streamInterrupted := false
 	retriesFired := 0
 	// The retry path takes the slot over: each attempt releases it before its
@@ -1112,6 +1145,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		if images != nil {
 			record.Images = images.Count()
 		}
+		if upstreamFailed && upstreamFailure != "" {
+			record.UpstreamFailure = upstreamFailure
+		}
 		_ = s.usage.Write(record)
 	}()
 
@@ -1120,6 +1156,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
 		defer cancel()
+	}
+	// The stream idle bound aborts a negotiated SSE stream that produces no
+	// byte for longer than the bound: a derived per-request context carries
+	// the abort, and the watchdog cancels it when the stream goes idle. Zero
+	// (the relay's own default) disables it and derives nothing.
+	var cancelStreamIdle context.CancelFunc
+	if s.streamIdleTimeout > 0 {
+		ctx, cancelStreamIdle = context.WithCancel(ctx)
+		defer cancelStreamIdle()
 	}
 
 	target := *s.upstream
@@ -1170,8 +1215,46 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 				return // the caller left; the slot is already released by defer
 			}
 			s.Metrics.UpstreamTransportFailures.Add(1)
+			upstreamFailure = classifyTransportFailure(doErr)
+			// A transport failure is retried exactly like a retryable status —
+			// but never when the error is the relay's own response-header
+			// deadline: another attempt would triple the caller's wait on an
+			// upstream that only needs time, so that stays single-attempt.
+			if attempt < attempts && !isResponseHeaderDeadline(doErr) {
+				// The attempt's slot is released before the wait: a retry must not
+				// hold concurrency capacity while it waits for the upstream. The
+				// wait is the same capped backoff the status path waits when the
+				// upstream stated no Retry-After — a dead upstream stated none.
+				currentRelease()
+				tookOver = true
+				retriesFired++
+				s.Metrics.UpstreamRetries.Add(1)
+				decision := s.retryAttempt(ctx, model, backoffDelay(attempt))
+				if !decision.proceed {
+					if decision.boundFull {
+						// The bound was full at re-acquire time: the retry does not
+						// sneak past the gate. The record carries the whole queue
+						// wait, the expired re-admission slice included.
+						queuedMillis += decision.queueWaitMillis
+						upstreamFailed = true
+						s.Metrics.RetryExhausted.Add(1)
+						writeTransportFailureError(recorder, attempt, "the retry could not be re-acquired under the gates")
+						return
+					}
+					return // the caller left; the slot is already released by defer
+				}
+				currentRelease = decision.release
+				queuedMillis += decision.queueWaitMillis
+				continue
+			}
 			upstreamFailed = true
-			writeOpenAIError(recorder, http.StatusBadGateway, "upstream_unavailable", "the upstream provider did not answer")
+			if s.retry.MaxRetries > 0 && !isResponseHeaderDeadline(doErr) {
+				// The retry path was in force and the budget is spent — or the
+				// body could not be re-wrapped for another attempt: the relay
+				// answers its own classified error, never the raw failure.
+				s.Metrics.RetryExhausted.Add(1)
+			}
+			writeTransportFailureError(recorder, attempt, "")
 			return
 		}
 
@@ -1195,31 +1278,23 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			tookOver = true
 			retriesFired++
 			s.Metrics.UpstreamRetries.Add(1)
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
+			decision := s.retryAttempt(ctx, model, wait)
+			if !decision.proceed {
+				if decision.boundFull {
+					// The bound was full at re-acquire time (another request holds
+					// it): the retry does not sneak past the gate, and the record
+					// carries the whole queue wait — the initial admission wait
+					// plus the re-admission slice that expired.
+					queuedMillis += decision.queueWaitMillis
+					upstreamFailed = true
+					s.Metrics.RetryExhausted.Add(1)
+					writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry could not be re-acquired under the gates")
 					return
 				}
+				return // the caller left during the wait or the re-acquire
 			}
-			// The next attempt re-acquires its slot under the gates instead of
-			// bypassing them — the bounded admission path, exactly like any other
-			// request. A client that left ends the request; a bound that is full
-			// ends it with the relay's own classified error.
-			result := s.admitSlot(model, ctx)
-			if result.cancelled {
-				return
-			}
-			if result.bound != nil {
-				upstreamFailed = true
-				s.Metrics.RetryExhausted.Add(1)
-				writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry could not be re-acquired under the gates")
-				return
-			}
-			currentRelease = result.release
-			queuedMillis += result.queueWaitMillis
+			currentRelease = decision.release
+			queuedMillis += decision.queueWaitMillis
 			continue
 		}
 		if s.retry.MaxRetries > 0 && retryableStatus(response.StatusCode) {
@@ -1261,7 +1336,22 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		responseBody = images.Observe(responseBody)
 	}
 
-	clientLeft, interrupted := stream(recorder, responseBody, r.Context())
+	// The negotiated SSE answer on the chat completions path: its stream is
+	// watched for the terminal completion signal — a clean EOF without one is
+	// an interrupted stream — and, when the idle bound is in force, armed with
+	// the watchdog that aborts a stream producing no byte for longer than the
+	// bound. The bytes travel unchanged either way. Every other body, and
+	// every non-2xx answer, is untouched.
+	var watch *sseTerminalWatch
+	if isNegotiatedSSE(r.URL.Path, response) {
+		watch = &sseTerminalWatch{source: responseBody}
+		if s.streamIdleTimeout > 0 {
+			watch.armIdleWatchdog(ctx, cancelStreamIdle, s.streamIdleTimeout)
+		}
+		responseBody = watch
+	}
+
+	clientLeft, interrupted := stream(recorder, responseBody, r.Context(), watch)
 	if interrupted {
 		// The caller already has the truncated stream; the failure is made
 		// visible here instead of being invented as an SSE error frame.
@@ -1285,14 +1375,16 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 // streaming answer and a stalled one. It reports whether the client left
 // before the body ended — at the write boundary, or at a read failure that
 // happened after the caller's request context was already cancelled — and
-// whether the upstream read failed for a reason other than a clean end of
-// stream, with a live request context, after the headers were already sent.
+// whether the stream was interrupted: an upstream read that failed for a
+// reason other than a clean end of stream, with a live request context, after
+// the headers were already sent, or a negotiated SSE stream (watch set) that
+// reached a clean EOF without ever carrying its terminal completion signal.
 //
 // The context consulted on the read-failure path is the caller's own request
 // context, never the relay's derived timeout context: a request timeout is
 // the relay's own deadline, and a read failure under it is still an upstream
 // that did not finish, not a departure.
-func stream(w http.ResponseWriter, body io.Reader, ctx context.Context) (clientLeft, interrupted bool) {
+func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *sseTerminalWatch) (clientLeft, interrupted bool) {
 	flusher, _ := w.(http.Flusher)
 	buffer := make([]byte, 8*1024)
 	for {
@@ -1307,6 +1399,13 @@ func stream(w http.ResponseWriter, body io.Reader, ctx context.Context) (clientL
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
+				// A negotiated SSE stream that reaches a clean EOF without any
+				// terminal completion signal is an interrupted stream, not a
+				// clean end: the same observable effects as a read failure. Every
+				// other body ends clean, exactly as before.
+				if watch != nil && !watch.terminal() {
+					return false, true
+				}
 				return false, false
 			}
 			if ctx.Err() != nil {
@@ -1588,11 +1687,108 @@ func retryDelay(response *http.Response, attempt int, cap time.Duration) time.Du
 			return min(wait, cap)
 		}
 	}
+	return backoffDelay(attempt)
+}
+
+// backoffDelay is the capped exponential backoff with full jitter both retry
+// paths wait when no Retry-After shapes the wait: the status path honours an
+// upstream Retry-After, a transport failure stated none, and both wait the
+// same bounded backoff, so a retry storm cannot synchronise on the same
+// instant.
+func backoffDelay(attempt int) time.Duration {
 	backoff := retryBackoffBase * time.Duration(1<<uint(attempt-1))
 	if backoff > retryBackoffMax {
 		backoff = retryBackoffMax
 	}
 	return time.Duration(rand.Int64N(int64(backoff)))
+}
+
+// retryDecision is what one retry decision's wait-and-re-acquire produced.
+type retryDecision struct {
+	// proceed reports the next attempt may run: the bounded wait elapsed and
+	// a slot was re-acquired under the gates.
+	proceed bool
+	// release is the re-acquired slot, set when proceed.
+	release func()
+	// queueWaitMillis is the admission wait the re-acquire endured.
+	queueWaitMillis int
+	// boundFull reports the re-acquire found the bound full: the request ends
+	// with the relay's own classified error, written by the caller with its own
+	// failure shape.
+	boundFull bool
+}
+
+// retryAttempt is the wait-and-re-acquire half of one retry decision, shared
+// by the status-retry and the transport-failure-retry paths. The caller has
+// already released the attempt's slot. The bounded wait runs — a client that
+// left during it ends the request — and the next attempt re-acquires its slot
+// under the gates through the bounded admission path instead of bypassing
+// them, exactly like any other request. A wait that expires at re-acquire
+// reports boundFull: the caller answers its own classified error and records
+// the whole queue wait, the expired slice included.
+func (s *Server) retryAttempt(ctx context.Context, model string, wait time.Duration) retryDecision {
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return retryDecision{}
+		}
+	}
+	result := s.admitSlot(model, ctx)
+	if result.cancelled {
+		return retryDecision{}
+	}
+	if result.bound != nil {
+		return retryDecision{boundFull: true, queueWaitMillis: result.queueWaitMillis}
+	}
+	return retryDecision{proceed: true, release: result.release, queueWaitMillis: result.queueWaitMillis}
+}
+
+// isResponseHeaderDeadline reports whether err is the relay's own
+// response-header deadline — http.Transport's ResponseHeaderTimeout firing,
+// the "timeout awaiting response headers" error, which wraps
+// context.DeadlineExceeded. A failure the retry path must not retry: another
+// attempt would triple the caller's wait on an upstream that only needs time.
+// The relay never sets a client-level timeout, and a request-timeout failure
+// is caught by the caller-left branch, so a deadline error that reaches the
+// retry decision is the header wait and nothing else.
+func isResponseHeaderDeadline(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
+// classifyTransportFailure names the transport-level cause of a failed
+// upstream call, as the closed set the usage record carries: timeout, connect,
+// reset, eof, other. The relay's own response-header deadline reads as
+// timeout and a dead connection as connect, reset or eof, so an operator can
+// tell a header deadline from a connection that died.
+func classifyTransportFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch {
+		case errors.Is(opErr.Err, syscall.ECONNRESET):
+			return "reset"
+		case opErr.Op == "dial":
+			// A refused, unreachable or unresolvable destination: the connection
+			// never existed.
+			return "connect"
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "eof"
+	}
+	return "other"
 }
 
 // retryAfterHeader renders a Retry-After value: whole seconds, rounded up,
@@ -1739,6 +1935,23 @@ func writeUpstreamFailureError(w http.ResponseWriter, upstreamStatus int, attemp
 	}
 	message := fmt.Sprintf("the upstream answered %d after %s; %s", upstreamStatus, attemptsPhrase(attempts), reason)
 	writeOpenAIError(w, status, code, message)
+}
+
+// writeTransportFailureError answers the relay's own classified error when the
+// upstream never answered at all — every attempt failed at the transport
+// level: a 502 upstream_unavailable whose message keeps today's exact
+// single-attempt wording for one attempt and names the attempt count once the
+// retry path fired. The reason, when present, names why the retry path ended
+// (the bound full at re-acquire time).
+func writeTransportFailureError(w http.ResponseWriter, attempts int, reason string) {
+	message := "the upstream provider did not answer"
+	if attempts > 1 {
+		message = fmt.Sprintf("the upstream provider did not answer after %s", attemptsPhrase(attempts))
+	}
+	if reason != "" {
+		message += "; " + reason
+	}
+	writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", message)
 }
 
 // attemptsPhrase renders the attempt count of an exhaustion message.

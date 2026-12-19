@@ -64,6 +64,11 @@ const (
 	sweepMaxIdleEnv  = "NAN_PROXY_SWEEP_MAX_IDLE"
 	captureLimitEnv  = "NAN_PROXY_CAPTURE_LIMIT"
 	usageLogMaxEnv   = "NAN_PROXY_USAGE_LOG_MAX_BYTES"
+	// streamIdleEnv bounds a negotiated SSE stream that produces no byte:
+	// unset takes the stated default, 0 and the off family disable it, and a
+	// value that is set but unreadable or negative stops the process naming the
+	// variable (audit #8 discipline).
+	streamIdleEnv = "NAN_PROXY_STREAM_IDLE_TIMEOUT"
 	// The loop-guard family (T3, S2/S3/S4/S6): NAN_LOOP_GUARD_* configures the
 	// optional loop detector. Disabled by default — an unconfigured relay is
 	// byte-identical to a build without it. A value that is set but invalid
@@ -230,6 +235,14 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// The stream idle bound bounds a negotiated SSE stream that produces no
+	// byte: unset takes the stated default, 0 and the off family disable it,
+	// and a value that is set but unreadable or negative stops the process,
+	// like every other stated limit.
+	streamIdle, err := streamIdleTimeout()
+	if err != nil {
+		return err
+	}
 
 	// The loop guard (T3) is opt-in: disabled by default, the relay behaves
 	// byte-identically to a build without it. A set-but-invalid NAN_LOOP_GUARD_*
@@ -247,6 +260,7 @@ func run(args []string, stdout io.Writer) error {
 		Retry:                 relay.Retry{MaxRetries: retries},
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		RequestTimeout:        requestTimeout,
+		StreamIdleTimeout:     streamIdle,
 	})
 	if err != nil {
 		return err
@@ -272,7 +286,7 @@ func run(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "nan-proxy: limits override %s in force: %s\n", *limitsPath, describeLimits(gate.Limits))
 	}
 	fmt.Fprintf(stdout, "nan-proxy: image budget %d images/month, %d credits/day, state %s\n", limits.ImagesPerMonth, limits.CreditsPerDay, statePath)
-	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s\n", retries, durationOrStatedDefault(responseHeaderTimeout, relay.DefaultResponseHeaderTimeout), durationOrUnset(requestTimeout))
+	fmt.Fprintf(stdout, "nan-proxy: retries per request %d (0 disables), response-header-timeout %s, request-timeout %s, stream-idle-timeout %s\n", retries, durationOrStatedDefault(responseHeaderTimeout, relay.DefaultResponseHeaderTimeout), durationOrUnset(requestTimeout), durationOrDisabled(streamIdle))
 	fmt.Fprintf(stdout, "nan-proxy: %s\n", sweepLine(sweepInterval, sweepMaxIdle))
 	if loopGuard != nil {
 		// The same fact omlx states when its guard enables: the provider key and
@@ -871,6 +885,39 @@ func durationOrStatedDefault(d, fallback time.Duration) string {
 		return d.String()
 	}
 	return fmt.Sprintf("unset (default %s)", fallback)
+}
+
+// durationOrDisabled states the stream idle bound in force: the bound when
+// set, or "disabled" when the operator turned it off explicitly — the startup
+// line must never render an explicit off as the stated default.
+func durationOrDisabled(d time.Duration) string {
+	if d > 0 {
+		return d.String()
+	}
+	return "disabled"
+}
+
+// streamIdleTimeout reads the optional streamed-answer idle bound. Unset takes
+// the stated default (relay.DefaultStreamIdleTimeout); 0 and the off family
+// (off, false, no — case-insensitive, surrounding whitespace ignored) disable
+// the bound explicitly; any other value must be a valid Go duration, and a
+// value that is set but unreadable or negative stops the process with a
+// message naming the variable, like every other stated limit (audit #8
+// discipline).
+func streamIdleTimeout() (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(streamIdleEnv))
+	if value == "" {
+		return relay.DefaultStreamIdleTimeout, nil
+	}
+	switch strings.ToLower(value) {
+	case "0", "off", "false", "no":
+		return 0, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s=%q is not a valid duration: 0 (or off) disables the bound and a negative bound is meaningless", streamIdleEnv, value)
+	}
+	return parsed, nil
 }
 
 // budgetStatePath is where the counters live: an explicit path wins, otherwise

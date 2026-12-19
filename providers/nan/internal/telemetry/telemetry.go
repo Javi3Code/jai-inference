@@ -78,7 +78,18 @@ type Record struct {
 	Caller string `json:"caller,omitempty"`
 	// StreamInterrupted marks a response whose upstream read failed after the
 	// status headers were already sent: the caller received a truncated stream.
+	// A negotiated SSE stream that reached a clean EOF without its terminal
+	// completion signal carries it too — the same fact, observed at the end of
+	// the stream instead of at a read failure.
 	StreamInterrupted bool `json:"stream_interrupted,omitempty"`
+	// UpstreamFailure classifies the transport-level cause of a failed
+	// upstream call, on the records the relay answers with its own 502
+	// upstream_unavailable because the upstream never answered: one of
+	// timeout (the relay's own response-header deadline reads as timeout),
+	// connect, reset, eof, other. An operator can tell a header deadline from
+	// a connection that died. Absent on every other record — never invented,
+	// the same rule as every other count.
+	UpstreamFailure string `json:"upstream_failure,omitempty"`
 }
 
 // Logger appends records as JSON lines. A nil *Logger records nothing, which
