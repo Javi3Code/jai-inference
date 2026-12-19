@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "rate-limiter-adapter",
     "providers/omlx",
-    "dashboard",
     "loop-guard",
 ]
 

@@ -433,63 +433,20 @@ is renamed or removed.
 **Pi wiring.** Point Gentle Shell's `omlx` provider at the proxy so every agent
 request passes through the limiter: `http://127.0.0.1:8082/v1`.
 
-### Control dashboard
+### Control dashboard (removed)
 
-`dashboard/` (workspace member `gateway-dashboard`) is the native GPUI control
-dashboard for the admin surface above (ODD gateway-control-dashboard T4): a
-Rust binary that polls `GET /stats` and drives the `POST /admin/*` endpoints,
-with all UI copy in Spanish (the `/stats` key names stay English — they are a
-wire contract — and are explained in a persistent legend). It is a separate
-binary: it never runs inside the proxy, adds no port, no service and no
-credentials.
+The native GPUI control dashboard (`dashboard/`, workspace member
+`gateway-dashboard`) was **removed from this monorepo by owner decision**:
+while the gateway APIs are offered for consumption, the visual surface is
+OS_monitor, which already runs locally and can evolve independently — one
+less binary to maintain, and no second surface to keep in sync.
 
-Run it against a running proxy (the loopback forwarder on `:8082`):
-
-```sh
-cargo run -p gateway-dashboard                          # default: http://127.0.0.1:8082
-cargo run -p gateway-dashboard -- http://127.0.0.1:9090 # any other loopback base
-```
-
-The base URL must be loopback (`127.0.0.1`/`::1`, any port): non-loopback
-hosts, `https`, userinfo and path prefixes are refused before any socket
-opens, and the client never reads or sends an `Authorization` header.
-
-Every knob is settings-driven (`dashboard/src/settings.rs`,
-`DashboardSettings::from_env`); the `GATEWAY_DASHBOARD_*` environment
-overrides below are additive — an unset config keeps today's defaults
-byte-identical, and an invalid value is ignored (the default stands) rather
-than crashing the app at startup:
-
-| Env key | Default | Meaning |
-| --- | --- | --- |
-| `GATEWAY_DASHBOARD_BASE_URL` | `http://127.0.0.1:8082` | proxy base URL (loopback only) |
-| `GATEWAY_DASHBOARD_POLL_MS` | `2000` | `GET /stats` poll interval in ms (≥ 250) |
-| `GATEWAY_DASHBOARD_CONCURRENCY_MIN` | `1` | concurrency slider minimum (≥ 1) |
-| `GATEWAY_DASHBOARD_CONCURRENCY_MAX` | `16` | concurrency slider maximum (≥ min) |
-| `GATEWAY_DASHBOARD_CONCURRENCY_STEP` | `1` | concurrency grid step (0 = free integers) |
-| `GATEWAY_DASHBOARD_RPM_MIN` | `30` | RPM slider minimum (≥ 1) |
-| `GATEWAY_DASHBOARD_RPM_MAX` | `480` | RPM slider maximum (≥ min) |
-| `GATEWAY_DASHBOARD_RPM_STEP` | `10` | RPM grid step (0 = free integers) |
-| `GATEWAY_DASHBOARD_INITIAL_CONCURRENCY` | `8` | initial concurrency slider position (clamped into the range) |
-| `GATEWAY_DASHBOARD_INITIAL_RPM` | `240` | initial RPM slider position (clamped into the range) |
-| `GATEWAY_DASHBOARD_WINDOW_WIDTH` | `1280` | initial window width in px (≥ 1) |
-| `GATEWAY_DASHBOARD_WINDOW_HEIGHT` | `860` | initial window height in px (≥ 1) |
-| `GATEWAY_DASHBOARD_NARROW_BELOW_PX` | `880` | below this window width the layout stacks into one column (≥ 1) |
-
-For a slider range, an unparseable component falls back to its default;
-if the combined range is incoherent (min > max) the whole default range
-stands.
-
-Safety: destructive actions (reset, pause) require an on-screen confirmation
-before the POST; every call shows the server's effective-state response as a
-receipt; an unreachable proxy renders as an explicit "sin conexión" state,
-never as zero pressure. Pressure math reads the LIVE `/stats`
-`limiter.max_concurrent` (the effective value, audit #3 fix) — never the
-startup config — when dividing `in_use` by the max. The dashboard is also a
-reusable GPUI piece — another
-GPUI app can embed `gateway_dashboard::DashboardView` with its own
-`GatewayClient` implementation (the fusion seam documented in
-`dashboard/src/lib.rs`).
+The consumption surface is unchanged and stays: `GET /stats` plus the
+loopback-guarded `POST /admin/*` endpoints documented above. Any client —
+OS_monitor today, another tool tomorrow — polls `/stats` and drives the admin
+endpoints over plain HTTP; nothing in the proxy depends on the removed
+dashboard, and the admin surface's guarantees (loopback-only, no credentials,
+effective-state responses) are exactly what any visual client consumes.
 
 ## Context caps
 
