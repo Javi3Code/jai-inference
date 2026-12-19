@@ -293,7 +293,8 @@ type Server struct {
 	// modelHeld counts the in-flight requests per normalized model name, the
 	// dynamic bucket the uniform cap is enforced on. The count is tracked even
 	// while no cap is in force, so a reload that states a cap counts requests
-	// already in flight for that model.
+	// already in flight for that model. A name that normalizes to empty is
+	// never counted: such a request is bounded by the global queue alone.
 	modelHeld map[string]int
 	// globalHeld counts the requests currently holding a global token.
 	globalHeld int
@@ -569,10 +570,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// The model is derived from a bounded peek of the body before the slot is
 	// taken, so the model's dynamic bucket can be chosen without a second full
-	// body read. With no per-model cap in force nothing is peeked and the global
-	// pool serves every request.
+	// body read. The peek is unconditional — whether or not a per-model cap is
+	// in force — because the bucket counts are tracked either way, so a reload
+	// that states a cap enforces it against requests already in flight. The
+	// peeked prefix is re-wrapped over the rest of the body, so the wire body
+	// is still read exactly once.
 	model := ""
-	if s.needsModelPeek() && r.Body != nil {
+	if r.Body != nil {
 		model, r.Body = peekModel(r)
 	}
 
@@ -693,15 +697,17 @@ func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
 // own bucket (a named model spends its cap first, whenever a cap is in force),
 // then the global queue (the second bound every request must pass, named or
 // not). Checking every bound before counting anything means a refusal never
-// spends a token of any pool. A request naming no model passes the global queue
-// alone.
+// spends a token of any pool. A request naming no model — or a name that
+// normalizes to empty — passes the global queue alone: it is never counted in
+// a bucket, so it never meets a per-model bound.
 func (s *Server) fullBoundLocked(model string) *slotBound {
 	if model != "" && s.perModelCap > 0 {
-		normalized := gates.NormalizeModelName(model)
-		if s.modelHeld[normalized] >= s.perModelCap {
-			return &slotBound{
-				reason:  "concurrency:" + normalized,
-				message: fmt.Sprintf("up to %d concurrent requests for model %s", s.perModelCap, normalized),
+		if normalized := gates.NormalizeModelName(model); normalized != "" {
+			if s.modelHeld[normalized] >= s.perModelCap {
+				return &slotBound{
+					reason:  "concurrency:" + normalized,
+					message: fmt.Sprintf("up to %d concurrent requests for model %s", s.perModelCap, normalized),
+				}
 			}
 		}
 	}
@@ -715,21 +721,26 @@ func (s *Server) fullBoundLocked(model string) *slotBound {
 }
 
 // countAdmissionLocked counts one admission — the global token, and the bucket
-// token when a model was named — and arms the slot TTL for it. The bucket count
-// is tracked even while no cap is in force, so a reload that later states a cap
-// counts requests already in flight. The release it returns is idempotent and
-// wakes the queue, so a request's own deferred release, a TTL expiry and a
-// repeated release return the same tokens exactly once and never lose a wake.
-// It runs under slotsMu.
+// token when the request names a model that normalizes to a non-empty name —
+// and arms the slot TTL for it. The bucket count is tracked even while no cap
+// is in force, so a reload that later states a cap counts requests already in
+// flight. The release it returns is idempotent and wakes the queue, so a
+// request's own deferred release, a TTL expiry and a repeated release return
+// the same tokens exactly once and never lose a wake. It runs under slotsMu.
 func (s *Server) countAdmissionLocked(model string) func() {
 	s.globalHeld++
 	// The bucket is keyed by the normalized model name, so every alias of a
 	// model spends the same count. The name is captured at admission: a reload
-	// never re-points a held request's tokens.
+	// never re-points a held request's tokens. A name that normalizes to empty
+	// is never counted in a bucket — it is bounded by the global queue alone,
+	// exactly like a request naming no model — so the release below, which
+	// only decrements non-empty names, can never leak an empty-name bucket.
 	normalized := ""
 	if model != "" {
 		normalized = gates.NormalizeModelName(model)
-		s.modelHeld[normalized]++
+		if normalized != "" {
+			s.modelHeld[normalized]++
+		}
 	}
 	ttl := s.slotTTL
 
@@ -907,15 +918,6 @@ func (s *Server) removeWaiterLocked(waiter *slotWaiter) {
 			return
 		}
 	}
-}
-
-// needsModelPeek reports whether the body must be peeked for a model id: a
-// per-model cap is in force. With no cap, every request — named or not — is
-// bounded by the global queue alone and nothing is peeked.
-func (s *Server) needsModelPeek() bool {
-	s.slotsMu.Lock()
-	defer s.slotsMu.Unlock()
-	return s.perModelCap > 0
 }
 
 // slotWaitState is where one waiter stands in the queue.

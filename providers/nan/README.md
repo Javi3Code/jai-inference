@@ -54,7 +54,9 @@ can be copied without translation:
 - **Reloadable on SIGHUP**: `kill -HUP <pid>` re-reads the limits source the
   relay was started with. An invalid file is refused and the running limits stay
   in force; a valid change applies without dropping the listener or in-flight
-  requests, and reducing a cap below the in-flight count honours those requests
+  requests. Bucket counts are kept whether or not a cap is in force, so stating
+  a cap enforces it against requests already in flight, and reducing a cap below
+  the in-flight count honours those requests
   and refuses new admissions on the new bound. The startup guard runs on reload
   too: with no `--limits` override, a reloaded gate whose limits are now empty
   is refused by name (`gates.UnmeteredRefusal`) and the limits in force stay
@@ -113,7 +115,10 @@ holds the global queue token **and** spends that model's bucket, capped at
 `maxConcurrentPerModel`. The cap is per normalized model name, so a burst of one
 model can never occupy global capacity another model needs; the global queue stays
 the hard total and refuses first when it is full. A request whose body names no
-readable model holds a queue token alone, bounded by the global cap only. With no
+readable model holds a queue token alone, bounded by the global cap only — and
+so does a model name that normalizes to empty (a bare `nan/` prefix, a bare
+marker): it is never counted in a bucket, so it never meets a per-model bound
+and can never leak one. With no
 `maxConcurrentPerModel` stated, every model is bounded by the global queue alone —
 there is no per-model cap at all. The usage log records
 `concurrency:<normalized-model>` when a model's bucket is full.

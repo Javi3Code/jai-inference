@@ -845,3 +845,44 @@ func TestPerModelRefusalReasonNamesTheNormalizedModel(t *testing.T) {
 	}
 	barrier.unblock()
 }
+
+// TestEmptyNormalizedNameIsNeverCountedInABucket is R3-002's case: a request
+// whose model name normalizes to empty is never counted in any bucket and
+// never leaks — it is bounded by the global queue alone, exactly like a
+// request naming no model. The release returned the global token and leaked
+// no bucket count, so later requests of that class are never refused by a
+// phantom empty-name bucket that earlier finished requests left behind.
+func TestEmptyNormalizedNameIsNeverCountedInABucket(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 4)
+	four := 4
+	one := 1
+	zero := 0
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: &zero})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	// "nan/" is the provider prefix with nothing behind it: it normalizes to
+	// empty. While it runs the request holds its global token alone — no
+	// bucket of any name holds it.
+	held := hold(t, server, barrier, `{"model":"nan/"}`)
+	if got := server.modelInFlight("nan/"); got != 0 {
+		t.Fatalf("a request whose normalized name is empty must not be counted in a bucket, got %d", got)
+	}
+	if got := server.globalInFlight(); got != 1 {
+		t.Fatalf("the request must hold its global token alone, got %d", got)
+	}
+	barrier.unblock()
+	<-held
+
+	// The release returned the global token and leaked no bucket count: the
+	// same class is admitted again, bounded by the global queue alone, and so
+	// is the bare-marker class ("-draft" also normalizes to empty).
+	expectAdmitted(t, server, `{"model":"nan/"}`)
+	expectAdmitted(t, server, `{"model":"-draft"}`)
+
+	if got := server.modelInFlight("nan/"); got != 0 {
+		t.Fatalf("the empty-name bucket leaked %d counts, want 0", got)
+	}
+	if got := server.globalInFlight(); got != 0 {
+		t.Fatalf("%d global tokens are still held by finished requests, want 0", got)
+	}
+}

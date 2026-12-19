@@ -55,6 +55,9 @@ that default, so the block above states them explicitly only to make the wait
 visible. The cap is a **uniform cap on every model name, not a reservation**: a
 request naming a model holds one token of that model's dynamically created bucket
 plus one queue token, while a request naming no model holds only a queue token.
+A model name that normalizes to empty — a bare provider prefix or marker — holds
+only a queue token too, exactly like a request naming no model: it is never
+counted in a bucket, so it never meets a per-model bound and can never leak one.
 The global queue is the single hard bound, so the total forwarded at once never
 exceeds `maxConcurrent`, and a refusal names the bound that refused — the
 model's bucket (usage log `rejected: "concurrency:<normalized-model>"`) or the

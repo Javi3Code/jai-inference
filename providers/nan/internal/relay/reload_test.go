@@ -291,3 +291,44 @@ func TestConcurrentRequestsDuringReloadKeepTheirTokens(t *testing.T) {
 	first()
 	second()
 }
+
+// TestReloadStatingACapCountsRequestsAlreadyInFlight is R1-001's case: the
+// bucket counts are tracked whether or not a cap is in force, so a reload
+// that states a cap enforces it against requests already in flight. A named
+// request admitted while no cap was stated is peeked and counted anyway — a
+// reload never re-points or drops a held request's tokens — so the moment the
+// cap is stated it counts against the model's bucket and new requests for
+// that model are refused by it.
+func TestReloadStatingACapCountsRequestsAlreadyInFlight(t *testing.T) {
+	barrier := newConcurrencyBarrier(t, 4)
+	four := 4
+	one := 1
+	zero := 0
+	gate := enforcing(gates.Limits{MaxConcurrent: &four, QueueWaitMs: &zero})
+	server := serverWith(t, barrier.server, gate, nil)
+
+	// One request for the model is in flight while no cap is in force: it is
+	// peeked and counted anyway, because a later reload may state a cap.
+	hold(t, server, barrier, `{"model":"glm5.3-flash"}`)
+	if got := server.modelInFlight("glm5.3-flash"); got != 1 {
+		t.Fatalf("an in-flight named request must be counted in its bucket while no cap is in force, got %d", got)
+	}
+
+	if err := server.ApplyLimits(gates.Limits{MaxConcurrent: &four, MaxConcurrentPerModel: &one, QueueWaitMs: &zero}); err != nil {
+		t.Fatalf("the reload that states a per-model cap must apply: %v", err)
+	}
+
+	// The in-flight request counts against the newly stated cap: a new request
+	// for the same model is refused by the model's own bound, not admitted
+	// above it.
+	refused := expectRefused(t, server, barrier, `{"model":"glm5.3-flash"}`)
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the reload must enforce the new cap against the in-flight request, got %d", refused.Code)
+	}
+	if !strings.Contains(refused.Body.String(), "up to 1 concurrent requests for model glm5.3-flash") {
+		t.Fatalf("the refusal must name the model's bound, got %s", refused.Body.String())
+	}
+
+	// Another model is unaffected: its bucket has room under the new cap.
+	hold(t, server, barrier, `{"model":"gemma4"}`)
+}
