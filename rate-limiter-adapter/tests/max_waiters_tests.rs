@@ -362,6 +362,7 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             mode: Mode::Enforce,
             enforce_permille: 1000,
             classes: Vec::new(),
+            adaptive: None,
         };
         let rl = RateLimiter::new(config);
         assert!(
@@ -386,6 +387,7 @@ fn degenerate_zero_limit_configs_surface_exhausted_even_with_a_bounded_queue() {
             mode: Mode::Enforce,
             enforce_permille: 1000,
             classes: Vec::new(),
+            adaptive: None,
         };
         let rl = RateLimiter::new(config);
         assert!(

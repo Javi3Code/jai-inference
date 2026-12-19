@@ -81,14 +81,16 @@ if let Some(snap) = rl.rate_limit_snapshot() {
     let _ = (snap.limit, snap.window, snap.remaining, snap.reset_after);
 }
 
-let s = rl.stats(); // active, available, waiting, expired_total, rpm_used (summed weight),
-                    // rpm_remaining, rpm_limit, admitted_total, shed_total,
-                    // timed_out_total, shadow_blocked_total, wait_nanos_total, oldest_wait
+let s = rl.stats(); // active, available (effective limit - active, saturating),
+                    // concurrency_limit, max_concurrent, waiting, expired_total,
+                    // rpm_used (summed weight), rpm_remaining, rpm_limit,
+                    // admitted_total, shed_total, timed_out_total,
+                    // shadow_blocked_total, wait_nanos_total, oldest_wait
 ```
 
 The crate root is the whole public surface: `Config`, `Builder`, `ConfigError`,
 `Mode`, `RateLimiter`, `Slot`, `Stats`, `Admission`, `RateLimitSnapshot`,
-`KeyedRateLimiter`, `KeyedOptions`, `ClassSpec`, `AcquireError`,
+`KeyedRateLimiter`, `KeyedOptions`, `ClassSpec`, `AdaptiveSpec`, `AcquireError`,
 `AcquireTimeout`, `OverloadedError`, `ExhaustedError`, `CostTooLargeError`,
 `UnknownClassError`.
 
@@ -149,6 +151,60 @@ would have refused.
 `try_build` rejects: more than 16 classes, an empty or duplicate name, a
 `reserved_permille` above 1000, or a sum above 1000 — each with
 `ConfigError::InvalidClasses` whose message names `classes`.
+
+## Adaptive concurrency limit (R9)
+
+`Config.adaptive` enables a sample-driven adaptive concurrency limit:
+`AdaptiveSpec { min_concurrency, increase_every, queue_tolerance_permille }`.
+The pool admits against an effective `limit` that starts at
+`max_concurrent` and moves deterministically with the latencies you feed
+it through `observe_latency` — no wall clock, fully deterministic:
+
+```rust
+use jai_inference_rate_limiter_adapter::{AdaptiveSpec, Config, RateLimiter};
+use std::time::Duration;
+
+let rl = RateLimiter::new(
+    Config::builder()
+        .max_concurrent(8)
+        .slot_ttl(Duration::from_secs(300))
+        .adaptive(AdaptiveSpec {
+            min_concurrency: 2,             // hard floor of the limit
+            increase_every: 3,              // recover one slot per 3 good samples
+            queue_tolerance_permille: 100,  // 10% above min_rtt counts as queuing
+        })
+        .try_build()
+        .expect("valid configuration"),
+);
+
+// Feed every completed request's latency to the controller.
+rl.observe_latency(Duration::from_micros(120));
+rl.observe_latency(Duration::from_millis(50)); // a spike shrinks the limit
+assert!(rl.effective_concurrency() <= 8);
+let s = rl.stats();
+// s.concurrency_limit is the effective limit; s.available is it minus
+// active, saturating.
+```
+
+The first sample seeds the estimators (`short`, `long`, `min_rtt`) and
+keeps the limit. Then `min_rtt = min(min_rtt, n)`,
+`short = (3*short + n) / 4`, `long = (63*long + n) / 64`; a sample
+queues when `short > min_rtt + min_rtt * tolerance / 1000`, which
+shrinks the limit per `limit * min_rtt / short` (floored at
+`min_concurrency`); otherwise after `increase_every` consecutive
+non-queuing samples the limit climbs by one slot, up to
+`max_concurrent` — a recovery signals exactly the parked waiters the
+recovered capacity admits. Enforced admission parks at `in_use ==
+limit`; the limit never exceeds `max_concurrent` (the runtime
+`set_max_concurrent` clamps it), so `in_use <= max_concurrent` still
+holds in enforced mode — shadow admissions still exceed it, and
+`shadow_blocked_total` counts the enforced decision, which reads the
+adaptive limit. Class reserves (R8) stay computed from `max_concurrent`.
+With adaptive off (the default) `observe_latency` is a cheap no-op and
+everything behaves exactly as before. `try_build` rejects
+`min_concurrency` 0 or above `max_concurrent`, `increase_every` 0 and
+`queue_tolerance_permille` above 1000 — each with
+`ConfigError::InvalidAdaptive` whose message names `adaptive`.
 
 ## Keyed rate limiting (R1)
 
@@ -274,6 +330,15 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   head still holds the queue. Single-tier configs behave exactly as before;
   shadow mode admits regardless and counts `shadow_blocked_total` when the
   enforced decision (including the class rule) would have refused.
+- **Adaptive concurrency limit (R9).** `Config.adaptive` moves the admission
+  limit with the observed latencies (`observe_latency`,
+  `effective_concurrency`, `Stats.concurrency_limit`): a spike shrinks the
+  limit per `limit * min_rtt / short` floored at `min_concurrency`, stable
+  samples recover one slot per `increase_every` non-queuing samples up to
+  `max_concurrent` (signalling the parked waiters it admits); enforced
+  admission parks at `in_use == limit`, the limit never exceeds
+  `max_concurrent`, and with adaptive off `observe_latency` is a no-op.
+  See [Adaptive concurrency limit (R9)](#adaptive-concurrency-limit-r9).
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
 - **Admission probe (R10).** `admission()` is a read-only orchestration hint:
   what a cost-1 `try_acquire` would decide right now, under the acquire paths'

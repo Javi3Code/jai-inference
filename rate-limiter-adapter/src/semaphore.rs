@@ -45,6 +45,23 @@
 //! classes) behave exactly as before: the class rule reduces to the plain
 //! capacity check and only the head may admit.
 //!
+//! # Adaptive concurrency limit (R9)
+//!
+//! With `Config.adaptive` configured the pool admits against an
+//! effective `limit` (S7-S8) instead of `max_concurrent`: it starts at
+//! `max_concurrent` and moves deterministically with the latencies fed
+//! through `observe_latency` — a spike shrinks it per `limit * min_rtt /
+//! short` (floored at `min_concurrency`), stable samples recover one slot
+//! per `increase_every` non-queuing samples, up to `max_concurrent` (a
+//! recovery signals the parked waiters the new capacity admits — no lost
+//! wake). Every enforced capacity check reads the effective limit, so
+//! admissions park at `in_use == limit`; the limit never exceeds
+//! `max_concurrent`, and the class rule still computes its reserves from
+//! `max_concurrent`. Shadow admissions still exceed the limit (the
+//! documented exception), and the enforced decision `shadow_blocked_total`
+//! counts uses the effective limit. With adaptive off `observe_latency`
+//! is a no-op and every check reads `max_concurrent` exactly as before.
+//!
 //! # Targeted wakeups: no wake is lost
 //!
 //! std's `Condvar` cannot signal one chosen waiter out of many sharing one,
@@ -579,6 +596,28 @@ impl DeadlineHeap {
     }
 }
 
+/// R9/S7 adaptive controller state, guarded by the pool lock: the
+/// effective admission limit plus the sample-driven estimators. Every
+/// step is deterministic — no wall clock — and saturating, so no sample
+/// value can overflow the state.
+#[derive(Debug)]
+struct AdaptiveState {
+    /// The current effective admission limit: starts at `max_concurrent`
+    /// and moves with the observed latencies (S7). Never exceeds
+    /// `max_concurrent` — the S4 runtime setter clamps it.
+    limit: usize,
+    /// The lowest latency sample seen so far, in nanos (`None` before the
+    /// first sample).
+    min_rtt: Option<u64>,
+    /// Short EWMA of the samples, in nanos (`(3*short + n) / 4`).
+    short: u64,
+    /// Long EWMA of the samples, in nanos (`(63*long + n) / 64`).
+    long: u64,
+    /// Consecutive non-queuing samples since the last limit increase;
+    /// the recovery counter (S7).
+    since_increase: u64,
+}
+
 /// State protected by one mutex.
 struct PoolState {
     /// Free slot ids available for reuse.
@@ -600,6 +639,12 @@ struct PoolState {
     /// from the effective limit whenever [`Pool::set_max_concurrent`]
     /// changes it (S4), so the class rule always follows the limit.
     tier_reserved: Vec<usize>,
+    /// R9/S7 adaptive controller state: `None` when adaptive is off (the
+    /// default), `Some` from construction when `Config.adaptive` is set.
+    /// Guarded by this same lock; `observe_latency` mutates it and every
+    /// enforced capacity check reads its `limit` through
+    /// [`Pool::effective_limit`].
+    adaptive: Option<AdaptiveState>,
     /// S4 runtime RPM window: `None` when RPM limiting is off (the
     /// configured default, or a runtime `set_max_requests_per_minute(None)`).
     /// Guarded by the same pool lock as everything else; the window's own
@@ -696,6 +741,11 @@ struct Pool {
     /// R8/S5: the named class names, in declaration order; tier `1 + i` is
     /// class `i`.
     class_names: Vec<String>,
+    /// R9/S6: the adaptive specification (floor, recovery cadence, queue
+    /// tolerance) from `Config.adaptive`; `None` when adaptive is off.
+    /// Immutable configuration — the runtime state lives in
+    /// `PoolState::adaptive`.
+    adaptive_spec: Option<crate::AdaptiveSpec>,
     /// R6 runtime kill switch (S8): initially on; off sends every later
     /// acquire down the shadow path. Atomic and lock-free.
     enforced: AtomicBool,
@@ -737,6 +787,7 @@ impl Pool {
         mode: crate::Mode,
         enforce_permille: u16,
         classes: Vec<crate::ClassSpec>,
+        adaptive: Option<crate::AdaptiveSpec>,
     ) -> Self {
         let never_admits =
             max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
@@ -747,6 +798,15 @@ impl Pool {
         let tier_reserved = compute_tier_reserved(max_concurrent, &class_permille);
         let tier_count = tier_reserved.len();
         let class_names = classes.iter().map(|spec| spec.name.clone()).collect();
+        // R9/S7: the adaptive controller starts at the configured limit;
+        // the first observed sample seeds its estimators.
+        let adaptive_state = adaptive.as_ref().map(|_| AdaptiveState {
+            limit: max_concurrent,
+            min_rtt: None,
+            short: 0,
+            long: 0,
+            since_increase: 0,
+        });
         Self {
             state: Mutex::new(PoolState {
                 free: VecDeque::new(),
@@ -754,6 +814,7 @@ impl Pool {
                 in_use: 0,
                 tier_in_use: vec![0; tier_count],
                 tier_reserved,
+                adaptive: adaptive_state,
                 next_generation: 0,
                 queue: TicketQueue::new(tier_count),
                 deadlines: DeadlineHeap::new(),
@@ -769,6 +830,7 @@ impl Pool {
             enforce_permille,
             class_permille,
             class_names,
+            adaptive_spec: adaptive,
             enforced: AtomicBool::new(true),
             sequence: AtomicU64::new(0),
             expired_total: AtomicUsize::new(0),
@@ -847,6 +909,19 @@ impl Pool {
             .iter()
             .position(|n| n == name)
             .map(|i| i + 1)
+    }
+
+    /// R9/S8: the effective admission limit — the adaptive `limit` when
+    /// adaptive is configured, otherwise the effective `max_concurrent`.
+    /// Every enforced capacity check reads this instead of `max_concurrent`,
+    /// so a shrunk limit parks admissions at `in_use == limit`. The
+    /// class rule keeps computing its reserves from `max_concurrent`
+    /// (S8). Caller holds the lock.
+    fn effective_limit(&self, state: &PoolState) -> usize {
+        match &state.adaptive {
+            Some(adaptive) => adaptive.limit,
+            None => self.max_concurrent.load(Ordering::Relaxed),
+        }
     }
 
     /// R8/S4: the admission rule for a tier. With `in_use` total and
@@ -935,10 +1010,7 @@ impl Pool {
         for (tier, slot) in tier_ok.iter_mut().enumerate() {
             *slot = self.class_rule_holds(state, tier);
         }
-        let mut capacity_left = self
-            .max_concurrent
-            .load(Ordering::Relaxed)
-            .saturating_sub(state.in_use);
+        let mut capacity_left = self.effective_limit(state).saturating_sub(state.in_use);
         let mut budget_left = match &state.rpm {
             Some(window) => window.remaining(now),
             None => usize::MAX,
@@ -1060,8 +1132,9 @@ impl Pool {
             return None;
         }
         // R8/S4: the class rule is part of "can admit now" — a caller the
-        // class rule refuses would have to park like any other.
-        let can_admit_now = state.in_use < self.max_concurrent.load(Ordering::Relaxed)
+        // class rule refuses would have to park like any other. R9/S8: the
+        // capacity side reads the effective (adaptive) limit.
+        let can_admit_now = state.in_use < self.effective_limit(state)
             && self.class_rule_holds(state, tier)
             && match &state.rpm {
                 Some(window) => window.fits(now, cost.get()),
@@ -1205,7 +1278,10 @@ impl Pool {
         cost: NonZeroU32,
         tier: usize,
     ) -> (usize, u64) {
-        let capacity_full = state.in_use >= self.max_concurrent.load(Ordering::Relaxed);
+        // R9/S8: the enforced capacity decision reads the effective
+        // (adaptive) limit; `in_use` may still grow past `max_concurrent`
+        // here — the documented shadow exception.
+        let capacity_full = state.in_use >= self.effective_limit(state);
         // R8/S5: the enforced decision includes the class rule.
         let class_refused = !self.class_rule_holds(state, tier);
         let budget_full = match &state.rpm {
@@ -1241,6 +1317,69 @@ impl Pool {
         self.enforced.load(Ordering::Relaxed)
     }
 
+    /// R9/S7: feed one observed request latency into the adaptive
+    /// controller. Deterministic and sample-driven — no wall clock — with
+    /// saturating arithmetic, so no sample value can overflow the state.
+    /// With adaptive off this is a cheap no-op (S7). A limit increase
+    /// signals exactly the parked waiters the new capacity admits (no lost
+    /// wake); a decrease signals nobody — in-flight leases keep full
+    /// semantics and admissions simply stop at the new limit.
+    fn observe_latency(&self, latency: Duration) {
+        let mut state = Self::lock_state(&self.state);
+        let Some(spec) = &self.adaptive_spec else {
+            // Adaptive off: a cheap no-op (S7).
+            return;
+        };
+        let Some(adaptive) = state.adaptive.as_mut() else {
+            return;
+        };
+        // R9/S7: the sample clamps to u64 nanos (saturating): `Duration`
+        // nanos are u128 on this toolchain, and the controller state is
+        // u64; every step below is saturating too.
+        let n = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        let Some(min_rtt) = adaptive.min_rtt else {
+            // The first sample seeds the estimators and keeps the limit.
+            adaptive.min_rtt = Some(n);
+            adaptive.short = n;
+            adaptive.long = n;
+            return;
+        };
+        // S7: `min_rtt = min(min_rtt, n)` first — the queuing threshold
+        // and the shrink formula both read the updated floor.
+        let min_rtt = min_rtt.min(n);
+        adaptive.min_rtt = Some(min_rtt);
+        adaptive.short = (adaptive.short.saturating_mul(3) + n) / 4;
+        adaptive.long = (adaptive.long.saturating_mul(63) + n) / 64;
+        // queuing = short > min_rtt + min_rtt * tolerance / 1000 (u128:
+        // no overflow for any sample or tolerance).
+        let tolerance = u128::from(spec.queue_tolerance_permille);
+        let floor = min_rtt as u128 + (min_rtt as u128) * tolerance / 1000;
+        if (adaptive.short as u128) > floor {
+            // Queuing: shrink per limit * min_rtt / short, floored at
+            // min_concurrency, and reset the recovery counter (S7).
+            let scaled = (adaptive.limit as u128) * (min_rtt as u128) / (adaptive.short as u128);
+            let scaled = usize::try_from(scaled).unwrap_or(usize::MAX);
+            adaptive.limit = spec.min_concurrency.max(adaptive.limit.min(scaled));
+            adaptive.since_increase = 0;
+        } else {
+            adaptive.since_increase = adaptive.since_increase.saturating_add(1);
+            let max = self.max_concurrent.load(Ordering::Relaxed);
+            if adaptive.since_increase >= spec.increase_every as u64 && adaptive.limit < max {
+                adaptive.limit += 1;
+                adaptive.since_increase = 0;
+                // The recovered capacity may admit parked waiters: signal
+                // exactly those that could now proceed (no lost wake).
+                Self::wake_admissible(self, &state, Instant::now());
+            }
+        }
+    }
+
+    /// R9/S7-S8: the current effective admission limit.
+    fn effective_concurrency(&self) -> usize {
+        let state = Self::lock_state(&self.state);
+        self.effective_limit(&state)
+    }
+
     /// S4 runtime concurrency limit setter: change the effective
     /// `max_concurrent` at runtime. Rejects `0` with
     /// [`crate::ConfigError::ZeroMaxConcurrent`] (the builder's rule) and
@@ -1262,6 +1401,12 @@ impl Pool {
         self.max_concurrent.store(value, Ordering::Relaxed);
         // R8/S3: the class reserves follow the effective limit.
         state.tier_reserved = compute_tier_reserved(value, &self.class_permille);
+        // R9/S8: the adaptive limit never exceeds the effective max —
+        // clamp it to the new value (the controller re-climbs from here on
+        // non-queuing samples).
+        if let Some(adaptive) = state.adaptive.as_mut() {
+            adaptive.limit = adaptive.limit.min(value);
+        }
         // The setter rejects zero values, so this can only clear a
         // hand-built degenerate config (a zero RPM limit).
         self.never_admits.store(
@@ -1352,7 +1497,8 @@ impl Pool {
             // here would starve the queue.
             return None;
         }
-        if state.in_use >= self.max_concurrent.load(Ordering::Relaxed) {
+        // R9/S8: the capacity check reads the effective (adaptive) limit.
+        if state.in_use >= self.effective_limit(&state) {
             return None;
         }
         // R8/S4: the class rule — a grant must leave every other tier's
@@ -1442,14 +1588,15 @@ impl Pool {
             // classes configured (R8/S5) a waiter blocked only by its own
             // class's share is skipped by later admissible waiters, while a
             // waiter blocked by total capacity or by the rate budget still
-            // holds the head position.
+            // holds the head position. R9/S8: the capacity side reads the
+            // effective (adaptive) limit.
             let is_head = state.queue.head_ticket().is_some_and(|t| t == ticket);
             let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
                 self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
             };
-            if position_ok && state.in_use < self.max_concurrent.load(Ordering::Relaxed) {
+            if position_ok && state.in_use < self.effective_limit(&state) {
                 let admissible = match &state.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
@@ -1587,14 +1734,15 @@ impl Pool {
             // R8/S5: with classes configured a waiter blocked only by its
             // own class's share is skipped by later admissible waiters;
             // a waiter blocked by total capacity or by the rate budget
-            // still holds the head position.
+            // still holds the head position. R9/S8: the capacity side
+            // reads the effective (adaptive) limit.
             let is_head = state.queue.head_ticket().is_some_and(|t| t == ticket);
             let position_ok = if state.tier_reserved.len() <= 1 {
                 is_head
             } else {
                 self.class_rule_holds(&state, tier) && self.ahead_all_class_blocked(&state, ticket)
             };
-            if position_ok && state.in_use < self.max_concurrent.load(Ordering::Relaxed) {
+            if position_ok && state.in_use < self.effective_limit(&state) {
                 let admissible = match &state.rpm {
                     Some(window) => window.try_record_weighted(now, cost.get()),
                     None => true,
@@ -1745,8 +1893,9 @@ impl Pool {
         let state = Self::lock_state(&self.state);
         // Precedence, exactly as the acquire paths ask it: a parked waiter
         // or full capacity blocks admission first; the rate budget is the
-        // last gate before Ready.
-        if !state.queue.is_empty() || state.in_use >= self.max_concurrent.load(Ordering::Relaxed) {
+        // last gate before Ready. R9/S8: the capacity side reads the
+        // effective (adaptive) limit.
+        if !state.queue.is_empty() || state.in_use >= self.effective_limit(&state) {
             return crate::Admission::Busy;
         }
         if let Some(window) = &state.rpm {
@@ -1809,11 +1958,16 @@ impl Pool {
             None => (None, None, None),
         };
         let max_concurrent = self.max_concurrent.load(Ordering::Relaxed);
+        // R9/S8: the effective limit is the adaptive `limit` when adaptive
+        // is on, `max_concurrent` otherwise; `available` is it minus the
+        // active leases, saturating.
+        let concurrency_limit = self.effective_limit(&state);
         drop(state);
         crate::Stats {
             active,
+            concurrency_limit,
             max_concurrent,
-            available: max_concurrent.saturating_sub(active),
+            available: concurrency_limit.saturating_sub(active),
             waiting: self.waiting.load(Ordering::Relaxed),
             expired_total: self.expired_total.load(Ordering::Relaxed),
             rpm_used,
@@ -1844,6 +1998,7 @@ impl std::fmt::Debug for Pool {
             .field("mode", &self.mode)
             .field("enforce_permille", &self.enforce_permille)
             .field("classes", &self.class_names)
+            .field("adaptive", &state.adaptive)
             .field("enforced", &self.enforced.load(Ordering::Relaxed))
             .field("in_use", &state.in_use)
             .field("queued_waiters", &state.queue.len())
@@ -1875,6 +2030,7 @@ impl Semaphore {
         mode: crate::Mode,
         enforce_permille: u16,
         classes: Vec<crate::ClassSpec>,
+        adaptive: Option<crate::AdaptiveSpec>,
     ) -> Self {
         let pool = Arc::new(Pool::new(
             max_concurrent,
@@ -1885,6 +2041,7 @@ impl Semaphore {
             mode,
             enforce_permille,
             classes,
+            adaptive,
         ));
         Self { pool }
     }
@@ -2021,6 +2178,19 @@ impl Semaphore {
         self.pool.is_enforced()
     }
 
+    /// R9/S7: feed one observed request latency into the adaptive
+    /// controller (see [`Pool::observe_latency`]). With adaptive off a
+    /// cheap no-op.
+    pub fn observe_latency(&self, latency: Duration) {
+        self.pool.observe_latency(latency);
+    }
+
+    /// R9/S7-S8: the current effective admission limit (see
+    /// [`Pool::effective_concurrency`]).
+    pub fn effective_concurrency(&self) -> usize {
+        self.pool.effective_concurrency()
+    }
+
     /// S4 runtime concurrency limit setter (see [`Pool::set_max_concurrent`]).
     pub fn set_max_concurrent(&self, value: usize) -> Result<(), crate::ConfigError> {
         self.pool.set_max_concurrent(value)
@@ -2106,6 +2276,7 @@ mod queue_cost_probe {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         let tickets = build_deep_queue(&sem.pool, TIER_SHARED, DEPTH);
 
@@ -2144,6 +2315,7 @@ mod queue_cost_probe {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         let tickets = build_deep_queue(&sem.pool, TIER_SHARED, DEPTH);
 
@@ -2188,6 +2360,7 @@ mod queue_cost_probe {
                 name: "a".to_string(),
                 reserved_permille: 500,
             }],
+            None,
         );
         let tier = sem.class_tier("a").expect("class a");
         // Fill the class reserve: the held leases keep every tier-"a"
@@ -2252,6 +2425,7 @@ mod queue_cost_probe {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         let held: Vec<Slot> = (0..DEEP_CAPACITY)
             .map(|_| sem.try_acquire(cost_one()).expect("deep pool slot"))
@@ -2306,6 +2480,7 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         let _s1 = sem.try_acquire(cost_one()).unwrap();
         let _s2 = sem.try_acquire(cost_one()).unwrap();
@@ -2347,6 +2522,7 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         assert!(sem.try_acquire(cost_one()).is_none());
         assert!(
@@ -2364,6 +2540,7 @@ mod regression_specs {
             crate::Mode::Enforce,
             1000,
             vec![],
+            None,
         );
         assert!(sem.try_acquire(cost_one()).is_none());
         assert!(sem.acquire(cost_one()).is_err(), "zero RPM must not hang");
@@ -2380,6 +2557,7 @@ mod regression_specs {
                 crate::Mode::Enforce,
                 1000,
                 vec![],
+                None,
             );
             assert!(matches!(
                 sem.acquire(cost_one()),
@@ -2395,6 +2573,7 @@ mod regression_specs {
                 crate::Mode::Enforce,
                 1000,
                 vec![],
+                None,
             );
             assert!(matches!(
                 sem.acquire(cost_one()),

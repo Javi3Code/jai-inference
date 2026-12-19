@@ -90,6 +90,28 @@
 //! regardless and counts [`Stats::shadow_blocked_total`] when the enforced
 //! decision (including the class rule) would have refused.
 //!
+//! # Adaptive concurrency limit (R9)
+//!
+//! [`Config::adaptive`] configures a sample-driven adaptive concurrency
+//! limit: [`AdaptiveSpec { min_concurrency, increase_every,
+//! queue_tolerance_permille }`]. The pool admits against an effective
+//! `limit` that starts at `max_concurrent` and moves deterministically
+//! with the latencies the consumer observes through
+//! [`RateLimiter::observe_latency`] — no wall clock: a latency spike
+//! (short EWMA above `min_rtt` plus the queue tolerance) shrinks the
+//! limit per `limit * min_rtt / short`, floored at `min_concurrency`;
+//! stable samples recover one slot per `increase_every` consecutive
+//! non-queuing samples, up to `max_concurrent`. A recovered slot signals
+//! exactly the parked waiters it admits. [`RateLimiter::effective_concurrency`]
+//! reports the current limit; [`Stats::concurrency_limit`] and the
+//! saturating [`Stats::available`] expose it. Admission parks at
+//! `in_use == limit`; the limit never exceeds `max_concurrent`, so
+//! `in_use <= max_concurrent` still holds in enforced mode (shadow
+//! admissions still exceed it, and the enforced decision that
+//! `shadow_blocked_total` counts uses the adaptive limit). With adaptive
+//! off (the default) [`RateLimiter::observe_latency`] is a cheap no-op
+//! and everything behaves exactly as in earlier phases.
+//!
 //! ```
 //! use jai_inference_rate_limiter_adapter::{ClassSpec, Config, RateLimiter};
 //! use std::time::Duration;
@@ -415,6 +437,14 @@ pub struct Config {
     /// [`Builder::try_build`] rejects anything else with
     /// [`ConfigError::InvalidClasses`] naming `classes`.
     pub classes: Vec<ClassSpec>,
+    /// Sample-driven adaptive concurrency limit (R9). Default `None`: the
+    /// effective limit stays at `max_concurrent` and
+    /// [`RateLimiter::observe_latency`] is a cheap no-op. `Some(spec)`
+    /// moves the admission limit deterministically with the observed
+    /// latencies (see [`AdaptiveSpec`]); [`Builder::try_build`] rejects an
+    /// invalid spec with [`ConfigError::InvalidAdaptive`] naming
+    /// `adaptive`.
+    pub adaptive: Option<AdaptiveSpec>,
 }
 
 impl Config {
@@ -435,8 +465,38 @@ impl Default for Config {
             mode: Mode::Enforce,
             enforce_permille: 1000,
             classes: Vec::new(),
+            adaptive: None,
         }
     }
+}
+
+/// A sample-driven adaptive concurrency limit specification (R9/S6).
+///
+/// The adaptive `limit` starts at [`Config::max_concurrent`] and moves
+/// deterministically with the latencies observed through
+/// [`RateLimiter::observe_latency`] (S7): a latency spike shrinks it per
+/// `limit * min_rtt / short`, floored at [`Self::min_concurrency`];
+/// stable samples recover one slot per [`Self::increase_every`]
+/// consecutive non-queuing samples, up to `max_concurrent`. No wall clock
+/// is involved — the samples drive the controller, so the behaviour is
+/// fully deterministic. [`Builder::try_build`] rejects `min_concurrency`
+/// 0 or above `max_concurrent`, `increase_every` 0 and
+/// `queue_tolerance_permille` above 1000 with
+/// [`ConfigError::InvalidAdaptive`] naming `adaptive`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveSpec {
+    /// The hard floor of the adaptive limit: while the controller moves
+    /// the limit it never drops below this. Must be at least 1 and not
+    /// above `max_concurrent`.
+    pub min_concurrency: usize,
+    /// Recovery cadence: after `increase_every` consecutive non-queuing
+    /// latency samples the limit climbs by exactly one slot, up to
+    /// `max_concurrent`. Must be at least 1.
+    pub increase_every: usize,
+    /// Queue tolerance in permille: a latency sample queues when the
+    /// short EWMA exceeds `min_rtt + min_rtt * tolerance / 1000`. Must be
+    /// within `0..=1000`.
+    pub queue_tolerance_permille: u16,
 }
 
 /// A named priority class with a reserved share of the pool (R8/S2).
@@ -471,6 +531,7 @@ pub struct Builder {
     mode: Mode,
     enforce_permille: u16,
     classes: Vec<ClassSpec>,
+    adaptive: Option<AdaptiveSpec>,
 }
 
 impl Builder {
@@ -554,6 +615,22 @@ impl Builder {
         self
     }
 
+    /// Enable the sample-driven adaptive concurrency limit (R9/S6).
+    /// The effective admission limit starts at `max_concurrent` and moves
+    /// deterministically with the latencies observed through
+    /// [`RateLimiter::observe_latency`]: a latency spike shrinks it per
+    /// `limit * min_rtt / short` (floored at `min_concurrency`), stable
+    /// samples recover one slot per `increase_every` consecutive
+    /// non-queuing samples, up to `max_concurrent`.
+    /// [`Builder::try_build`] rejects `min_concurrency` 0 or above
+    /// `max_concurrent`, `increase_every` 0 and
+    /// `queue_tolerance_permille` above 1000 with
+    /// [`ConfigError::InvalidAdaptive`] naming `adaptive`.
+    pub fn adaptive(mut self, spec: AdaptiveSpec) -> Self {
+        self.adaptive = Some(spec);
+        self
+    }
+
     /// Build the config, validating it.
     ///
     /// The builder is the supported path: `Config` literals and `Default`
@@ -576,6 +653,9 @@ impl Builder {
     /// - a `classes` list that is invalid (R8): more than 16 classes, an
     ///   empty or duplicate name, a `reserved_permille` above 1000, or a
     ///   sum above 1000.
+    /// - an `adaptive` spec that is invalid (R9): `min_concurrency` 0 or
+    ///   above `max_concurrent`, `increase_every` 0, or
+    ///   `queue_tolerance_permille` above 1000.
     ///
     /// Use [`Builder::try_build`] if you prefer a `Result` over a panic.
     pub fn build(self) -> Config {
@@ -598,7 +678,9 @@ impl Builder {
     /// is valid: it means no rate limit. `enforce_permille` outside
     /// `0..=1000` is rejected with [`ConfigError::EnforcePermilleOutOfRange`],
     /// and an invalid `classes` list (R8) with
-    /// [`ConfigError::InvalidClasses`] naming `classes`.
+    /// [`ConfigError::InvalidClasses`] naming `classes`. An invalid
+    /// `adaptive` spec (R9) is rejected with
+    /// [`ConfigError::InvalidAdaptive`] naming `adaptive`.
     pub fn try_build(self) -> Result<Config, ConfigError> {
         validate(
             self.max_concurrent,
@@ -607,6 +689,7 @@ impl Builder {
             self.rate_window,
             self.enforce_permille,
             &self.classes,
+            self.adaptive.as_ref(),
         )?;
         Ok(Config {
             max_concurrent: self.max_concurrent,
@@ -617,6 +700,7 @@ impl Builder {
             mode: self.mode,
             enforce_permille: self.enforce_permille,
             classes: self.classes,
+            adaptive: self.adaptive,
         })
     }
 }
@@ -632,6 +716,7 @@ impl Default for Builder {
             mode: Mode::Enforce,
             enforce_permille: 1000,
             classes: Vec::new(),
+            adaptive: None,
         }
     }
 }
@@ -650,6 +735,7 @@ fn validate(
     rate_window: Duration,
     enforce_permille: u16,
     classes: &[ClassSpec],
+    adaptive: Option<&AdaptiveSpec>,
 ) -> Result<(), ConfigError> {
     if max_concurrent == 0 {
         return Err(ConfigError::ZeroMaxConcurrent);
@@ -666,6 +752,7 @@ fn validate(
         });
     }
     validate_classes(classes)?;
+    validate_adaptive(adaptive, max_concurrent)?;
     if let Some(limit) = max_requests_per_minute {
         if limit == 0 {
             return Err(ConfigError::ZeroMaxRequestsPerMinute);
@@ -724,6 +811,52 @@ fn validate_classes(classes: &[ClassSpec]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// R9/S6 adaptive validation: `min_concurrency` at least 1 and not above
+/// `max_concurrent`, `increase_every` at least 1, and
+/// `queue_tolerance_permille` within `0..=1000`. Every rejection is a
+/// [`ConfigError::InvalidAdaptive`] whose `Display` names `adaptive`.
+fn validate_adaptive(
+    adaptive: Option<&AdaptiveSpec>,
+    max_concurrent: usize,
+) -> Result<(), ConfigError> {
+    let Some(spec) = adaptive else {
+        return Ok(());
+    };
+    if spec.min_concurrency == 0 {
+        return Err(ConfigError::InvalidAdaptive {
+            reason: "min_concurrency must be at least 1 (got 0): the adaptive \
+                     floor could never admit a request"
+                .to_string(),
+        });
+    }
+    if spec.min_concurrency > max_concurrent {
+        return Err(ConfigError::InvalidAdaptive {
+            reason: format!(
+                "min_concurrency {} is above max_concurrent {max_concurrent}: \
+                 the adaptive floor cannot exceed the configured limit",
+                spec.min_concurrency
+            ),
+        });
+    }
+    if spec.increase_every == 0 {
+        return Err(ConfigError::InvalidAdaptive {
+            reason: "increase_every must be at least 1 (got 0): the limit \
+                     would never recover"
+                .to_string(),
+        });
+    }
+    if spec.queue_tolerance_permille > 1000 {
+        return Err(ConfigError::InvalidAdaptive {
+            reason: format!(
+                "queue_tolerance_permille {} is above 1000: the queue \
+                 tolerance is a permille of the floor latency",
+                spec.queue_tolerance_permille
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Error returned by [`Builder::try_build`] for degenerate configuration
 /// values that [`Builder::build`] would panic on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +897,14 @@ pub enum ConfigError {
     /// `classes`.
     InvalidClasses {
         /// Why the class configuration was rejected.
+        reason: String,
+    },
+    /// The `adaptive` configuration was rejected (R9/S6): `min_concurrency`
+    /// 0 or above `max_concurrent`, `increase_every` 0, or
+    /// `queue_tolerance_permille` above 1000. `reason` says which; the
+    /// `Display` names `adaptive`.
+    InvalidAdaptive {
+        /// Why the adaptive configuration was rejected.
         reason: String,
     },
 }
@@ -811,6 +952,10 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidClasses { reason } => write!(
                 f,
                 "invalid rate limiter classes configuration: {reason}"
+            ),
+            ConfigError::InvalidAdaptive { reason } => write!(
+                f,
+                "invalid rate limiter adaptive configuration: {reason}"
             ),
         }
     }
@@ -1041,8 +1186,13 @@ impl std::error::Error for UnknownClassError {}
 pub struct Stats {
     /// Leases currently held.
     pub active: usize,
-    /// Capacity still free (`max_concurrent - active`, saturating).
+    /// Capacity still free (`concurrency_limit - active`, saturating).
     pub available: usize,
+    /// The current effective concurrency limit (R9/S8): the adaptive
+    /// `limit` when [`Config::adaptive`] is on, otherwise
+    /// [`Config::max_concurrent`]. Like every other field, a point-in-time
+    /// read.
+    pub concurrency_limit: usize,
     /// The effective concurrency limit (S4): the configured
     /// [`Config::max_concurrent`], or the value a runtime
     /// [`RateLimiter::set_max_concurrent`] set. Like every other field, a
@@ -1172,6 +1322,7 @@ impl RateLimiter {
                 config.mode,
                 config.enforce_permille,
                 config.classes,
+                config.adaptive,
             ),
         }
     }
@@ -1207,6 +1358,31 @@ impl RateLimiter {
     /// decision of any particular acquire.
     pub fn is_enforced(&self) -> bool {
         self.semaphore.is_enforced()
+    }
+
+    /// Feed one observed request latency into the adaptive controller
+    /// (R9/S7). The first sample seeds the estimators (`short`, `long`
+    /// and `min_rtt`) and keeps the limit; every later sample updates them
+    /// and moves the admission limit deterministically — a latency spike
+    /// (short EWMA above `min_rtt` plus the queue tolerance) shrinks it
+    /// per `limit * min_rtt / short`, floored at `min_concurrency`; stable
+    /// samples recover one slot per `increase_every` consecutive
+    /// non-queuing samples, up to `max_concurrent`, signalling exactly the
+    /// parked waiters the recovered capacity admits. No wall clock: the
+    /// samples drive the controller, so the behaviour is fully
+    /// deterministic. With adaptive off ([`Config::adaptive`] is `None`)
+    /// this is a cheap no-op.
+    pub fn observe_latency(&self, latency: Duration) {
+        self.semaphore.observe_latency(latency)
+    }
+
+    /// The current effective concurrency limit (R9/S7-S8): the adaptive
+    /// `limit` when [`Config::adaptive`] is on, otherwise
+    /// [`Config::max_concurrent`]. Enforced admission parks at
+    /// `in_use == limit`; the limit never exceeds `max_concurrent`, so
+    /// `in_use <= max_concurrent` still holds in enforced mode.
+    pub fn effective_concurrency(&self) -> usize {
+        self.semaphore.effective_concurrency()
     }
 
     /// Runtime concurrency limit setter (S4): change the effective
