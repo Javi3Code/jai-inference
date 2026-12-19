@@ -1210,6 +1210,16 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	copyResponseHeaders(recorder.Header(), response.Header)
 	recorder.WriteHeader(response.StatusCode)
 
+	// Every error status the upstream answered with marks the record (T15):
+	// a forwarded 520 — or any other status >= 400 this relay did not generate —
+	// is upstream distress the usage log must classify without guesswork, the
+	// same fact the exhausted and stream-interrupted paths already carry. Local
+	// refusals never travel this path: they carry their own `rejected` field and
+	// are answered before any upstream call, and 2xx records stay unmarked.
+	if response.StatusCode >= 400 {
+		upstreamFailed = true
+	}
+
 	var responseBody io.Reader = response.Body
 	if capture != nil {
 		responseBody = capture.ResponseBody(response.Body)

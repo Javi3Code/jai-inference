@@ -269,8 +269,13 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 (`ts`, `path`, `status`, `duration_ms`, `model`, `prompt_tokens`,
 `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `images`, `caller`,
 `rejected`, `usage_seen`, `upstream_error`, `retries`, `stream_interrupted`).
-`NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it (default 64 MiB): past the bound the
-file rotates to `<path>.1`. A value that is set but not a positive integer
+`upstream_error` marks every record whose response status came from the
+upstream and is >= 400 — any forwarded error status (520, 503, 500, an upstream
+429, 501, a 4xx) is classifiable without guesswork — alongside the dead-upstream
+transport, spent retry budget and interrupted stream records. Local refusals
+never carry it: they never reach the upstream and have their own `rejected`
+field; 2xx records stay unmarked. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
+(default 64 MiB): past the bound the file rotates to `<path>.1`. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
 becomes the package default (audit #8). Unset records nothing, and
 `NAN_PROXY_USAGE_LOG=off` (also `0`, `false`, `no`; case-insensitive,

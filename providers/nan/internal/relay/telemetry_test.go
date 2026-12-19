@@ -435,3 +435,128 @@ func TestConcurrencyRefusalIsRecorded(t *testing.T) {
 		t.Fatalf("the busy refusal carries status %d, want 429", busy[0].Status)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// T15/S14: every error status' origin is determinable in the usage log: a
+// forwarded status >= 400 — a 520 the diagnosis could not classify, a
+// permanent-defect 5xx, a client error — marks the record upstream_error,
+// exactly like the exhausted and stream-interrupted paths already did. Local
+// refusals keep their own `rejected` field and never gain it, and successful
+// records stay unmarked.
+
+// TestForwardedUpstreamErrorStatusesMarkTheRecord: a forwarded 520 with the
+// retry path off — the live log's undeterminable case, the status passing
+// through as it did there — and, with the retry path in force, the two
+// forwarded non-502 error shapes the retry set never rewrites (501, a
+// permanent defect; 404, a client error), all mark the record.
+func TestForwardedUpstreamErrorStatusesMarkTheRecord(t *testing.T) {
+	// The live-log case: retries off, the 520 passes through untouched.
+	upstream520 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(520)
+		_, _ = w.Write([]byte(`{"error":"origin unknown"}`))
+	}))
+	defer upstream520.Close()
+	server, path := serverWithLog(t, upstream520)
+	if recorder := probe(server, `{"model":"glm5.3"}`); recorder.Code != 520 {
+		t.Fatalf("the 520 must pass through with the retry path off, got %d", recorder.Code)
+	}
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	if records[0].Status != 520 {
+		t.Fatalf("the record carries status %d, want the upstream's 520", records[0].Status)
+	}
+	if !records[0].UpstreamError {
+		t.Fatalf("a forwarded 520 must mark the record upstream_error, got %+v", records[0])
+	}
+
+	// With the retry path in force, the forwarded non-502 error statuses the
+	// retry set never rewrites mark the record too: 501 (a permanent defect)
+	// and 404 (a client error) propagate verbatim.
+	for _, status := range []int{http.StatusNotImplemented, http.StatusNotFound} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"message":"forwarded","type":"server_error","code":"forwarded"}}`))
+		}))
+		defer upstream.Close()
+		logger, logPath := logIn(t)
+		server := serverWith(t, upstream, enforcing(gates.Limits{}), func(cfg *Config) {
+			cfg.Retry = Retry{MaxRetries: 2}
+			cfg.Usage = logger
+		})
+		if recorder := probe(server, `{"model":"glm5.3"}`); recorder.Code != status {
+			t.Fatalf("status %d must propagate verbatim with the retry path in force, got %d", status, recorder.Code)
+		}
+		records := readLog(t, logPath)
+		if len(records) != 1 {
+			t.Fatalf("status %d: got %d records, want exactly 1", status, len(records))
+		}
+		if records[0].Status != status {
+			t.Fatalf("status %d: the record carries %d, want the upstream's", status, records[0].Status)
+		}
+		if !records[0].UpstreamError {
+			t.Fatalf("status %d: a forwarded error must mark the record upstream_error, got %+v", status, records[0])
+		}
+	}
+}
+
+// TestLocalGateRefusalNeverGainsUpstreamError: a refusal the relay itself
+// makes never reached the upstream — it carries its own `rejected` field and
+// must stay unmarked upstream_error, exactly as before — while the served
+// request beside it stays a clean 200 record.
+func TestLocalGateRefusalNeverGainsUpstreamError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	logger, path := logIn(t)
+	one := 1
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+		cfg.Usage = logger
+	})
+
+	served := probe(server, `{"model":"glm5.3"}`)
+	refused := probe(server, `{"model":"glm5.3"}`)
+	if served.Code != http.StatusOK || refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the budget must serve the first and refuse the second, got %d and %d", served.Code, refused.Code)
+	}
+
+	records := readLog(t, path)
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want the served request and the refusal", len(records))
+	}
+	if records[0].UpstreamError {
+		t.Fatalf("a served 200 record must stay unmarked upstream_error: %+v", records[0])
+	}
+	refusal := records[1]
+	if refusal.Rejected != "rate_limit" || refusal.Status != http.StatusTooManyRequests {
+		t.Fatalf("the refusal was not recorded as a rate-limit refusal: %+v", refusal)
+	}
+	if refusal.UpstreamError {
+		t.Fatalf("a local gate refusal never reached the upstream and must never gain upstream_error: %+v", refusal)
+	}
+}
+
+// TestSuccessfulRecordStaysUnmarked keeps the success case explicit: a 2xx
+// answer records no origin fault — upstream_error stays absent exactly as
+// before (omitempty).
+func TestSuccessfulRecordStaysUnmarked(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	server, path := serverWithLog(t, upstream)
+	if recorder := probe(server, `{"model":"glm5.3"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want exactly 1", len(records))
+	}
+	if records[0].UpstreamError {
+		t.Fatalf("a successful record must not mark upstream_error: %+v", records[0])
+	}
+}

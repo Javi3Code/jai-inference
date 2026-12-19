@@ -45,10 +45,15 @@ type Record struct {
 	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 	// Images is how many images an images response declared. Absent when the
 	// response carried none, never zero-invented.
-	Images        int    `json:"images,omitempty"`
-	Rejected      string `json:"rejected,omitempty"`
-	UsageSeen     bool   `json:"usage_seen"`
-	UpstreamError bool   `json:"upstream_error,omitempty"`
+	Images    int    `json:"images,omitempty"`
+	Rejected  string `json:"rejected,omitempty"`
+	UsageSeen bool   `json:"usage_seen"`
+	// UpstreamError marks the record's origin: every response status the
+	// upstream answered with and the relay forwarded at >= 400 carries it, as
+	// do the dead-upstream transport, spent retry budget and interrupted stream
+	// cases. A local refusal never carries it — it never reached the upstream
+	// and says its own `rejected` — and 2xx records stay unmarked.
+	UpstreamError bool `json:"upstream_error,omitempty"`
 	// Retries is how many retries the relay fired for this request while the
 	// retry path was in force (0 when none): the attempts beyond the first. An
 	// exhausted request carries it together with the relay's own classified
