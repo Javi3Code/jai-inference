@@ -12,7 +12,7 @@ components that sit in front of an inference provider and meter what reaches it.
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
-| [`scripts/bench-load.py`](scripts/bench-load.py) + [`docs/benchmarks.md`](docs/benchmarks.md) | reproducible load harness (python3 stdlib only) with an in-process stub baseline; method, commands and the first recorded run |
+| [`scripts/bench-load.py`](scripts/bench-load.py) | reproducible load harness (python3 stdlib only) with an in-process stub baseline; the method, commands and the recorded baseline live in the script's `--help` and in the local `docs/benchmarks.md` record |
 
 ## Quick start
 
