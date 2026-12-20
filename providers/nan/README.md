@@ -168,10 +168,21 @@ records the key under the neutral `caller` field (`cred:<fingerprint>`, or
 `ip:<address>` when no credential travelled), and a refused request refunds the
 caller's rate token.
 
-Retries are **enabled by default**: an unconfigured relay makes up to 2
-additional attempts per request (3 attempts total) against transient upstream
-failures. `NAN_PROXY_RETRIES=<n>` sets the additional attempts; `0` disables
-the retry path and restores the one-attempt behaviour. The retry set is `429`
+Retries are **gated on idempotency**: a retryable transient failure is
+retried only when the inbound request carries a syntactically valid
+`Idempotency-Key` header — present, non-empty, at most 255 bytes, every byte
+visible ASCII (`0x21..0x7E`: no CR/LF, no control characters, no space). The
+header travels upstream unchanged (the relay copies the caller's own headers
+and never consumes, renames or rewrites it — ADR 0003); the relay verifies
+the header's presence and format only, never the upstream's idempotency
+semantics — the caller supplies the guarantee. A missing or invalid key means
+a single attempt even on a normally retryable failure, answered with the
+relay's own classified error (the message names the gate), never the raw
+upstream body. With the gate open the budget applies: an unconfigured relay
+makes up to 2 additional attempts per request (3 attempts total) against
+transient upstream failures. `NAN_PROXY_RETRIES=<n>` sets the additional
+attempts; `0` disables the retry path and restores the one-attempt behaviour.
+The retry set is `429`
 and the `5xx` range **except 501 and 505** — the two 5xx that name a permanent
 defect (the server does not implement the request, or does not speak its HTTP
 version) — and never any other `4xx`, which keep propagating verbatim. An
@@ -194,7 +205,10 @@ the raw upstream body**: a 429 cause is answered `429` with code
 `upstream_rate_limit`, any other retryable cause `502` with code
 `upstream_error`, and the message names the upstream status and the attempt
 count. With the retry path disabled (`NAN_PROXY_RETRIES=0`), upstream error
-answers are still passed through untouched.
+answers are still passed through untouched. A retryable answer to a request
+without a valid `Idempotency-Key` is answered with the relay's own classified
+error naming the gate — the same shape as a spent budget, never the raw
+upstream body.
 
 A **transport failure** — the call died before the upstream answered
 (connection refused, reset, a dead connection) — is retried inside the same
@@ -245,7 +259,8 @@ Relay-generated errors keep the `code` that names the exact limit or failure
 refusals carry a `Retry-After` header: the rate bucket's refill time, or the
 slot-wait window still ahead of the caller (whole seconds, at least 1) for a
 concurrency refusal — instant, queue-full or expired wait alike. An exhausted
-retry budget is answered with the relay's own classified error (`upstream_error`
+retry budget — or a request the idempotency gate kept single-attempt — is
+answered with the relay's own classified error (`upstream_error`
 on `502`, `upstream_rate_limit` on `429`) naming the upstream status and the
 attempt count, never the raw upstream body; a transport failure that never got
 an upstream answer keeps the `upstream_unavailable` code and names the attempt
@@ -381,8 +396,9 @@ answered with `429` or any `5xx`, not `402`/`404`),
 `nan_proxy_upstream_retries_total` (retry decisions fired on forwarded
 requests — each retryable upstream failure that triggered another attempt),
 `nan_proxy_retry_exhausted_total` (requests answered with the relay's own
-classified error because the retry budget was spent or the retry could not be
-re-acquired under the gates),
+classified error because the retry budget was spent, the retry could not be
+re-acquired under the gates, or the idempotency gate kept the request
+single-attempt),
 `nan_proxy_stream_interrupted_total` (stream died after the status headers were
 sent with a live request context, ended without its terminal completion signal,
 or was aborted by the idle bound) and `nan_proxy_stream_client_left_total`

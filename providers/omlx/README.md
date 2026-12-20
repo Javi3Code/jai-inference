@@ -192,8 +192,19 @@ both counters are visible on `/stats` under `request_log`.
   with an actionable message naming the key. The opt-in `adaptive` block
   (default off) turns on the adaptive overload controller — see
   [Adaptive overload control](#adaptive-overload-control).
-- **Upstream retry/backoff** (ODD omlx-retry-backoff, S1/S3/S4): a retryable
-  upstream failure is retried before the client sees it. The triggers are an
+- **Upstream retry/backoff** (ODD omlx-retry-backoff, S1/S3/S4; idempotency
+  gate ODD jai-inference-audit-2026-12-20 T3, S3): retries are gated on
+  idempotency — a retryable upstream failure is retried **only when the
+  inbound request carries a syntactically valid `Idempotency-Key` header**:
+  present, non-empty, at most 255 bytes, every byte visible ASCII
+  (`0x21..0x7E` — no CR/LF, no control characters, no space). The header
+  travels upstream unchanged (the proxy forwards the caller's own headers and
+  never consumes, renames or rewrites it — ADR 0003); the proxy verifies the
+  header's presence and format only, never the upstream's idempotency
+  semantics — the caller supplies the guarantee. A missing or invalid key
+  means a single attempt even on a normally retryable failure, answered with
+  the proxy's own classified error (the message names the gate), never the raw
+  upstream body. With the gate open the budget applies: the triggers are an
   upstream `5XX` response — except `501`/`505`, which name a permanent defect
   no retry would change — and a connection-level transport failure (connect
   refused/reset, EOF); the proxy's own response-header deadline
@@ -240,7 +251,7 @@ as it was, so a huge announced body never turns a refusal into a read bomb.
 | Key | Meaning |
 | --- | --- |
 | `requests_served` / `errors` | the proxy's own served and failed counters |
-| `upstream_retries` / `retry_exhausted` | retry decisions fired, and requests whose retry budget was spent or whose lease re-acquire failed under the gates (ODD omlx-retry-backoff S3/S4) |
+| `upstream_retries` / `retry_exhausted` | retry decisions fired, and requests whose retry budget was spent, whose lease re-acquire failed under the gates, or whose idempotency gate kept the request single-attempt (ODD omlx-retry-backoff S3/S4; gate ODD jai-inference-audit-2026-12-20 S3) |
 | `common.requests_total` | every request that reached the serving surface, refusals included (a unified-telemetry name both proxies share) |
 | `common.requests_failed_total` | the `errors` counter, under the unified-telemetry name |
 | `common.requests_rejected_total` | limiter `shed_total` + `timed_out_total` |

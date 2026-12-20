@@ -1055,14 +1055,27 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	target.Path = joinPath(s.upstream.Path, upstreamPath(r.URL.Path))
 	target.RawQuery = r.URL.RawQuery
 
-	// A retry can only resend a body the relay still holds: with retries on,
-	// the body is buffered up to maxRetryBodyBytes so every attempt gets a
-	// fresh reader over the same bytes. A body beyond the bound is forwarded
-	// byte for byte but never retried, and a body that was already consumed is
-	// never resent from a saved prefix alone.
+	// The idempotency gate (ODD jai-inference-audit-2026-12-20 S3): the retry
+	// path opens only for a request that carries a syntactically valid
+	// Idempotency-Key header — present, non-empty, at most 255 bytes, every
+	// byte visible ASCII (0x21..0x7E, so no CR/LF, no control characters, no
+	// space). The header itself travels upstream unchanged with the caller's
+	// own headers; the relay verifies presence and format, never the
+	// upstream's idempotency semantics — the caller supplies that guarantee.
+	// A missing or invalid key means a single attempt even on a normally
+	// retryable failure; the configured budget still bounds every retry the
+	// gate opens.
+	retriesAllowed := s.retry.MaxRetries > 0 && validIdempotencyKey(r.Header.Get("Idempotency-Key"))
+
+	// A retry can only resend a body the relay still holds: with the retry
+	// path open for this request, the body is buffered up to maxRetryBodyBytes
+	// so every attempt gets a fresh reader over the same bytes. A body beyond
+	// the bound is forwarded byte for byte but never retried, and a body that
+	// was already consumed is never resent from a saved prefix alone. A
+	// gate-closed request is single-attempt, so its body is never buffered.
 	makeBody := func() io.Reader { return r.Body }
 	attempts := 1
-	if s.retry.MaxRetries > 0 {
+	if retriesAllowed {
 		if buffered, ok := bufferForRetry(r.Body); ok {
 			makeBody = func() io.Reader { return bytes.NewReader(buffered) }
 			attempts = 1 + s.retry.MaxRetries
@@ -1133,9 +1146,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			}
 			upstreamFailed = true
 			if s.retry.MaxRetries > 0 && !isResponseHeaderDeadline(doErr) {
-				// The retry path was in force and the budget is spent — or the
-				// body could not be re-wrapped for another attempt: the relay
-				// answers its own classified error, never the raw failure.
+				// The retry path was configured and the request ends
+				// single-attempt: the budget is spent, the body could not be
+				// re-wrapped, or the idempotency gate never opened the path
+				// (no valid Idempotency-Key). The relay answers its own
+				// classified error, never the raw failure.
 				s.Metrics.RetryExhausted.Add(1)
 			}
 			writeTransportFailureError(recorder, attempt, "")
@@ -1182,13 +1197,20 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			continue
 		}
 		if s.retry.MaxRetries > 0 && retryableStatus(response.StatusCode) {
-			// The retry budget is spent: the relay answers with its own
+			// The retry path was configured but this request ends
+			// single-attempt: either the budget is spent, the body could not
+			// be re-wrapped, or the idempotency gate never opened the path
+			// (no valid Idempotency-Key). The relay answers with its own
 			// classified error, never the raw upstream body.
+			reason := "the retry budget is spent"
+			if !retriesAllowed {
+				reason = "the request carries no valid Idempotency-Key"
+			}
 			drainBounded(response.Body, maxDrainBytes)
 			response.Body.Close()
 			upstreamFailed = true
 			s.Metrics.RetryExhausted.Add(1)
-			writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry budget is spent")
+			writeUpstreamFailureError(recorder, response.StatusCode, attempt, reason)
 			return
 		}
 		break
@@ -1534,6 +1556,26 @@ func drainBounded(r io.Reader, limit int64) {
 		return
 	}
 	_, _ = io.CopyN(io.Discard, r, limit)
+}
+
+// validIdempotencyKey is the deterministic validity rule the retry gate
+// applies to the inbound Idempotency-Key header (ODD
+// jai-inference-audit-2026-12-20 S3): present, non-empty, at most 255 bytes,
+// and every byte visible ASCII (0x21..0x7E) — which excludes CR/LF, every
+// control character, the space, and every non-ASCII byte. Over the allowed
+// set the byte count is the character count. The relay checks only the
+// header's presence and format, never the upstream's idempotency semantics:
+// the caller supplies the guarantee that the key identifies one operation.
+func validIdempotencyKey(value string) bool {
+	if len(value) == 0 || len(value) > 255 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x21 || value[i] > 0x7E {
+			return false
+		}
+	}
+	return true
 }
 
 // retryableStatus is the whole retry rule: 429 and the 5xx range except 501

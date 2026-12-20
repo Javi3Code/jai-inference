@@ -60,7 +60,9 @@ func TestMetricsExposeTheRetryCounters(t *testing.T) {
 
 	mux := retryMux(t, upstream, 1)
 	recorder := httptest.NewRecorder()
-	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", "test-idempotency-key-001")
+	mux.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("the exhausted request must be answered with the relay's own 502, got %d", recorder.Code)
 	}

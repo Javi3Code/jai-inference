@@ -2057,12 +2057,14 @@ enum RetryStubAction {
 }
 
 /// One request the retry stub saw: the model, the attempt number for that
-/// model, and what the stub did with it.
+/// model, what the stub did with it, and the `Idempotency-Key` header the
+/// proxy forwarded (None when the request carried none).
 #[derive(Debug)]
 struct RetryStubEvent {
     model: String,
     attempt: u32,
     action: RetryStubAction,
+    idempotency_key: Option<String>,
 }
 
 /// The model name out of a chat body: the stubs dispatch on it, and the
@@ -2106,6 +2108,7 @@ fn serve_retry_connection(
     let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
     let mut line = String::new();
     let mut content_length = 0usize;
+    let mut idempotency_key: Option<String> = None;
     loop {
         line.clear();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -2118,6 +2121,9 @@ fn serve_retry_connection(
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
+            }
+            if name.trim().eq_ignore_ascii_case("idempotency-key") {
+                idempotency_key = Some(value.trim().to_string());
             }
         }
     }
@@ -2183,6 +2189,7 @@ fn serve_retry_connection(
         model: model.clone(),
         attempt,
         action: action.clone(),
+        idempotency_key,
     });
 
     match &action {
@@ -2250,20 +2257,31 @@ fn chat_body(model: &str) -> String {
 /// POST a chat body and read the whole response, measuring the elapsed
 /// wall time: the Retry-After tests pin the wait the proxy honoured.
 fn post_chat_timed(proxy_port: u16, body: &str) -> (u16, Vec<(String, String)>, String, Duration) {
+    post_chat_timed_with_headers(proxy_port, body, &[])
+}
+
+/// Like `post_chat_timed`, with extra request header lines (the idempotency
+/// gate tests carry `Idempotency-Key`).
+fn post_chat_timed_with_headers(
+    proxy_port: u16,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, String, Duration) {
     let start = std::time::Instant::now();
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the read timeout applies");
+    let mut head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\n"
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     stream
-        .write_all(
-            format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
-        )
+        .write_all(head.as_bytes())
         .expect("the request head is sent");
     stream
         .write_all(body.as_bytes())
@@ -2317,8 +2335,11 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
     // attempt answers, the client gets 200.
     for status in [502u16, 503, 504] {
         let model = format!("flaky-{status}");
-        let (resp_status, _headers, resp, _elapsed) =
-            post_chat_timed(proxy_port, &chat_body(&model));
+        let (resp_status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+            proxy_port,
+            &chat_body(&model),
+            &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+        );
         assert_eq!(
             resp_status, 200,
             "the {status} attempt is retried and the next answer reaches the client: {resp}"
@@ -2333,8 +2354,11 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
     // the upstream's answer verbatim.
     for status in [501u16, 505] {
         let model = format!("fixed-{status}");
-        let (resp_status, _headers, resp, _elapsed) =
-            post_chat_timed(proxy_port, &chat_body(&model));
+        let (resp_status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+            proxy_port,
+            &chat_body(&model),
+            &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+        );
         assert_eq!(
             resp_status, status,
             "the {status} answer passes through un-retried: {resp}"
@@ -2406,8 +2430,11 @@ fn serve_retries_a_transport_failure() {
     let home = temp_home("retry-transport");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
 
-    let (status, _headers, resp, _elapsed) =
-        post_chat_timed(proxy_port, &chat_body("transport-once"));
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("transport-once"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
     assert_eq!(
         status, 200,
         "the dead attempt is retried and the next answer reaches the client: {resp}"
@@ -2453,8 +2480,11 @@ fn serve_never_retries_after_the_first_upstream_byte() {
     let home = temp_home("retry-after-first-byte");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
 
-    let (status, _headers, resp, _elapsed) =
-        post_chat_timed(proxy_port, &chat_body("interrupted-after-retry"));
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("interrupted-after-retry"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
     assert_eq!(
         status, 200,
         "the retried attempt's head reaches the client: {resp}"
@@ -2495,8 +2525,11 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
     let (stub_port, _events) = start_retry_stub();
     let home = temp_home("retry-after-honoured");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
-    let (status, _headers, resp, elapsed) =
-        post_chat_timed(proxy_port, &chat_body("retry-after-1"));
+    let (status, _headers, resp, elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("retry-after-1"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
     assert_eq!(status, 200, "the retried answer reaches the client: {resp}");
     assert!(
         elapsed >= Duration::from_millis(700),
@@ -2517,8 +2550,11 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
             r#"{"retry": {"retry_after_cap_secs": 1}}"#.to_string(),
         )],
     );
-    let (status, _headers, resp, elapsed) =
-        post_chat_timed(proxy_port, &chat_body("retry-after-5"));
+    let (status, _headers, resp, elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("retry-after-5"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
     assert_eq!(
         status, 200,
         "the capped retry still reaches the client: {resp}"
@@ -2557,7 +2593,11 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
     let (b_tx, b_rx) = channel::<(u16, String)>();
     let body = chat_body("retry-after-2");
     std::thread::spawn(move || {
-        let (status, _headers, resp) = post_chat(proxy_port, &body);
+        let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+            proxy_port,
+            &body,
+            &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+        );
         let _ = b_tx.send((status, resp));
     });
 
@@ -2612,7 +2652,11 @@ fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
     let (b_tx, b_rx) = channel::<(u16, String)>();
     let body = chat_body("retry-after-2");
     std::thread::spawn(move || {
-        let (status, _headers, resp) = post_chat(proxy_port, &body);
+        let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+            proxy_port,
+            &body,
+            &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+        );
         let _ = b_tx.send((status, resp));
     });
     let first = events
@@ -2729,7 +2773,8 @@ fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
         .write_all(
             format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                 Content-Type: application/json\r\nIdempotency-Key: {TEST_IDEMPOTENCY_KEY}\r\n\
+                 Content-Length: {}\r\n\r\n",
                 body.len()
             )
             .as_bytes(),
@@ -2790,7 +2835,11 @@ fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     let home = temp_home("retry-budget-spent");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
 
-    let (status, _headers, resp, _elapsed) = post_chat_timed(proxy_port, &chat_body("always-502"));
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("always-502"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
     assert_eq!(
         status, 502,
         "the spent budget answers the last upstream response: {resp}"
@@ -2822,6 +2871,190 @@ fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// ── The idempotency gate (ODD jai-inference-audit-2026-12-20 T3, S3) ──
+//
+// The retry path opens only for a request that carries a syntactically
+// valid Idempotency-Key header; the header itself travels upstream
+// unchanged. A missing or invalid key means a single attempt even on a
+// normally retryable failure, answered with the proxy's own classified
+// error, never the raw upstream body.
+
+/// The syntactically valid key the gate-open tests carry: 24 bytes, every
+/// one visible ASCII (0x21..=0x7E).
+const TEST_IDEMPOTENCY_KEY: &str = "test-idempotency-key-001";
+
+/// S3: the gate's core case — a retryable 5XX with NO Idempotency-Key is a
+/// single attempt. The client gets the proxy's own classified error (never
+/// the raw upstream body), the stub saw exactly one request, and no retry
+/// decision fired: the budget was never opened.
+#[test]
+fn serve_stays_single_attempt_without_an_idempotency_key() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-gate-no-key");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) = post_chat_timed(proxy_port, &chat_body("flaky-503"));
+    assert_eq!(
+        status, 502,
+        "the gate-closed 5XX is answered with the proxy's classified error: {resp}"
+    );
+    assert!(
+        resp.contains("Idempotency-Key"),
+        "the error names the gate: {resp}"
+    );
+    assert!(
+        !resp.contains("stub 503"),
+        "the raw upstream body never rides through: {resp}"
+    );
+
+    // Exactly one upstream attempt: the gate never opened the retry path.
+    let mut attempts = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        assert_eq!(event.model, "flaky-503");
+        attempts += 1;
+    }
+    assert_eq!(attempts, 1, "no Idempotency-Key means a single attempt");
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(0),
+        "the gate never fired a retry decision"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "retry_exhausted"),
+        serde_json::json!(1),
+        "the classified answer counts as exhausted"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3: the gate-open case — a valid Idempotency-Key keeps the existing
+/// multi-attempt behavior: the retryable 5XX is retried, the next attempt's
+/// answer reaches the client, and the key reaches the upstream on every
+/// attempt.
+#[test]
+fn serve_retries_with_a_valid_idempotency_key() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-gate-valid-key");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("flaky-503"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
+    assert_eq!(
+        status, 200,
+        "the valid key keeps the retry path open: {resp}"
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the retried answer carries usage: {resp}"
+    );
+
+    let mut attempts = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        assert_eq!(event.model, "flaky-503");
+        attempts += 1;
+        assert_eq!(
+            event.idempotency_key.as_deref(),
+            Some(TEST_IDEMPOTENCY_KEY),
+            "the key reaches the upstream on every attempt"
+        );
+    }
+    assert_eq!(attempts, 2, "the 5XX is retried once");
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(1),
+        "one retry decision fired"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3: the header reaches the upstream byte for byte — never consumed,
+/// renamed or rewritten (ADR 0003: caller parameters are preserved). A
+/// healthy request carrying a valid key is answered, and the stub saw the
+/// exact header value.
+#[test]
+fn serve_forwards_the_idempotency_key_byte_for_byte() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-gate-forward");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("fake-small"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
+    assert_eq!(status, 200, "the healthy request is answered: {resp}");
+
+    let event = events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request reached the stub");
+    assert_eq!(event.model, "fake-small");
+    assert_eq!(
+        event.idempotency_key.as_deref(),
+        Some(TEST_IDEMPOTENCY_KEY),
+        "the header reaches the upstream byte for byte"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3: an invalid Idempotency-Key is a single attempt, exactly like a
+/// missing key — over the 255-byte bound, a space, non-ASCII. The values
+/// here are the ones a real HTTP client can put on the wire; CR/LF cannot
+/// arrive through a server's own parser and control characters are refused
+/// by the client stack, so the validity rule's full shape is pinned by the
+/// unit test in serve.rs.
+#[test]
+fn serve_stays_single_attempt_with_an_invalid_idempotency_key() {
+    for (tag, key) in [
+        ("over-bound", "k".repeat(256)),
+        ("space", "test key with a space".to_string()),
+        ("non-ascii", "ключ-001".to_string()),
+    ] {
+        let (stub_port, events) = start_retry_stub();
+        let home = temp_home(&format!("retry-gate-invalid-{tag}"));
+        let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+        let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+            proxy_port,
+            &chat_body("flaky-503"),
+            &[("Idempotency-Key", key.as_str())],
+        );
+        assert_eq!(
+            status, 502,
+            "the {tag} key is invalid: the classified error answers, got {status}: {resp}"
+        );
+        assert!(
+            resp.contains("Idempotency-Key"),
+            "the error names the gate: {resp}"
+        );
+
+        let mut attempts = 0;
+        while let Ok(_event) = events.recv_timeout(Duration::from_secs(5)) {
+            attempts += 1;
+        }
+        assert_eq!(attempts, 1, "the {tag} key is a single attempt");
+
+        // Teardown: the test owns the child and its own temp directory.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 // ── The refusal drain fix (ODD omlx-retry-backoff T2, S2/S5/S6) ──

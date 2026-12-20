@@ -55,7 +55,9 @@ func TestTransportFailureIsRetriedThenSucceeds(t *testing.T) {
 	})
 
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("the re-acquired attempt must succeed, got %d: %s", recorder.Code, recorder.Body.String())
@@ -123,7 +125,9 @@ func TestHeaderDeadlineFailureIsNotRetried(t *testing.T) {
 	}
 
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("a header-deadline failure must stay single-attempt, the upstream was contacted %d times", got)
@@ -170,7 +174,9 @@ func TestTransportBudgetExhaustionNamesTheAttemptCount(t *testing.T) {
 	})
 
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if got := transport.calls.Load(); got != 3 {
 		t.Fatalf("the upstream was contacted %d times, want exactly 3: two retries per client request", got)
@@ -344,7 +350,9 @@ func TestRetryReAcquireWaitExpiryRecordsTheWholeQueueWait(t *testing.T) {
 	result := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+		request.Header.Set("Idempotency-Key", testIdempotencyKey)
+		server.ServeHTTP(recorder, request)
 		result <- recorder
 	}()
 	time.Sleep(20 * time.Millisecond)

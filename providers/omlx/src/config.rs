@@ -830,9 +830,12 @@ impl Default for ServeConfig {
 /// The bounded retry policy for upstream failures (S3, ODD
 /// omlx-retry-backoff): retry triggers are upstream 5XX responses except
 /// 501/505 and transport failures (connection refused/reset/EOF), except
-/// the proxy's own header deadline which stays single-attempt. Configured
-/// under `serve.retry` (config file or `OMLX_SERVE_JSON`); the defaults
-/// mirror nan's relay policy exactly.
+/// the proxy's own header deadline which stays single-attempt. The retry
+/// path opens only for a request that carries a syntactically valid
+/// `Idempotency-Key` header (ODD jai-inference-audit-2026-12-20 S3): a
+/// missing or invalid key means a single attempt. Configured under
+/// `serve.retry` (config file or `OMLX_SERVE_JSON`); the defaults mirror
+/// nan's relay policy exactly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServeRetryConfig {
     /// Opt-in switch: `false` keeps the historical single-attempt

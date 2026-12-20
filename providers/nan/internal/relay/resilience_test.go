@@ -66,7 +66,9 @@ func TestRetryExhaustionAnswersTheRelayClassifiedError(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 2}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("the upstream was contacted %d times, want exactly 3: two retries per client request", got)
@@ -116,7 +118,9 @@ func TestRetryExhaustionOn429AnswersTheRateLimitShape(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 1}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("the upstream was contacted %d times, want exactly 2", got)
@@ -172,7 +176,9 @@ func TestRetryNeverRetries501And505(t *testing.T) {
 				cfg.Retry = Retry{MaxRetries: 1}
 			})
 			recorder := httptest.NewRecorder()
-			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			request.Header.Set("Idempotency-Key", testIdempotencyKey)
+			server.ServeHTTP(recorder, request)
 
 			if recorder.Code != tc.status {
 				t.Fatalf("status must pass through, got %d", recorder.Code)
@@ -211,7 +217,9 @@ func TestRetryReleasesTheSlotBeforeWaitingAndReAcquiresIt(t *testing.T) {
 	result := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+		request.Header.Set("Idempotency-Key", testIdempotencyKey)
+		server.ServeHTTP(recorder, request)
 		result <- recorder
 	}()
 
@@ -274,7 +282,9 @@ func TestRetryReAcquiresUnderTheGatesAndRefusesWhenTheBoundIsFull(t *testing.T) 
 	result := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+		request.Header.Set("Idempotency-Key", testIdempotencyKey)
+		server.ServeHTTP(recorder, request)
 		result <- recorder
 	}()
 
@@ -357,7 +367,9 @@ func TestRetryExhaustionRecordsTheAttemptCount(t *testing.T) {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", recorder.Code)
@@ -405,7 +417,9 @@ func TestUnbufferableRetryableAnswerEndsClassifiedInOneAttempt(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 2}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("the upstream was contacted %d times, want exactly 1: an unbufferable body is never retried", got)

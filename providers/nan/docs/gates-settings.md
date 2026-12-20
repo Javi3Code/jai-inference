@@ -338,7 +338,15 @@ wait, no bound on the request deadline — and a set-but-unreadable value stops
 the process instead of falling back.
 
 - `NAN_PROXY_RETRIES` (default `2`, on) — bounded retries per request, only
-  for 429 and the 5xx range except 501/505, honouring the upstream
+  for 429 and the 5xx range except 501/505, **and only when the inbound
+  request carries a syntactically valid `Idempotency-Key` header** (present,
+  non-empty, at most 255 bytes, every byte visible ASCII `0x21..0x7E` — no
+  CR/LF, no control characters, no space). The header travels upstream
+  unchanged and the relay verifies its presence and format only, never the
+  upstream's idempotency semantics — the caller supplies the guarantee that
+  the key identifies one operation. A request without a valid key is
+  single-attempt even on a normally retryable failure, answered with the
+  relay's own classified error naming the gate. Retries honour the upstream
   `Retry-After` capped at 30 s in code, with one retry budget per client
   request; each attempt releases its concurrency slot before the wait and
   re-acquires it under the gates, and an exhausted budget is answered with the
@@ -361,8 +369,11 @@ the process instead of falling back.
   can hold capacity, so this knob only adds a second, stricter wall.
 
 Recommendation for agentic use: the default `NAN_PROXY_RETRIES=2` already keeps
-a transient 429/5xx from surfacing as a failed agent step (set `0` only to
-restore the one-attempt behaviour), `NAN_PROXY_RESPONSE_HEADER_TIMEOUT=30s`
+a transient 429/5xx from surfacing as a failed agent step — but only for
+requests that carry a valid `Idempotency-Key`; a request without one is
+single-attempt by design, because a blind retry of a request the provider may
+have partially executed can duplicate its effect (set `0` to restore the
+one-attempt behaviour for every request), `NAN_PROXY_RESPONSE_HEADER_TIMEOUT=30s`
 to catch hung upstreams early without cutting off slow starts, and leave
 `NAN_PROXY_REQUEST_TIMEOUT` unset so long streams finish — the 600 s slot TTL
 is the backstop for stalled upstreams. Values are Go duration strings
@@ -375,7 +386,10 @@ NaN API (chat JSON and SSE, `/v1/responses`, embeddings, rerank v1/v2, usage,
 `/healthz`) plus sentinel-driven error shapes (429 + `Retry-After`, 402, 404,
 500). Point a sandbox relay at it (`--gates` copy with
 `upstreamBaseUrl: http://127.0.0.1:18083/v1`) to exercise the whole surface and
-the resilience knobs without touching the real API.
+the resilience knobs without touching the real API. Exercising a retry means
+carrying a valid `Idempotency-Key` header: a sentinel error (429/500) on a
+request without one is answered with the relay's own classified error in a
+single attempt, by design.
 
 ## The daily model-list refresh, and what it costs the gate
 

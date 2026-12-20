@@ -355,7 +355,9 @@ func TestRetryOn429WithRetryAfterRetriesOnceThenSucceeds(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 1}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("the retry must succeed, got %d: %s", recorder.Code, recorder.Body.String())
@@ -384,7 +386,9 @@ func TestRetryOn5xxRetriesOnceThenSucceeds(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 1}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("a 5xx must be retried, got %d: %s", recorder.Code, recorder.Body.String())
@@ -419,7 +423,9 @@ func TestRetryNeverRetriesClientStatuses(t *testing.T) {
 				cfg.Retry = Retry{MaxRetries: 1}
 			})
 			recorder := httptest.NewRecorder()
-			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			request.Header.Set("Idempotency-Key", testIdempotencyKey)
+			server.ServeHTTP(recorder, request)
 
 			if recorder.Code != tc.status {
 				t.Fatalf("status must pass through, got %d", recorder.Code)
@@ -454,7 +460,9 @@ func TestRetryDebitsTheBudgetGuardExactlyOnce(t *testing.T) {
 	})
 	recorder := httptest.NewRecorder()
 	recorder.Body.Reset()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(imageGenerationBody)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(imageGenerationBody))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("the retry must succeed, got %d: %s", recorder.Code, recorder.Body.String())
@@ -1431,7 +1439,9 @@ func TestRetriesCountEveryErrorResponseAttempt(t *testing.T) {
 		cfg.Retry = Retry{MaxRetries: 1}
 	})
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", testIdempotencyKey)
+	server.ServeHTTP(recorder, request)
 
 	// The retry budget is spent: the relay answers with its own classified
 	// error, never the raw upstream body (S6).

@@ -277,7 +277,7 @@ fn connect_upstream(endpoint: &Endpoint) -> Result<TcpStream, String> {
 pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String> {
     let mut stream = connect_upstream(endpoint)?;
 
-    write_request(&mut stream, endpoint, request)
+    write_request(&mut stream, endpoint, request, &[])
         .map_err(|err| format!("sending request to {}: {err}", endpoint.authority()))?;
 
     let mut reader = BufReader::new(stream);
@@ -298,9 +298,15 @@ pub fn open(endpoint: &Endpoint, request: &Request) -> Result<Connection, String
 /// head read itself runs under the idle watch: FIN or RST fails the wait at
 /// once, named as such, well below `budget`; a live client keeps the
 /// historical `READ_TIMEOUT` semantics.
+///
+/// `caller_headers` travel upstream unchanged (name, value pairs, in order)
+/// — never consumed, renamed or rewritten (ADR 0003: caller parameters are
+/// preserved). The serving path carries the inbound `Idempotency-Key` here:
+/// the retry gate reads it, the wire keeps it, on every attempt.
 pub fn open_watched(
     endpoint: &Endpoint,
     request: &Request,
+    caller_headers: &[(&str, &str)],
     disconnected: &mut dyn FnMut() -> bool,
     poll: Duration,
     budget: Duration,
@@ -312,7 +318,7 @@ pub fn open_watched(
         return Err(format!("reading response head: {CLIENT_DISCONNECTED}"));
     }
 
-    write_request(&mut stream, endpoint, request)
+    write_request(&mut stream, endpoint, request, caller_headers)
         .map_err(|err| format!("sending request to {}: {err}", endpoint.authority()))?;
 
     let mut reader = BufReader::new(stream);
@@ -382,7 +388,12 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
-fn write_request(stream: &mut TcpStream, endpoint: &Endpoint, request: &Request) -> io::Result<()> {
+fn write_request(
+    stream: &mut TcpStream,
+    endpoint: &Endpoint,
+    request: &Request,
+    caller_headers: &[(&str, &str)],
+) -> io::Result<()> {
     let mut head = String::new();
     head.push_str(&format!("{} {} HTTP/1.1\r\n", request.method, request.path));
     head.push_str(&format!("Host: {}\r\n", endpoint.authority()));
@@ -397,6 +408,11 @@ fn write_request(stream: &mut TcpStream, endpoint: &Endpoint, request: &Request)
         let content_type = request.content_type.unwrap_or("application/json");
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    // The caller's own headers travel upstream unchanged (ADR 0003): the
+    // serving path carries the inbound Idempotency-Key here, byte for byte.
+    for (name, value) in caller_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;

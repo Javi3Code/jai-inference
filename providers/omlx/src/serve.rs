@@ -758,11 +758,31 @@ fn route(
     // The admission lease is released during the backoff wait and
     // re-acquired under the gates before the next attempt (nan's slot
     // handling); a client disconnect during the wait aborts the retry.
+    //
+    // The idempotency gate (ODD jai-inference-audit-2026-12-20 S3): the
+    // retry path opens only for a request that carries a syntactically
+    // valid Idempotency-Key header — present, non-empty, at most 255
+    // bytes, every byte visible ASCII (0x21..=0x7E). The header itself
+    // travels upstream unchanged with every attempt; the proxy verifies
+    // presence and format, never the upstream's idempotency semantics —
+    // the caller supplies that guarantee. A missing or invalid key means
+    // a single attempt even on a normally retryable failure; `serve.retry`
+    // still bounds every retry the gate opens.
     let retry = &config.serve.retry;
-    let max_attempts = if retry.enabled {
+    let idempotency_key = head.header("idempotency-key");
+    let retries_gated = idempotency_key.map(valid_idempotency_key).unwrap_or(false);
+    let max_attempts = if retry.enabled && retries_gated {
         1 + retry.max_retries
     } else {
         1
+    };
+    // The inbound Idempotency-Key travels upstream unchanged — never
+    // consumed, renamed or rewritten (ADR 0003: caller parameters are
+    // preserved). The gate above reads it; the wire keeps it, on every
+    // attempt, valid or not.
+    let caller_headers: Vec<(&str, &str)> = match idempotency_key {
+        Some(key) => vec![("Idempotency-Key", key)],
+        None => Vec::new(),
     };
     let mut attempt: u64 = 0;
     let mut wait_time_ms = 0u64;
@@ -840,6 +860,7 @@ fn route(
         match http::open_watched(
             &config.endpoint,
             &request,
+            &caller_headers,
             &mut disconnected,
             UPSTREAM_POLL_INTERVAL,
             config::READ_TIMEOUT,
@@ -923,6 +944,28 @@ fn route(
     // below the bound already continued.
     if retry.enabled && retry.max_retries > 0 && retryable_upstream_status(upstream.head.status) {
         stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
+        // The idempotency gate (ODD jai-inference-audit-2026-12-20 S3):
+        // the retry path never opened for this request — it carries no
+        // valid Idempotency-Key — so the single attempt's retryable answer
+        // is replaced with the proxy's own classified error, never the raw
+        // upstream body. With a valid key the spent budget answers the
+        // last upstream response, unchanged.
+        if !retries_gated {
+            stats.error();
+            let message = format!(
+                "the upstream answered {} and the request carries no valid Idempotency-Key, so the retry path does not open",
+                upstream.head.status
+            );
+            let mut extra = backpressure_headers(wait_time_ms, stats);
+            extra.extend(rate_limit_headers(limiter));
+            let _ = write_json_headers(
+                client,
+                502,
+                &json!({"error": {"message": message}}),
+                &extra,
+            );
+            return Err(message);
+        }
     }
     let _lease = lease;
 
@@ -3571,6 +3614,20 @@ fn retryable_upstream_status(status: u16) -> bool {
     (500..=599).contains(&status) && status != 501 && status != 505
 }
 
+/// The deterministic validity rule the retry gate applies to the inbound
+/// `Idempotency-Key` header (ODD jai-inference-audit-2026-12-20 S3):
+/// present, non-empty, at most 255 bytes, and every byte visible ASCII
+/// (0x21..=0x7E) — which excludes CR/LF, every control character, the
+/// space, and every non-ASCII byte. Over the allowed set the byte count is
+/// the character count. The proxy checks only the header's presence and
+/// format, never the upstream's idempotency semantics: the caller supplies
+/// the guarantee that the key identifies one operation.
+fn valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+}
+
 /// Classify an `open_watched` failure for the retry decision (S3). The
 /// error strings are the stable shapes `http::open_watched` renders. The
 /// retryable set is the connection-level transport failure — connect,
@@ -5615,6 +5672,40 @@ mod tests {
                 !retryable_upstream_status(status),
                 "{status} is not an upstream failure the proxy absorbs"
             );
+        }
+    }
+
+    /// S3 (ODD jai-inference-audit-2026-12-20): the deterministic validity
+    /// rule the retry gate applies to the inbound `Idempotency-Key` —
+    /// present, non-empty, at most 255 bytes, every byte visible ASCII
+    /// (0x21..=0x7E). The shapes a real server's parser cannot deliver
+    /// (CR/LF, NUL, control characters, DEL) are pinned here.
+    #[test]
+    fn the_idempotency_key_validity_rule_is_deterministic() {
+        for value in [
+            "a",
+            "!",
+            "~",
+            &"k".repeat(255),
+            "abc-123.456_XYZ",
+        ] {
+            assert!(valid_idempotency_key(value), "{value:?} must be valid");
+        }
+        for value in [
+            "",
+            &"k".repeat(256),
+            "test key",
+            "test\tkey",
+            "test\rkey",
+            "test\nkey",
+            "test\r\nX-Injected: 1",
+            "test\x00key",
+            "test\x01key",
+            "test\x7fkey",
+            "ключ-001",
+            "héllo",
+        ] {
+            assert!(!valid_idempotency_key(value), "{value:?} must be invalid");
         }
     }
 
