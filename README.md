@@ -27,6 +27,12 @@ components that sit in front of an inference provider and meter what reaches it.
 
 ## Install
 
+`omlx-client` is a Rust binary with two install channels: `cargo install`
+(binary only) or `providers/omlx/bash/install.sh` (the full local install). The
+`nan` relay is a Go program with its own installer. `rate-limiter-adapter` and
+`loop-guard` are workspace libraries consumed as path dependencies, not
+installed standalone.
+
 Both installers are idempotent, preview their work with `--dry-run`, and reverse
 it with `--uninstall`. Neither writes anything into this repository.
 
@@ -37,6 +43,20 @@ it with `--uninstall`. Neither writes anything into this repository.
 
 Flags and every destination: [providers/omlx](providers/omlx/README.md#install)
 and [providers/nan](providers/nan/README.md#install-into-gentle-shell).
+
+### Binary only (cargo)
+
+Requires a Rust toolchain. Installs the full binary — including the `serve`
+subcommand — to `~/.cargo/bin`:
+
+```bash
+cargo install --git https://github.com/Javi3Code/jai-inference omlx-client
+```
+
+This is binary-only: it does not write the client config, the shell-rc block,
+the `omlx-docs` subagent, or the launchd agent. For the full local install —
+config, shell integration, the `omlx-docs` subagent, and the launchd agent —
+use `providers/omlx/bash/install.sh` as documented above.
 
 ### Verify an installation
 
