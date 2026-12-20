@@ -3,6 +3,15 @@
 The inference monorepo: one dependency-free Rust rate limiter, and the two
 components that sit in front of an inference provider and meter what reaches it.
 
+## What JAI does
+
+JAI sits in front of an inference provider and controls how much work reaches
+it: concurrency, requests per minute, budgets, queues, and observability. It
+never selects or substitutes models — that stays the caller's and the
+provider's job ([ADR 0003](docs/adr/0003-proxy-not-router.md)). Two proxies
+share one dependency-free Rust rate-limiter core: `omlx` fronts the local
+OMLX server, `nan` fronts the nan cluster.
+
 | Path | What it is |
 | --- | --- |
 | [`rate-limiter-adapter/`](rate-limiter-adapter/) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
@@ -13,6 +22,20 @@ components that sit in front of an inference provider and meter what reaches it.
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
 | [`scripts/bench-load.py`](scripts/bench-load.py) | reproducible load harness (python3 stdlib only) with an in-process stub baseline; the method, commands and the recorded baseline live in the script's `--help` and in the local `docs/benchmarks.md` record |
+
+## Defaults and opt-in features
+
+- `serve.max_connections` defaults to 256 (`0` opts out to unbounded). It
+  bounds proxy threads, while `max_concurrent` / `max_waiters` bound upstream
+  work.
+- nan retries are disabled by default (`NAN_PROXY_RETRIES=0`); enabling them
+  requires an explicit budget and a caller `Idempotency-Key`.
+- Loop guard is opt-in and default off in both proxies.
+- The Pi / Gentle integration under
+  [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) is
+  optional, not part of the inference core.
+- The omlx request log is metadata-only (no bodies, credentials, or headers),
+  durable at `~/.omlx/omlx-requests.jsonl`, rotating at 64 MiB.
 
 ## Quick start
 
