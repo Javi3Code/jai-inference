@@ -1,0 +1,129 @@
+# jai-inference
+
+Rate-limited, observable inference for local and remote model providers.
+
+A monorepo holding the rate-limiter core, the OMLX local-server proxy and the NaN relay, plus loop guard, shared gateway surfaces, tools and scripts.
+
+## Contents
+
+| Release | Date | One-liner |
+| --- | --- | --- |
+| [Unreleased](#unreleased---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [Unreleased] - 2026-12-20
+
+Everything merged since the repository began on 2026-11-29: the rate-limiter core, the two provider proxies, loop guard, shared telemetry and capability surfaces, plus the tools, scripts, docs, tests and benchmarks that went with them.
+
+> **Highlight** — the rate-limiter core grew from a slot semaphore into a full admission-control layer: keyed per-caller limiters, priority classes with reserved shares, a weighted RPM window and a sample-driven adaptive concurrency limit, consumed by both proxies.
+
+### Added
+
+- **Concurrency adapter with TTL reclamation** — a slot-based semaphore in pure std that tracks every slot so hung requests get recycled; the foundation both providers build on.
+- **RPM sliding window** — an exact requests-per-minute budget composed into acquire: a request needs free capacity and rate budget; zero-limit configs surface an error instead of parking forever.
+- **Bounded waiter queue** — callers wait in a bounded queue and shed early with AcquireError instead of piling up.
+- **Admission metrics in Stats** — grant, shed, timeout and wait counters, so enforcement is observable without a metrics dependency.
+- **Shadow mode, kill switch and enforce fraction** — limits can be observed before they enforce and switched off at runtime.
+- **Weighted cost per request** — the RPM window charges each request its declared cost, not a flat one.
+- **Admission probe and standard rate-limit headers** — callers can probe admission and read standard headers back.
+- **Keyed limiter** — per-caller limiters with bounded state and idle eviction, so many callers stay cheap.
+- **Priority classes** — reserved concurrency shares keep priority work moving when the pool is full.
+- **Runtime limit setters** — limits change additively while the proxies run.
+- **Adaptive concurrency limit (R9)** — a sample-driven estimator that tunes the concurrency limit to observed latency.
+- **omlx: cumulative token totals** — /stats reports cumulative token totals.
+- **omlx: bounded adaptive overload controller** — opt-in AIMD adaptation over bounded pressure signals (GPU, VRAM, queue depth) that floors limits under extreme pressure; byte-identical when disabled.
+- **omlx: loopback admin endpoints** — live control of limits over loopback-only endpoints.
+- **omlx: priority field carried** — a client-supplied priority field is carried through, inert for now.
+- **omlx: durable usage/v1 request log** — one record per request on disk by default, capped and rotated.
+- **omlx: bounded upstream retries** — upstream 5XX and transport failures retried with capped exponential backoff, only before the first upstream byte, aborting on client disconnect.
+- **NaN relay: gate-driven metering** — reads the platform's rendered gate artifact and refuses to guess: unknown schema, duplicate upstream or a declared-only gate stops startup.
+- **NaN relay: streaming surface** — forwards /v1/models, chat completions and embeddings byte for byte, streamed as it arrives; over-budget requests get an OpenAI-shaped 429 with an honest Retry-After.
+- **NaN relay: caller token bucket** — per-key continuous-refill metering with an injectable clock; an empty limit stays empty, never a substituted default.
+- **NaN relay: image spend budget** — image routes served behind a persistent monthly/daily budget that survives restart; unrecordable state refuses instead of serving blind.
+- **NaN relay: operations contract** — a stable binary path and start script that refuses to start when the artifact is missing rather than inventing limits.
+- **NaN: loopback-only by default** — a non-loopback listen address stops the process unless explicitly opted in; health and metrics answer loopback clients only.
+- **NaN: API key resolution** — a helper script resolves the key in repo and installed layouts; the local key file is gitignored.
+- **NaN: richer usage records** — request_id, queue_wait_ms, refusal model and optional reasoning_tokens per request.
+- **NaN: uniform per-model caps** — model-agnostic per-model concurrency caps counted as caps, not reservations.
+- **NaN: safe reinstalls** — canary-verified reinstalls that roll back a failed restart.
+- **loop-guard** — a zero-dependency detection crate (repeat signature, burn rate, no progress) with observe/inject/stop actions, wired additively into omlx and mirrored natively in Go for nan under one wire contract.
+- **gateway: common telemetry names** — one documented metric set (requests_total, requests_failed_total, requests_rejected_total) exposed through both proxies' existing surfaces.
+- **gateway: capability probes** — an omlx capabilities subcommand and a loopback-only /capabilities endpoint on nan report what each provider can serve.
+- **GPUI dashboard** — a native control panel polling /stats and driving admin endpoints, settings-driven and embeddable; later withdrawn by owner decision, the APIs remain the consumption surface.
+- **smart-retrieval** — provider-agnostic semantic retrieval over candidate lists with measured evidence and a zero-dependency keyword fallback; later moved out to a sibling repo with full history.
+- **smart-retrieval: find_related** — resolves the observation and candidate pool from Engram, so the tool discovers semantic neighbours instead of returning empty, and records why a call returned nothing.
+- **smart-retrieval: telemetry** — opt-in per-request usage telemetry with test-call separation, a single rotation, per-tool breakdown and a maintenance tool.
+- **smart-retrieval: endpoint split** — embed and rerank endpoints resolved per capability and exposed through plugin settings, with a measurable cap on embedded text and the query-side instruction the embedder expects.
+- **smart-retrieval: caches** — content-hash embedding cache kept on disk across processes, rerank scores cached keyed by everything that can change them, and per-query records persisted so paired tests are possible.
+- **scripts: model-registry view** — a read-only view across omlx and nan.
+- **CI** — the local gate runs on every push and pull request, actions pinned to SHAs with least-privilege permissions, and the Go suite runs under the race detector.
+
+### Changed
+
+- **Monorepo consolidation** — omlx-client moved in as the single OMLX component, nan-proxy moved in as the single NaN component, and smart-retrieval was added by subtree then moved out to a sibling repo; providers/ restructured so each provider holds one real component.
+- **Thin omlx plugin retired** — omlx-client's serve proxy enforces the rate limiter directly via a path dependency; the duplicate crate was removed.
+- **Initial Rust nan provider superseded** — the early OpenAI-compatible Rust nan provider was retired in favour of the Go relay, which is the single NaN component.
+- **Hardening squash** — slot lifecycle, generation checks, fair ticket-order admission, a bounded acquire path and deterministic hardening tests across the modules, wired into Gentle Shell.
+- **Config surfaces swept** — hard-coded serve mechanics and adaptive tunables moved into named config keys with refusal of invalid values; defaults byte-identical to the old literals.
+- **Admin routes single source of truth** — nan's adminRoutes table drives both registration and guarding, so a route cannot drift unguarded.
+- **Caller-owned inference parameters** — the proxy keeps caller-supplied inference parameters caller-owned.
+- **serve.rs split** — serve.rs divided into responsibility modules.
+- **Upstream retry defaults** — nan retries shipped enabled, then default off by owner decision; omlx retries default on under a bounded policy.
+- **Usage logging default on** — nan logs usage by default and refuses empty-limit rate gates; omlx's usage log is durable by default.
+- **Performance** — O(1) window weight sums, a waiter queue without O(n) per-operation cost, one request-body parse per request, and embeddings kept on disk so fresh processes stop re-embedding.
+- **Dashboard withdrawn** — the gateway-dashboard crate was removed by owner decision; GET /stats and the loopback admin endpoints remain the consumption surface.
+- **License** — MIT replaced by MIT + NO CLAUDE License (MITNC-1.0).
+- **Toolchain and dependencies** — nan requires the patched Go 1.26.12 toolchain; serde_json patched to 1.0.157.
+- **Lint hygiene** — clippy, rustfmt and cargo fmt satisfied across the crates and the Go relay.
+- **Chores** — machine-local paths scrubbed, .DS_Store and local design records ignored, package metadata completed.
+
+### Fixed
+
+- **NaN relay: base path joining** — the upstream base path is joined instead of doubled.
+- **NaN relay: no self-loop** — forwarding uses the artifact's real upstream address, never the relay's own listener.
+- **NaN: model caps and aliases** — strict cap for unlisted models, alias normalization, empty-limit gates refused and guarded reloads.
+- **NaN: usage log durability** — the log stays writable across a failed rotation, the cap is enforced, rotations are counted correctly, and upstream_error is marked on every forwarded error status.
+- **NaN: bounded waits** — the upstream header wait is bounded so a hung upstream frees its slot; in-flight buckets are counted regardless of cap and the empty-name bucket leak is stopped.
+- **NaN: installer hardening** — live artifact paths accepted as a copy source, validation gaps closed, advisories closed and the unbufferable retry answer pinned.
+- **NaN: retries and streams** — dead-upstream failures retried, truncated streams classified, transient failures intercepted before any client byte.
+- **NaN: credentials** — api_key redacted in Debug output and control-character keys rejected.
+- **NaN: slot waiting** — a full pool waits for a concurrency slot instead of refusing at once.
+- **omlx: stats and health** — portable sampler resolution, /stats health fields, live limits with a backpressure header, and microsecond timestamps in the request log.
+- **omlx: bounded resources** — admission waits, per-request body memory, client writes, the inbound header wait (dedicated 60s deadline), inbound body reads and proxy connections (256 default) all bounded; explicit null max_connections treated as unset.
+- **omlx: request log** — capped, per-chunk tail copies dropped, and rotations no longer miscounted (shared with nan).
+- **omlx: installer freshness** — the candidate is rebuilt when linked sources change, with freshness widened to every linked file and same-second edits.
+- **omlx: client disconnects** — a client disconnect during an upstream wait is noticed, and interrupted streams are logged.
+- **omlx: idempotency gate** — upstream retries are gated on a caller idempotency key.
+- **rate-limiter: R9 arithmetic** — the adaptive estimator's arithmetic is saturating, and the adaptive limit stays inside the floor under the runtime setter.
+- **smart-retrieval: recall and honesty** — Engram candidate terms OR-joined instead of whole-phrase LIKE, automatic keyword fallback marked degraded, empty results record why, and no invented provider failure for an explainable empty.
+- **smart-retrieval: settings** — credentials refused by name shape rather than substring, the apikey spelling gap closed, and booleans refused where numbers belong.
+- **dashboard: live limits** — read live limits from /stats (crate later withdrawn).
+- **CI** — the repository is checked out before the local setup action.
+- **bench** — the first throttle ends the run.
+
+### Docs
+
+- **READMEs** — given one shape for a public repository, simplified module readmes, dependency classes separated, feature summary and defaults clarified, cargo install channel and component split documented, strict serve-key count disambiguated, and tracked markdown synced with the delivered state.
+- **Skills** — rate-limiter-master, nan-master and jai-inference-gateway added; omlx-provider-master moved into the monorepo; the telemetry-review skill versioned, relocated, credited and installed from skills/; smart-retrieval dropped from the layout doc after its move out; install instructions pointed at the renamed dir.
+- **ODD records** — final-state review approval and advisories recorded, final hardening approval recorded and the feature closed, phantom branch corrected and the proxy removal recorded.
+- **omlx docs** — adaptive loop blocking guarantee corrected, sampler_bin aligned with portable resolution, and the removed qwen cap dropped from the Pi adapter README.
+- **References** — security, install and limiter references brought in line with the code; CI and omlx docs made truthful.
+- **Research** — notes on retrieval practice with sources and their strength.
+- **Bench docs** — the first local-vs-remote embedding A/B recorded, measurements published rather than machine config, throughput measured with the argument against the pipeline, the query instruction measured end to end, numbers put where the eye lands, and the bench-load row pointed at the tracked script.
+- **Contract docs** — the tier and degradation contract corrected in the README, and the license section pointed at LICENSE.md.
+
+### Tests
+
+- **usage/v1 contract** — pinned with a schema both emitters validate.
+- **loop-guard contract** — the Go mirror tripwire derived from a shared fixture.
+- **omlx harness** — the interrupted-stream wait fails only after a generous deadline, proxy startup retries on the free-port bind race, zombie_processes scoped, and proxy children reaped unconditionally via ProxyGuard.
+- **nan harness** — credential-only identity pinned for the per-caller budget, the reinstall-safety harness made deterministic, the stress harness measures true per-model peaks and orders wave outcomes, and the retries-default test is hermetic with the passthrough body asserted.
+- **smart-retrieval harness** — an agentic end-to-end check drives the real tools, the embedding payload is pinned to what a local server actually returns, tools tests run on the suite, the test harness stops writing state and spending quota, and benches use a fixture port that means nothing outside the machine.
+
+### Benchmarks
+
+- **Embedding A/B** — two embedding endpoints measured in one run, with repeated runs aggregated into a median and a spread.
+- **Request budget** — a cost stated before it is spent, and the first throttle ends the run.
+- **Load harness** — a reproducible load harness with a recorded baseline.
+- **Telemetry analyzer** — observed-behavior analysis over the two durable installation logs (omlx usage/v1 and nan per-request usage), Python stdlib only, no network.
+
+*Format inspired by Keep a Changelog and Semantic Versioning.*
