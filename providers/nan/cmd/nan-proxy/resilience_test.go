@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,9 +90,24 @@ func TestMetricsExposeTheRetryCounters(t *testing.T) {
 // (audit-consolidation-4 D2): with the variable unset, the budget run() resolves
 // is 0 and a retryable failure carrying a valid Idempotency-Key is answered in a
 // single attempt — the upstream is contacted exactly once and its own error
-// passes through untouched, never the relay's classified retry error. Flipping
-// the stated default breaks this test.
+// passes through untouched (status and body), never the relay's classified
+// retry error. Flipping the stated default breaks this test. The env→config
+// wiring itself — run() resolving NAN_PROXY_RETRIES into the relay config — is
+// observed by the hardening startup-line test,
+// TestRetriesAndTimeoutsAreWiredFromTheEnvironment (hardening_test.go); this
+// test re-derives the budget the same way run() does and pins the default value
+// and the single-attempt behaviour it produces.
 func TestRetriesDefaultToDisabledSingleAttempt(t *testing.T) {
+	// Guarantee the variable is unset before resolving: an ambient value (CI,
+	// a developer shell, test leakage) must not decide this test's outcome.
+	// The prior value is restored for whatever runs next.
+	if prior, ok := os.LookupEnv("NAN_PROXY_RETRIES"); ok {
+		t.Cleanup(func() { _ = os.Setenv("NAN_PROXY_RETRIES", prior) })
+	}
+	if err := os.Unsetenv("NAN_PROXY_RETRIES"); err != nil {
+		t.Fatalf("unset NAN_PROXY_RETRIES: %v", err)
+	}
+
 	// Resolve the budget exactly the way run() does: unset takes the stated
 	// default.
 	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", defaultRetryBudget)
@@ -102,11 +118,12 @@ func TestRetriesDefaultToDisabledSingleAttempt(t *testing.T) {
 		t.Fatalf("the stated default must be 0 (retries disabled by default), got %d", retries)
 	}
 
+	const upstreamBody = `{"error":{"message":"upstream","type":"server_error","code":"internal_error"}}`
 	var hits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"message":"upstream","type":"server_error","code":"internal_error"}}`))
+		_, _ = w.Write([]byte(upstreamBody))
 	}))
 	defer upstream.Close()
 
@@ -120,8 +137,12 @@ func TestRetriesDefaultToDisabledSingleAttempt(t *testing.T) {
 		t.Fatalf("the upstream must be contacted exactly once with the default budget, got %d", got)
 	}
 	// The retry path is disabled: the upstream's own error passes through
-	// untouched instead of the relay's classified retry error.
+	// untouched — status and body byte for byte — instead of the relay's
+	// classified retry error.
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a disabled retry path must pass the upstream error through, got %d", recorder.Code)
+	}
+	if got := recorder.Body.String(); got != upstreamBody {
+		t.Fatalf("the upstream's own body must pass through untouched, got %q", got)
 	}
 }
