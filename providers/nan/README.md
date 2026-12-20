@@ -178,10 +178,14 @@ the header's presence and format only, never the upstream's idempotency
 semantics — the caller supplies the guarantee. A missing or invalid key means
 a single attempt even on a normally retryable failure, answered with the
 relay's own classified error (the message names the gate), never the raw
-upstream body. With the gate open the budget applies: an unconfigured relay
-makes up to 2 additional attempts per request (3 attempts total) against
-transient upstream failures. `NAN_PROXY_RETRIES=<n>` sets the additional
-attempts; `0` disables the retry path and restores the one-attempt behaviour.
+upstream body. The budget is **disabled by default**
+(audit-consolidation-4 D2): an unconfigured relay makes a single attempt —
+enabling retries is an explicit operational decision, because a blind retry of
+a request the provider may have partially executed can duplicate its
+generation on a metered provider. Enabling requires both `NAN_PROXY_RETRIES=<n>`
+with `n>0` and the idempotency gate above — the gate is unchanged and remains
+the only path to retries when enabled. `0` (the default) disables the retry
+path and restores the one-attempt behaviour.
 The retry set is `429`
 and the `5xx` range **except 501 and 505** — the two 5xx that name a permanent
 defect (the server does not implement the request, or does not speak its HTTP

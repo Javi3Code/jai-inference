@@ -108,10 +108,10 @@ type Config struct {
 	Budget *budget.Guard
 	// Retry bounds the retry path for forwarded requests. MaxRetries is the
 	// number of additional attempts after the first; 0 disables the retry path
-	// entirely. The command's stated default is 2 (NAN_PROXY_RETRIES), so an
-	// unconfigured relay retries transient upstream failures by default; the
-	// relay's own zero value stays "disabled" for an explicit one-attempt
-	// configuration.
+	// entirely. The command's stated default is 0 (NAN_PROXY_RETRIES): an
+	// unconfigured relay makes a single attempt, and enabling retries is an
+	// explicit operational decision (audit-consolidation-4 D2); the relay's own
+	// zero value stays "disabled" for that explicit one-attempt configuration.
 	Retry Retry
 	// ResponseHeaderTimeout bounds the time from sending a request to receiving
 	// the response headers, so a hung upstream cannot hold a slot until the
@@ -148,7 +148,7 @@ type Config struct {
 // debited once in ServeHTTP and a retry never re-admits it.
 type Retry struct {
 	// MaxRetries is the number of additional attempts after the first. 0
-	// disables the retry path entirely; the command's stated default is 2.
+	// disables the retry path entirely; the command's stated default is 0.
 	MaxRetries int
 	// RetryAfterCap bounds how long an upstream Retry-After may delay a retry.
 	// Zero picks defaultRetryAfterCap.

@@ -333,11 +333,12 @@ manifest change and re-render, in order:
 ## Resilience knobs
 
 All three are environment variables of the relay process; unset takes each
-knob's stated default — retries on (2 additional attempts), the 60 s header
+knob's stated default — retries off (0, disabled by default), the 60 s header
 wait, no bound on the request deadline — and a set-but-unreadable value stops
 the process instead of falling back.
 
-- `NAN_PROXY_RETRIES` (default `2`, on) — bounded retries per request, only
+- `NAN_PROXY_RETRIES` (default `0`, off — retries disabled by default,
+  audit-consolidation-4 D2) — bounded retries per request, only
   for 429 and the 5xx range except 501/505, **and only when the inbound
   request carries a syntactically valid `Idempotency-Key` header** (present,
   non-empty, at most 255 bytes, every byte visible ASCII `0x21..0x7E` — no
@@ -351,8 +352,9 @@ the process instead of falling back.
   request; each attempt releases its concurrency slot before the wait and
   re-acquires it under the gates, and an exhausted budget is answered with the
   relay's own classified error (`upstream_error` on 502, `upstream_rate_limit`
-  on 429), never the raw upstream body. `0` disables the retry path and
-  restores the one-attempt behaviour. Trade-off: every retry adds latency and
+  on 429), never the raw upstream body. The default `0` disables the retry
+  path; a positive value enables it, and the idempotency gate above stays the
+  only path to retries when enabled. Trade-off: every retry adds latency and
   upstream load; the budget is what prevents retry amplification, so the
   number you set is the worst-case multiplier.
 - `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated 60 s default,
@@ -368,12 +370,13 @@ the process instead of falling back.
   stream mid-flight; the slot TTL already bounds how long a stalled upstream
   can hold capacity, so this knob only adds a second, stricter wall.
 
-Recommendation for agentic use: the default `NAN_PROXY_RETRIES=2` already keeps
-a transient 429/5xx from surfacing as a failed agent step — but only for
-requests that carry a valid `Idempotency-Key`; a request without one is
-single-attempt by design, because a blind retry of a request the provider may
-have partially executed can duplicate its effect (set `0` to restore the
-one-attempt behaviour for every request), `NAN_PROXY_RESPONSE_HEADER_TIMEOUT=30s`
+Recommendation for agentic use: retries are off by default
+(`NAN_PROXY_RETRIES=0`) — enabling them is an explicit operational decision,
+because a blind retry of a request the provider may have partially executed can
+duplicate its effect on a metered provider. If you enable them, set
+`NAN_PROXY_RETRIES=1` (or `2`): retries then apply only to requests that carry
+a valid `Idempotency-Key`, and a request without one stays single-attempt by
+design, `NAN_PROXY_RESPONSE_HEADER_TIMEOUT=30s`
 to catch hung upstreams early without cutting off slow starts, and leave
 `NAN_PROXY_REQUEST_TIMEOUT` unset so long streams finish — the 600 s slot TTL
 is the backstop for stalled upstreams. Values are Go duration strings

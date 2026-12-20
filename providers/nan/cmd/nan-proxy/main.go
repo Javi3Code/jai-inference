@@ -50,6 +50,13 @@ const (
 	// defaultCaptureLimit is the historical telemetry capture bound (16 KiB);
 	// NAN_PROXY_CAPTURE_LIMIT configures it.
 	defaultCaptureLimit = 16 * 1024
+	// defaultRetryBudget is the stated default of NAN_PROXY_RETRIES: retries
+	// are disabled by default (audit-consolidation-4 D2). Enabling them is an
+	// explicit operational decision — a blind retry of a request the provider
+	// may have partially executed can duplicate its generation on a metered
+	// provider — and the idempotency gate stays the only path to retries when
+	// enabled.
+	defaultRetryBudget = 0
 	// allowNonLoopbackEnv is the explicit opt-in that admits a non-loopback
 	// --listen, named in the codebase's NAN_PROXY_* style and mirroring omlx's
 	// OMLX_ALLOW_INSECURE_BASE_URL: off by default, only an explicit
@@ -216,13 +223,15 @@ func run(args []string, stdout io.Writer) error {
 	telemetry.SetCaptureLimit(capture)
 
 	// The retry path and the two upstream timeouts are configured here: unset
-	// takes the retry path's stated default — 2 additional attempts (S6: a
-	// transient 5xx/429 is caught and retried by default, and NAN_PROXY_RETRIES=0
-	// still disables it) — and the relay's stated defaults for the timeouts: the
+	// takes the retry path's stated default — 0, retries disabled
+	// (audit-consolidation-4 D2: enabling retries is an explicit operational
+	// decision, because a blind retry can duplicate a generation on a metered
+	// provider, and the idempotency gate stays the only path to retries when
+	// enabled) — and the relay's stated defaults for the timeouts: the
 	// header wait is finite by default (S7/F2: a header-less upstream releases
 	// its slot) while the request deadline stays unbounded. A value that is set
 	// but unreadable stops the process, like every other stated limit.
-	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", 2)
+	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", defaultRetryBudget)
 	if err != nil {
 		return err
 	}

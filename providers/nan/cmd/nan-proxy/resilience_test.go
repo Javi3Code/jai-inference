@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Javi3Code/nan-proxy/internal/budget"
@@ -81,5 +82,46 @@ func TestMetricsExposeTheRetryCounters(t *testing.T) {
 	// Additive: the pre-existing upstream counters keep their own lines.
 	if !strings.Contains(body, "nan_proxy_upstream_error_responses_total 2\n") {
 		t.Fatalf("the error-response counter must keep counting every attempt, got:\n%s", body)
+	}
+}
+
+// TestRetriesDefaultToDisabledSingleAttempt pins the NAN_PROXY_RETRIES default
+// (audit-consolidation-4 D2): with the variable unset, the budget run() resolves
+// is 0 and a retryable failure carrying a valid Idempotency-Key is answered in a
+// single attempt — the upstream is contacted exactly once and its own error
+// passes through untouched, never the relay's classified retry error. Flipping
+// the stated default breaks this test.
+func TestRetriesDefaultToDisabledSingleAttempt(t *testing.T) {
+	// Resolve the budget exactly the way run() does: unset takes the stated
+	// default.
+	retries, err := nonNegativeEnv("NAN_PROXY_RETRIES", defaultRetryBudget)
+	if err != nil {
+		t.Fatalf("resolve the retry budget: %v", err)
+	}
+	if retries != 0 {
+		t.Fatalf("the stated default must be 0 (retries disabled by default), got %d", retries)
+	}
+
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream","type":"server_error","code":"internal_error"}}`))
+	}))
+	defer upstream.Close()
+
+	mux := retryMux(t, upstream, retries)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+	request.Header.Set("Idempotency-Key", "test-idempotency-key-001")
+	mux.ServeHTTP(recorder, request)
+
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("the upstream must be contacted exactly once with the default budget, got %d", got)
+	}
+	// The retry path is disabled: the upstream's own error passes through
+	// untouched instead of the relay's classified retry error.
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a disabled retry path must pass the upstream error through, got %d", recorder.Code)
 	}
 }
