@@ -157,13 +157,14 @@ weights, reference points) under `limits.adaptive` in the config file or
 OMLX_LIMITS_JSON. The defaults are the values stated above, so an
 unconfigured proxy behaves identically; a set-but-invalid value on any
 new key is refused at startup naming the key.
-`serve.max_connections` (config file or OMLX_SERVE_JSON, default unset)
-bounds the concurrent connections the proxy accepts: beyond it a
-connection is answered 503 in the overload shape instead of spawning
-another thread; unset keeps the unbounded one-thread-per-connection
-behaviour. Admission waits and body memory are finite by default
-(S9/S10): the parked waiter queue caps at `limits.max_waiters` — unset is
-this layer's \"unconfigured\" marker and the proxy applies the finite
+`serve.max_connections` (config file or OMLX_SERVE_JSON, default 256;
+`0` opts out) bounds the concurrent connections the proxy accepts: beyond
+it a connection is answered 503 in the overload shape instead of spawning
+another thread; the finite default covers the parked waiters, the active
+admissions and the admin surface with headroom, and `0` keeps the
+unbounded one-thread-per-connection behaviour. Admission waits and body
+memory are finite by default (S9/S10): the parked waiter queue caps at
+`limits.max_waiters` — unset is this layer's \"unconfigured\" marker and the proxy applies the finite
 default of 128 parked waiters, shedding a caller beyond a full queue with
 503 + `Retry-After: 1` — and a blocked token admission gives up at the
 `serve.token_wait_secs` deadline (default 30 s), admitted unreserved
@@ -388,9 +389,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 config.serve.max_inflight_body_bytes,
             ))),
     );
-    // Optional connection bound: when set, connections beyond the limit are
-    // refused with 503 instead of spawning unbounded threads. Unset keeps
-    // today's unbounded behaviour.
+    // The connection bound: finite by default (S1, ODD
+    // audit-consolidation-4 T1) — connections beyond the limit are refused
+    // with 503 instead of spawning unbounded threads. Only the explicit
+    // `0` opt-out (`None`) keeps the historical unbounded behaviour.
     let gate = config
         .serve
         .max_connections
@@ -406,10 +408,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .limits
         .max_tokens_per_minute
         .map_or(String::new(), |tpm| format!(", max {tpm} tokens/min"));
+    // The bound is finite by default, so the note always renders; only the
+    // explicit `0` opt-out leaves the proxy unbounded, and the line says so.
     let conn_note = config
         .serve
         .max_connections
-        .map_or(String::new(), |max| format!(", max {max} connections"));
+        .map_or(String::from(", connections unbounded"), |max| {
+            format!(", max {max} connections")
+        });
     let waiters_note = format!(
         ", max {} parked waiters",
         config
@@ -425,7 +431,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // One thread per connection: requests are long-lived streams, and the
     // upstream half of each one blocks for the whole generation. The rate
     // limiter bounds how many of them touch the upstream at once, and
-    // `serve.max_connections` bounds the threads themselves when set.
+    // `serve.max_connections` bounds the threads themselves (finite by
+    // default; the `0` opt-out keeps them unbounded).
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let config = Arc::clone(&config);
@@ -3706,12 +3713,13 @@ fn wait_for_retry(wait: Duration, disconnected: &mut dyn FnMut() -> bool) -> boo
     }
 }
 
-/// Bounds the live connections the proxy serves at once. When
-/// `serve.max_connections` is unset the proxy keeps its historical
-/// unbounded one-thread-per-connection behaviour; when set, a connection
+/// Bounds the live connections the proxy serves at once. The bound is
+/// finite by default (S1, ODD audit-consolidation-4 T1, 256): a connection
 /// beyond the limit is answered 503 in the overload shape instead of
-/// spawning another thread. Lock-free: a slot is taken with one atomic
-/// fetch against the limit and released when the handler frame ends.
+/// spawning another thread. Only the explicit `0` opt-out (`None`) keeps
+/// the historical unbounded one-thread-per-connection behaviour. Lock-free:
+/// a slot is taken with one atomic fetch against the limit and released
+/// when the handler frame ends.
 struct ConnGate {
     live: AtomicUsize,
     max: usize,

@@ -69,6 +69,15 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// large request is unchanged. Overridable via
 /// `serve.max_inflight_body_bytes`.
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// The concurrent-connection bound (S1, ODD audit-consolidation-4 T1): the
+/// default number of live connections the proxy serves at once. It covers
+/// the parked waiter queue (`limits.max_waiters`, default 128), the active
+/// admissions (`limits.max_concurrent`, default 16) and the admin surface
+/// (/healthz, /stats) with headroom. The admission queue bounds what
+/// reaches upstream; this bound bounds the thread cost of the connections
+/// themselves. `0` is the explicit opt-out back to the historical
+/// unbounded behaviour; overridable via `serve.max_connections`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// The bounded retry policy for upstream failures (S3, ODD
 /// omlx-retry-backoff): the defaults mirror nan's relay policy
 /// (`providers/nan/internal/relay/relay.go:109-163`) — two additional
@@ -766,10 +775,13 @@ fn apply_no_progress(value: &Value) -> Result<NoProgressConfig, String> {
 pub struct ServeConfig {
     /// Port the proxy listens on.
     pub port: u16,
-    /// Maximum concurrent connections the proxy accepts at once. `None`
-    /// (the default) keeps the unbounded one-thread-per-connection
-    /// behaviour; a limit answers 503 in the proxy's overload shape beyond
-    /// it instead of spawning unbounded threads.
+    /// Maximum concurrent connections the proxy accepts at once. Finite by
+    /// default ([`DEFAULT_MAX_CONNECTIONS`], 256) — the historical
+    /// unbounded default is the defect the audit named: beyond the limit a
+    /// connection is answered 503 in the proxy's overload shape instead of
+    /// spawning unbounded threads. `None` is the explicit opt-out via `0`:
+    /// the unbounded one-thread-per-connection behaviour an operator can
+    /// still choose.
     pub max_connections: Option<usize>,
     /// Per-read body-read deadline (S7, ODD jai-inference-audit-2026-12-20
     /// T6): how long one read of the client's request body may block before
@@ -824,7 +836,7 @@ impl Default for ServeConfig {
     fn default() -> Self {
         Self {
             port: 8082,
-            max_connections: None,
+            max_connections: Some(DEFAULT_MAX_CONNECTIONS),
             read_timeout: Some(DEFAULT_BODY_READ_TIMEOUT),
             header_timeout: DEFAULT_HEADER_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -890,8 +902,9 @@ impl Default for ServeRetryConfig {
 /// (`max_body_bytes`, `log_tail_bytes`, `stats_window`,
 /// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`), the
 /// S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`), the
-/// S2 header deadline (`header_timeout_secs`) and the S7 body-read deadline
-/// (`read_timeout_secs`) are stricter: a value that is set but invalid is
+/// S2 header deadline (`header_timeout_secs`), the S7 body-read deadline
+/// (`read_timeout_secs`) and the S1 connection bound (`max_connections`) are
+/// stricter: a value that is set but invalid is
 /// refused with an error naming the key, never silently defaulted (audit #8
 /// discipline).
 fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> Result<ServeConfig, String> {
@@ -927,11 +940,19 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
             serve.port = port as u16;
         }
     }
-    if let Some(max) = value.get("max_connections").and_then(Value::as_u64) {
-        // A zero limit would refuse every connection: ignored, default kept.
-        if max > 0 {
-            serve.max_connections = Some(max as usize);
-        }
+    // S1 (ODD audit-consolidation-4 T1): the connection bound joins the
+    // strict keys — a set-but-invalid value is refused, never silently
+    // defaulted. `0` stays the explicit opt-out: `None` means "unbounded",
+    // the historical behaviour an operator can still choose.
+    if let Some(raw) = value.get("max_connections") {
+        let max = raw.as_u64().ok_or_else(|| {
+            refuse_serve_key(
+                "max_connections",
+                raw,
+                "a non-negative integer (0 disables the bound)",
+            )
+        })?;
+        serve.max_connections = if max == 0 { None } else { Some(max as usize) };
     }
     // S7 (ODD jai-inference-audit-2026-12-20 T6): the body-read deadline
     // joins the strict keys — a set-but-invalid value is refused, never
@@ -2345,12 +2366,17 @@ mod tests {
         assert_eq!(decide_serve(None, Some(&file)).unwrap().port, 8082);
     }
 
-    /// The connection bound layers like the rest: default unset (today's
-    /// unbounded behaviour), config file supplies it, environment wins per
-    /// field, and a zero limit is ignored rather than refusing everything.
+    /// The connection bound layers like the rest (S1, ODD
+    /// audit-consolidation-4 T1): the finite default, config file supplies
+    /// it, environment wins per field, and `0` is the explicit opt-out back
+    /// to the historical unbounded behaviour.
     #[test]
     fn serve_connection_limit_layers_like_the_rest() {
-        assert_eq!(ServeConfig::default().max_connections, None);
+        assert_eq!(
+            ServeConfig::default().max_connections,
+            Some(256),
+            "the default is 256"
+        );
         let file = json!({"serve": {"max_connections": 64}});
         assert_eq!(
             decide_serve(None, Some(&file)).unwrap().max_connections,
@@ -2369,7 +2395,27 @@ mod tests {
             decide_serve(Some(&env), None).unwrap().max_connections,
             Some(16)
         );
-        // A zero limit would refuse every connection: ignored, default kept.
+        // Zero is the explicit opt-out: the historical unbounded behaviour.
+        let file = json!({"serve": {"max_connections": 0}});
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().max_connections,
+            None
+        );
+    }
+
+    /// S1 (ODD audit-consolidation-4 T1): `serve.max_connections` joins the
+    /// strict keys — a set-but-invalid value is refused at startup with an
+    /// error naming the key, never silently defaulted. `0` stays a valid
+    /// value (the explicit opt-out).
+    #[test]
+    fn the_connection_bound_is_refused_when_set_but_invalid() {
+        for bad in [json!(-1), json!("soon"), json!(null), json!(1.5)] {
+            let file = json!({"serve": {"max_connections": bad}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains("max_connections"), "{bad}: {err}");
+        }
+        // Zero is valid: the explicit "unbounded" opt-out.
         let file = json!({"serve": {"max_connections": 0}});
         assert_eq!(
             decide_serve(None, Some(&file)).unwrap().max_connections,
