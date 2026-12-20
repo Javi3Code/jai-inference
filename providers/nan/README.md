@@ -214,7 +214,7 @@ response-header deadline reads as `timeout`).
 Both timeouts are opt-in and a set-but-unreadable value stops the process.
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated default of 60 s,
 `relay.DefaultResponseHeaderTimeout`,
-`providers/nan/internal/relay/relay.go:165`) bounds the time from sending a
+`providers/nan/internal/relay/relay.go:181`) bounds the time from sending a
 request to receiving response headers, so an upstream that accepts and never
 answers releases its slot within a bounded wait; the bound covers the headers
 only — a stream that starts headers promptly runs to its end however long it

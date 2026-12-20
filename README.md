@@ -18,7 +18,7 @@ components that sit in front of an inference provider and meter what reaches it.
 
 | Goal | Command |
 | --- | --- |
-| build both Rust crates | `cargo build --release` (workspace root) |
+| build all three Rust crates | `cargo build --release` (workspace root) |
 | build the Go relay | `cd providers/nan && go build ./...` |
 | install the omlx client | `cd providers/omlx && bash bash/install.sh` |
 | install the nan relay | `cd providers/nan && bash scripts/install-gentle-shell.sh <gates.json>` |

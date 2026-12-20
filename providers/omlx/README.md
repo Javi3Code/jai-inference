@@ -212,9 +212,10 @@ both counters are visible on `/stats` under `request_log`.
 
 The proxy's own responses include the proxied answers (the `502` that stands
 in for a failed proxying included) and its own refusals (request hygiene,
-context cap, `413`/`501`, and the `503` overload refusals). The structured
-headers are absent when RPM limiting is off, and `/healthz` and `/stats`
-answer locally, unthrottled and without a slot, never carrying them.
+context cap, the `408` head-deadline refusal, `413`/`501`, and the `503`
+overload refusals). The structured headers are absent when RPM limiting is
+off, and `/healthz` and `/stats` answer locally, unthrottled and without a
+slot, never carrying them.
 
 `/stats` reports:
 

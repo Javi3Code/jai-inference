@@ -349,7 +349,7 @@ the process instead of falling back.
   number you set is the worst-case multiplier.
 - `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` (unset → the stated 60 s default,
   `relay.DefaultResponseHeaderTimeout`,
-  `providers/nan/internal/relay/relay.go:165`; the env var overrides it) — how
+  `providers/nan/internal/relay/relay.go:181`; the env var overrides it) — how
   long to wait for the upstream's first response bytes. Trade-off: too short
   aborts slow first tokens on large prompts or long generations; too long lets
   a hung upstream hold a concurrency slot for that long — the stated default is
