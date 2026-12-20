@@ -10,10 +10,9 @@
 //! limits are in-memory, so a per-invocation CLI client cannot share them
 //! across processes — a long-running host is the only sound place for them.
 //! Request bodies are forwarded byte for byte: the proxy never rewrites
-//! history, which keeps the OMLX server's prefix cache intact — the one
-//! exception is the qwen4 context cap, which clamps a capped model's
-//! `max_tokens` to the remaining context and refuses an over-cap prompt
-//! before the lease and the upstream. A client-supplied `priority` field
+//! history, which keeps the OMLX server's prefix cache intact — there is no
+//! model-specific context logic; OMLX enforces its own context limit
+//! internally. A client-supplied `priority` field
 //! (the reserved scheduling hint, ODD gateway-control-dashboard T3,
 //! S1/S8) is one of the fields carried through: forwarded byte for byte,
 //! never parsed for admission, never used to reorder, shed or time
@@ -72,7 +71,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
 use crate::config::{self, AdaptiveConfig, Config};
-use crate::context_cap;
 use crate::http::{self, Request};
 use jai_inference_rate_limiter_adapter::RateLimiter;
 use loop_guard::{LoopAction, LoopPolicy, LoopVerdict, Signal};
@@ -151,12 +149,6 @@ every request reserves its estimate (body chars/4 plus max_tokens,
 else a 1024 fallback) against a sliding one-minute budget before
 taking a lease, and settles the real usage when the answer completes,
 so a 40K-token context turn cannot starve 30-token tool pings.
-Per-model context caps: qwen4 models are capped at 300000 context
-tokens — a request whose prompt estimate (chars/4 over the request
-body) exceeds the cap is refused with 400 before the lease and the
-upstream, and a request carrying max_tokens past the remaining context
-(cap - prompt estimate) is forwarded with max_tokens clamped to it,
-never below 1.
 The proxy mechanics are config keys, not literals: the request-body cap,
 the response tail, the /stats window, the completion reserve and the
 token window/poll live under `serve` in the config file or
@@ -683,53 +675,25 @@ fn route(
         client_left
     };
 
-    // S6: one parse per request path — the model name, the token estimate
-    // and the clamp decision all read from this one parse of the body. An
-    // unparseable body has no parse: the model stays unknown (no model key
-    // in the log row, no context cap) and the token estimate falls back to
-    // the chars/4 scan, exactly as before.
-    let mut parsed: Option<serde_json::Value> = body
+    // S6: one parse per request path — the model name and the token estimate
+    // both read from this one parse of the body. An unparseable body has no
+    // parse: the model stays unknown (no model key in the log row) and the
+    // token estimate falls back to the chars/4 scan, exactly as before.
+    let parsed: Option<serde_json::Value> = body
         .as_deref()
         .and_then(|body| serde_json::from_slice(body).ok());
-    // The per-model context cap: a request for a capped model is refused
-    // before the lease and the upstream when its prompt estimate exceeds
-    // the cap, and its max_tokens is clamped to the remaining context. The
-    // model id is read once here and reused for the request log below.
+    // The model id is read once here and reused for the request log below.
+    // The proxy applies no model-specific context logic (ODD
+    // jai-inference-audit-2026-12-20 S2): the body is forwarded byte for
+    // byte and OMLX enforces its own context limit internally.
     let model = model_of_value(parsed.as_ref());
-    // S6: the token reservation estimate reads the same one parse — taken
-    // before the clamp below consumes it — so the budget honours the
-    // request as sent.
+    // S6: the token reservation estimate reads the same one parse, so the
+    // budget honours the request as sent.
     let reservation_estimate = parsed_estimate(
         body.as_deref(),
         parsed.as_ref(),
         config.serve.default_completion_reserve,
     );
-    let mut forwarded: Option<Vec<u8>> = None;
-    if let Some(model) = model.as_deref() {
-        if let Some(cap) = context_cap::cap_for(model) {
-            let estimate = context_cap::prompt_estimate(body.as_deref().unwrap_or(&[]));
-            if estimate > cap {
-                let message = context_cap::over_cap_message(model, cap, estimate);
-                let _ = write_json_headers(
-                    client,
-                    400,
-                    &json!({"error": {"message": message}}),
-                    &rate_limit_headers(limiter),
-                );
-                return Err(message);
-            }
-            // S6: the clamp decision reads from the same one parse; the
-            // parse is consumed here so nothing downstream can read a
-            // clamped value.
-            if let Some(mut value) = parsed.take() {
-                if let Some(clamped) =
-                    context_cap::clamp_body_max_tokens_value(&mut value, cap, estimate)
-                {
-                    forwarded = Some(clamped);
-                }
-            }
-        }
-    }
 
     // The loop guard (T2, S3/S4): opt-in, evaluated before the lease so a
     // stop refuses the admission without a slot and without the upstream.
@@ -869,7 +833,7 @@ fn route(
             method: &head.method,
             path: &head.path,
             api_key: config.api_key.as_deref(),
-            body: forwarded.as_deref().or(body.as_deref()),
+            body: body.as_deref(),
             content_type: head.header("content-type"),
         };
 
@@ -6203,10 +6167,9 @@ mod tests {
 
     /// S6: the single-parse request path keeps every observable effect — the
     /// request log row carries the model the one parse found (or no model
-    /// key for an unparseable body), the clamp rewrites a capped model's
-    /// `max_tokens` to the remaining context, and an unparseable body is
-    /// forwarded untouched. Driven through the real request path with a
-    /// recording stub and a real request log.
+    /// key for an unparseable body), and a request body is forwarded
+    /// untouched. Driven through the real request path with a recording stub
+    /// and a real request log.
     #[test]
     fn the_single_parse_path_keeps_the_log_row_and_forwarding_effects() {
         let (stub_port, seen) = start_recording_stub();
@@ -6221,26 +6184,19 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the temp dir is created");
         let log_path = dir.join("requests.jsonl");
 
-        // Phase 1: a capped model whose max_tokens exceeds the remaining
-        // context — forwarded clamped, and the log row names the model the
-        // one parse found.
+        // Phase 1: a qwen4 request with an explicit max_tokens — forwarded
+        // byte for byte (no clamp, no refusal), and the log row names the
+        // model the one parse found.
         let body =
             r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"max_tokens":300000}"#;
         let (status, _headers, resp) = route_once(stub_port, &log_path, body);
-        assert_eq!(status, 200, "the under-cap request is forwarded: {resp}");
+        assert_eq!(status, 200, "the request is forwarded: {resp}");
         let forwarded = seen
             .recv_timeout(Duration::from_secs(5))
             .expect("the stub records the forwarded body");
-        let forwarded: serde_json::Value =
-            serde_json::from_str(&forwarded).expect("the stub parses the forwarded body");
-        let expected = 300_000 - (body.len() as u64 / 4);
         assert_eq!(
-            forwarded["max_tokens"], expected,
-            "max_tokens is clamped to the remaining context"
-        );
-        assert_eq!(
-            forwarded["model"], "qwen4",
-            "the model key survives the clamp"
+            forwarded, body,
+            "the request is forwarded byte for byte, max_tokens untouched"
         );
 
         // Phase 2: an unparseable body — no model key in the log row, and
@@ -6259,7 +6215,7 @@ mod tests {
             "the unparseable body passes through byte for byte"
         );
 
-        // The log rows: the clamped request names qwen4, the unparseable
+        // The log rows: the qwen4 request names qwen4, the unparseable
         // one carries no model key.
         let lines = std::fs::read_to_string(&log_path).expect("the log is readable");
         let rows: Vec<serde_json::Value> = lines
@@ -6530,7 +6486,7 @@ mod tests {
             .expect("the route succeeds");
     }
 
-    /// The proxy's own refusals (request hygiene and context cap) carry the
+    /// The proxy's own refusals (request hygiene) carry the
     /// headers too whenever the adapter has a RPM policy: a refusal is a
     /// refusal of the client, and the report describes the policy state.
     #[test]

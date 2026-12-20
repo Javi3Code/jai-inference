@@ -46,9 +46,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let models = catalog::fetch(&config)?;
     if as_json {
-        // Capped models carry their `context_cap` so JSON clients see the cap
-        // the proxy and the chat client enforce.
-        let array = Value::Array(catalog::annotate(models));
+        let array = Value::Array(models);
         let text = serde_json::to_string_pretty(&array)
             .map_err(|err| format!("cannot serialize models: {err}"))?;
         println!("{text}");

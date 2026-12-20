@@ -83,14 +83,10 @@ scheduler — see [Priority field](#priority-field-reserved)), `--no-stream`,
 / one `{model, text, usage}` object, both implying `--no-stream`), `--stats`
 (token usage and speed on stderr).
 
-Capped models are enforced here too: an over-cap prompt fails before the request
-is sent and `--max-tokens` is clamped to the remaining context (see
-[Context caps](#context-caps)).
-
 ### models / stats / config / setup / doctor
 
-- `models`: shows `ID`, `TYPE` (`model_type`) and `CONTEXT` (`max_model_len`,
-  capped); `--status` adds read-only residency/device status, `--json` prints
+- `models`: shows `ID`, `TYPE` (`model_type`) and `CONTEXT` (`max_model_len`);
+  `--status` adds read-only residency/device status, `--json` prints
   JSON. Load/unload/pin stay `omlx`'s job. Older servers without these endpoints
   (404) need OMLX 0.8+ and an admin key.
 - `stats`: reads `/admin/api/stats`, plus `/admin/api/usage` with `--usage`;
@@ -164,10 +160,8 @@ both counters are visible on `/stats` under `request_log`.
 - **Forwarding**: requests go to the configured base URL with this binary's own
   credentials — the client's key never reaches the upstream; responses stream
   byte for byte, SSE cadence preserved; bodies and history are never rewritten,
-  so the server's prefix cache stays intact (the one exception is the context
-  cap clamp, which rewrites only `max_tokens` of a capped model's request). A
-  client-supplied `priority` field is forwarded unchanged and inert (see
-  [Priority field](#priority-field-reserved)).
+  so the server's prefix cache stays intact. A client-supplied `priority` field
+  is forwarded unchanged and inert (see [Priority field](#priority-field-reserved)).
 - **Client disconnect** (ODD omlx-cancellation T1, S4/S5): a client that
   closes its socket mid-stream (FIN or RST) is noticed while the proxy waits
   for the upstream — the response-head wait included — within one poll
@@ -229,7 +223,7 @@ both counters are visible on `/stats` under `request_log`.
 
 The proxy's own responses include the proxied answers (the `502` that stands
 in for a failed proxying included) and its own refusals (request hygiene,
-context cap, the `408` head-deadline refusal, `413`/`501`, and the `503`
+the `408` head-deadline refusal, `413`/`501`, and the `503`
 overload refusals). The structured headers are absent when RPM limiting is
 off, and `/healthz` and `/stats` answer locally, unthrottled and without a
 slot, never carrying them.
@@ -485,16 +479,11 @@ endpoints over plain HTTP; nothing in the proxy depends on the removed
 dashboard, and the admin surface's guarantees (loopback-only, no credentials,
 effective-state responses) are exactly what any visual client consumes.
 
-## Context caps
+## Context limits
 
-The local qwen4 model advertises a larger window on the server than this module
-runs it at: **300,000 tokens** (`QWEN4_CONTEXT_CAP` in `src/context_cap.rs`,
-matched case-insensitively by a `qwen4` substring in the model id). The cap is
-applied uniformly: the models listing shows the effective context and adds a
-`context_cap` field in `--json`; the proxy refuses an over-cap prompt with
-`400` and clamps `max_tokens` past the remaining context; `chat` does the same.
-The prompt estimate is the documented **chars/4** heuristic over the serialized
-request body — approximate by design, a guard rail, not a billing number.
+The proxy applies no model-specific context logic: request bodies are forwarded
+byte for byte, with no per-model cap, no over-cap refusal and no `max_tokens`
+rewrite. The context limit is enforced inside OMLX itself.
 
 ## Priority field (reserved)
 

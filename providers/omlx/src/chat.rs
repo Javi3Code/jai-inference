@@ -7,7 +7,6 @@ use serde_json::{json, Map, Value};
 
 use crate::catalog;
 use crate::config;
-use crate::context_cap;
 use crate::http::{self, Request};
 use crate::sse;
 
@@ -99,10 +98,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     let body = request_body(&options, &model, &prompt, system.as_deref());
-    // The per-model context cap: an over-cap prompt is refused before the
-    // request is sent, and max_tokens is clamped to the remaining context
-    // (chars/4 estimate over the serialized body, documented in the README).
-    let body = apply_context_cap(&model, body)?;
     let path = config.endpoint.joined(&config.paths.chat);
     let request = Request {
         method: "POST",
@@ -149,8 +144,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// The serialized request body `run` sends: model, messages, the stream flag,
-/// the sampling and reasoning params, and the stream usage request. Split out
-/// so the context cap is applied to the exact bytes the client would send.
+/// the sampling and reasoning params, and the stream usage request.
 fn request_body(options: &Options, model: &str, prompt: &str, system: Option<&str>) -> String {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(system) = system {
@@ -177,25 +171,6 @@ fn request_body(options: &Options, model: &str, prompt: &str, system: Option<&st
         payload.insert("stream_options".to_string(), json!({"include_usage": true}));
     }
     Value::Object(payload).to_string()
-}
-
-/// Apply the per-model context cap to a serialized request body: an over-cap
-/// prompt is refused before any request is built (the caller propagates the
-/// error with `?`, so nothing is forwarded), and a `max_tokens` past the
-/// remaining context is clamped to it. Uncapped models come back untouched.
-fn apply_context_cap(model: &str, body: String) -> Result<String, String> {
-    let Some(cap) = context_cap::cap_for(model) else {
-        return Ok(body);
-    };
-    let estimate = context_cap::prompt_estimate(body.as_bytes());
-    if estimate > cap {
-        return Err(context_cap::over_cap_message(model, cap, estimate));
-    }
-    match context_cap::clamp_body_max_tokens(body.as_bytes(), cap, estimate) {
-        Some(clamped) => String::from_utf8(clamped)
-            .map_err(|err| format!("cannot re-serialize the clamped request: {err}")),
-        None => Ok(body),
-    }
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -1259,189 +1234,10 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------- context cap surface ---
-    //
-    // The cap sits between `request_body` and `http::open`: an over-cap prompt
-    // is refused before the request is built, a `max_tokens` past the remaining
-    // context is clamped, and uncapped models go out byte-for-byte.
-    // `context_cap` owns the arithmetic; these tests pin the `chat` surface
-    // that calls it, through the real parser and the real body builder.
-
     /// The serialized body a `chat` invocation would send, built through the
     /// real `parse` and `request_body`.
     fn chat_body(argv: &[&str], model: &str, prompt: &str, system: Option<&str>) -> String {
         let options = parse(&args(argv)).expect("fixture flags parse");
         request_body(&options, model, prompt, system)
-    }
-
-    /// The estimate is chars/4 over the serialized body, so a prompt of this
-    /// size puts the body over the 300,000-token cap (~1.2 MB) without needing
-    /// the cap itself to be small.
-    const OVER_CAP_PROMPT_CHARS: usize = 1_200_000;
-
-    #[test]
-    fn an_over_cap_prompt_is_refused_with_the_documented_message() {
-        let body = chat_body(
-            &["-m", "qwen4", "--max-tokens", "300000"],
-            "qwen4",
-            &"x".repeat(OVER_CAP_PROMPT_CHARS),
-            None,
-        );
-        let estimate = body.len() as u64 / 4;
-        assert!(
-            estimate > context_cap::QWEN4_CONTEXT_CAP,
-            "the fixture must estimate over the cap: {estimate}"
-        );
-
-        // The refusal wins over the clamp: an over-cap prompt is refused, the
-        // request is never built, so nothing is forwarded.
-        let err = apply_context_cap("qwen4", body).expect_err("the over-cap prompt is refused");
-        assert_eq!(
-            err,
-            format!(
-                "model \"qwen4\" is capped at 300000 context tokens by omlx-client, \
-                 but the prompt estimates at {estimate} tokens (chars/4 over the request body); \
-                 reduce the prompt to fit the cap"
-            ),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_prompt_under_the_cap_is_forwarded_untouched() {
-        let body = chat_body(
-            &["-m", "qwen4", "--max-tokens", "800"],
-            "qwen4",
-            "hola mundo",
-            Some("you are terse"),
-        );
-        assert!(
-            body.len() as u64 / 4 <= context_cap::QWEN4_CONTEXT_CAP,
-            "the fixture must sit under the cap"
-        );
-
-        let sent = apply_context_cap("qwen4", body.clone()).expect("under the cap");
-        assert_eq!(sent, body, "an under-cap body is forwarded byte-for-byte");
-    }
-
-    #[test]
-    fn a_max_tokens_past_the_remaining_context_is_clamped_and_nothing_else_changes() {
-        let body = chat_body(
-            &[
-                "-m",
-                "qwen4",
-                "-s",
-                "you are terse",
-                "--max-tokens",
-                "300000",
-                "--temperature",
-                "0.2",
-                "--seed",
-                "7",
-                "--stop",
-                "END",
-            ],
-            "qwen4",
-            "hola mundo",
-            Some("you are terse"),
-        );
-        let estimate = body.len() as u64 / 4;
-        let remaining = context_cap::QWEN4_CONTEXT_CAP - estimate;
-        assert!(
-            remaining < 300_000,
-            "the request must need clamping: {remaining}"
-        );
-
-        let sent = apply_context_cap("qwen4", body.clone()).expect("clamped, not refused");
-        let original: Value = serde_json::from_str(&body).expect("the fixture is JSON");
-        let clamped: Value = serde_json::from_str(&sent).expect("the rewrite is JSON");
-        assert_eq!(clamped["max_tokens"], json!(remaining));
-        // The clamp is the only body rewrite: every other field is identical.
-        let mut expected = original;
-        expected["max_tokens"] = json!(remaining);
-        assert_eq!(clamped, expected, "only max_tokens may change: {sent}");
-    }
-
-    #[test]
-    fn a_max_tokens_that_fits_the_remaining_context_is_forwarded_untouched() {
-        let body = chat_body(
-            &["-m", "qwen4", "--max-tokens", "1000"],
-            "qwen4",
-            "hola mundo",
-            None,
-        );
-        let sent = apply_context_cap("qwen4", body.clone()).expect("fits");
-        assert_eq!(sent, body, "a fitting max_tokens needs no rewrite");
-    }
-
-    #[test]
-    fn neither_the_cap_nor_the_clamp_applies_to_an_uncapped_model() {
-        for model in [
-            "fake-small",
-            "Qwen3-Embedding-8B-4bit-DWQ",
-            "Qwen3-TTS-12Hz-0.6B-Base-8bit",
-        ] {
-            assert_eq!(context_cap::cap_for(model), None, "{model} is uncapped");
-            // A huge max_tokens goes out as given: never clamped.
-            let body = chat_body(
-                &["-m", model, "--max-tokens", "300000"],
-                model,
-                "hola mundo",
-                None,
-            );
-            let sent = apply_context_cap(model, body.clone()).expect("uncapped");
-            assert_eq!(sent, body, "{model} must be forwarded byte-for-byte");
-            // A prompt past the qwen4 cap is still forwarded: the cap belongs
-            // to the capped model, not to every request.
-            let long = chat_body(
-                &["-m", model],
-                model,
-                &"x".repeat(OVER_CAP_PROMPT_CHARS),
-                None,
-            );
-            let sent = apply_context_cap(model, long.clone()).expect("uncapped over-cap prompt");
-            assert_eq!(sent, long, "{model} is never capped, however long");
-        }
-    }
-
-    #[test]
-    fn the_model_name_match_is_case_insensitive() {
-        for model in [
-            "qwen4",
-            "Qwen4",
-            "QWEN4",
-            "QWEN4-27B-4bit",
-            "my-Qwen4-local",
-        ] {
-            assert_eq!(
-                context_cap::cap_for(model),
-                Some(context_cap::QWEN4_CONTEXT_CAP),
-                "{model}"
-            );
-            // Over-cap prompt: refused, whatever the spelling.
-            let over = chat_body(
-                &["-m", model],
-                model,
-                &"x".repeat(OVER_CAP_PROMPT_CHARS),
-                None,
-            );
-            let err = apply_context_cap(model, over).expect_err("over the cap");
-            assert!(
-                err.contains(&format!(
-                    "model {model:?} is capped at 300000 context tokens"
-                )),
-                "{err}"
-            );
-            // Huge max_tokens: clamped, whatever the spelling.
-            let body = chat_body(&["--max-tokens", "300000"], model, "hola", None);
-            let estimate = body.len() as u64 / 4;
-            let sent = apply_context_cap(model, body).expect("clamped");
-            let clamped: Value = serde_json::from_str(&sent).expect("JSON");
-            assert_eq!(
-                clamped["max_tokens"],
-                json!(context_cap::QWEN4_CONTEXT_CAP - estimate),
-                "{model}"
-            );
-        }
     }
 }

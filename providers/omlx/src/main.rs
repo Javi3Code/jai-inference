@@ -9,7 +9,6 @@ mod catalog;
 mod chat;
 mod config;
 mod config_cmd;
-mod context_cap;
 mod doctor;
 mod e2e;
 mod errors;
@@ -47,11 +46,6 @@ configuration (first match wins):
     OMLX_SETTINGS_PATH            OMLX settings (default ~/.omlx/settings.json)
     OMLX_LIMITS_JSON              proxy limits (max_concurrent, max_requests_per_minute, slot_ttl_secs)
     OMLX_SERVE_JSON               proxy settings (port, max_connections, read_timeout_secs, header_timeout_secs, max_body_bytes, log_tail_bytes, stats_window, default_completion_reserve, token_window_secs, token_poll_ms, token_wait_secs, max_inflight_body_bytes)
-
-context caps:
-    qwen4 models are capped at 300000 context tokens on every surface: the
-    models listing reports the cap, and chat/serve refuse an over-cap prompt
-    (chars/4 estimate) with a clear error instead of forwarding it
 ";
 
 fn main() -> ExitCode {

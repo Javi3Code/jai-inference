@@ -23,7 +23,7 @@ const OVERSIZED: usize = 64 * 1024 * 1024 + 1;
 const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One request the stub upstream saw: the request line, its headers and the
-/// request body (the context-cap tests assert what the proxy forwarded).
+/// request body (the forwarding tests assert what the proxy forwarded).
 #[derive(Debug)]
 struct SeenRequest {
     line: String,
@@ -351,16 +351,18 @@ fn post_chat(proxy_port: u16, body: &str) -> (u16, Vec<(String, String)>, String
     read_response(&stream)
 }
 
-/// The qwen4 context cap is enforced at the proxy: an over-cap request is
-/// refused with 400 before the upstream is touched, an under-cap request
-/// passes with `max_tokens` clamped to the remaining context, and a non-qwen4
-/// model is never touched no matter how large its body. The cap is a module
-/// constant (300000 tokens, chars/4 estimate), so no configuration is needed.
+/// S2 (ODD jai-inference-audit-2026-12-20): the proxy carries NO
+/// model-specific context logic. A request naming a qwen4 model — even with a
+/// prompt past the old 300k cap and an explicit `max_tokens` — is forwarded
+/// byte-for-byte: no 400 refusal, no `max_tokens` rewrite. OMLX enforces its
+/// own context limit internally. This is the RED test for the cap removal: it
+/// fails while the cap is in place (the over-cap prompt is refused 400, and
+/// the large `max_tokens` is clamped) and passes once the cap is gone.
 #[test]
-fn serve_enforces_the_qwen4_context_cap() {
+fn serve_forwards_qwen4_requests_byte_for_byte_without_a_context_cap() {
     let (stub_port, requests, gate_tx) = start_stub();
     let home = std::env::temp_dir().join(format!(
-        "omlx-serve-cap-test-{}-{}",
+        "omlx-serve-no-cap-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -370,64 +372,43 @@ fn serve_enforces_the_qwen4_context_cap() {
     std::fs::create_dir_all(&home).expect("the temp home is created");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
 
-    // Phase 1: an over-cap qwen4 request — refused 400, never forwarded.
-    // 1.3M chars estimate at ~325k tokens, past the 300k cap.
+    // Phase 1: a qwen4 request whose prompt is past the old 300k cap
+    // (~1.3M chars ≈ 325k tokens) and carries an explicit max_tokens. The old
+    // proxy refused it with 400 before the upstream; now it must be forwarded
+    // unchanged — status 200 and the exact bytes the client sent.
     let filler = "x".repeat(1_300_000);
-    let body =
-        format!(r#"{{"model":"qwen4","messages":[{{"role":"user","content":"{filler}"}}]}}"#);
+    let body = format!(
+        r#"{{"model":"qwen4","messages":[{{"role":"user","content":"{filler}"}}],"max_tokens":512}}"#
+    );
+    gate_tx.send(()).expect("the gate is signalled");
     let (status, _headers, resp) = post_chat(proxy_port, &body);
-    assert_eq!(status, 400, "the over-cap request is refused: {resp}");
-    assert!(
-        resp.contains("capped at 300000 context tokens"),
-        "the refusal names the cap: {resp}"
+    assert_eq!(
+        status, 200,
+        "an over-cap prompt is forwarded, not refused: {resp}"
     );
-    assert!(
-        resp.contains("qwen4"),
-        "the refusal names the model: {resp}"
-    );
-    assert!(
-        resp.contains("chars/4"),
-        "the refusal documents the estimate: {resp}"
-    );
-    assert!(
-        requests.try_recv().is_err(),
-        "a refused request must never reach the upstream"
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the proxy forwarded the request");
+    assert_eq!(
+        seen.body, body,
+        "the over-cap request is forwarded byte-for-byte, with no body edit"
     );
 
-    // Phase 2: an under-cap qwen4 request whose max_tokens (300000) exceeds
-    // the remaining context — forwarded with max_tokens clamped to
-    // cap - prompt estimate, computed here from the original body bytes.
+    // Phase 2: a qwen4 request with a small prompt but an explicit max_tokens
+    // past the old remaining-context clamp. The old proxy clamped it; now
+    // max_tokens must survive untouched — the body passes through byte-for-byte.
     let body =
         r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"max_tokens":300000}"#
             .to_string();
-    let expected = 300_000 - (body.len() as u64 / 4);
     gate_tx.send(()).expect("the gate is signalled");
-    let (status, _headers, _resp) = post_chat(proxy_port, &body);
-    assert_eq!(status, 200, "the under-cap request is forwarded");
+    let (status, _headers, resp) = post_chat(proxy_port, &body);
+    assert_eq!(status, 200, "the request is forwarded: {resp}");
     let seen = requests
         .recv_timeout(Duration::from_secs(5))
         .expect("the proxy forwarded the request");
-    let forwarded: serde_json::Value =
-        serde_json::from_str(&seen.body).expect("the stub parses the forwarded body");
     assert_eq!(
-        forwarded["max_tokens"], expected,
-        "max_tokens is clamped to the remaining context"
-    );
-    assert_eq!(forwarded["model"], "qwen4");
-
-    // Phase 3: a non-qwen4 model with an over-cap-sized body is untouched.
-    let filler = "x".repeat(1_300_000);
-    let body =
-        format!(r#"{{"model":"fake-small","messages":[{{"role":"user","content":"{filler}"}}]}}"#);
-    gate_tx.send(()).expect("the gate is signalled");
-    let (status, _headers, _resp) = post_chat(proxy_port, &body);
-    assert_eq!(status, 200, "non-qwen4 models are never capped");
-    let seen = requests
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the proxy forwarded the request");
-    assert!(
-        seen.body.contains("fake-small"),
-        "the non-qwen4 body passes through unchanged"
+        seen.body, body,
+        "max_tokens is never rewritten: the body passes through byte-for-byte"
     );
 
     // Teardown: the test owns the child and its own temp directory.
