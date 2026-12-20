@@ -82,6 +82,19 @@ Full mode refuses to run unless `JAI_ALLOW_HEAVY_CHECKS=1` is exported, and
 caps every Rust test invocation at two threads. The install paths have their
 own verifier: `scripts/check-install.sh`, above.
 
+## Dependencies
+
+The Rust components keep their dependency surface minimal:
+
+- `rate-limiter-adapter` has zero external dependencies — `std::sync` and
+  `std::time` only ([rate-limiter-adapter/README.md](rate-limiter-adapter/README.md)).
+- `omlx-client` links two workspace-internal crates by path,
+  `jai-inference-rate-limiter-adapter` and `loop-guard`
+  ([providers/omlx/Cargo.toml](providers/omlx/Cargo.toml)); they live in this
+  repository, they are not external crates.
+- Beyond those path dependencies, the omlx proxy's only external crate is
+  `serde_json`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). The Jey Code and j.Ai names and logos are brand
