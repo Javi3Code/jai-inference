@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_omlx-client");
 /// The proxy refuses bodies past this limit before reading them; the test
@@ -1429,6 +1429,171 @@ fn serve_does_not_bound_the_body_with_the_header_deadline() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the request reached the upstream");
     assert!(seen.body.contains("fake-small"), "{}", seen.body);
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S7 (ODD jai-inference-audit-2026-12-20 T6): the finite body-read
+/// deadline leaves a prompt client untouched. Under the DEFAULT config (no
+/// `read_timeout_secs` override) a small body that arrives in one write is
+/// served exactly as before — the bound only bites a client that stalls.
+#[test]
+fn serve_serves_a_prompt_body_under_the_default_body_deadline() {
+    let (stub_port, requests, gate_tx) = start_stub();
+    let home = temp_home("body-deadline-prompt");
+    let (mut child, proxy_port, proxy_stderr) = start_proxy(stub_port, &home);
+    gate_tx.send(()).expect("the gate is signalled");
+    let (status, _headers, resp) = post_chat(proxy_port, &chat_body("fake-small"));
+    assert_eq!(
+        status,
+        200,
+        "the prompt body is served under the default bound: {resp}; \
+         proxy stderr: {:?}",
+        *proxy_stderr.lock().expect("stderr lock")
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the healthy answer carries its usage: {resp}"
+    );
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request reached the upstream");
+    assert!(seen.body.contains("fake-small"), "{}", seen.body);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S7 (ODD jai-inference-audit-2026-12-20 T6): a client that sends an
+/// incomplete body and then stalls is shed with the proxy's own classified
+/// refusal within the configured body-read bound — not held on a serving
+/// thread until the header deadline (which no longer applies once the head
+/// is complete) or forever (the historical unbounded default). The bound
+/// under test is 1 s; the refusal must name the body wait and the bound,
+/// arrive well inside the safety net, and never reach the upstream.
+#[test]
+fn serve_sheds_a_client_that_stalls_mid_body() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = temp_home("body-deadline-stall");
+    // The bound under test: 1 s. The header deadline stays at its 60 s
+    // default — the head below is complete, so only the body bound bites.
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", r#"{"read_timeout_secs": 1}"#.to_string())],
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    // The safety net: a proxy that never sheds hangs past it and the read
+    // fails instead of hanging the suite.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    // A complete head announcing 64 body bytes, then 8 of them — the rest
+    // never arrives.
+    stream
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/json\r\nContent-Length: 64\r\n\r\n",
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(b"partial-")
+        .expect("the partial body is sent");
+    let start = Instant::now();
+    let (status, _headers, body) = read_response(&stream);
+    let elapsed = start.elapsed();
+    assert_eq!(
+        status,
+        408,
+        "the stalled body is shed with the proxy's own 408, not a raw \
+         read error or a hang: {body}; proxy stderr: {:?}",
+        *proxy_stderr.lock().expect("stderr lock")
+    );
+    assert!(
+        body.contains("request body"),
+        "the refusal names the body wait: {body}"
+    );
+    assert!(
+        body.contains("within 1 seconds"),
+        "the refusal names the configured bound: {body}"
+    );
+    assert!(
+        body.contains("\"error\""),
+        "the refusal is the proxy's classified error shape: {body}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "the bound fired, it was not an instant refusal: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the shed lands within the bound plus margin: {elapsed:?}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a stalled body never reaches the upstream"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S7 scope pin: the body-read bound never preempts the header deadline.
+/// With both configured, an incomplete head is still classified by the
+/// header deadline — 408 naming the head wait — because the body bound is
+/// only restored after the head is complete.
+#[test]
+fn serve_header_deadline_still_answers_408_with_a_body_bound_set() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = temp_home("body-deadline-header-scope");
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"header_timeout_secs": 2, "read_timeout_secs": 1}"#.to_string(),
+        )],
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("the read timeout applies");
+    // The incomplete head: no blank line, so the head wait is still open
+    // when the header deadline fires.
+    stream
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/json\r\nContent-Length: 2\r\n",
+        )
+        .expect("the partial head is sent");
+    let (status, _headers, body) = read_response(&stream);
+    assert_eq!(
+        status,
+        408,
+        "the header deadline still answers 408: {body}; \
+         proxy stderr: {:?}",
+        *proxy_stderr.lock().expect("stderr lock")
+    );
+    assert!(
+        body.contains("request head"),
+        "the refusal is classified by the header deadline, not the body \
+         bound: {body}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a timed-out head never reaches the upstream"
+    );
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.

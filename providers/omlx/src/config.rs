@@ -53,6 +53,15 @@ pub const DEFAULT_TOKEN_WAIT: Duration = Duration::from_secs(30);
 /// (`providers/nan/internal/relay/relay.go`). Overridable via
 /// `serve.header_timeout_secs`.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The per-read body-read deadline (S7, ODD jai-inference-audit-2026-12-20
+/// T6): how long one read of the client's request body may block before the
+/// proxy sheds the stalled client with its own classified 408. Finite by
+/// default — the historical unbounded default is the defect the audit named
+/// — and aligned with the per-chunk client write bound (`CLIENT_WRITE_TIMEOUT`,
+/// 30 s). Independent of the header deadline: the head wait keeps
+/// [`DEFAULT_HEADER_TIMEOUT`]. Overridable via `serve.read_timeout_secs`;
+/// `0` is the explicit opt-out back to "wait indefinitely".
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The aggregate in-flight request-body budget (S10/F10): the bound on the
 /// total request-body bytes the proxy buffers across all connections, so N
 /// concurrent bodies cannot cost N × `DEFAULT_MAX_BODY_BYTES` resident. The
@@ -762,12 +771,16 @@ pub struct ServeConfig {
     /// behaviour; a limit answers 503 in the proxy's overload shape beyond
     /// it instead of spawning unbounded threads.
     pub max_connections: Option<usize>,
-    /// Inbound read timeout for `serve`: how long a client may take to send
-    /// its request body before the connection is dropped. The request head
-    /// is bounded by the dedicated header deadline ([`Self::header_timeout`],
-    /// S2/B2) instead. `None` (the default) preserves the historical
-    /// behaviour: the body read waits indefinitely. A slow client holding a
-    /// thread forever is the failure this bounds.
+    /// Per-read body-read deadline (S7, ODD jai-inference-audit-2026-12-20
+    /// T6): how long one read of the client's request body may block before
+    /// the proxy sheds the stalled client with its own classified 408.
+    /// Finite by default ([`DEFAULT_BODY_READ_TIMEOUT`], 30 s) — the
+    /// historical unbounded default is the defect the audit named. The bound
+    /// is per read, never per body: a legitimately slow client whose chunks
+    /// each arrive promptly is unaffected. Independent of the header
+    /// deadline ([`Self::header_timeout`], S2/B2, head wait only). `None` is
+    /// the explicit opt-out via `0`: the body read waits indefinitely, the
+    /// historical behaviour an operator can still choose.
     pub read_timeout: Option<Duration>,
     /// The dedicated inbound header deadline (S2/B2): how long a client may
     /// take to send its request head before the proxy answers 408 and
@@ -812,7 +825,7 @@ impl Default for ServeConfig {
         Self {
             port: 8082,
             max_connections: None,
-            read_timeout: None,
+            read_timeout: Some(DEFAULT_BODY_READ_TIMEOUT),
             header_timeout: DEFAULT_HEADER_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             log_tail_bytes: DEFAULT_LOG_TAIL_BYTES,
@@ -876,10 +889,11 @@ impl Default for ServeRetryConfig {
 /// value is ignored and the default kept. The S4/T4 mechanics keys
 /// (`max_body_bytes`, `log_tail_bytes`, `stats_window`,
 /// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`), the
-/// S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`) and
-/// the S2 header deadline (`header_timeout_secs`) are stricter: a value that
-/// is set but invalid is refused with an error naming the key, never
-/// silently defaulted (audit #8 discipline).
+/// S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`), the
+/// S2 header deadline (`header_timeout_secs`) and the S7 body-read deadline
+/// (`read_timeout_secs`) are stricter: a value that is set but invalid is
+/// refused with an error naming the key, never silently defaulted (audit #8
+/// discipline).
 fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> Result<ServeConfig, String> {
     let mut serve = ServeConfig::default();
     if let Some(value) = file.and_then(|value| value.get("serve")) {
@@ -919,9 +933,19 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
             serve.max_connections = Some(max as usize);
         }
     }
-    // Zero disables the bound again: `None` means "wait indefinitely", the
-    // historical behaviour.
-    if let Some(secs) = value.get("read_timeout_secs").and_then(Value::as_u64) {
+    // S7 (ODD jai-inference-audit-2026-12-20 T6): the body-read deadline
+    // joins the strict keys — a set-but-invalid value is refused, never
+    // silently defaulted. `0` stays the explicit opt-out: `None` means
+    // "wait indefinitely", the historical behaviour an operator can still
+    // choose.
+    if let Some(raw) = value.get("read_timeout_secs") {
+        let secs = raw.as_u64().ok_or_else(|| {
+            refuse_serve_key(
+                "read_timeout_secs",
+                raw,
+                "a non-negative integer (0 disables the bound)",
+            )
+        })?;
         serve.read_timeout = if secs == 0 {
             None
         } else {
@@ -2834,10 +2858,27 @@ mod tests {
         assert!(err.contains("throughput_ref_tokens_per_s"), "{err}");
     }
 
+    /// S7 (ODD jai-inference-audit-2026-12-20 T6): the body-read deadline
+    /// defaults FINITE — 30 s, aligned with the per-chunk client write
+    /// bound — and layers env > file > defaults like the rest. `0` keeps
+    /// its documented meaning: the explicit opt-out back to "wait
+    /// indefinitely". The historical unbounded default is the defect the
+    /// audit named ("el timeout histórico de lectura del cuerpo, que puede
+    /// estar desactivado"); a prompt client is unaffected by the finite
+    /// default.
     #[test]
     fn serve_read_timeout_layers_like_the_rest_and_zero_disables() {
-        // Default: unset, the historical "wait indefinitely".
-        assert_eq!(ServeConfig::default().read_timeout, None);
+        // Default: finite — the effective bound an unconfigured proxy runs
+        // with.
+        assert_eq!(
+            ServeConfig::default().read_timeout,
+            Some(DEFAULT_BODY_READ_TIMEOUT)
+        );
+        assert_eq!(
+            ServeConfig::default().read_timeout,
+            Some(Duration::from_secs(30)),
+            "the default is 30 s"
+        );
         let file = json!({"serve": {"read_timeout_secs": 30}});
         assert_eq!(
             decide_serve(None, Some(&file)).unwrap().read_timeout,
@@ -2849,12 +2890,29 @@ mod tests {
             decide_serve(Some(&env), Some(&file)).unwrap().read_timeout,
             Some(Duration::from_secs(5))
         );
-        // Zero turns the bound back off.
+        // Zero turns the bound back off — the explicit opt-out.
         let env = json!({"read_timeout_secs": 0});
         assert_eq!(
             decide_serve(Some(&env), Some(&file)).unwrap().read_timeout,
             None
         );
+    }
+
+    /// S7 (ODD jai-inference-audit-2026-12-20 T6): `serve.read_timeout_secs`
+    /// joins the strict keys — a set-but-invalid value is refused at startup
+    /// with an error naming the key, never silently defaulted. `0` stays a
+    /// valid value (the explicit opt-out).
+    #[test]
+    fn the_body_read_deadline_is_refused_when_set_but_invalid() {
+        for bad in [json!(-1), json!("soon"), json!(null), json!(1.5)] {
+            let file = json!({"serve": {"read_timeout_secs": bad}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains("read_timeout_secs"), "{bad}: {err}");
+        }
+        // Zero is valid: the explicit "wait indefinitely" opt-out.
+        let file = json!({"serve": {"read_timeout_secs": 0}});
+        assert_eq!(decide_serve(None, Some(&file)).unwrap().read_timeout, None);
     }
 
     /// T2 (S3/S4/S6): the loop-guard block layers like the rest of the

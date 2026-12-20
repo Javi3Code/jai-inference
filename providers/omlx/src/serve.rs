@@ -510,8 +510,9 @@ fn route(
     // serving thread for at most this long, then the proxy answers 408 and
     // closes. Default 60 s (mirrors nan's response-header default),
     // configurable via `serve.header_timeout_secs`. The body keeps the
-    // historical `read_timeout` bound (unset = unbounded), restored right
-    // after the head so the deadline never leaks into the body read.
+    // `read_timeout` bound (S7: finite by default, 30 s; `0` is the
+    // explicit opt-out back to unbounded), restored right after the head so
+    // the deadline never leaks into the body read.
     let _ = client.set_read_timeout(Some(config.serve.header_timeout));
     // S11 (F8): bound the client write the same way — a client that stops
     // reading while the proxy forwards a stream must not hold the serving
@@ -551,9 +552,14 @@ fn route(
         }
         Err(err) => return Err(format!("reading the request head: {err}")),
     };
-    // The body read keeps the historical `read_timeout` bound: unset (the
-    // default) restores the unbounded read the header deadline must not
-    // leak into.
+    // The body read keeps the `read_timeout` bound (S7, ODD
+    // jai-inference-audit-2026-12-20 T6): finite by default (30 s), so a
+    // client that stalls mid-body is shed within the bound instead of
+    // holding the serving thread forever — the historical unbounded default
+    // is the defect the audit named. `0` is the explicit opt-out back to
+    // "wait indefinitely". The header deadline must not leak into the body
+    // read, and the body bound must not leave the serving socket unbounded
+    // by default.
     match config.serve.read_timeout {
         Some(timeout) => {
             let _ = client.set_read_timeout(Some(timeout));
@@ -623,6 +629,7 @@ fn route(
         &mut reader,
         &head,
         config.serve.max_body_bytes,
+        config.serve.read_timeout,
         stats.body_budget(),
     ) {
         Ok(Some((bytes, guard))) => (Some(bytes), guard),
@@ -1124,7 +1131,13 @@ fn handle_admin(
     // The admin body is exempt from the in-flight budget (S10/F10): these
     // are local control operations — an operator tuning limits during an
     // overload must never be refused because client bodies hold the budget.
-    let body = match read_request_body(reader, head, config.serve.max_body_bytes, None) {
+    let body = match read_request_body(
+        reader,
+        head,
+        config.serve.max_body_bytes,
+        config.serve.read_timeout,
+        None,
+    ) {
         Ok(read) => read.map(|(bytes, _guard)| bytes),
         Err(failure) => {
             // S5: drain the announced body before the refusal closes, so the
@@ -3810,17 +3823,21 @@ type BodyRead<'a> = Result<Option<(Vec<u8>, Option<BodyGuard<'a>>)>, ClientError
 /// Read an inbound request body by `Content-Length`. Loopback clients (curl,
 /// SDKs) always send one; chunked uploads are refused rather than misparsed.
 /// `max_body` is the configured cap (S4/T4: `serve.max_body_bytes`); a body
-/// beyond it is refused with 413. `budget` is the aggregate in-flight body
-/// budget (S10/F10: `serve.max_inflight_body_bytes`): the announced bytes
-/// are taken from it before the buffer is allocated, and a take the budget
-/// cannot cover is refused with 503 — a body is never read past the
-/// aggregate bound. The returned guard holds the bytes until the request
-/// frame ends; `None` (the admin surface, and the unit-test default) reads
-/// unbounded.
+/// beyond it is refused with 413. `body_timeout` is the per-read body-read
+/// deadline (S7, ODD jai-inference-audit-2026-12-20 T6): a read that blocks
+/// past it sheds the stalled client with the proxy's own classified 408
+/// naming the bound, never a raw read error. `budget` is the aggregate
+/// in-flight body budget (S10/F10: `serve.max_inflight_body_bytes`): the
+/// announced bytes are taken from it before the buffer is allocated, and a
+/// take the budget cannot cover is refused with 503 — a body is never read
+/// past the aggregate bound. The returned guard holds the bytes until the
+/// request frame ends; `None` (the admin surface, and the unit-test default)
+/// reads unbounded.
 fn read_request_body<'a, R: BufRead>(
     reader: &mut R,
     head: &http::RequestHead,
     max_body: usize,
+    body_timeout: Option<Duration>,
     budget: Option<&'a BodyBudget>,
 ) -> BodyRead<'a> {
     if let Some(encoding) = head.header("transfer-encoding") {
@@ -3864,9 +3881,30 @@ fn read_request_body<'a, R: BufRead>(
         None => None,
     };
     let mut buffer = vec![0u8; length];
+    // S7 (ODD jai-inference-audit-2026-12-20 T6): the socket read timeout
+    // fires as `TimedOut` or — on macOS and Linux, where `SO_RCVTIMEO`
+    // expiry arrives as EAGAIN — as `WouldBlock`; both are the body-read
+    // deadline firing. The stalled client is shed with the proxy's own
+    // classified 408 naming the bound, never a raw read error. The bound is
+    // per read, never per body: a client whose chunks each arrive promptly
+    // is unaffected no matter how long the whole body takes.
     reader
         .read_exact(&mut buffer)
-        .map_err(|err| (400u16, format!("reading the request body: {err}")))?;
+        .map_err(|err| match body_timeout {
+            Some(timeout)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                (
+                    408u16,
+                    format!(
+                        "client did not finish sending its request body within {} seconds",
+                        timeout.as_secs()
+                    ),
+                )
+            }
+            _ => (400u16, format!("reading the request body: {err}")),
+        })?;
     Ok(Some((buffer, guard)))
 }
 
