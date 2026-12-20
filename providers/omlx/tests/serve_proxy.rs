@@ -2272,10 +2272,9 @@ fn post_chat_timed_with_headers(
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the read timeout applies");
-    let mut head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+    let mut head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
          Content-Type: application/json\r\n"
-    );
+        .to_string();
     for (name, value) in extra_headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
