@@ -184,13 +184,24 @@ fn serve_flood(stream: &mut TcpStream) {
     let _ = stream.flush();
 }
 
-/// A free loopback port, taken and released for the proxy.
+/// A free loopback port, taken and released for the proxy. The port is
+/// free only until the proxy child binds it: the probe and the child's
+/// bind are separate steps, so a parallel test probing inside the window
+/// can be handed the same port and its child can bind first. The lost
+/// race is detected and retried by `start_proxy_with_env`.
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("the port probe binds");
     let port = listener.local_addr().expect("the port probe addr").port();
     drop(listener);
     port
 }
+
+/// Startup attempts for the proxy child. The port probe releases the port
+/// before the child binds it, so a parallel test can win the port in the
+/// window and the child dies with a bind failure; the next attempt probes
+/// a fresh port. The attempts only cover that race — any other startup
+/// failure reports on the first attempt.
+const STARTUP_ATTEMPTS: usize = 5;
 
 /// Starts the real `serve` binary against the stub, fully isolated: an
 /// emptied environment, a temp HOME, and the stub as the configured upstream
@@ -210,57 +221,72 @@ fn start_proxy_with_env(
     home: &std::path::Path,
     extra_env: &[(&str, String)],
 ) -> (Child, u16, Arc<Mutex<Vec<String>>>) {
-    let proxy_port = free_port();
-    let mut command = Command::new(BIN);
-    command
-        .env_clear()
-        .env("HOME", home)
-        .env("OMLX_SETTINGS_PATH", home.join("missing-settings.json"))
-        .env("OMLX_BASE_URL", format!("http://127.0.0.1:{stub_port}/v1"))
-        .env("OMLX_API_KEY", "proxy-key")
-        .env("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#);
-    for (name, value) in extra_env {
-        command.env(name, value);
-    }
-    let mut child = command
-        .args(["serve", "--port", &proxy_port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the proxy spawns");
+    for attempt in 1..=STARTUP_ATTEMPTS {
+        let proxy_port = free_port();
+        let mut command = Command::new(BIN);
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("OMLX_SETTINGS_PATH", home.join("missing-settings.json"))
+            .env("OMLX_BASE_URL", format!("http://127.0.0.1:{stub_port}/v1"))
+            .env("OMLX_API_KEY", "proxy-key")
+            .env("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#);
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        let mut child = command
+            .args(["serve", "--port", &proxy_port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the proxy spawns");
 
-    // Readiness barrier plus a permanent collector: the startup line prints
-    // once the listener is bound, and later stderr lines (per-request errors)
-    // ride the same pipe. The reader thread keeps the pipe open for the
-    // child's lifetime, so it never sees a broken pipe.
-    let stderr = child.stderr.take().expect("the proxy stderr");
-    let collected = Arc::new(Mutex::new(Vec::new()));
-    let collector = Arc::clone(&collected);
-    let mut lines = BufReader::new(stderr).lines();
-    let mut started = false;
-    for line in lines.by_ref().take(10) {
-        match line {
-            Ok(line) => {
-                collector.lock().expect("stderr lock").push(line.clone());
-                if line.contains("proxying") {
-                    started = true;
-                    break;
+        // Readiness barrier plus a permanent collector: the startup line prints
+        // once the listener is bound, and later stderr lines (per-request errors)
+        // ride the same pipe. The reader thread keeps the pipe open for the
+        // child's lifetime, so it never sees a broken pipe.
+        let stderr = child.stderr.take().expect("the proxy stderr");
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&collected);
+        let mut lines = BufReader::new(stderr).lines();
+        let mut started = false;
+        for line in lines.by_ref().take(10) {
+            match line {
+                Ok(line) => {
+                    collector.lock().expect("stderr lock").push(line.clone());
+                    if line.contains("proxying") {
+                        started = true;
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+        if started {
+            std::thread::spawn(move || {
+                for line in lines.map_while(Result::ok) {
+                    collector.lock().expect("stderr lock").push(line);
+                }
+            });
+            return (child, proxy_port, collected);
+        }
+        let observed = collector.lock().expect("stderr lock").clone();
+        // The lost port race: the child died on a bind failure because a
+        // parallel test's probe handed the port to another child first.
+        // Probe a fresh port and start again.
+        if attempt < STARTUP_ATTEMPTS
+            && observed
+                .iter()
+                .any(|line| line.contains("cannot listen on"))
+        {
+            continue;
+        }
+        panic!(
+            "the proxy never announced itself; stderr so far: {:?}",
+            observed
+        );
     }
-    assert!(
-        started,
-        "the proxy never announced itself; stderr so far: {:?}",
-        *collector.lock().expect("stderr lock")
-    );
-    std::thread::spawn(move || {
-        for line in lines.map_while(Result::ok) {
-            collector.lock().expect("stderr lock").push(line);
-        }
-    });
-    (child, proxy_port, collected)
+    unreachable!("every attempt returns or panics")
 }
 
 /// Reads a whole response (close-delimited) into status, headers and body.
