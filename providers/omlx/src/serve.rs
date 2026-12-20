@@ -513,12 +513,14 @@ fn route(
     token_budget: Option<&TokenBudget>,
     adaptive: Option<&AdaptiveController>,
 ) -> Result<(), String> {
-    // Bound how long a client may take to send its head and body: without
-    // this, a slow client holds a thread forever. Unset (the default)
-    // preserves the historical unbounded read.
-    if let Some(timeout) = config.serve.read_timeout {
-        let _ = client.set_read_timeout(Some(timeout));
-    }
+    // S2 (B2): the dedicated inbound header deadline bounds the wait for
+    // the client's request head — a client that trickles its head holds a
+    // serving thread for at most this long, then the proxy answers 408 and
+    // closes. Default 60 s (mirrors nan's response-header default),
+    // configurable via `serve.header_timeout_secs`. The body keeps the
+    // historical `read_timeout` bound (unset = unbounded), restored right
+    // after the head so the deadline never leaks into the body read.
+    let _ = client.set_read_timeout(Some(config.serve.header_timeout));
     // S11 (F8): bound the client write the same way — a client that stops
     // reading while the proxy forwards a stream must not hold the serving
     // thread, the lease and the reservation forever. The bound is per write
@@ -531,8 +533,43 @@ fn route(
             .try_clone()
             .map_err(|err| format!("cannot use the connection: {err}"))?,
     );
-    let head = http::read_request_head(&mut reader)
-        .map_err(|err| format!("reading the request head: {err}"))?;
+    let head = match http::read_request_head(&mut reader) {
+        Ok(head) => head,
+        // The socket read timeout surfaces as `TimedOut` or — on macOS and
+        // Linux, where `SO_RCVTIMEO` expiry arrives as EAGAIN — as
+        // `WouldBlock`; both are the header deadline firing.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            // The header deadline fired: answer 408 in the proxy's existing
+            // error shape and close. No lease was taken and nothing went
+            // upstream.
+            let message = format!(
+                "client did not send its request head within {} seconds",
+                config.serve.header_timeout.as_secs()
+            );
+            let _ = write_json_headers(
+                client,
+                408,
+                &json!({"error": {"message": message}}),
+                &rate_limit_headers(limiter),
+            );
+            return Err(message);
+        }
+        Err(err) => return Err(format!("reading the request head: {err}")),
+    };
+    // The body read keeps the historical `read_timeout` bound: unset (the
+    // default) restores the unbounded read the header deadline must not
+    // leak into.
+    match config.serve.read_timeout {
+        Some(timeout) => {
+            let _ = client.set_read_timeout(Some(timeout));
+        }
+        None => {
+            let _ = client.set_read_timeout(None);
+        }
+    }
     // Request-line hygiene first: a target carrying control bytes or spaces
     // could inject headers into the upstream request line. A rejected request
     // answers 400 before any body is read, any lease taken and anything is

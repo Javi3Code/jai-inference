@@ -46,6 +46,13 @@ pub const DEFAULT_TOKEN_POLL: Duration = Duration::from_millis(25);
 /// disconnect or a flood can never park the thread forever — overridable
 /// via `serve.token_wait_secs`.
 pub const DEFAULT_TOKEN_WAIT: Duration = Duration::from_secs(30);
+/// The dedicated inbound header deadline (S2/B2): how long the proxy waits
+/// for the client's request head before answering 408 and closing. Bounds
+/// the head wait only — the body keeps the `read_timeout` bound. Default
+/// 60 s, mirroring nan's `NAN_PROXY_RESPONSE_HEADER_TIMEOUT` default
+/// (`providers/nan/internal/relay/relay.go`). Overridable via
+/// `serve.header_timeout_secs`.
+pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// The aggregate in-flight request-body budget (S10/F10): the bound on the
 /// total request-body bytes the proxy buffers across all connections, so N
 /// concurrent bodies cannot cost N × `DEFAULT_MAX_BODY_BYTES` resident. The
@@ -743,11 +750,17 @@ pub struct ServeConfig {
     /// it instead of spawning unbounded threads.
     pub max_connections: Option<usize>,
     /// Inbound read timeout for `serve`: how long a client may take to send
-    /// its request head and body before the connection is dropped. `None`
-    /// (the default) preserves the historical behaviour: the read waits
-    /// indefinitely. A slow client holding a thread forever is the failure
-    /// this bounds.
+    /// its request body before the connection is dropped. The request head
+    /// is bounded by the dedicated header deadline ([`Self::header_timeout`],
+    /// S2/B2) instead. `None` (the default) preserves the historical
+    /// behaviour: the body read waits indefinitely. A slow client holding a
+    /// thread forever is the failure this bounds.
     pub read_timeout: Option<Duration>,
+    /// The dedicated inbound header deadline (S2/B2): how long a client may
+    /// take to send its request head before the proxy answers 408 and
+    /// closes. The head wait only — the body keeps [`Self::read_timeout`].
+    /// Default [`DEFAULT_HEADER_TIMEOUT`].
+    pub header_timeout: Duration,
     /// Maximum inbound request body the proxy accepts (S4/T4): beyond it a
     /// request is refused with 413. Default [`DEFAULT_MAX_BODY_BYTES`].
     pub max_body_bytes: usize,
@@ -784,6 +797,7 @@ impl Default for ServeConfig {
             port: 8082,
             max_connections: None,
             read_timeout: None,
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             log_tail_bytes: DEFAULT_LOG_TAIL_BYTES,
             stats_window: DEFAULT_STATS_WINDOW,
@@ -804,10 +818,11 @@ impl Default for ServeConfig {
 /// The pre-existing keys keep the layer's historical style: an out-of-range
 /// value is ignored and the default kept. The S4/T4 mechanics keys
 /// (`max_body_bytes`, `log_tail_bytes`, `stats_window`,
-/// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`) and
-/// the S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`)
-/// are stricter: a value that is set but invalid is refused with an error
-/// naming the key, never silently defaulted (audit #8 discipline).
+/// `default_completion_reserve`, `token_window_secs`, `token_poll_ms`), the
+/// S9/S10 admission keys (`token_wait_secs`, `max_inflight_body_bytes`) and
+/// the S2 header deadline (`header_timeout_secs`) are stricter: a value that
+/// is set but invalid is refused with an error naming the key, never
+/// silently defaulted (audit #8 discipline).
 fn decide_serve(env: Option<&Value>, file: Option<&Value>) -> Result<ServeConfig, String> {
     let mut serve = ServeConfig::default();
     if let Some(value) = file.and_then(|value| value.get("serve")) {
@@ -882,6 +897,11 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
     }
     if let Some(n) = value.get("max_inflight_body_bytes") {
         serve.max_inflight_body_bytes = positive_serve_u64(n, "max_inflight_body_bytes")? as usize;
+    }
+    // The S2 header deadline: the same discipline — set-but-invalid is
+    // refused, never defaulted.
+    if let Some(n) = value.get("header_timeout_secs") {
+        serve.header_timeout = Duration::from_secs(positive_serve_u64(n, "header_timeout_secs")?);
     }
     Ok(())
 }
@@ -2503,6 +2523,47 @@ mod tests {
                 .unwrap()
                 .max_inflight_body_bytes,
             524288,
+            "the env beats the file"
+        );
+    }
+
+    /// S2 (B2): `serve.header_timeout_secs` is set-but-invalid refused with
+    /// an error naming the key — never silently defaulted. The finite 60 s
+    /// default and the layering are pinned by
+    /// `the_header_deadline_layers_like_the_mechanics_keys`.
+    #[test]
+    fn the_header_deadline_is_refused_when_set_but_invalid() {
+        for bad in [json!(0), json!(-1), json!("soon"), json!(null)] {
+            let file = json!({"serve": {"header_timeout_secs": bad}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains("header_timeout_secs"), "{bad}: {err}");
+        }
+    }
+
+    /// S2 (B2): the inbound header deadline defaults finite — 60 s, mirroring
+    /// nan's response-header default — and layers env > file > defaults like
+    /// the rest of the mechanics keys.
+    #[test]
+    fn the_header_deadline_layers_like_the_mechanics_keys() {
+        let serve = decide_serve(None, None).unwrap();
+        assert_eq!(serve.header_timeout, DEFAULT_HEADER_TIMEOUT);
+        assert_eq!(
+            serve.header_timeout,
+            Duration::from_secs(60),
+            "the default is 60 s"
+        );
+        let file = json!({"serve": {"header_timeout_secs": 5}});
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().header_timeout,
+            Duration::from_secs(5)
+        );
+        let env = json!({"header_timeout_secs": 2});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file))
+                .unwrap()
+                .header_timeout,
+            Duration::from_secs(2),
             "the env beats the file"
         );
     }

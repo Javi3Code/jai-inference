@@ -1289,6 +1289,507 @@ fn serve_notices_a_client_disconnect_while_waiting_for_the_upstream() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// S2 (B2), ODD audit-backlog-impl T2: the dedicated inbound header
+/// deadline. The client trickles an INCOMPLETE request head — headers with
+/// no blank line yet — and then waits for the proxy's answer. Without a
+/// header deadline the proxy waits for the rest of the head forever (the
+/// historical `read_timeout` default is `None`); the proxy must answer 408
+/// within the configured deadline instead. The bounded read below turns a
+/// hanging proxy into a failure instead of a hang, and the client never
+/// completes its head before reading — any answer at all proves the proxy
+/// did not wait for the head.
+#[test]
+fn serve_bounds_the_inbound_header_wait() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-header-deadline-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    // The deadline under test: 2 s. The client's read timeout is the safety
+    // net — a proxy without the deadline hangs past it and the read fails.
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"header_timeout_secs": 2}"#.to_string(),
+        )],
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("the read timeout applies");
+    // The incomplete head: no blank line, so `read_request_head` keeps
+    // waiting for the rest of it. The client sends nothing more before
+    // reading the answer.
+    stream
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/json\r\nContent-Length: 2\r\n",
+        )
+        .expect("the partial head is sent");
+    let (status, _headers, body) = read_response(&stream);
+    assert_eq!(
+        status,
+        408,
+        "the header deadline answers 408 instead of hanging: {body}; \
+         proxy stderr: {:?}",
+        *proxy_stderr.lock().expect("stderr lock")
+    );
+    assert!(
+        body.contains("request head"),
+        "the refusal names the head wait: {body}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a timed-out head never reaches the upstream"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S2 (B2) scope pin: the header deadline bounds the head wait only — the
+/// body keeps the historical `read_timeout` bound (unset = unbounded). A
+/// client that sends a complete head and then takes longer than the header
+/// deadline to send its body is served, not interrupted.
+#[test]
+fn serve_does_not_bound_the_body_with_the_header_deadline() {
+    let (stub_port, requests, gate_tx) = start_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-header-body-scope-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    // The deadline under test: 2 s — the slow body below takes 3 s.
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"header_timeout_secs": 2}"#.to_string(),
+        )],
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("the read timeout applies");
+    let body = r#"{"model":"fake-small","messages":[{"role":"user","content":"hi"}]}"#;
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    // The body waits past the header deadline: the head is complete, so the
+    // deadline has fired its course and the body read is unbounded again.
+    std::thread::sleep(Duration::from_secs(3));
+    stream
+        .write_all(body.as_bytes())
+        .expect("the slow body is sent");
+    gate_tx.send(()).expect("the gate is signalled");
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status,
+        200,
+        "the slow body is served, not interrupted: {resp}; \
+         proxy stderr: {:?}",
+        *proxy_stderr.lock().expect("stderr lock")
+    );
+    let seen = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request reached the upstream");
+    assert!(seen.body.contains("fake-small"), "{}", seen.body);
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What the header-wait stub observed on its own connection after receiving
+/// the request and holding the response head (S4, ODD audit-backlog-impl
+/// T3).
+#[derive(Debug)]
+enum HeaderWaitObservation {
+    /// The proxy closed the upstream connection — the stub's read hit EOF
+    /// or a socket error: the client disconnect was noticed while the proxy
+    /// waited for the upstream's response head.
+    UpstreamClosed,
+    /// The bounded read timed out: the proxy never closed its end — the
+    /// disconnect was not noticed.
+    StillOpen,
+    /// Data appeared where none can come from: a framing fault.
+    UnexpectedData,
+}
+
+/// What the header-wait stub sent the test: the request arrival (the proxy
+/// forwarded it and is now waiting for the response head) and the stub's
+/// own connection observation.
+#[derive(Debug)]
+enum HeaderWaitEvent {
+    RequestSeen,
+    Observation(HeaderWaitObservation),
+}
+
+/// Starts the header-wait stub (S4, ODD audit-backlog-impl T3): a
+/// "header-wait-stream" body gets NO response head — the stub receives the
+/// request, announces it, holds, and then observes its own connection: when
+/// the proxy notices the client's disconnect it closes the upstream, and
+/// the read returns EOF (or an error). A bounded read timeout turns a proxy
+/// that never closes into a failure instead of a hang. Any other body gets
+/// a complete stream with a usage block — the same shape the disconnect
+/// stub streams — so the healthy follow-up request rides the same stub.
+fn start_header_wait_stub() -> (u16, Receiver<HeaderWaitEvent>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+    let port = listener.local_addr().expect("the stub port").port();
+    let (events_tx, events_rx) = channel::<HeaderWaitEvent>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let events_tx = events_tx.clone();
+            std::thread::spawn(move || {
+                serve_header_wait_connection(stream, &events_tx);
+            });
+        }
+    });
+    (port, events_rx)
+}
+
+fn serve_header_wait_connection(mut stream: TcpStream, events: &Sender<HeaderWaitEvent>) {
+    // Consume the request (head lines + the body by Content-Length) so the
+    // write side stays healthy, exactly like the disconnect stub does.
+    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+    let mut line = String::new();
+    let mut content_length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    let _ = reader.read_exact(&mut body);
+    let body_text = String::from_utf8_lossy(&body).to_string();
+
+    if body_text.contains("header-wait-stream") {
+        // The request arrived: the proxy is now waiting for the response
+        // head. Announce it, then hold — send nothing — and observe the
+        // connection: EOF or an error means the proxy closed it (the client
+        // disconnect was noticed while waiting for the head); the bounded
+        // timeout turns a proxy that never closes into a failure instead of
+        // a hang.
+        let _ = events.send(HeaderWaitEvent::RequestSeen);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let mut byte = [0u8; 1];
+        let observation = match stream.read(&mut byte) {
+            Ok(0) => HeaderWaitObservation::UpstreamClosed,
+            Ok(_) => HeaderWaitObservation::UnexpectedData,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                HeaderWaitObservation::StillOpen
+            }
+            Err(_) => HeaderWaitObservation::UpstreamClosed,
+        };
+        let _ = events.send(HeaderWaitEvent::Observation(observation));
+    } else {
+        // The healthy mode: a complete stream with the usage block, so the
+        // follow-up request only has to prove the lease was released.
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head);
+        let _ = write_chunk(
+            &mut stream,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+        );
+        let _ = write_chunk(
+            &mut stream,
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        );
+        let _ = write_chunk(&mut stream, b"data: [DONE]\n\n");
+        let _ = stream.write_all(b"0\r\n\r\n");
+        let _ = stream.flush();
+    }
+}
+
+/// Polls the proxy stderr until it carries a line containing `needle`. The
+/// disconnect error prints right after the proxy closes the upstream
+/// connection, so it can lag the stub's observation by instructions; the
+/// bounded poll turns that race into a deterministic observation. Failure
+/// happens only after the deadline, and reports what was observed.
+fn wait_for_stderr(stderr: &Mutex<Vec<String>>, needle: &str, timeout: Duration) {
+    let start = std::time::Instant::now();
+    let deadline = start + timeout;
+    while std::time::Instant::now() < deadline {
+        if stderr
+            .lock()
+            .expect("stderr lock")
+            .iter()
+            .any(|line| line.contains(needle))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "the proxy stderr never carried {needle:?} within {timeout:?} after {:?}; \
+         observed: {:?}",
+        start.elapsed(),
+        stderr.lock().expect("stderr lock")
+    );
+}
+
+/// Sends a complete chat request to the proxy and waits for the stub to
+/// announce it — the proxy has forwarded it and is now waiting for the
+/// upstream's response head. Returns the client stream, still open.
+fn send_request_and_wait_for_upstream_arrival(
+    proxy_port: u16,
+    events: &Receiver<HeaderWaitEvent>,
+    model: &str,
+) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    let body = format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#);
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    // The stub received the request: the disconnect must land inside the
+    // head wait, not before the request went upstream.
+    match events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the stub reports the request arrival")
+    {
+        HeaderWaitEvent::RequestSeen => {}
+        other => panic!("expected the request arrival, got {other:?}"),
+    }
+    stream
+}
+
+/// S4 (B4), ODD audit-backlog-impl T3: a client disconnect while the proxy
+/// waits for the UPSTREAM's response head. The client sends a complete
+/// request; the stub receives it and holds the head; the client then closes
+/// its socket. The proxy must cancel the upstream request — the stub
+/// observes its connection closed — and record the disconnect the way the
+/// existing IdleWatch path does: the named client-disconnect error on the
+/// proxy's stderr. The lease and the reservation are released: `/stats`
+/// `in_use` back to 0 and a healthy request passes right after it under
+/// `max_concurrent` 1, where a leaked lease would park it.
+#[test]
+fn serve_cancels_the_upstream_when_the_client_disconnects_while_waiting_for_response_headers() {
+    let (stub_port, events) = start_header_wait_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-head-disconnect-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    // One slot: the disconnected request must release it — a leaked lease
+    // would park the healthy follow-up instead of answering it.
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
+    );
+
+    // Phase 1: the client sends a complete request, then disconnects while
+    // the stub holds the response head.
+    let stream =
+        send_request_and_wait_for_upstream_arrival(proxy_port, &events, "header-wait-stream");
+    drop(stream);
+
+    // The proxy cancelled the upstream request: the stub observed its
+    // connection closed. A proxy that never notices the disconnect keeps the
+    // upstream open: the stub's bounded read times out and the observation
+    // fails the test instead of hanging it.
+    match events
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the stub reports its observation")
+    {
+        HeaderWaitEvent::Observation(HeaderWaitObservation::UpstreamClosed) => {}
+        other => panic!(
+            "the proxy did not cancel the upstream request eagerly: {other:?}; \
+             proxy stderr: {:?}",
+            *proxy_stderr.lock().expect("stderr lock")
+        ),
+    }
+
+    // The disconnect is recorded the way the existing IdleWatch path does:
+    // the named client-disconnect error on the proxy's stderr.
+    wait_for_stderr(
+        &proxy_stderr,
+        "client disconnected while waiting for the upstream",
+        Duration::from_secs(10),
+    );
+
+    // Phase 2: the lease and the reservation are released — /stats reports
+    // in_use 0, and the healthy follow-up passes right after it.
+    wait_for_in_use_zero(proxy_port, Duration::from_secs(10), &proxy_stderr);
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    let body = padded_chat_body(100);
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the healthy request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the healthy request body is sent");
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 200,
+        "a healthy request passes right after the disconnect"
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the healthy answer carries its usage"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S4 (B4) half-close pin: a client that half-closes its socket (FIN on the
+/// write side, read side kept open) after sending a complete request is
+/// treated as a disconnect while the proxy waits for the upstream's response
+/// head — the current, pinned behaviour. The proxy cancels the upstream
+/// request and records the disconnect exactly like the full-disconnect case.
+/// Only change this if the behaviour is shown clearly wrong.
+#[test]
+fn serve_treats_a_half_close_as_a_disconnect_while_waiting_for_response_headers() {
+    let (stub_port, events) = start_header_wait_stub();
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-head-half-close-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
+    );
+
+    // The client sends a complete request, then half-closes: FIN on the
+    // write side, the read side stays open. The current behaviour treats it
+    // as a disconnect — the probe's `peek` sees the FIN with nothing
+    // buffered.
+    let stream =
+        send_request_and_wait_for_upstream_arrival(proxy_port, &events, "header-wait-stream");
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the half-close applies");
+
+    // The proxy cancelled the upstream request: the stub observed its
+    // connection closed, exactly like the full-disconnect case.
+    match events
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the stub reports its observation")
+    {
+        HeaderWaitEvent::Observation(HeaderWaitObservation::UpstreamClosed) => {}
+        other => panic!(
+            "the half-close was not treated as a disconnect: {other:?}; \
+             proxy stderr: {:?}",
+            *proxy_stderr.lock().expect("stderr lock")
+        ),
+    }
+    wait_for_stderr(
+        &proxy_stderr,
+        "client disconnected while waiting for the upstream",
+        Duration::from_secs(10),
+    );
+
+    // The lease is released: the healthy follow-up passes right after it.
+    wait_for_in_use_zero(proxy_port, Duration::from_secs(10), &proxy_stderr);
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    let body = padded_chat_body(100);
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the healthy request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the healthy request body is sent");
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 200,
+        "a healthy request passes right after the half-close"
+    );
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the healthy answer carries its usage"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn serve_routes_end_to_end() {
     let (stub_port, requests, gate_tx) = start_stub();
