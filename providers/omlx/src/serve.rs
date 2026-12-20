@@ -958,12 +958,8 @@ fn route(
             );
             let mut extra = backpressure_headers(wait_time_ms, stats);
             extra.extend(rate_limit_headers(limiter));
-            let _ = write_json_headers(
-                client,
-                502,
-                &json!({"error": {"message": message}}),
-                &extra,
-            );
+            let _ =
+                write_json_headers(client, 502, &json!({"error": {"message": message}}), &extra);
             return Err(message);
         }
     }
@@ -5682,13 +5678,7 @@ mod tests {
     /// (CR/LF, NUL, control characters, DEL) are pinned here.
     #[test]
     fn the_idempotency_key_validity_rule_is_deterministic() {
-        for value in [
-            "a",
-            "!",
-            "~",
-            &"k".repeat(255),
-            "abc-123.456_XYZ",
-        ] {
+        for value in ["a", "!", "~", &"k".repeat(255), "abc-123.456_XYZ"] {
             assert!(valid_idempotency_key(value), "{value:?} must be valid");
         }
         for value in [
