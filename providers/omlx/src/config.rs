@@ -979,9 +979,9 @@ fn apply_serve_retry(retry: &mut ServeRetryConfig, value: &Value) -> Result<(), 
             .ok_or_else(|| refuse_serve_key("retry.enabled", enabled, "a boolean"))?;
     }
     if let Some(max) = object.get("max_retries") {
-        retry.max_retries = max.as_u64().ok_or_else(|| {
-            refuse_serve_key("retry.max_retries", max, "a non-negative integer")
-        })?;
+        retry.max_retries = max
+            .as_u64()
+            .ok_or_else(|| refuse_serve_key("retry.max_retries", max, "a non-negative integer"))?;
     }
     if let Some(cap) = object.get("retry_after_cap_secs") {
         retry.retry_after_cap =
@@ -992,8 +992,7 @@ fn apply_serve_retry(retry: &mut ServeRetryConfig, value: &Value) -> Result<(), 
             Duration::from_millis(positive_serve_u64(base, "retry.backoff_base_ms")?);
     }
     if let Some(max) = object.get("backoff_max_ms") {
-        retry.backoff_max =
-            Duration::from_millis(positive_serve_u64(max, "retry.backoff_max_ms")?);
+        retry.backoff_max = Duration::from_millis(positive_serve_u64(max, "retry.backoff_max_ms")?);
     }
     Ok(())
 }
@@ -2641,7 +2640,10 @@ mod tests {
         let serve = decide_serve(None, Some(&file)).unwrap();
         assert_eq!(serve.retry.max_retries, 5);
         assert_eq!(serve.retry.backoff_base, Duration::from_millis(100));
-        assert!(serve.retry.enabled, "the untouched keys keep their defaults");
+        assert!(
+            serve.retry.enabled,
+            "the untouched keys keep their defaults"
+        );
         // Environment wins per field; the nested `serve` shape works too.
         let env = json!({"serve": {"retry": {"max_retries": 0}}});
         let serve = decide_serve(Some(&env), Some(&file)).unwrap();
@@ -2662,7 +2664,10 @@ mod tests {
             (json!({"enabled": "yes"}), "retry.enabled"),
             (json!({"max_retries": -1}), "retry.max_retries"),
             (json!({"max_retries": "many"}), "retry.max_retries"),
-            (json!({"retry_after_cap_secs": 0}), "retry.retry_after_cap_secs"),
+            (
+                json!({"retry_after_cap_secs": 0}),
+                "retry.retry_after_cap_secs",
+            ),
             (json!({"backoff_base_ms": 0}), "retry.backoff_base_ms"),
             (json!({"backoff_max_ms": null}), "retry.backoff_max_ms"),
         ] {
@@ -2680,7 +2685,10 @@ mod tests {
         assert!(err.contains("retry.enabled"), "{err}");
         // `max_retries: 0` is the valid explicit disable.
         let file = json!({"serve": {"retry": {"max_retries": 0}}});
-        assert_eq!(decide_serve(None, Some(&file)).unwrap().retry.max_retries, 0);
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().retry.max_retries,
+            0
+        );
     }
 
     /// S2 (B2): `serve.header_timeout_secs` is set-but-invalid refused with

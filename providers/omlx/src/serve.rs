@@ -828,8 +828,7 @@ fn route(
                     stats.error();
                     let mut headers = backpressure_headers(wait_time_ms, stats);
                     headers.extend(rate_limit_headers(limiter));
-                    let message =
-                        "the retry could not be re-acquired under the gates".to_string();
+                    let message = "the retry could not be re-acquired under the gates".to_string();
                     let _ = write_json_headers(
                         client,
                         502,
@@ -945,7 +944,8 @@ fn route(
                 stats.error();
                 let mut extra = backpressure_headers(wait_time_ms, stats);
                 extra.extend(rate_limit_headers(limiter));
-                let _ = write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
+                let _ =
+                    write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
                 return Err(format!("upstream request failed: {err}"));
             }
         }
@@ -957,10 +957,7 @@ fn route(
     // delivered), and the counter records the exhaustion. Reaching the
     // break with a retryable status means the budget is spent: the attempts
     // below the bound already continued.
-    if retry.enabled
-        && retry.max_retries > 0
-        && retryable_upstream_status(upstream.head.status)
-    {
+    if retry.enabled && retry.max_retries > 0 && retryable_upstream_status(upstream.head.status) {
         stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
     }
     let _lease = lease;
@@ -3896,10 +3893,7 @@ fn drain_announced_body(reader: &mut BufReader<TcpStream>, head: &http::RequestH
     }
     // Short read slices so the deadline is honored even when the client never
     // sends the announced body; the slice never exceeds what is left to drain.
-    reader
-        .get_mut()
-        .set_read_timeout(Some(DRAIN_POLL))
-        .ok();
+    reader.get_mut().set_read_timeout(Some(DRAIN_POLL)).ok();
     let mut remaining = announced.min(DRAIN_CAP);
     let deadline = Instant::now() + DRAIN_DEADLINE;
     let mut sink = [0u8; 8192];
@@ -3909,7 +3903,7 @@ fn drain_announced_body(reader: &mut BufReader<TcpStream>, head: &http::RequestH
         }
         let take = remaining.min(sink.len());
         match reader.read(&mut sink[..take]) {
-            Ok(0) => break, // EOF: the client closed; nothing left to drain.
+            Ok(0) => break,          // EOF: the client closed; nothing left to drain.
             Ok(n) => remaining -= n, // n <= take <= remaining: no underflow.
             // The poll slice expired with no data: re-check the deadline.
             Err(err)
@@ -5681,10 +5675,7 @@ mod tests {
             "reading response head: malformed response head",
             "reading response head: response head too large",
         ] {
-            assert!(
-                !retry_transport_failure(err),
-                "single-attempt: {err}"
-            );
+            assert!(!retry_transport_failure(err), "single-attempt: {err}");
         }
     }
 
@@ -5701,7 +5692,10 @@ mod tests {
             let bound = base
                 .saturating_mul(2u32.pow((attempt - 1).min(16) as u32))
                 .min(max);
-            assert!(wait <= bound, "attempt {attempt} waited {wait:?} > {bound:?}");
+            assert!(
+                wait <= bound,
+                "attempt {attempt} waited {wait:?} > {bound:?}"
+            );
         }
     }
 
@@ -5715,7 +5709,10 @@ mod tests {
             status: 503,
             headers: vec![("retry-after".to_string(), value.to_string())],
         };
-        assert_eq!(retry_after_wait(&head("1"), cap), Some(Duration::from_secs(1)));
+        assert_eq!(
+            retry_after_wait(&head("1"), cap),
+            Some(Duration::from_secs(1))
+        );
         assert_eq!(
             retry_after_wait(&head("-5"), cap),
             Some(Duration::ZERO),

@@ -2164,17 +2164,26 @@ fn serve_retry_connection(
         } else {
             RetryStubAction::Interrupted
         }
-    } else if let Some(status) = model.strip_prefix("flaky-").and_then(|rest| rest.parse::<u16>().ok()) {
+    } else if let Some(status) = model
+        .strip_prefix("flaky-")
+        .and_then(|rest| rest.parse::<u16>().ok())
+    {
         if attempt == 1 {
             RetryStubAction::Status(status, None)
         } else {
             RetryStubAction::Streamed
         }
-    } else if let Some(status) = model.strip_prefix("fixed-").and_then(|rest| rest.parse::<u16>().ok()) {
+    } else if let Some(status) = model
+        .strip_prefix("fixed-")
+        .and_then(|rest| rest.parse::<u16>().ok())
+    {
         RetryStubAction::Status(status, None)
     } else if model == "always-502" {
         RetryStubAction::Status(502, None)
-    } else if let Some(secs) = model.strip_prefix("retry-after-").and_then(|rest| rest.parse::<u64>().ok()) {
+    } else if let Some(secs) = model
+        .strip_prefix("retry-after-")
+        .and_then(|rest| rest.parse::<u64>().ok())
+    {
         if attempt == 1 {
             RetryStubAction::Status(503, Some(secs))
         } else {
@@ -2364,7 +2373,11 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
             .filter(|event| event.model == model)
             .map(|event| event.attempt)
             .collect();
-        assert_eq!(attempts, vec![1, 2], "the {status} model retried once: {seen:?}");
+        assert_eq!(
+            attempts,
+            vec![1, 2],
+            "the {status} model retried once: {seen:?}"
+        );
     }
     for status in [501u16, 505] {
         let model = format!("fixed-{status}");
@@ -2373,7 +2386,11 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
             .filter(|event| event.model == model)
             .map(|event| event.attempt)
             .collect();
-        assert_eq!(attempts, vec![1], "the {status} model was never retried: {seen:?}");
+        assert_eq!(
+            attempts,
+            vec![1],
+            "the {status} model was never retried: {seen:?}"
+        );
     }
 
     // The counters: three retry decisions fired (one per retryable status),
@@ -2410,10 +2427,17 @@ fn serve_retries_a_transport_failure() {
         status, 200,
         "the dead attempt is retried and the next answer reaches the client: {resp}"
     );
-    assert!(resp.contains("prompt_tokens"), "the retried answer carries usage");
+    assert!(
+        resp.contains("prompt_tokens"),
+        "the retried answer carries usage"
+    );
 
     let seen: Vec<RetryStubEvent> = events.try_recv().into_iter().collect();
-    assert_eq!(seen.len(), 1, "the first attempt reached the stub: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "the first attempt reached the stub: {seen:?}"
+    );
     assert_eq!(seen[0].action, RetryStubAction::TransportFailure);
     // The second attempt: the stub streams it (the event follows).
     let second = events
@@ -2510,7 +2534,10 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
     );
     let (status, _headers, resp, elapsed) =
         post_chat_timed(proxy_port, &chat_body("retry-after-5"));
-    assert_eq!(status, 200, "the capped retry still reaches the client: {resp}");
+    assert_eq!(
+        status, 200,
+        "the capped retry still reaches the client: {resp}"
+    );
     assert!(
         elapsed < Duration::from_secs(3),
         "the Retry-After: 5 was capped at the configured 1 s, not honoured: {elapsed:?}"
@@ -2778,8 +2805,7 @@ fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     let home = temp_home("retry-budget-spent");
     let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
 
-    let (status, _headers, resp, _elapsed) =
-        post_chat_timed(proxy_port, &chat_body("always-502"));
+    let (status, _headers, resp, _elapsed) = post_chat_timed(proxy_port, &chat_body("always-502"));
     assert_eq!(
         status, 502,
         "the spent budget answers the last upstream response: {resp}"
@@ -2899,10 +2925,7 @@ fn serve_delivers_a_well_formed_413_when_the_oversized_body_is_sent() {
     let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
         stub_port,
         &home,
-        &[(
-            "OMLX_SERVE_JSON",
-            r#"{"max_body_bytes": 100}"#.to_string(),
-        )],
+        &[("OMLX_SERVE_JSON", r#"{"max_body_bytes": 100}"#.to_string())],
     );
 
     // A 200-byte body — beyond the 100-byte cap — is refused 413 before it
@@ -2987,7 +3010,10 @@ Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n",
     let (status, _headers, resp) = read_response(&stream);
     let elapsed = start.elapsed();
 
-    assert_eq!(status, 503, "the budget refusal delivers its body: {resp:?}");
+    assert_eq!(
+        status, 503,
+        "the budget refusal delivers its body: {resp:?}"
+    );
     assert!(
         resp.contains("in-flight body budget"),
         "the refusal names the budget: {resp}"
