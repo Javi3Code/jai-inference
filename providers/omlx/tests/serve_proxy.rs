@@ -203,12 +203,78 @@ fn free_port() -> u16 {
 /// failure reports on the first attempt.
 const STARTUP_ATTEMPTS: usize = 5;
 
+/// The reaping guard for a proxy child (ODD test-reap-proxy-servers T1,
+/// S1/S2): the harness used to hand the live `Child` to every test and rely
+/// on each test's own teardown to kill + wait it — a contract honored only on
+/// the happy path, so a panicking or early-returning test leaked its child
+/// (42 leaked `target/debug/omlx-client serve` fixtures were observed on the
+/// host). The guard owns the child and reaps it unconditionally: its `Drop`
+/// kills and waits the child unless the test reaped it explicitly with
+/// [`ProxyGuard::reap`], so a child is reaped even when its test never
+/// reaches a teardown.
+struct ProxyGuard {
+    child: Child,
+    port: u16,
+    stderr: Arc<Mutex<Vec<String>>>,
+    reaped: bool,
+}
+
+impl ProxyGuard {
+    fn new(child: Child, port: u16, stderr: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            child,
+            port,
+            stderr,
+            reaped: false,
+        }
+    }
+
+    /// The port the proxy is listening on.
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The collected stderr lines, shared with the harness's collector thread.
+    fn stderr(&self) -> &Arc<Mutex<Vec<String>>> {
+        &self.stderr
+    }
+
+    /// The proxy child's process id (for failure messages).
+    fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Explicitly reaps the child (kill + wait) and marks the guard reaped so
+    /// the `Drop` is a no-op. Idempotent: a second call does nothing. The
+    /// tests' teardowns call this in place of their own kill + wait.
+    fn reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ProxyGuard {
+    fn drop(&mut self) {
+        // Unconditional reaping: kill + wait the child unless the test reaped
+        // it explicitly with `reap`, so a panicking or early-returning test
+        // cannot leak the proxy child.
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// Starts the real `serve` binary against the stub, fully isolated: an
 /// emptied environment, a temp HOME, and the stub as the configured upstream
 /// with the proxy's own API key. The startup line on stderr is the readiness
 /// barrier — it prints once the listener is bound, so no sleep is needed.
 /// The stderr stream keeps being collected afterwards for failure messages.
-fn start_proxy(stub_port: u16, home: &std::path::Path) -> (Child, u16, Arc<Mutex<Vec<String>>>) {
+fn start_proxy(stub_port: u16, home: &std::path::Path) -> ProxyGuard {
     start_proxy_with_env(stub_port, home, &[])
 }
 
@@ -216,15 +282,17 @@ fn start_proxy(stub_port: u16, home: &std::path::Path) -> (Child, u16, Arc<Mutex
 /// later `env` wins over the defaults): the S9/S10 tests need different
 /// limits or a `serve` object. The readiness barrier and the stderr
 /// collector are the same code path as `start_proxy`.
-// The harness returns the live child on purpose: every test owns the proxy's
-// lifecycle and reaps it (kill + wait) in its own teardown, so waiting here
-// would break the harness.
-#[allow(clippy::zombie_processes)]
+// The child is reaped unconditionally by the `ProxyGuard` this harness
+// returns: its `Drop` kills + waits the child unless the test reaped it
+// explicitly, so a panicking or early-returning test can no longer leak it
+// (the old contract — every test reaps its own child in its teardown — was
+// honored only on the happy path). The child must outlive this function, so
+// waiting here instead would break the harness.
 fn start_proxy_with_env(
     stub_port: u16,
     home: &std::path::Path,
     extra_env: &[(&str, String)],
-) -> (Child, u16, Arc<Mutex<Vec<String>>>) {
+) -> ProxyGuard {
     for attempt in 1..=STARTUP_ATTEMPTS {
         let proxy_port = free_port();
         let mut command = Command::new(BIN);
@@ -272,7 +340,7 @@ fn start_proxy_with_env(
                     collector.lock().expect("stderr lock").push(line);
                 }
             });
-            return (child, proxy_port, collected);
+            return ProxyGuard::new(child, proxy_port, collected);
         }
         let observed = collector.lock().expect("stderr lock").clone();
         // The lost port race: the child died on a bind failure because a
@@ -283,14 +351,54 @@ fn start_proxy_with_env(
                 .iter()
                 .any(|line| line.contains("cannot listen on"))
         {
+            // The child died on the bind failure: reap it before probing a
+            // fresh port, so the retry cannot leave a zombie behind.
+            let _ = child.wait();
             continue;
         }
+        // The proxy never announced itself: it may be hung or dead. Reap it
+        // before panicking, so the startup failure cannot leak the child.
+        let _ = child.kill();
+        let _ = child.wait();
         panic!(
             "the proxy never announced itself; stderr so far: {:?}",
             observed
         );
     }
     unreachable!("every attempt returns or panics")
+}
+
+/// The reaping guarantee (ODD test-reap-proxy-servers T1, S1/S2): a proxy
+/// child is reaped even when its test never reaches an explicit teardown —
+/// a panicking or early-returning test drops the guard, and the guard's
+/// `Drop` kills and waits the child. This test pins the guarantee directly:
+/// the guard is dropped WITHOUT an explicit reap, and the child must be dead
+/// — its port stops answering. Before the guard, the harness returned the
+/// live child and a test that never reached its teardown leaked it (the 42
+/// leaked `target/debug/omlx-client serve` fixtures).
+#[test]
+fn serve_reaps_the_proxy_child_when_the_guard_is_dropped_without_a_reap() {
+    let (stub_port, _requests, _gate_tx) = start_stub();
+    let home = temp_home("reap-guard");
+    let proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let pid = proxy.child_pid();
+
+    // The proxy is alive: its port answers.
+    TcpStream::connect(("127.0.0.1", proxy_port)).expect("the live proxy accepts");
+
+    // Drop WITHOUT an explicit reap: from here the guard's `Drop` owns the
+    // reaping — that is the guarantee under test.
+    drop(proxy);
+
+    // The child is dead: the port stops answering. The kill + wait is
+    // synchronous inside `Drop`, so a single connect attempt decides it — a
+    // child the guard failed to reap would still accept.
+    assert!(
+        TcpStream::connect(("127.0.0.1", proxy_port)).is_err(),
+        "the guard reaped the child (pid {pid}) on drop: its port stopped answering"
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Reads a whole response (close-delimited) into status, headers and body.
@@ -370,7 +478,9 @@ fn serve_forwards_qwen4_requests_byte_for_byte_without_a_context_cap() {
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // Phase 1: a qwen4 request whose prompt is past the old 300k cap
     // (~1.3M chars ≈ 325k tokens) and carries an explicit max_tokens. The old
@@ -412,8 +522,7 @@ fn serve_forwards_qwen4_requests_byte_for_byte_without_a_context_cap() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -517,11 +626,13 @@ fn serve_bounds_the_parked_waiter_queue_by_default() {
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // The test holds the only slot: a gated stream whose client reads the
     // head and keeps the connection open for the whole probe phase (the
@@ -576,8 +687,7 @@ fn serve_bounds_the_parked_waiter_queue_by_default() {
     drop(holder);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -660,7 +770,7 @@ fn serve_refuses_bodies_beyond_the_inflight_budget() {
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -668,6 +778,8 @@ fn serve_refuses_bodies_beyond_the_inflight_budget() {
             r#"{"max_inflight_body_bytes": 300}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // Phase 1: a 400-byte body — beyond the whole 300-byte budget — is
     // refused 503 before it is read, and never reaches the upstream.
@@ -725,8 +837,7 @@ fn serve_refuses_bodies_beyond_the_inflight_budget() {
     drop(stream_a);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -810,11 +921,13 @@ fn serve_bounds_client_writes_and_logs_interrupted_streams() {
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // One slot: a lease leaked by the interrupted request would park the
     // healthy phase-2 request instead of answering it.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
     // The durable default request log (S2b): HOME is the temp home.
     let log_path = home.join(".omlx").join("omlx-requests.jsonl");
 
@@ -953,8 +1066,7 @@ fn serve_bounds_client_writes_and_logs_interrupted_streams() {
     assert!(requests.try_recv().is_err(), "no further upstream request");
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1133,11 +1245,13 @@ fn serve_notices_a_client_disconnect_while_waiting_for_the_upstream() {
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // One slot: the disconnected request must release it — a leaked lease
     // would park the healthy follow-up instead of answering it.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
     // The durable default request log (S2b): HOME is the temp home.
     let log_path = home.join(".omlx").join("omlx-requests.jsonl");
 
@@ -1295,8 +1409,7 @@ fn serve_notices_a_client_disconnect_while_waiting_for_the_upstream() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1323,7 +1436,7 @@ fn serve_bounds_the_inbound_header_wait() {
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // The deadline under test: 2 s. The client's read timeout is the safety
     // net — a proxy without the deadline hangs past it and the read fails.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -1331,6 +1444,8 @@ fn serve_bounds_the_inbound_header_wait() {
             r#"{"header_timeout_secs": 2}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     stream
@@ -1364,8 +1479,7 @@ fn serve_bounds_the_inbound_header_wait() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1386,7 +1500,7 @@ fn serve_does_not_bound_the_body_with_the_header_deadline() {
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // The deadline under test: 2 s — the slow body below takes 3 s.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -1394,6 +1508,8 @@ fn serve_does_not_bound_the_body_with_the_header_deadline() {
             r#"{"header_timeout_secs": 2}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     stream
@@ -1432,8 +1548,7 @@ fn serve_does_not_bound_the_body_with_the_header_deadline() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1445,7 +1560,9 @@ fn serve_does_not_bound_the_body_with_the_header_deadline() {
 fn serve_serves_a_prompt_body_under_the_default_body_deadline() {
     let (stub_port, requests, gate_tx) = start_stub();
     let home = temp_home("body-deadline-prompt");
-    let (mut child, proxy_port, proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
     gate_tx.send(()).expect("the gate is signalled");
     let (status, _headers, resp) = post_chat(proxy_port, &chat_body("fake-small"));
     assert_eq!(
@@ -1465,8 +1582,7 @@ fn serve_serves_a_prompt_body_under_the_default_body_deadline() {
     assert!(seen.body.contains("fake-small"), "{}", seen.body);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1483,11 +1599,13 @@ fn serve_sheds_a_client_that_stalls_mid_body() {
     let home = temp_home("body-deadline-stall");
     // The bound under test: 1 s. The header deadline stays at its 60 s
     // default — the head below is complete, so only the body bound bites.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_SERVE_JSON", r#"{"read_timeout_secs": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     // The safety net: a proxy that never sheds hangs past it and the read
@@ -1543,8 +1661,7 @@ fn serve_sheds_a_client_that_stalls_mid_body() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1556,7 +1673,7 @@ fn serve_sheds_a_client_that_stalls_mid_body() {
 fn serve_header_deadline_still_answers_408_with_a_body_bound_set() {
     let (stub_port, requests, _gate_tx) = start_stub();
     let home = temp_home("body-deadline-header-scope");
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -1564,6 +1681,8 @@ fn serve_header_deadline_still_answers_408_with_a_body_bound_set() {
             r#"{"header_timeout_secs": 2, "read_timeout_secs": 1}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     stream
@@ -1597,8 +1716,7 @@ fn serve_header_deadline_still_answers_408_with_a_body_bound_set() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1802,11 +1920,13 @@ fn serve_cancels_the_upstream_when_the_client_disconnects_while_waiting_for_resp
     std::fs::create_dir_all(&home).expect("the temp home is created");
     // One slot: the disconnected request must release it — a leaked lease
     // would park the healthy follow-up instead of answering it.
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     // Phase 1: the client sends a complete request, then disconnects while
     // the stub holds the response head.
@@ -1871,8 +1991,7 @@ fn serve_cancels_the_upstream_when_the_client_disconnects_while_waiting_for_resp
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1894,11 +2013,13 @@ fn serve_treats_a_half_close_as_a_disconnect_while_waiting_for_response_headers(
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     // The client sends a complete request, then half-closes: FIN on the
     // write side, the read side stays open. The current behaviour treats it
@@ -1961,8 +2082,7 @@ fn serve_treats_a_half_close_as_a_disconnect_while_waiting_for_response_headers(
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1978,7 +2098,9 @@ fn serve_routes_end_to_end() {
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&home).expect("the temp home is created");
-    let (mut child, proxy_port, proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     // Phase 1: the local routes answer without ever reaching the upstream.
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
@@ -2188,8 +2310,7 @@ fn serve_routes_end_to_end() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2493,7 +2614,9 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-5xx");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // The retryable statuses: 502, 503, 504 — each retried once, the second
     // attempt answers, the client gets 200.
@@ -2580,8 +2703,7 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2592,7 +2714,9 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
 fn serve_retries_a_transport_failure() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-transport");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
         proxy_port,
@@ -2628,8 +2752,7 @@ fn serve_retries_a_transport_failure() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2642,7 +2765,9 @@ fn serve_retries_a_transport_failure() {
 fn serve_never_retries_after_the_first_upstream_byte() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-after-first-byte");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
         proxy_port,
@@ -2673,8 +2798,7 @@ fn serve_never_retries_after_the_first_upstream_byte() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2688,7 +2812,9 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
     // Phase 1: honoured.
     let (stub_port, _events) = start_retry_stub();
     let home = temp_home("retry-after-honoured");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
     let (status, _headers, resp, elapsed) = post_chat_timed_with_headers(
         proxy_port,
         &chat_body("retry-after-1"),
@@ -2699,14 +2825,13 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
         elapsed >= Duration::from_millis(700),
         "the Retry-After: 1 wait was honoured, not the 250 ms backoff: {elapsed:?}"
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 
     // Phase 2: capped.
     let (stub_port, _events) = start_retry_stub();
     let home = temp_home("retry-after-capped");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -2714,6 +2839,8 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
             r#"{"retry": {"retry_after_cap_secs": 1}}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
     let (status, _headers, resp, elapsed) = post_chat_timed_with_headers(
         proxy_port,
         &chat_body("retry-after-5"),
@@ -2727,8 +2854,7 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
         elapsed < Duration::from_secs(3),
         "the Retry-After: 5 was capped at the configured 1 s, not honoured: {elapsed:?}"
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2743,7 +2869,7 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
 fn serve_releases_the_lease_during_the_backoff_wait() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-lease-release");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -2751,6 +2877,8 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
             r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // The retrying request, on its own thread: 503 + Retry-After: 2, then
     // the re-acquired second attempt.
@@ -2788,8 +2916,7 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
     assert_eq!(status, 200, "the re-acquired attempt answered: {resp}");
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2803,7 +2930,7 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
 fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-reacquire-failed");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -2811,6 +2938,8 @@ fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
             r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // The retrying request: 503 + Retry-After: 2 on the first attempt.
     let (b_tx, b_rx) = channel::<(u16, String)>();
@@ -2879,8 +3008,7 @@ fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
     drop(holder);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2923,11 +3051,13 @@ fn wait_for_stats_counter(
 fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-disconnect-abort");
-    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let proxy_stderr = proxy.stderr().clone();
 
     // The client sends the whole request and stays connected while the
     // first attempt goes upstream.
@@ -2984,8 +3114,7 @@ fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -2997,7 +3126,9 @@ fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
 fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-budget-spent");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
         proxy_port,
@@ -3032,8 +3163,7 @@ fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3057,7 +3187,9 @@ const TEST_IDEMPOTENCY_KEY: &str = "test-idempotency-key-001";
 fn serve_stays_single_attempt_without_an_idempotency_key() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-gate-no-key");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed(proxy_port, &chat_body("flaky-503"));
     assert_eq!(
@@ -3092,8 +3224,7 @@ fn serve_stays_single_attempt_without_an_idempotency_key() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3105,7 +3236,9 @@ fn serve_stays_single_attempt_without_an_idempotency_key() {
 fn serve_retries_with_a_valid_idempotency_key() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-gate-valid-key");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
         proxy_port,
@@ -3139,8 +3272,7 @@ fn serve_retries_with_a_valid_idempotency_key() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3152,7 +3284,9 @@ fn serve_retries_with_a_valid_idempotency_key() {
 fn serve_forwards_the_idempotency_key_byte_for_byte() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-gate-forward");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
         proxy_port,
@@ -3172,8 +3306,7 @@ fn serve_forwards_the_idempotency_key_byte_for_byte() {
     );
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3192,7 +3325,9 @@ fn serve_stays_single_attempt_with_an_invalid_idempotency_key() {
     ] {
         let (stub_port, events) = start_retry_stub();
         let home = temp_home(&format!("retry-gate-invalid-{tag}"));
-        let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+        let mut proxy = start_proxy(stub_port, &home);
+        let proxy_port = proxy.port();
+        let _proxy_stderr = proxy.stderr().clone();
 
         let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
             proxy_port,
@@ -3215,8 +3350,7 @@ fn serve_stays_single_attempt_with_an_invalid_idempotency_key() {
         assert_eq!(attempts, 1, "the {tag} key is a single attempt");
 
         // Teardown: the test owns the child and its own temp directory.
-        let _ = child.kill();
-        let _ = child.wait();
+        proxy.reap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }
@@ -3243,7 +3377,7 @@ fn serve_stays_single_attempt_with_an_invalid_idempotency_key() {
 fn serve_delivers_a_well_formed_refusal_when_the_budget_refuses_an_unread_body() {
     let (stub_port, requests, _gate_tx) = start_stub();
     let home = temp_home("refusal-drain-budget");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -3251,6 +3385,8 @@ fn serve_delivers_a_well_formed_refusal_when_the_budget_refuses_an_unread_body()
             r#"{"max_inflight_body_bytes": 300}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // A 400-byte body — beyond the whole 300-byte budget — is refused 503
     // before it is read. The client sends it, then waits past the RST
@@ -3291,8 +3427,7 @@ fn serve_delivers_a_well_formed_refusal_when_the_budget_refuses_an_unread_body()
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3304,11 +3439,13 @@ fn serve_delivers_a_well_formed_refusal_when_the_budget_refuses_an_unread_body()
 fn serve_delivers_a_well_formed_413_when_the_oversized_body_is_sent() {
     let (stub_port, requests, _gate_tx) = start_stub();
     let home = temp_home("refusal-drain-413");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[("OMLX_SERVE_JSON", r#"{"max_body_bytes": 100}"#.to_string())],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     // A 200-byte body — beyond the 100-byte cap — is refused 413 before it
     // is read. The client sends it, waits past the RST window, then reads.
@@ -3347,8 +3484,7 @@ fn serve_delivers_a_well_formed_413_when_the_oversized_body_is_sent() {
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3364,7 +3500,7 @@ fn serve_delivers_a_well_formed_413_when_the_oversized_body_is_sent() {
 fn serve_drains_the_announced_body_before_closing_a_refusal() {
     let (stub_port, requests, _gate_tx) = start_stub();
     let home = temp_home("refusal-drain-wait");
-    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+    let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
         &[(
@@ -3372,6 +3508,8 @@ fn serve_drains_the_announced_body_before_closing_a_refusal() {
             r#"{"max_inflight_body_bytes": 300}"#.to_string(),
         )],
     );
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
     stream
@@ -3415,7 +3553,6 @@ Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n",
     drop(stream);
 
     // Teardown: the test owns the child and its own temp directory.
-    let _ = child.kill();
-    let _ = child.wait();
+    proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
