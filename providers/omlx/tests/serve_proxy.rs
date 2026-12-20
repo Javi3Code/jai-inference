@@ -216,6 +216,10 @@ fn start_proxy(stub_port: u16, home: &std::path::Path) -> (Child, u16, Arc<Mutex
 /// later `env` wins over the defaults): the S9/S10 tests need different
 /// limits or a `serve` object. The readiness barrier and the stderr
 /// collector are the same code path as `start_proxy`.
+// The harness returns the live child on purpose: every test owns the proxy's
+// lifecycle and reaps it (kill + wait) in its own teardown, so waiting here
+// would break the harness.
+#[allow(clippy::zombie_processes)]
 fn start_proxy_with_env(
     stub_port: u16,
     home: &std::path::Path,
