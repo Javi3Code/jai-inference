@@ -12,6 +12,7 @@ jobs:
     name: Fast gate (scripts/check.sh)
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup
       - name: Fast gate
         run: scripts/check.sh
@@ -22,6 +23,7 @@ jobs:
     env:
       JAI_ALLOW_HEAVY_CHECKS: "1"
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup
       # scripts/check.sh itself caps every Rust test invocation at two
       # threads (RAYON_NUM_THREADS=2, TOKIO_WORKER_THREADS=2,
@@ -33,6 +35,7 @@ jobs:
     name: Dependency and vulnerability analysis
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup
       - name: cargo audit (Rust workspace)
         run: |
