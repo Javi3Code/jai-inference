@@ -61,7 +61,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -636,6 +636,11 @@ fn route(
         Ok(Some((bytes, guard))) => (Some(bytes), guard),
         Ok(None) => (None, None),
         Err(failure) => {
+            // S5: the refusal closes with the announced body unread — drain
+            // it (bounded) first so the close is a clean FIN and the client
+            // receives this well-formed refusal instead of an RST-truncated
+            // empty one.
+            drain_announced_body(&mut reader, &head);
             let _ = write_json_headers(
                 client,
                 failure.0,
@@ -780,54 +785,185 @@ fn route(
             .unwrap_or(0),
         reservation_estimate,
     );
-    let _lease = match acquire_lease(limiter) {
-        Ok(lease) => lease,
-        Err(refusal) => {
-            let wait_time_ms = admission_start.elapsed().as_millis() as u64;
-            stats.error();
-            let mut headers = backpressure_headers(wait_time_ms, stats);
-            // A shed (Overloaded) carries the Retry-After hint so the
-            // client backs off instead of hammering a full queue (S9).
-            if let Some(secs) = refusal.retry_after {
-                headers.push(("Retry-After", secs.to_string()));
+    // The bounded retry policy (S3, ODD omlx-retry-backoff): one retry
+    // budget per client request — `max_retries` additional attempts after
+    // the first; `enabled: false` or `max_retries: 0` keeps the historical
+    // single-attempt behaviour byte-identically. A retry fires only BEFORE
+    // the first upstream byte is forwarded (S4): the decision is made on
+    // the response head, and a stream already started is never un-sent.
+    // The admission lease is released during the backoff wait and
+    // re-acquired under the gates before the next attempt (nan's slot
+    // handling); a client disconnect during the wait aborts the retry.
+    let retry = &config.serve.retry;
+    let max_attempts = if retry.enabled {
+        1 + retry.max_retries
+    } else {
+        1
+    };
+    let mut attempt: u64 = 0;
+    let mut wait_time_ms = 0u64;
+    // The lease of the attempt in flight: acquired (or re-acquired) at the
+    // top of every iteration, released (`take`) before a backoff wait.
+    let mut lease: Option<jai_inference_rate_limiter_adapter::Slot>;
+    let mut upstream = loop {
+        attempt += 1;
+        // The lease spans the whole upstream exchange and drops when this
+        // frame ends: concurrency and RPM are enforced against the OMLX
+        // server, while a slow client reading its own body stays free. It
+        // is acquired after the request body is read and before the
+        // upstream connection opens. Blocking here is the point: a full
+        // proxy applies backpressure instead of shedding load. The in-flight
+        // counter feeds the /stats limiter snapshot; the adapter itself
+        // exposes no occupancy read.
+        let acquire_start = Instant::now();
+        let acquired = match acquire_lease(limiter) {
+            Ok(lease) => lease,
+            Err(refusal) => {
+                if attempt > 1 {
+                    // The re-acquire failed under the gates (S4): the retry
+                    // does not sneak past the gate — the request is answered
+                    // with the classified upstream-failure error, and the
+                    // counter records the exhaustion.
+                    stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                    stats.error();
+                    let mut headers = backpressure_headers(wait_time_ms, stats);
+                    headers.extend(rate_limit_headers(limiter));
+                    let message =
+                        "the retry could not be re-acquired under the gates".to_string();
+                    let _ = write_json_headers(
+                        client,
+                        502,
+                        &json!({"error": {"message": message}}),
+                        &headers,
+                    );
+                    return Err(message);
+                }
+                let wait_time_ms = admission_start.elapsed().as_millis() as u64;
+                stats.error();
+                let mut headers = backpressure_headers(wait_time_ms, stats);
+                // A shed (Overloaded) carries the Retry-After hint so the
+                // client backs off instead of hammering a full queue (S9).
+                if let Some(secs) = refusal.retry_after {
+                    headers.push(("Retry-After", secs.to_string()));
+                }
+                // The draft-12 rate-limit report rides the refusal too (S8).
+                headers.extend(rate_limit_headers(limiter));
+                let _ = write_json_headers(
+                    client,
+                    503,
+                    &json!({"error": {"message": refusal.message}}),
+                    &headers,
+                );
+                return Err(refusal.message);
             }
-            // The draft-12 rate-limit report rides the refusal too (S8).
-            headers.extend(rate_limit_headers(limiter));
-            let _ = write_json_headers(
-                client,
-                503,
-                &json!({"error": {"message": refusal.message}}),
-                &headers,
-            );
-            return Err(refusal.message);
+        };
+        if attempt == 1 {
+            wait_time_ms = admission_start.elapsed().as_millis() as u64;
+        } else {
+            // The re-acquire's wait rides the queue-wait header too: the
+            // request blocked in admission across every attempt.
+            wait_time_ms += acquire_start.elapsed().as_millis() as u64;
+        }
+        lease = Some(acquired);
+
+        let request = Request {
+            method: &head.method,
+            path: &head.path,
+            api_key: config.api_key.as_deref(),
+            body: forwarded.as_deref().or(body.as_deref()),
+            content_type: head.header("content-type"),
+        };
+
+        match http::open_watched(
+            &config.endpoint,
+            &request,
+            &mut disconnected,
+            UPSTREAM_POLL_INTERVAL,
+            config::READ_TIMEOUT,
+        ) {
+            Ok(connection) => {
+                // A retryable 5XX before the first upstream byte (S3/S4):
+                // release the lease, wait the backoff — the upstream's
+                // `Retry-After` honoured and capped when it states one —
+                // and re-acquire under the gates for the next attempt.
+                if attempt < max_attempts && retryable_upstream_status(connection.head.status) {
+                    let wait = retry_after_wait(&connection.head, retry.retry_after_cap)
+                        .unwrap_or_else(|| {
+                            backoff_delay(attempt, retry.backoff_base, retry.backoff_max)
+                        });
+                    // The attempt's connection is dropped unread: the proxy
+                    // opens a fresh connection per request (no pool to
+                    // return to), so nan's bounded drain has nothing to
+                    // reclaim here — and a drain on a stalled body could
+                    // hold the retry for the whole read budget.
+                    drop(connection);
+                    // Release the lease before the wait: the retry must not
+                    // hold concurrency capacity while it waits (nan's slot
+                    // handling). `take` drops the Slot — the release.
+                    lease.take();
+                    stats.upstream_retries.fetch_add(1, Ordering::Relaxed);
+                    if !wait_for_retry(wait, &mut disconnected) {
+                        // The client left during the wait (S4): the retry
+                        // is aborted — never a second upstream attempt for
+                        // a client that is gone.
+                        stats.error();
+                        return Err(http::CLIENT_DISCONNECTED.to_string());
+                    }
+                    continue;
+                }
+                break connection;
+            }
+            Err(err) => {
+                // A transport failure is retried exactly like a retryable
+                // status (S3) — but never the proxy's own deadlines and
+                // never a client departure: [`retry_transport_failure`]
+                // carries the closed set. A dead upstream stated no
+                // Retry-After, so the wait is the capped backoff.
+                if attempt < max_attempts && retry_transport_failure(&err) {
+                    // Release the lease before the wait, exactly like the
+                    // status path: the retry must not hold concurrency
+                    // capacity while it waits.
+                    lease.take();
+                    stats.upstream_retries.fetch_add(1, Ordering::Relaxed);
+                    if !wait_for_retry(
+                        backoff_delay(attempt, retry.backoff_base, retry.backoff_max),
+                        &mut disconnected,
+                    ) {
+                        stats.error();
+                        return Err(http::CLIENT_DISCONNECTED.to_string());
+                    }
+                    continue;
+                }
+                // The retry budget is spent on a transport failure (S4):
+                // the counter records the exhaustion before the classified
+                // 502. Reaching here with a retryable transport failure
+                // means the budget is spent — the attempts below the bound
+                // already continued.
+                if retry.enabled && retry.max_retries > 0 && retry_transport_failure(&err) {
+                    stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                }
+                stats.error();
+                let mut extra = backpressure_headers(wait_time_ms, stats);
+                extra.extend(rate_limit_headers(limiter));
+                let _ = write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
+                return Err(format!("upstream request failed: {err}"));
+            }
         }
     };
-    let wait_time_ms = admission_start.elapsed().as_millis() as u64;
-
-    let request = Request {
-        method: &head.method,
-        path: &head.path,
-        api_key: config.api_key.as_deref(),
-        body: forwarded.as_deref().or(body.as_deref()),
-        content_type: head.header("content-type"),
-    };
-
-    let mut upstream = match http::open_watched(
-        &config.endpoint,
-        &request,
-        &mut disconnected,
-        UPSTREAM_POLL_INTERVAL,
-        config::READ_TIMEOUT,
-    ) {
-        Ok(connection) => connection,
-        Err(err) => {
-            stats.error();
-            let mut extra = backpressure_headers(wait_time_ms, stats);
-            extra.extend(rate_limit_headers(limiter));
-            let _ = write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
-            return Err(format!("upstream request failed: {err}"));
-        }
-    };
+    // The retry budget is spent on a retryable status (S4): the last
+    // attempt still answered a retryable 5XX — the client gets the last
+    // upstream response, unchanged (the retry is additive: with the budget
+    // spent the answer is exactly what a single-attempt proxy would have
+    // delivered), and the counter records the exhaustion. Reaching the
+    // break with a retryable status means the budget is spent: the attempts
+    // below the bound already continued.
+    if retry.enabled
+        && retry.max_retries > 0
+        && retryable_upstream_status(upstream.head.status)
+    {
+        stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
+    }
+    let _lease = lease;
 
     let content_type = upstream
         .head
@@ -991,6 +1127,10 @@ fn handle_admin(
     let body = match read_request_body(reader, head, config.serve.max_body_bytes, None) {
         Ok(read) => read.map(|(bytes, _guard)| bytes),
         Err(failure) => {
+            // S5: drain the announced body before the refusal closes, so the
+            // close is a clean FIN and the client receives the well-formed
+            // refusal instead of an RST-truncated empty one.
+            drain_announced_body(reader, head);
             let _ = write_json(client, failure.0, &json!({"error": {"message": failure.1}}));
             return Err(failure.1);
         }
@@ -1256,6 +1396,18 @@ struct ProxyStats {
     /// from it, bounding concurrent body memory globally. `None` (the
     /// unit-test default) leaves body reads unbounded.
     body_budget: Option<Arc<BodyBudget>>,
+    /// Retry decisions fired on forwarded requests (S3, ODD
+    /// omlx-retry-backoff — nan's `UpstreamRetries`): each retryable
+    /// upstream failure (a 5xx other than 501/505, or a transport failure)
+    /// that triggered another attempt. It counts decisions, not client
+    /// requests, so a request that retries twice moves it twice.
+    upstream_retries: AtomicU64,
+    /// Requests answered with the proxy's own classified upstream-failure
+    /// error because the retry budget was spent, or because the retry could
+    /// not be re-acquired under the gates (S4 — nan's `RetryExhausted`). A
+    /// spent budget on a retryable status answers the last upstream
+    /// response instead; the counter records the exhaustion either way.
+    retry_exhausted: AtomicU64,
 }
 
 impl ProxyStats {
@@ -1277,6 +1429,8 @@ impl ProxyStats {
             loop_guard: None,
             request_log: None,
             body_budget: None,
+            upstream_retries: AtomicU64::new(0),
+            retry_exhausted: AtomicU64::new(0),
         }
     }
 
@@ -1385,6 +1539,13 @@ impl ProxyStats {
         let mut value = json!({
             "requests_served": self.requests_served.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
+            // The retry counters (S3/S4, ODD omlx-retry-backoff — nan's
+            // metric names): additive, always present. `upstream_retries`
+            // counts retry decisions fired; `retry_exhausted` counts the
+            // requests whose retry budget was spent or whose re-acquire
+            // failed under the gates.
+            "upstream_retries": self.upstream_retries.load(Ordering::Relaxed),
+            "retry_exhausted": self.retry_exhausted.load(Ordering::Relaxed),
             // The common metric names (unified telemetry, ODD T5/S7): the
             // same data the fields above report, under the names both proxies
             // share. Additive — nothing above is renamed or removed.
@@ -3428,6 +3589,96 @@ fn lease_refusal(err: jai_inference_rate_limiter_adapter::AcquireError) -> Lease
     }
 }
 
+// ── The bounded retry policy (ODD omlx-retry-backoff T1, S1/S3/S4) ──
+//
+// The policy mirrors nan's relay (`providers/nan/internal/relay/relay.go:
+// 109-163, 988-1160`): a retry fires only BEFORE the first upstream byte
+// is forwarded, the admission lease is released during the backoff wait and
+// re-acquired under the gates before the next attempt, and a client
+// disconnect during the wait aborts the retry. The omlx proxy buffers the
+// whole request body in memory, so every attempt re-wraps the same bytes —
+// nan's `maxRetryBodyBytes` bound has no analogue here.
+
+/// The whole retry rule for upstream statuses (S3, mirroring nan's
+/// `retryableStatus`): the 5xx range except 501 and 505 — the two 5xx that
+/// name a permanent defect (the server does not implement the request, or
+/// does not speak the request's HTTP version) which no amount of retrying
+/// would change. 429 is NOT a trigger here: the omlx proxy forwards the
+/// upstream's `Retry-After` to the client ([`passthrough_headers`]), and
+/// the local model server's 429 is the client's to back off on.
+fn retryable_upstream_status(status: u16) -> bool {
+    (500..=599).contains(&status) && status != 501 && status != 505
+}
+
+/// Classify an `open_watched` failure for the retry decision (S3). The
+/// error strings are the stable shapes `http::open_watched` renders. The
+/// retryable set is the connection-level transport failure — connect,
+/// send, EOF, reset. The proxy's own deadlines stay single-attempt (another
+/// attempt would triple the caller's wait on an upstream that only needs
+/// time — nan's header-deadline exclusion), and a client departure is never
+/// retried (there is no client left to serve).
+fn retry_transport_failure(err: &str) -> bool {
+    if err.starts_with("cannot reach") || err.starts_with("cannot resolve") {
+        return true;
+    }
+    if err.starts_with("sending request to") {
+        return true;
+    }
+    if let Some(rest) = err.strip_prefix("reading response head: ") {
+        let lower = rest.to_ascii_lowercase();
+        return lower.contains("connection closed before status line")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe");
+    }
+    false
+}
+
+/// The capped exponential backoff with full jitter (S3, mirroring nan's
+/// `backoffDelay`): attempt 1 waits in `[0, base)`, attempt 2 in
+/// `[0, 2·base)`, and so on, capped at `max`. The jitter source is the
+/// wall clock's sub-second nanoseconds — no dependency, and a retry storm
+/// cannot synchronise on the same instant.
+fn backoff_delay(attempt: u64, base: Duration, max: Duration) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16);
+    let scaled = base.saturating_mul(2u32.pow(exponent as u32));
+    let window = scaled.min(max);
+    let window_nanos = window.as_nanos().min(u64::MAX as u128) as u64;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| u64::from(since.subsec_nanos()))
+        .unwrap_or(0);
+    Duration::from_nanos(nanos % window_nanos.max(1))
+}
+
+/// An upstream `Retry-After` in whole seconds, honoured and capped (S3,
+/// mirroring nan's `retryDelay` seconds branch): a negative value waits 0;
+/// an unreadable value (an HTTP-date, garbage) falls back to the capped
+/// backoff — the local model server states whole seconds.
+fn retry_after_wait(head: &http::ResponseHead, cap: Duration) -> Option<Duration> {
+    let raw = head.header("retry-after")?.trim();
+    let seconds: i64 = raw.parse().ok()?;
+    Some(Duration::from_secs(seconds.max(0) as u64).min(cap))
+}
+
+/// Wait `wait` before the next attempt, aborting at once when the client
+/// leaves (S4): the wait is sliced by the eager-disconnect poll, so a
+/// client that departs during the backoff ends the request — never a second
+/// upstream attempt for a client that is gone. Returns `false` when the
+/// client left.
+fn wait_for_retry(wait: Duration, disconnected: &mut dyn FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if disconnected() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep(UPSTREAM_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
 /// Bounds the live connections the proxy serves at once. When
 /// `serve.max_connections` is unset the proxy keeps its historical
 /// unbounded one-thread-per-connection behaviour; when set, a connection
@@ -3603,6 +3854,71 @@ fn read_request_body<'a, R: BufRead>(
         .read_exact(&mut buffer)
         .map_err(|err| (400u16, format!("reading the request body: {err}")))?;
     Ok(Some((buffer, guard)))
+}
+
+/// S5 (inflight-budget drain fix): how much of an announced request body a
+/// refusal drains before it closes. A refusal that closes with the announced
+/// body still unread leaves those bytes in the kernel receive buffer, and the
+/// close turns into an RST that can truncate the refusal response the client
+/// has not read yet — the client sees an empty 503/413 instead of the
+/// well-formed one. Draining the announced body first makes the close a clean
+/// FIN. The cap keeps a refusal from becoming a read bomb: a huge announced
+/// body is not consumed in full, and beyond the cap the close stays as it was
+/// (the RST risk is accepted for bodies this large).
+const DRAIN_CAP: usize = 1024 * 1024;
+
+/// S5: the most time a refusal waits for the announced body. A client that
+/// trickles the body or never sends it must not hold the serving thread (and
+/// the refusal answer) indefinitely; past the deadline the drain stops and the
+/// close follows.
+const DRAIN_DEADLINE: Duration = Duration::from_millis(100);
+
+/// S5: the socket read slice of the drain — short enough that the deadline is
+/// honored for a client that never sends the announced body, long enough that
+/// a body already in flight is consumed without per-byte polling.
+const DRAIN_POLL: Duration = Duration::from_millis(25);
+
+/// Drain the announced request body before a refusal closes the connection
+/// (S5): read and discard up to `min(announced, DRAIN_CAP)` bytes, bounded by
+/// `DRAIN_DEADLINE`, so the close is a clean FIN and the client receives the
+/// well-formed refusal body (503/413) instead of an RST-truncated empty one.
+/// Beyond the cap or the deadline the close stays as it was. Best effort: a
+/// read error or an EOF ends the drain and the close follows regardless.
+fn drain_announced_body(reader: &mut BufReader<TcpStream>, head: &http::RequestHead) {
+    let Some(raw) = head.header("content-length") else {
+        return;
+    };
+    let Ok(announced) = raw.trim().parse::<usize>() else {
+        return;
+    };
+    if announced == 0 {
+        return;
+    }
+    // Short read slices so the deadline is honored even when the client never
+    // sends the announced body; the slice never exceeds what is left to drain.
+    reader
+        .get_mut()
+        .set_read_timeout(Some(DRAIN_POLL))
+        .ok();
+    let mut remaining = announced.min(DRAIN_CAP);
+    let deadline = Instant::now() + DRAIN_DEADLINE;
+    let mut sink = [0u8; 8192];
+    while remaining > 0 {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let take = remaining.min(sink.len());
+        match reader.read(&mut sink[..take]) {
+            Ok(0) => break, // EOF: the client closed; nothing left to drain.
+            Ok(n) => remaining -= n, // n <= take <= remaining: no underflow.
+            // The poll slice expired with no data: re-check the deadline.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            // A real error ends the drain; the close follows regardless.
+            Err(_) => break,
+        }
+    }
 }
 
 /// Backpressure hints carried on every response that reached the limiter:
@@ -5320,6 +5636,136 @@ mod tests {
             headers: vec![("retry-after".to_string(), "30".to_string())],
         };
         assert!(passthrough_headers(&ok).is_empty());
+    }
+
+    /// S3: the whole retry rule for upstream statuses — the 5xx range
+    /// except 501/505 (the permanent-defect pair), and never a 4xx such as
+    /// 429 (the proxy forwards the upstream's Retry-After instead).
+    #[test]
+    fn the_retry_rule_covers_the_5xx_range_except_501_and_505() {
+        for status in [500u16, 502, 503, 504, 599] {
+            assert!(retryable_upstream_status(status), "{status} is retryable");
+        }
+        for status in [501u16, 505] {
+            assert!(
+                !retryable_upstream_status(status),
+                "{status} names a permanent defect: never retried"
+            );
+        }
+        for status in [200u16, 400, 404, 429, 499] {
+            assert!(
+                !retryable_upstream_status(status),
+                "{status} is not an upstream failure the proxy absorbs"
+            );
+        }
+    }
+
+    /// S3: the transport-failure classification — the connection-level
+    /// failures are retried; the proxy's own deadlines and a client
+    /// departure are not (nan's header-deadline exclusion).
+    #[test]
+    fn the_transport_classification_retries_only_connection_level_failures() {
+        for err in [
+            "cannot reach 127.0.0.1:8000: connection refused (is OMLX running?)",
+            "cannot resolve nope: bad address",
+            "sending request to 127.0.0.1:8000: broken pipe",
+            "reading response head: connection closed before status line",
+            "reading response head: Connection reset by peer (os error 54)",
+        ] {
+            assert!(retry_transport_failure(err), "retryable: {err}");
+        }
+        for err in [
+            "reading response head: client disconnected while waiting for the upstream",
+            "reading response head: timed out",
+            "reading response head: operation timed out",
+            "reading response head: malformed response head",
+            "reading response head: response head too large",
+        ] {
+            assert!(
+                !retry_transport_failure(err),
+                "single-attempt: {err}"
+            );
+        }
+    }
+
+    /// S3: the capped exponential backoff with full jitter — the first
+    /// attempt waits under the base, later attempts stay under the cap, and
+    /// the wait is never negative.
+    #[test]
+    fn the_backoff_stays_within_its_bounds() {
+        let base = Duration::from_millis(250);
+        let max = Duration::from_secs(2);
+        for attempt in 1..=8 {
+            let wait = backoff_delay(attempt, base, max);
+            assert!(wait < base.max(max), "attempt {attempt} waited {wait:?}");
+            let bound = base
+                .saturating_mul(2u32.pow((attempt - 1).min(16) as u32))
+                .min(max);
+            assert!(wait <= bound, "attempt {attempt} waited {wait:?} > {bound:?}");
+        }
+    }
+
+    /// S3: an upstream `Retry-After` in whole seconds is honoured and
+    /// capped; a negative value waits zero; an unreadable value falls back
+    /// to the backoff (None).
+    #[test]
+    fn the_retry_after_is_honoured_and_capped() {
+        let cap = Duration::from_secs(30);
+        let head = |value: &str| http::ResponseHead {
+            status: 503,
+            headers: vec![("retry-after".to_string(), value.to_string())],
+        };
+        assert_eq!(retry_after_wait(&head("1"), cap), Some(Duration::from_secs(1)));
+        assert_eq!(
+            retry_after_wait(&head("-5"), cap),
+            Some(Duration::ZERO),
+            "a negative value waits zero"
+        );
+        assert_eq!(
+            retry_after_wait(&head("999"), cap),
+            Some(cap),
+            "the cap bounds the wait"
+        );
+        assert_eq!(retry_after_wait(&head("garbage"), cap), None);
+        let bare = http::ResponseHead {
+            status: 503,
+            headers: Vec::new(),
+        };
+        assert_eq!(retry_after_wait(&bare, cap), None);
+    }
+
+    /// S4: the backoff wait aborts at once when the client left, and runs
+    /// to the deadline for a live client.
+    #[test]
+    fn the_backoff_wait_aborts_on_a_client_disconnect() {
+        let mut gone = || true;
+        assert!(!wait_for_retry(Duration::from_secs(30), &mut gone));
+        let mut alive = || false;
+        let start = Instant::now();
+        assert!(wait_for_retry(Duration::from_millis(60), &mut alive));
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "the wait ran to its deadline"
+        );
+    }
+
+    /// S3/S4: the retry counters are additive /stats fields — present from
+    /// the first snapshot, zero before any retry, and every pre-existing
+    /// field keeps its own value.
+    #[test]
+    fn the_stats_snapshot_carries_the_retry_counters() {
+        let stats = proxy_stats(4, None);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["upstream_retries"], serde_json::json!(0));
+        assert_eq!(snapshot["retry_exhausted"], serde_json::json!(0));
+        // The pre-existing fields are untouched by the addition.
+        assert_eq!(snapshot["requests_served"], serde_json::json!(0));
+        assert!(snapshot.get("common").is_some());
+        stats.upstream_retries.fetch_add(2, Ordering::Relaxed);
+        stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["upstream_retries"], serde_json::json!(2));
+        assert_eq!(snapshot["retry_exhausted"], serde_json::json!(1));
     }
 
     #[test]

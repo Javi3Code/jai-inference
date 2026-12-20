@@ -2042,3 +2042,972 @@ fn serve_routes_end_to_end() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ── The bounded retry policy (ODD omlx-retry-backoff T1, S1/S3/S4/S6) ──
+//
+// The retry stub answers chosen statuses and simulates transport failures
+// on loopback, dispatching on the request's model name and keeping a
+// per-model attempt counter: `flaky-502` answers 502 on the first attempt
+// and streams on the second, `fixed-501` always answers 501, and so on.
+// Every S6 observable is pinned here: the retry triggers and exclusions,
+// the no-retry-after-first-byte rule, Retry-After honoured and capped, the
+// lease release/re-acquire, the disconnect abort, and the /stats counters.
+
+/// What the retry stub did with one request the proxy forwarded.
+#[derive(Debug, Clone, PartialEq)]
+enum RetryStubAction {
+    /// Answered the status named for this attempt, with an optional
+    /// `Retry-After` (seconds).
+    Status(u16, Option<u64>),
+    /// Closed the connection without answering: a transport failure.
+    TransportFailure,
+    /// Answered 200 with a complete healthy stream.
+    Streamed,
+    /// Sent the head and the first chunk, then closed mid-body: an
+    /// interrupted stream — the first upstream byte was already forwarded.
+    Interrupted,
+    /// Received the request and sent nothing: the connection is held, so
+    /// the proxy's frame holds its lease while it waits for a head.
+    Held,
+}
+
+/// One request the retry stub saw: the model, the attempt number for that
+/// model, and what the stub did with it.
+#[derive(Debug)]
+struct RetryStubEvent {
+    model: String,
+    attempt: u32,
+    action: RetryStubAction,
+}
+
+/// The model name out of a chat body: the stubs dispatch on it, and the
+/// bodies are small and well-formed.
+fn stub_model_of(body: &str) -> String {
+    body.split("\"model\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Starts the retry stub on an ephemeral loopback port. Every request is
+/// recorded on a channel with the attempt number and the action taken; the
+/// per-model attempt counter lives in the stub's shared state.
+fn start_retry_stub() -> (u16, Receiver<RetryStubEvent>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+    let port = listener.local_addr().expect("the stub port").port();
+    let (events_tx, events_rx) = channel::<RetryStubEvent>();
+    let attempts = Arc::new(Mutex::new(std::collections::HashMap::<String, u32>::new()));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let events_tx = events_tx.clone();
+            let attempts = Arc::clone(&attempts);
+            std::thread::spawn(move || {
+                serve_retry_connection(stream, &events_tx, &attempts);
+            });
+        }
+    });
+    (port, events_rx)
+}
+
+fn serve_retry_connection(
+    mut stream: TcpStream,
+    events: &Sender<RetryStubEvent>,
+    attempts: &Mutex<std::collections::HashMap<String, u32>>,
+) {
+    // Consume the request (head lines + the body by Content-Length) so the
+    // write side stays healthy, exactly like the main stub does.
+    let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+    let mut line = String::new();
+    let mut content_length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    let _ = reader.read_exact(&mut body);
+    let model = stub_model_of(&String::from_utf8_lossy(&body));
+    let attempt = {
+        let mut attempts = attempts.lock().expect("the attempts lock");
+        let next = attempts.get(&model).copied().unwrap_or(0) + 1;
+        attempts.insert(model.clone(), next);
+        next
+    };
+
+    // The action table, keyed on the model name.
+    let action = if model == "hold-head" {
+        // The request arrived: hold the connection — send nothing — so the
+        // proxy's frame holds its lease while it waits for a head. The
+        // connection ends when the test drops its side or the child dies.
+        RetryStubAction::Held
+    } else if model == "transport-once" {
+        if attempt == 1 {
+            RetryStubAction::TransportFailure
+        } else {
+            RetryStubAction::Streamed
+        }
+    } else if model == "interrupted-after-retry" {
+        if attempt == 1 {
+            RetryStubAction::Status(502, None)
+        } else {
+            RetryStubAction::Interrupted
+        }
+    } else if let Some(status) = model.strip_prefix("flaky-").and_then(|rest| rest.parse::<u16>().ok()) {
+        if attempt == 1 {
+            RetryStubAction::Status(status, None)
+        } else {
+            RetryStubAction::Streamed
+        }
+    } else if let Some(status) = model.strip_prefix("fixed-").and_then(|rest| rest.parse::<u16>().ok()) {
+        RetryStubAction::Status(status, None)
+    } else if model == "always-502" {
+        RetryStubAction::Status(502, None)
+    } else if let Some(secs) = model.strip_prefix("retry-after-").and_then(|rest| rest.parse::<u64>().ok()) {
+        if attempt == 1 {
+            RetryStubAction::Status(503, Some(secs))
+        } else {
+            RetryStubAction::Streamed
+        }
+    } else {
+        // The healthy default: a complete stream with a usage block.
+        RetryStubAction::Streamed
+    };
+
+    let _ = events.send(RetryStubEvent {
+        model: model.clone(),
+        attempt,
+        action: action.clone(),
+    });
+
+    match &action {
+        RetryStubAction::Status(status, retry_after) => {
+            let body = format!(r#"{{"error":{{"message":"stub {status}"}}}}"#);
+            let mut head = format!(
+                "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(secs) = retry_after {
+                head.push_str(&format!("Retry-After: {secs}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+        RetryStubAction::TransportFailure => {
+            // Close without answering: the proxy's head read hits EOF — a
+            // transport failure the retry path must classify and retry.
+            let _ = stream.flush();
+        }
+        RetryStubAction::Streamed => {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head);
+            let _ = write_chunk(
+                &mut stream,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+            );
+            let _ = write_chunk(
+                &mut stream,
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            );
+            let _ = write_chunk(&mut stream, b"data: [DONE]\n\n");
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        }
+        RetryStubAction::Interrupted => {
+            // The head and the first chunk — the first upstream byte the
+            // proxy forwards — then an abrupt close: the stream is
+            // interrupted after the first byte, and no retry may follow.
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head);
+            let _ = write_chunk(
+                &mut stream,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+            );
+            let _ = stream.flush();
+        }
+        RetryStubAction::Held => {
+            // Send nothing: hold until the test drops its side.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        }
+    }
+}
+
+/// A chat body for the named model: the stubs dispatch on the model name.
+fn chat_body(model: &str) -> String {
+    format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#)
+}
+
+/// POST a chat body and read the whole response, measuring the elapsed
+/// wall time: the Retry-After tests pin the wait the proxy honoured.
+fn post_chat_timed(proxy_port: u16, body: &str) -> (u16, Vec<(String, String)>, String, Duration) {
+    let start = std::time::Instant::now();
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    let (status, headers, resp) = read_response(&stream);
+    (status, headers, resp, start.elapsed())
+}
+
+/// Reads one counter out of `/stats`.
+fn stats_counter(port: u16, name: &str) -> serde_json::Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("the stats request is sent");
+    let (status, _headers, body) = read_response(&stream);
+    assert_eq!(status, 200, "stats answers: {body}");
+    let stats: serde_json::Value = serde_json::from_str(&body).expect("stats JSON");
+    stats[name].clone()
+}
+
+/// A fresh temp home for one test: the proxy's HOME, its request log and
+/// its settings all live there.
+fn temp_home(tag: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "omlx-serve-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&home).expect("the temp home is created");
+    home
+}
+
+/// S3/S6: a retryable 5XX (502, 503, 504) is retried before the first
+/// upstream byte is forwarded — the client gets the next attempt's answer,
+/// the stub saw the failed attempt and the retry, and `/stats` carries the
+/// `upstream_retries` decision. 501 and 505 are never retried: the client
+/// gets the upstream's answer and the stub saw exactly one request.
+#[test]
+fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-5xx");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    // The retryable statuses: 502, 503, 504 — each retried once, the second
+    // attempt answers, the client gets 200.
+    for status in [502u16, 503, 504] {
+        let model = format!("flaky-{status}");
+        let (resp_status, _headers, resp, _elapsed) =
+            post_chat_timed(proxy_port, &chat_body(&model));
+        assert_eq!(
+            resp_status, 200,
+            "the {status} attempt is retried and the next answer reaches the client: {resp}"
+        );
+        assert!(
+            resp.contains("prompt_tokens"),
+            "the retried answer carries its usage: {resp}"
+        );
+    }
+
+    // The terminal statuses: 501 and 505 — never retried, the client gets
+    // the upstream's answer verbatim.
+    for status in [501u16, 505] {
+        let model = format!("fixed-{status}");
+        let (resp_status, _headers, resp, _elapsed) =
+            post_chat_timed(proxy_port, &chat_body(&model));
+        assert_eq!(
+            resp_status, status,
+            "the {status} answer passes through un-retried: {resp}"
+        );
+        assert!(
+            resp.contains(&format!("stub {status}")),
+            "the upstream's own body rides through: {resp}"
+        );
+    }
+
+    // The stub saw exactly one attempt per terminal status and two per
+    // retryable one — no hidden extra attempts.
+    let mut seen: Vec<RetryStubEvent> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    for status in [502u16, 503, 504] {
+        let model = format!("flaky-{status}");
+        let attempts: Vec<u32> = seen
+            .iter()
+            .filter(|event| event.model == model)
+            .map(|event| event.attempt)
+            .collect();
+        assert_eq!(attempts, vec![1, 2], "the {status} model retried once: {seen:?}");
+    }
+    for status in [501u16, 505] {
+        let model = format!("fixed-{status}");
+        let attempts: Vec<u32> = seen
+            .iter()
+            .filter(|event| event.model == model)
+            .map(|event| event.attempt)
+            .collect();
+        assert_eq!(attempts, vec![1], "the {status} model was never retried: {seen:?}");
+    }
+
+    // The counters: three retry decisions fired (one per retryable status),
+    // nothing exhausted — every retry succeeded on its second attempt.
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(3),
+        "one retry decision per retryable status"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "retry_exhausted"),
+        serde_json::json!(0),
+        "no request ended with its retry budget spent"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3/S6: a transport failure (the upstream closes without answering) is
+/// retried exactly like a retryable status — the client gets the next
+/// attempt's answer and the stub saw the dead attempt and the retry.
+#[test]
+fn serve_retries_a_transport_failure() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-transport");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) =
+        post_chat_timed(proxy_port, &chat_body("transport-once"));
+    assert_eq!(
+        status, 200,
+        "the dead attempt is retried and the next answer reaches the client: {resp}"
+    );
+    assert!(resp.contains("prompt_tokens"), "the retried answer carries usage");
+
+    let seen: Vec<RetryStubEvent> = events.try_recv().into_iter().collect();
+    assert_eq!(seen.len(), 1, "the first attempt reached the stub: {seen:?}");
+    assert_eq!(seen[0].action, RetryStubAction::TransportFailure);
+    // The second attempt: the stub streams it (the event follows).
+    let second = events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the retry reached the upstream");
+    assert_eq!(second.attempt, 2);
+    assert_eq!(second.action, RetryStubAction::Streamed);
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(1),
+        "the transport failure fired one retry decision"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S4/S6: a retry fires only BEFORE the first upstream byte is forwarded.
+/// The first attempt answers 502 (retried); the second attempt starts a
+/// stream — the head and the first chunk reach the client — and then dies
+/// mid-body. The interrupted stream must NOT trigger another attempt: the
+/// stub saw exactly two requests, and the client got the truncated stream.
+#[test]
+fn serve_never_retries_after_the_first_upstream_byte() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-after-first-byte");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) =
+        post_chat_timed(proxy_port, &chat_body("interrupted-after-retry"));
+    assert_eq!(
+        status, 200,
+        "the retried attempt's head reaches the client: {resp}"
+    );
+    assert!(
+        resp.contains("Hola"),
+        "the first chunk was forwarded before the stream died: {resp}"
+    );
+
+    // Exactly two upstream requests: the 502 attempt and the interrupted
+    // stream. The mid-stream failure fired no third attempt.
+    let mut attempts = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        assert_eq!(event.model, "interrupted-after-retry");
+        attempts += 1;
+    }
+    assert_eq!(attempts, 2, "the interrupted stream was never re-asked");
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(1),
+        "only the 502 fired a retry decision"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3/S6: an upstream `Retry-After` is honoured and capped. Phase 1: a
+/// `Retry-After: 1` on the 503 makes the proxy wait ~1 s before the retry —
+/// well past the 250 ms backoff base, so the header (not the backoff) shaped
+/// the wait. Phase 2: with `retry_after_cap_secs: 1`, a `Retry-After: 5` is
+/// capped at 1 s — the retry lands far below the stated 5 s.
+#[test]
+fn serve_honours_and_caps_the_upstream_retry_after() {
+    // Phase 1: honoured.
+    let (stub_port, _events) = start_retry_stub();
+    let home = temp_home("retry-after-honoured");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+    let (status, _headers, resp, elapsed) =
+        post_chat_timed(proxy_port, &chat_body("retry-after-1"));
+    assert_eq!(status, 200, "the retried answer reaches the client: {resp}");
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "the Retry-After: 1 wait was honoured, not the 250 ms backoff: {elapsed:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+
+    // Phase 2: capped.
+    let (stub_port, _events) = start_retry_stub();
+    let home = temp_home("retry-after-capped");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"retry": {"retry_after_cap_secs": 1}}"#.to_string(),
+        )],
+    );
+    let (status, _headers, resp, elapsed) =
+        post_chat_timed(proxy_port, &chat_body("retry-after-5"));
+    assert_eq!(status, 200, "the capped retry still reaches the client: {resp}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the Retry-After: 5 was capped at the configured 1 s, not honoured: {elapsed:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S4/S6: the admission lease is released during the backoff wait and
+/// re-acquired before the next attempt. `max_concurrent` 1 with the waiter
+/// queue at 0 ("never park"): the retrying request holds the only slot on
+/// its first attempt, answers 503 with `Retry-After: 2`, RELEASES the lease
+/// and waits. A healthy request sent inside the wait window is admitted —
+/// it could only be, if the lease was released (a held lease sheds it 503
+/// at once). The retrying request then re-acquires and answers 200.
+#[test]
+fn serve_releases_the_lease_during_the_backoff_wait() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-lease-release");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_LIMITS_JSON",
+            r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
+        )],
+    );
+
+    // The retrying request, on its own thread: 503 + Retry-After: 2, then
+    // the re-acquired second attempt.
+    let (b_tx, b_rx) = channel::<(u16, String)>();
+    let body = chat_body("retry-after-2");
+    std::thread::spawn(move || {
+        let (status, _headers, resp) = post_chat(proxy_port, &body);
+        let _ = b_tx.send((status, resp));
+    });
+
+    // The stub saw the first attempt: the proxy is now in its 2 s wait,
+    // the lease released.
+    let first = events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first attempt reached the stub");
+    assert_eq!(first.model, "retry-after-2");
+    assert_eq!(first.action, RetryStubAction::Status(503, Some(2)));
+
+    // Inside the wait window: a healthy request is admitted — a held lease
+    // would shed it 503 at once (the queue never parks).
+    let (status, _headers, resp) = post_chat(proxy_port, &chat_body("fake-small"));
+    assert_eq!(
+        status, 200,
+        "the healthy request was admitted during the backoff wait — the lease was released: {resp}"
+    );
+
+    // The retrying request re-acquired the lease and answered.
+    let (status, resp) = b_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the retrying request completed");
+    assert_eq!(status, 200, "the re-acquired attempt answered: {resp}");
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S4/S6: when the re-acquire fails under the gates (the bounded queue is
+/// full at re-acquire time), the retry does not sneak past the gate: the
+/// request is answered with the proxy's classified upstream-failure error
+/// and `retry_exhausted` counts it. `max_concurrent` 1, `max_waiters` 0:
+/// the retrying request releases its lease and waits; a held request takes
+/// the only slot; the re-acquire is shed.
+#[test]
+fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-reacquire-failed");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_LIMITS_JSON",
+            r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
+        )],
+    );
+
+    // The retrying request: 503 + Retry-After: 2 on the first attempt.
+    let (b_tx, b_rx) = channel::<(u16, String)>();
+    let body = chat_body("retry-after-2");
+    std::thread::spawn(move || {
+        let (status, _headers, resp) = post_chat(proxy_port, &body);
+        let _ = b_tx.send((status, resp));
+    });
+    let first = events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first attempt reached the stub");
+    assert_eq!(first.action, RetryStubAction::Status(503, Some(2)));
+
+    // The holder: takes the only slot while the retrying request waits —
+    // the stub holds the connection, so the holder's frame holds the lease.
+    let holder = {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("the read timeout applies");
+        let body = chat_body("hold-head");
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .expect("the holder head is sent");
+        stream
+            .write_all(body.as_bytes())
+            .expect("the holder body is sent");
+        stream
+    };
+    // The stub saw the holder: its frame now holds the only lease.
+    let held = events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the holder reached the stub");
+    assert_eq!(held.model, "hold-head");
+    assert_eq!(held.action, RetryStubAction::Held);
+
+    // The retrying request's re-acquire (2 s into its wait) finds the gate
+    // full: the classified error, never a sneak past.
+    let (status, resp) = b_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the retrying request completed");
+    assert_eq!(
+        status, 502,
+        "the re-acquire failure is answered with the classified error: {resp}"
+    );
+    assert!(
+        resp.contains("re-acquired"),
+        "the error names the re-acquire failure: {resp}"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "retry_exhausted"),
+        serde_json::json!(1),
+        "the re-acquire failure counts as exhausted"
+    );
+    drop(holder);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Polls `/stats` until `name` reads at least `target`. The retry decision
+/// counter is the barrier: it moves the moment the proxy decides to retry —
+/// before the backoff wait — so the test knows the wait has started without
+/// a sleep. Failure happens only after the deadline, reporting the last
+/// value seen and the proxy stderr.
+fn wait_for_stats_counter(
+    port: u16,
+    name: &str,
+    target: u64,
+    timeout: Duration,
+    stderr: &Mutex<Vec<String>>,
+) {
+    let start = std::time::Instant::now();
+    let deadline = start + timeout;
+    let mut last = serde_json::json!(null);
+    while std::time::Instant::now() < deadline {
+        last = stats_counter(port, name);
+        if last.as_u64().unwrap_or(0) >= target {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "/stats {name} never reached {target} within {timeout:?} (last: {last}); \
+         proxy stderr: {:?}",
+        stderr.lock().expect("stderr lock")
+    );
+}
+
+/// S4/S6: a client disconnect during the backoff wait aborts the retry.
+/// The first attempt answers 503 with `Retry-After: 3`; the client stays
+/// connected until the retry decision fires (the `upstream_retries`
+/// counter — the barrier that the proxy is now in its wait), then leaves.
+/// The proxy must end the request: the stub never sees a second attempt,
+/// and the frame's lease is released (`in_use` back to 0).
+#[test]
+fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-disconnect-abort");
+    let (mut child, proxy_port, proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#.to_string())],
+    );
+
+    // The client sends the whole request and stays connected while the
+    // first attempt goes upstream.
+    let body = chat_body("retry-after-3");
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+
+    // The stub saw the first attempt and answered 503 + Retry-After: 3.
+    let first = events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first attempt reached the stub");
+    assert_eq!(first.action, RetryStubAction::Status(503, Some(3)));
+
+    // The retry decision fired — the proxy is now in its 3 s backoff wait
+    // (the counter moves before the wait, exactly like nan's decision
+    // count). This is the barrier: the wait has started.
+    wait_for_stats_counter(
+        proxy_port,
+        "upstream_retries",
+        1,
+        Duration::from_secs(10),
+        &proxy_stderr,
+    );
+
+    // The client leaves: the FIN lands inside the backoff wait.
+    drop(stream);
+
+    // The abort ended the frame: the lease is released. A retry that was
+    // NOT aborted would still be waiting (or on its second attempt) here.
+    wait_for_in_use_zero(proxy_port, Duration::from_secs(10), &proxy_stderr);
+
+    // No second attempt ever reached the stub.
+    assert!(
+        events.try_recv().is_err(),
+        "the retry was aborted: no second attempt may reach the upstream"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(1),
+        "the retry decision fired before the wait aborted it"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S4/S6: the retry budget is spent — every attempt answers a retryable
+/// 5XX. The client gets the LAST upstream response (its status and body,
+/// unchanged), the stub saw exactly `max_retries + 1` attempts, and
+/// `retry_exhausted` counts the request.
+#[test]
+fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-budget-spent");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy(stub_port, &home);
+
+    let (status, _headers, resp, _elapsed) =
+        post_chat_timed(proxy_port, &chat_body("always-502"));
+    assert_eq!(
+        status, 502,
+        "the spent budget answers the last upstream response: {resp}"
+    );
+    assert!(
+        resp.contains("stub 502"),
+        "the last upstream body rides through unchanged: {resp}"
+    );
+
+    // Exactly three attempts: the first plus the two retries.
+    let mut attempts = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        assert_eq!(event.model, "always-502");
+        attempts += 1;
+    }
+    assert_eq!(attempts, 3, "max_retries 2 means three attempts");
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(2),
+        "two retry decisions fired"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "retry_exhausted"),
+        serde_json::json!(1),
+        "the spent budget counts as exhausted"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ── The refusal drain fix (ODD omlx-retry-backoff T2, S2/S5/S6) ──
+//
+// A refusal path that rejects a request body without reading it (the
+// in-flight-budget 503 and the size 413) used to close with the announced
+// bytes unread in the kernel buffer: the close sent an RST, which discarded
+// the well-formed refusal body the client had not read yet — the
+// `serve_refuses_bodies_beyond_the_inflight_budget` flake. The fix drains
+// the announced body up to a bounded cap before closing, so the close is a
+// clean FIN and the client receives the refusal body. These tests pin the
+// fix: the client waits past the RST window before reading, so a proxy that
+// does not drain loses the body (empty answer) instead of delivering it.
+
+/// S5/S6: the in-flight-budget refusal delivers a well-formed 503 body.
+/// The client announces a body beyond the whole budget and sends it; the
+/// proxy refuses it unread. The client waits past the RST window (the close
+/// with the bytes unread would have reset the connection by then) before
+/// reading: it must receive the 503 and its budget message, not an
+/// RST-truncated empty answer.
+#[test]
+fn serve_delivers_a_well_formed_refusal_when_the_budget_refuses_an_unread_body() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = temp_home("refusal-drain-budget");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"max_inflight_body_bytes": 300}"#.to_string(),
+        )],
+    );
+
+    // A 400-byte body — beyond the whole 300-byte budget — is refused 503
+    // before it is read. The client sends it, then waits past the RST
+    // window before reading: a proxy that closes with the bytes unread has
+    // reset the connection by now and the body is gone.
+    let body = padded_chat_body(400);
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    std::thread::sleep(Duration::from_millis(400));
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 503,
+        "the budget refusal delivers its body, not an RST-truncated empty one: {resp:?}"
+    );
+    assert!(
+        resp.contains("in-flight body budget"),
+        "the refusal names the budget: {resp}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a refused body never reaches the upstream"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S5/S6: the size refusal (413) delivers a well-formed body when the
+/// client actually sends the oversized body — the same unread-body close
+/// that truncated the budget refusal's 503 truncates this one too. The
+/// client waits past the RST window before reading.
+#[test]
+fn serve_delivers_a_well_formed_413_when_the_oversized_body_is_sent() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = temp_home("refusal-drain-413");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"max_body_bytes": 100}"#.to_string(),
+        )],
+    );
+
+    // A 200-byte body — beyond the 100-byte cap — is refused 413 before it
+    // is read. The client sends it, waits past the RST window, then reads.
+    let body = padded_chat_body(200);
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    std::thread::sleep(Duration::from_millis(400));
+    let (status, _headers, resp) = read_response(&stream);
+    assert_eq!(
+        status, 413,
+        "the size refusal delivers its body, not an RST-truncated empty one: {resp:?}"
+    );
+    assert!(
+        resp.contains("exceeds"),
+        "the refusal names the limit: {resp}"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a refused body never reaches the upstream"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S5/S6 (the drain fix): a refusal drains the announced body before it
+/// closes. When the body is announced but never sent, the drain waits for it
+/// (bounded by the drain deadline) instead of closing with the announced body
+/// unread — so the refusal answer arrives only after that drain window. The
+/// unfixed proxy closes with the body unread and answers at once. The wait is
+/// the observable the drain fix adds: it is what consumes the announced body
+/// so the close is a clean FIN and the client receives the well-formed 503
+/// instead of an RST-truncated empty one.
+#[test]
+fn serve_drains_the_announced_body_before_closing_a_refusal() {
+    let (stub_port, requests, _gate_tx) = start_stub();
+    let home = temp_home("refusal-drain-wait");
+    let (mut child, proxy_port, _proxy_stderr) = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_SERVE_JSON",
+            r#"{"max_inflight_body_bytes": 300}"#.to_string(),
+        )],
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    // Announce a 100000-byte body — beyond the 300-byte budget — but never
+    // send it. The refusal must drain the announced body before closing: it
+    // waits for the body (bounded by the drain deadline) instead of closing
+    // with the announced body unread.
+    stream
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n",
+        )
+        .expect("the request head is sent");
+
+    let start = std::time::Instant::now();
+    let (status, _headers, resp) = read_response(&stream);
+    let elapsed = start.elapsed();
+
+    assert_eq!(status, 503, "the budget refusal delivers its body: {resp:?}");
+    assert!(
+        resp.contains("in-flight body budget"),
+        "the refusal names the budget: {resp}"
+    );
+    // The drain waited for the announced body instead of closing with it
+    // unread: the answer arrives only after the drain window, not at once.
+    // The unfixed proxy answers in well under this (it closes immediately).
+    assert!(
+        elapsed >= Duration::from_millis(50),
+        "the refusal drained the announced body before closing: the answer \
+         waited for the body (got {elapsed:?}, expected >= 50ms)"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "a refused body never reaches the upstream"
+    );
+    drop(stream);
+
+    // Teardown: the test owns the child and its own temp directory.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}

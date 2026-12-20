@@ -198,6 +198,23 @@ both counters are visible on `/stats` under `request_log`.
   with an actionable message naming the key. The opt-in `adaptive` block
   (default off) turns on the adaptive overload controller — see
   [Adaptive overload control](#adaptive-overload-control).
+- **Upstream retry/backoff** (ODD omlx-retry-backoff, S1/S3/S4): a retryable
+  upstream failure is retried before the client sees it. The triggers are an
+  upstream `5XX` response — except `501`/`505`, which name a permanent defect
+  no retry would change — and a connection-level transport failure (connect
+  refused/reset, EOF); the proxy's own response-header deadline
+  (`header_timeout_secs`) stays single-attempt, and `429` is not a trigger (the
+  upstream's `Retry-After` is forwarded for the client to back off on). The
+  wait is a capped exponential backoff with full jitter (base 250 ms, max 2 s);
+  an upstream `Retry-After` in whole seconds is honored, capped at 30 s.
+  `max_retries` defaults to 2 (`0` disables the retry path) and `enabled`
+  defaults to true — configured under `serve.retry`. A retry happens only
+  **before** the first upstream byte is forwarded; a stream already started is
+  never un-sent. The admission lease is released during the backoff wait and
+  re-acquired before the next attempt — if re-acquisition fails under the gates
+  the request is answered with the last upstream response or a classified
+  upstream-failure error. A client disconnect during the wait aborts the retry.
+  The decisions land on `/stats` as `upstream_retries` and `retry_exhausted`.
 - **Backpressure headers**: responses that reached the limiter carry the
   headers below; a shed lease refusal also carries `Retry-After: 1`.
 
@@ -217,11 +234,19 @@ overload refusals). The structured headers are absent when RPM limiting is
 off, and `/healthz` and `/stats` answer locally, unthrottled and without a
 slot, never carrying them.
 
+A refusal that rejects a request body without reading it — the in-flight
+budget `503` and the size `413` — drains the announced body before it closes,
+so the close is a clean `FIN` and the client receives the well-formed refusal
+instead of an RST-truncated empty one. The drain is bounded: it reads at most
+1 MiB and waits at most 100 ms; beyond the cap or the deadline the close stays
+as it was, so a huge announced body never turns a refusal into a read bomb.
+
 `/stats` reports:
 
 | Key | Meaning |
 | --- | --- |
 | `requests_served` / `errors` | the proxy's own served and failed counters |
+| `upstream_retries` / `retry_exhausted` | retry decisions fired, and requests whose retry budget was spent or whose lease re-acquire failed under the gates (ODD omlx-retry-backoff S3/S4) |
 | `common.requests_total` | every request that reached the serving surface, refusals included (a unified-telemetry name both proxies share) |
 | `common.requests_failed_total` | the `errors` counter, under the unified-telemetry name |
 | `common.requests_rejected_total` | limiter `shed_total` + `timed_out_total` |
@@ -500,7 +525,7 @@ fills `model` only if the server answers.
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
 | `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unconfigured: the proxy applies a bound of 128 parked waiters — `DEFAULT_MAX_WAITERS` — shedding a caller beyond a full queue; a configured bound, including `0`, passes through untouched), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
-| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely for the request body; `0` disables the bound), `header_timeout_secs` (default 60; how long a client may take to send its request head before the proxy answers `408` and closes — the head wait only, the body keeps `read_timeout_secs`), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window) — plus the S9/S10 admission keys `token_wait_secs` (default 30; how long a blocked token admission may wait for the budget before the deadline admits it unreserved) and `max_inflight_body_bytes` (default 268435456 = 256 MiB; the aggregate in-flight request-body budget across all connections). A set-but-invalid value on any of the nine is refused at startup with an error naming the key, never silently defaulted |
+| `serve` | proxy settings: `port` (default 8082), `max_connections` (default none), `read_timeout_secs` (default none: wait indefinitely for the request body; `0` disables the bound), `header_timeout_secs` (default 60; how long a client may take to send its request head before the proxy answers `408` and closes — the head wait only, the body keeps `read_timeout_secs`), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window) — plus the S9/S10 admission keys `token_wait_secs` (default 30; how long a blocked token admission may wait for the budget before the deadline admits it unreserved) and `max_inflight_body_bytes` (default 268435456 = 256 MiB; the aggregate in-flight request-body budget across all connections). A set-but-invalid value on any of the nine is refused at startup with an error naming the key, never silently defaulted. The `retry` block (the 5XX retry/backoff policy) adds `enabled` (default true), `max_retries` (default 2; `0` disables the retry path), `retry_after_cap_secs` (default 30; the cap on an honored upstream `Retry-After`), `backoff_base_ms` (default 250) and `backoff_max_ms` (default 2000) — the capped exponential backoff bounds with full jitter; a set-but-invalid value on any of them is refused the same way, naming the key |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,
 a key and a model:

@@ -60,6 +60,19 @@ pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// large request is unchanged. Overridable via
 /// `serve.max_inflight_body_bytes`.
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// The bounded retry policy for upstream failures (S3, ODD
+/// omlx-retry-backoff): the defaults mirror nan's relay policy
+/// (`providers/nan/internal/relay/relay.go:109-163`) — two additional
+/// attempts, an upstream `Retry-After` honoured up to 30 s, and a capped
+/// exponential backoff from 250 ms to 2 s. Overridable via `serve.retry`.
+pub const DEFAULT_RETRY_MAX_RETRIES: u64 = 2;
+/// How long an upstream `Retry-After` may delay a retry.
+pub const DEFAULT_RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+/// The capped exponential backoff floor: the first retry waits in
+/// `[0, base)` (full jitter).
+pub const DEFAULT_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(250);
+/// The capped exponential backoff ceiling.
+pub const DEFAULT_RETRY_BACKOFF_MAX: Duration = Duration::from_millis(2000);
 /// How long one adaptive sampler call may block the control loop.
 pub const DEFAULT_SAMPLER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The adaptive controller's signal weights, in `PressureSignals` field
@@ -789,6 +802,9 @@ pub struct ServeConfig {
     /// concurrent large bodies cannot exhaust memory. Default
     /// [`DEFAULT_MAX_INFLIGHT_BODY_BYTES`].
     pub max_inflight_body_bytes: usize,
+    /// The bounded retry policy for upstream failures (S3, ODD
+    /// omlx-retry-backoff). Default [`ServeRetryConfig::default`].
+    pub retry: ServeRetryConfig,
 }
 
 impl Default for ServeConfig {
@@ -806,6 +822,44 @@ impl Default for ServeConfig {
             token_poll: DEFAULT_TOKEN_POLL,
             token_wait: DEFAULT_TOKEN_WAIT,
             max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+            retry: ServeRetryConfig::default(),
+        }
+    }
+}
+
+/// The bounded retry policy for upstream failures (S3, ODD
+/// omlx-retry-backoff): retry triggers are upstream 5XX responses except
+/// 501/505 and transport failures (connection refused/reset/EOF), except
+/// the proxy's own header deadline which stays single-attempt. Configured
+/// under `serve.retry` (config file or `OMLX_SERVE_JSON`); the defaults
+/// mirror nan's relay policy exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServeRetryConfig {
+    /// Opt-in switch: `false` keeps the historical single-attempt
+    /// behaviour byte-identically. Default `true`.
+    pub enabled: bool,
+    /// Additional attempts after the first; `0` disables the retry path
+    /// explicitly. Default [`DEFAULT_RETRY_MAX_RETRIES`].
+    pub max_retries: u64,
+    /// How long an upstream `Retry-After` may delay a retry. Default
+    /// [`DEFAULT_RETRY_AFTER_CAP`].
+    pub retry_after_cap: Duration,
+    /// The capped exponential backoff floor (full jitter over `[0, base)`
+    /// on the first retry). Default [`DEFAULT_RETRY_BACKOFF_BASE`].
+    pub backoff_base: Duration,
+    /// The capped exponential backoff ceiling. Default
+    /// [`DEFAULT_RETRY_BACKOFF_MAX`].
+    pub backoff_max: Duration,
+}
+
+impl Default for ServeRetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: DEFAULT_RETRY_MAX_RETRIES,
+            retry_after_cap: DEFAULT_RETRY_AFTER_CAP,
+            backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
+            backoff_max: DEFAULT_RETRY_BACKOFF_MAX,
         }
     }
 }
@@ -902,6 +956,44 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
     // refused, never defaulted.
     if let Some(n) = value.get("header_timeout_secs") {
         serve.header_timeout = Duration::from_secs(positive_serve_u64(n, "header_timeout_secs")?);
+    }
+    // The S3 retry keys: the same discipline — set-but-invalid is refused,
+    // never defaulted.
+    if let Some(retry) = value.get("retry") {
+        apply_serve_retry(&mut serve.retry, retry)?;
+    }
+    Ok(())
+}
+
+/// Apply the `serve.retry` object: a set-but-invalid value is refused with
+/// an error naming the key, like the other mechanics keys. `max_retries`
+/// accepts `0` — the explicit "never retry" configuration; the duration
+/// keys stay positive integers.
+fn apply_serve_retry(retry: &mut ServeRetryConfig, value: &Value) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(refuse_serve_key("retry", value, "an object of retry keys"));
+    };
+    if let Some(enabled) = object.get("enabled") {
+        retry.enabled = enabled
+            .as_bool()
+            .ok_or_else(|| refuse_serve_key("retry.enabled", enabled, "a boolean"))?;
+    }
+    if let Some(max) = object.get("max_retries") {
+        retry.max_retries = max.as_u64().ok_or_else(|| {
+            refuse_serve_key("retry.max_retries", max, "a non-negative integer")
+        })?;
+    }
+    if let Some(cap) = object.get("retry_after_cap_secs") {
+        retry.retry_after_cap =
+            Duration::from_secs(positive_serve_u64(cap, "retry.retry_after_cap_secs")?);
+    }
+    if let Some(base) = object.get("backoff_base_ms") {
+        retry.backoff_base =
+            Duration::from_millis(positive_serve_u64(base, "retry.backoff_base_ms")?);
+    }
+    if let Some(max) = object.get("backoff_max_ms") {
+        retry.backoff_max =
+            Duration::from_millis(positive_serve_u64(max, "retry.backoff_max_ms")?);
     }
     Ok(())
 }
@@ -2525,6 +2617,70 @@ mod tests {
             524288,
             "the env beats the file"
         );
+    }
+
+    /// S3 (ODD omlx-retry-backoff): the retry policy defaults mirror nan's
+    /// relay — enabled, two additional attempts, `Retry-After` capped at
+    /// 30 s, capped exponential backoff 250 ms → 2 s.
+    #[test]
+    fn the_retry_policy_defaults_mirror_the_nan_relay() {
+        let serve = decide_serve(None, None).unwrap();
+        assert!(serve.retry.enabled, "the retry path is on by default");
+        assert_eq!(serve.retry.max_retries, DEFAULT_RETRY_MAX_RETRIES);
+        assert_eq!(serve.retry.retry_after_cap, DEFAULT_RETRY_AFTER_CAP);
+        assert_eq!(serve.retry.backoff_base, DEFAULT_RETRY_BACKOFF_BASE);
+        assert_eq!(serve.retry.backoff_max, DEFAULT_RETRY_BACKOFF_MAX);
+    }
+
+    /// S3: `serve.retry` layers env > file > defaults like the rest of the
+    /// serve keys — a nested object under `serve`, the bare env object
+    /// shape works too.
+    #[test]
+    fn the_retry_policy_layers_like_the_serve_keys() {
+        let file = json!({"serve": {"retry": {"max_retries": 5, "backoff_base_ms": 100}}});
+        let serve = decide_serve(None, Some(&file)).unwrap();
+        assert_eq!(serve.retry.max_retries, 5);
+        assert_eq!(serve.retry.backoff_base, Duration::from_millis(100));
+        assert!(serve.retry.enabled, "the untouched keys keep their defaults");
+        // Environment wins per field; the nested `serve` shape works too.
+        let env = json!({"serve": {"retry": {"max_retries": 0}}});
+        let serve = decide_serve(Some(&env), Some(&file)).unwrap();
+        assert_eq!(serve.retry.max_retries, 0, "the env beats the file");
+        assert_eq!(
+            serve.retry.backoff_base,
+            Duration::from_millis(100),
+            "the file survives"
+        );
+    }
+
+    /// S3: a set-but-invalid `serve.retry` value is refused with an error
+    /// naming the key — never silently defaulted. `max_retries: 0` is the
+    /// valid explicit disable; a non-object `retry` is refused too.
+    #[test]
+    fn the_retry_policy_is_refused_when_set_but_invalid() {
+        for (retry, key) in [
+            (json!({"enabled": "yes"}), "retry.enabled"),
+            (json!({"max_retries": -1}), "retry.max_retries"),
+            (json!({"max_retries": "many"}), "retry.max_retries"),
+            (json!({"retry_after_cap_secs": 0}), "retry.retry_after_cap_secs"),
+            (json!({"backoff_base_ms": 0}), "retry.backoff_base_ms"),
+            (json!({"backoff_max_ms": null}), "retry.backoff_max_ms"),
+        ] {
+            let file = json!({"serve": {"retry": retry}});
+            let err =
+                decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
+            assert!(err.contains(key), "{retry}: {err}");
+        }
+        let file = json!({"serve": {"retry": 5}});
+        let err = decide_serve(None, Some(&file)).unwrap_err();
+        assert!(err.contains("retry"), "{err}");
+        // The environment refuses the same way.
+        let env = json!({"retry": {"enabled": "yes"}});
+        let err = decide_serve(Some(&env), None).unwrap_err();
+        assert!(err.contains("retry.enabled"), "{err}");
+        // `max_retries: 0` is the valid explicit disable.
+        let file = json!({"serve": {"retry": {"max_retries": 0}}});
+        assert_eq!(decide_serve(None, Some(&file)).unwrap().retry.max_retries, 0);
     }
 
     /// S2 (B2): `serve.header_timeout_secs` is set-but-invalid refused with
