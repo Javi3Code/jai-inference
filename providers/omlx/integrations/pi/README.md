@@ -22,9 +22,9 @@ From a shell with `bash/omlx.bash` sourced, that is `omlx-sync`.
   their values and key order, and unknown fields inside the block are carried over
 - curated fields of a model that still exists (`name`, or anything hand-written)
   are kept, in their original position; `contextWindow` and `maxTokens` come
-  from the server's `max_model_len` (`maxTokens` clamped to `32768`); the
-  client's 300,000-token qwen4 cap is enforced by `omlx-client` and the proxy,
-  never written into this catalog
+  from the server's `max_model_len` (`maxTokens` clamped to `32768`); no
+  model-specific cap is applied by the client or the proxy (OMLX enforces its
+  own context limit internally), and none is written into this catalog
 - a byte-identical result means no write at all, so repeated runs are no-ops;
   an empty discovery is refused rather than allowed to wipe the model list
   (`--allow-empty` overrides)
