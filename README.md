@@ -117,5 +117,5 @@ The Rust components keep their dependency surface minimal:
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The Jey Code and j.Ai names and logos are brand
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE.md](LICENSE.md). The Jey Code and j.Ai names and logos are brand
 assets and are not covered by the MIT grant.
