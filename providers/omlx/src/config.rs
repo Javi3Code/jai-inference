@@ -781,7 +781,8 @@ pub struct ServeConfig {
     /// connection is answered 503 in the proxy's overload shape instead of
     /// spawning unbounded threads. `None` is the explicit opt-out via `0`:
     /// the unbounded one-thread-per-connection behaviour an operator can
-    /// still choose.
+    /// still choose. An explicit `null` in the config is the conventional
+    /// unset marker: the default is kept, the value is not refused.
     pub max_connections: Option<usize>,
     /// Per-read body-read deadline (S7, ODD jai-inference-audit-2026-12-20
     /// T6): how long one read of the client's request body may block before
@@ -943,16 +944,20 @@ fn apply_serve(serve: &mut ServeConfig, value: &Value) -> Result<(), String> {
     // S1 (ODD audit-consolidation-4 T1): the connection bound joins the
     // strict keys — a set-but-invalid value is refused, never silently
     // defaulted. `0` stays the explicit opt-out: `None` means "unbounded",
-    // the historical behaviour an operator can still choose.
+    // the historical behaviour an operator can still choose. An explicit
+    // `null` is the conventional unset marker (R4-CONN-GATE-NULL-REFUSAL):
+    // it keeps the default instead of being refused.
     if let Some(raw) = value.get("max_connections") {
-        let max = raw.as_u64().ok_or_else(|| {
-            refuse_serve_key(
-                "max_connections",
-                raw,
-                "a non-negative integer (0 disables the bound)",
-            )
-        })?;
-        serve.max_connections = if max == 0 { None } else { Some(max as usize) };
+        if !raw.is_null() {
+            let max = raw.as_u64().ok_or_else(|| {
+                refuse_serve_key(
+                    "max_connections",
+                    raw,
+                    "a non-negative integer (0 disables the bound)",
+                )
+            })?;
+            serve.max_connections = if max == 0 { None } else { Some(max as usize) };
+        }
     }
     // S7 (ODD jai-inference-audit-2026-12-20 T6): the body-read deadline
     // joins the strict keys — a set-but-invalid value is refused, never
@@ -2406,10 +2411,11 @@ mod tests {
     /// S1 (ODD audit-consolidation-4 T1): `serve.max_connections` joins the
     /// strict keys — a set-but-invalid value is refused at startup with an
     /// error naming the key, never silently defaulted. `0` stays a valid
-    /// value (the explicit opt-out).
+    /// value (the explicit opt-out). An explicit `null` is the conventional
+    /// unset marker and is not refused (R4-CONN-GATE-NULL-REFUSAL).
     #[test]
     fn the_connection_bound_is_refused_when_set_but_invalid() {
-        for bad in [json!(-1), json!("soon"), json!(null), json!(1.5)] {
+        for bad in [json!(-1), json!("soon"), json!(1.5)] {
             let file = json!({"serve": {"max_connections": bad}});
             let err =
                 decide_serve(None, Some(&file)).expect_err("a set-but-invalid value is refused");
@@ -2420,6 +2426,35 @@ mod tests {
         assert_eq!(
             decide_serve(None, Some(&file)).unwrap().max_connections,
             None
+        );
+    }
+
+    /// R4-CONN-GATE-NULL-REFUSAL: an explicit `null` for
+    /// `serve.max_connections` is the conventional unset marker — the
+    /// default (256) is kept, the value is not refused. Every other
+    /// set-but-invalid value is still refused (see the test above).
+    #[test]
+    fn serve_max_connections_null_means_unset() {
+        // File layer: null keeps the default.
+        let file = json!({"serve": {"max_connections": null}});
+        assert_eq!(
+            decide_serve(None, Some(&file)).unwrap().max_connections,
+            Some(256),
+            "an explicit null means unset: the default 256 is kept"
+        );
+        // Env layer: the same.
+        let env = json!({"max_connections": null});
+        assert_eq!(
+            decide_serve(Some(&env), None).unwrap().max_connections,
+            Some(256)
+        );
+        // A null does not shadow a real env value.
+        let env = json!({"max_connections": 32});
+        assert_eq!(
+            decide_serve(Some(&env), Some(&file))
+                .unwrap()
+                .max_connections,
+            Some(32)
         );
     }
 
