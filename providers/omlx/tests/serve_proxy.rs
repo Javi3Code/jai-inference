@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -184,23 +185,43 @@ fn serve_flood(stream: &mut TcpStream) {
     let _ = stream.flush();
 }
 
-/// A free loopback port, taken and released for the proxy. The port is
-/// free only until the proxy child binds it: the probe and the child's
-/// bind are separate steps, so a parallel test probing inside the window
-/// can be handed the same port and its child can bind first. The lost
-/// race is detected and retried by `start_proxy_with_env`.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("the port probe binds");
-    let port = listener.local_addr().expect("the port probe addr").port();
-    drop(listener);
-    port
+/// The port range the proxy-port allocator hands out: 20000..=29999.
+/// Below the macOS ephemeral range (49152+) so the OS never assigns one
+/// of these to an outbound connection, above the well-known service
+/// ports. A port already held by an external process is never probed or
+/// skipped: the child binds its allocated port directly, and the startup
+/// retry ([`STARTUP_ATTEMPTS`]) covers the collision.
+const PROXY_PORT_BASE: u32 = 20_000;
+const PROXY_PORT_RANGE: u32 = 10_000;
+
+/// The process-global port counter. Every allocation hands out the next
+/// port in the range (wrapping), so each proxy spawn within this test
+/// binary gets a distinct port: parallel tests can never be handed the
+/// same port. This is what closed the old probe-and-bind race structurally
+/// (ODD serve-proxy-free-port-flake S4): the old `free_port` bound
+/// 127.0.0.1:0, read the OS-assigned port, dropped the listener and handed
+/// the number to the child — a parallel test probing inside that window
+/// could be handed the same port and its child could bind first, killing
+/// the loser with «cannot listen on». The proxy binary cannot take an
+/// OS-assigned port (its CLI rejects `--port 0` and the config layer
+/// ignores it) nor inherit a pre-bound listener, so the test-side fix is
+/// to remove the probe entirely: the child binds its allocated port and
+/// there is no window for a parallel test to win.
+static NEXT_PROXY_PORT: AtomicU32 = AtomicU32::new(PROXY_PORT_BASE);
+
+/// The next proxy port: unique per allocation within this process. The
+/// child binds it directly — no probe-and-release window exists.
+fn next_proxy_port() -> u16 {
+    let index = NEXT_PROXY_PORT.fetch_add(1, Ordering::Relaxed) % PROXY_PORT_RANGE;
+    (PROXY_PORT_BASE + index) as u16
 }
 
-/// Startup attempts for the proxy child. The port probe releases the port
-/// before the child binds it, so a parallel test can win the port in the
-/// window and the child dies with a bind failure; the next attempt probes
-/// a fresh port. The attempts only cover that race — any other startup
-/// failure reports on the first attempt.
+/// Startup attempts for the proxy child. The allocator hands every spawn a
+/// distinct port and the child binds it directly, so the attempts are a
+/// safety net for an externally held port (the child dies with a bind
+/// failure; the next attempt takes the next allocated port) — no longer
+/// the primary mechanism. Any other startup failure reports on the first
+/// attempt.
 const STARTUP_ATTEMPTS: usize = 5;
 
 /// The reaping guard for a proxy child (ODD test-reap-proxy-servers T1,
@@ -294,7 +315,7 @@ fn start_proxy_with_env(
     extra_env: &[(&str, String)],
 ) -> ProxyGuard {
     for attempt in 1..=STARTUP_ATTEMPTS {
-        let proxy_port = free_port();
+        let proxy_port = next_proxy_port();
         let mut command = Command::new(BIN);
         command
             .env_clear()
@@ -343,16 +364,17 @@ fn start_proxy_with_env(
             return ProxyGuard::new(child, proxy_port, collected);
         }
         let observed = collector.lock().expect("stderr lock").clone();
-        // The lost port race: the child died on a bind failure because a
-        // parallel test's probe handed the port to another child first.
-        // Probe a fresh port and start again.
+        // The bind-failure safety net: the allocator hands every spawn a
+        // distinct port, so this only fires when an external process
+        // already holds the allocated port. Reap the child and retry with
+        // the next allocated port.
         if attempt < STARTUP_ATTEMPTS
             && observed
                 .iter()
                 .any(|line| line.contains("cannot listen on"))
         {
-            // The child died on the bind failure: reap it before probing a
-            // fresh port, so the retry cannot leave a zombie behind.
+            // The child died on the bind failure: reap it before the next
+            // attempt, so the retry cannot leave a zombie behind.
             let _ = child.wait();
             continue;
         }
