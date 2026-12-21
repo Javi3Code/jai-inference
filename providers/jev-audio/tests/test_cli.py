@@ -8,9 +8,11 @@ import contextlib
 import io
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import wave
 from pathlib import Path
@@ -220,13 +222,13 @@ class StubRuntimeDecide(unittest.TestCase):
         stub.chmod(0o755)
         return stub
 
-    def _run(self, runtime_body, *args):
+    def _run(self, runtime_body, *args, schema="noul"):
         stub = self._stub(runtime_body)
         with mock.patch.object(pins, "RUNTIME_CLI", stub):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), \
                     contextlib.redirect_stderr(err):
-                code = cli.main(["decide", "--schema", "noul",
+                code = cli.main(["decide", "--schema", schema,
                                  "--question", "Q?",
                                  "--audio", str(self.wav), *args])
         return code, out.getvalue(), err.getvalue()
@@ -310,6 +312,104 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assertIn("answer", json.loads(out))
         self.assertIn("warning", err.lower())
+
+
+class PostReviewFindings(unittest.TestCase):
+    """Always-run tests for the post-review findings: non-finite
+    --score-values must exit 2 (R2-parse-numbers-finite), an empty score
+    label list must exit 2 (R3-score-empty-labels), and _child_rss_gib must
+    use the platform-correct ru_maxrss unit so the receipt's ru_maxrss_gib
+    is right on Linux and macOS (R2-child-rss-gib-misleading / R4-003).
+    """
+
+    GOOD = StubRuntimeDecide.GOOD
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.wav = self.dir / "ok.wav"
+        with wave.open(str(self.wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 160)
+
+    def _run(self, runtime_body, *args, schema="noul"):
+        stub = self.dir / "stub-runtime"
+        stub.write_text(f"#!{sys.executable}\n{runtime_body}")
+        stub.chmod(0o755)
+        with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = cli.main(["decide", "--schema", schema,
+                                 "--question", "Q?",
+                                 "--audio", str(self.wav), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_non_finite_score_values_exit_2(self):
+        # R2-parse-numbers-finite: float() accepts 'inf'/'nan', but the
+        # contract says values must be finite; non-finite input must exit 2
+        # before any model load and write no receipt.
+        for bad in ("1,inf,3", "1,nan,3", "-inf,2,3", "nan"):
+            receipt = self.dir / "r.json"
+            code, out, err = self._run(
+                self.GOOD, "--labels", "a,b,c",
+                f"--score-values={bad}",
+                "--receipt", str(receipt), schema="score")
+            self.assertEqual(code, 2, f"{bad!r}: {err}")
+            self.assertIn("finite", err.lower())
+            self.assertEqual(out, "")
+            self.assertFalse(receipt.exists(),
+                             f"{bad!r}: validation failure writes no receipt")
+
+    def test_finite_score_values_still_accepted(self):
+        # PRESERVE: finite numeric --score-values keep working end to end.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            self.GOOD, "--labels", "a,b,c", "--score-values", "1,2,3",
+            "--receipt", str(receipt), schema="score")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(receipt.exists())
+
+    def test_empty_score_labels_exit_2(self):
+        # R3-score-empty-labels: --labels "" reduces to an empty list; the
+        # score schema must reject it locally (exit 2, no receipt) instead
+        # of forwarding an empty --choices list to the runtime.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            self.GOOD, "--labels", "", "--receipt", str(receipt),
+            schema="score")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "")
+        self.assertFalse(receipt.exists())
+
+    def test_child_rss_gib_linux_divisor(self):
+        # R2-child-rss-gib-misleading: on Linux ru_maxrss is in kilobytes;
+        # 2 GiB = 2 * 2**20 KB must report as 2.0 GiB.
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(
+                    resource, "getrusage",
+                    return_value=types.SimpleNamespace(ru_maxrss=2 * (1 << 20))):
+            self.assertAlmostEqual(cli._child_rss_gib(), 2.0)
+
+    def test_child_rss_gib_macos_divisor(self):
+        # On macOS ru_maxrss is in bytes; 2 GiB = 2 * 2**30 B must report
+        # as 2.0 GiB (pins the existing correct macOS behavior).
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(
+                    resource, "getrusage",
+                    return_value=types.SimpleNamespace(ru_maxrss=2 * (1 << 30))):
+            self.assertAlmostEqual(cli._child_rss_gib(), 2.0)
+
+    def test_receipt_keeps_ru_maxrss_gib_field(self):
+        # The receipt field name stays stable (additive change only).
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertIn("ru_maxrss_gib", doc["peak_memory"])
 
 
 if __name__ == "__main__":

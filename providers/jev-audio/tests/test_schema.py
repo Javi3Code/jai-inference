@@ -91,6 +91,29 @@ class ScoreSchema(unittest.TestCase):
             schema.validate_request("transcribe", "Q?")
 
 
+class ScoreLowerBound(unittest.TestCase):
+    """R3-score-empty-labels: the score schema must reject an empty or
+    degenerate label list locally, mirroring the runtime's own boundary
+    (protocol.py:52: "Score criteria must contain 2-10 ordered level
+    descriptions") and the choice schema's MIN_LABELS behavior — a degenerate
+    score request must exit 2 locally, never reach the model."""
+
+    def test_score_empty_labels_rejected(self):
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_request("score", "Rate quality?", labels=[])
+        self.assertIn("2-10", str(ctx.exception))
+
+    def test_score_1_level_rejected(self):
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_request("score", "Rate quality?", labels=["only"])
+        self.assertIn("2-10", str(ctx.exception))
+
+    def test_score_2_levels_accepted(self):
+        req = schema.validate_request("score", "Rate quality?",
+                                      labels=["poor", "good"])
+        self.assertEqual(len(req["labels"]), 2)
+
+
 class ScoreValuesRejection(unittest.TestCase):
     """R3-silent-score-values: --score-values on noul/choice must be refused,
     not silently dropped (mirrors the --labels-for-noul refusal)."""

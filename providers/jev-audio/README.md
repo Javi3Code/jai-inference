@@ -29,7 +29,9 @@ bin/jev-audio decide --schema score \
 ```
 
 Input contract: wav, mono, 16 kHz, Int16 PCM. Validation happens locally —
-bad input exits 2 before any model load. A runtime failure propagates its
+bad input exits 2 before any model load. `score` requires 2–10 levels (the
+runtime's own boundary, `protocol.py:52`) and `--score-values` must be finite
+numbers (`inf`/`nan` are rejected). A runtime failure propagates its
 exit status and is still recorded in the receipt.
 
 The runtime child is bounded by `--timeout SECONDS` (default 120): a hung
@@ -46,7 +48,9 @@ own exit status propagates. The receipt write is non-fatal: an unwritable
 `--receipt PATH` writes the per-run JSON receipt: checkpoint sha, runtime
 sha (verified against the venv's `direct_url.json`), input provenance
 (sha256), schema, decision, exit status, timeout bound/flag, measured latency
-and peak RSS from this wrapper's own run, plus the standing caveats. Every
+and peak RSS from this wrapper's own run (`peak_memory.ru_maxrss_gib`,
+platform-aware: Linux reports `ru_maxrss` in KB, macOS in bytes), plus the
+standing caveats. Every
 run that reaches the runtime writes a receipt — including failed runs
 (runtime error, malformed output, timeout); only local validation failures
 (exit 2) write none. Without `--receipt` the receipt goes to stderr; stdout
@@ -68,8 +72,9 @@ future consumer may read.
 ~/.local/share/jev-audio-decision/venv/bin/python -m unittest discover -s tests
 ```
 
-52 stdlib-unittest cases (the runtime venv provides no pytest). Schema
-boundary (choice 2–64), receipt contract (including the timeout section),
+61 stdlib-unittest cases (the runtime venv provides no pytest). Schema
+boundary (choice 2–64, score 2–10), non-finite `--score-values` rejection,
+receipt contract (including the timeout section),
 doctor/capabilities read-only, exit-status propagation, stub-runtime tests
 for the timeout bound, non-fatal receipt write, and malformed-output receipt
 (always run), and one real one-shot decide per schema against the installed

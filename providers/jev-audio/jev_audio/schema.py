@@ -13,6 +13,7 @@ SCHEMAS = ("choice", "noul", "score")
 MAX_LABELS = 64
 MIN_LABELS = 2
 MAX_SCORE_LEVELS = 10
+MIN_SCORE_LEVELS = 2  # mirrors the runtime boundary (protocol.py:52: 2-10)
 REQUIRED_CHANNELS = 1
 REQUIRED_SAMPLE_RATE = 16000
 REQUIRED_SAMPLE_WIDTH = 2  # Int16 PCM
@@ -59,10 +60,10 @@ def validate_request(schema: str, question: str, labels=None,
         return {"schema": schema, "question": question,
                 "labels": labels, "score_values": None}
     # score
-    if len(labels) > MAX_SCORE_LEVELS:
+    if not (MIN_SCORE_LEVELS <= len(labels) <= MAX_SCORE_LEVELS):
         raise SchemaError(
-            f"score supports at most {MAX_SCORE_LEVELS} levels "
-            f"(got {len(labels)})")
+            f"Score criteria must contain {MIN_SCORE_LEVELS}-{MAX_SCORE_LEVELS} "
+            f"levels (got {len(labels)})")
     if score_values is not None:
         score_values = list(score_values)
         if len(score_values) != len(labels):

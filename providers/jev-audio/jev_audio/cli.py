@@ -12,6 +12,7 @@ decision JSON.
 """
 import argparse
 import json
+import math
 import resource
 import subprocess
 import sys
@@ -21,7 +22,15 @@ from . import __version__, doctor, pins, receipt, schema
 
 
 def _child_rss_gib() -> float:
-    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1 << 30)
+    """Peak child RSS in GiB.
+
+    ru_maxrss units are platform-dependent: Linux reports kilobytes, macOS
+    (and Windows) report bytes. Pick the divisor so the receipt's
+    ru_maxrss_gib is correct on both.
+    """
+    maxrss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    divisor = (1 << 20) if sys.platform.startswith("linux") else (1 << 30)
+    return maxrss / divisor
 
 
 # Wall-clock bound for the one-shot runtime child (the test harness uses the
@@ -70,10 +79,14 @@ def _parse_numbers(raw: str | None):
     out = []
     for v in values:
         try:
-            out.append(float(v))
+            f = float(v)
         except (TypeError, ValueError):
             raise schema.SchemaError(
                 f"--score-values must be finite numbers (got {v!r})")
+        if not math.isfinite(f):
+            raise schema.SchemaError(
+                f"--score-values must be finite numbers (got {v!r})")
+        out.append(f)
     return out
 
 
@@ -191,7 +204,7 @@ def main(argv=None) -> int:
     d.add_argument("--question", required=True)
     d.add_argument("--audio", required=True, help="wav mono 16 kHz Int16")
     d.add_argument("--labels", help="comma-separated or JSON array "
-                                    "(choice: 2-64; score: <=10 levels)")
+                                    "(choice: 2-64; score: 2-10 levels)")
     d.add_argument("--score-values", help="comma-separated or JSON array of "
                                           "numeric values, same length as "
                                           "--labels")
