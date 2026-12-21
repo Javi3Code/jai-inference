@@ -1,0 +1,101 @@
+"""Read-only doctor / capabilities views (T3).
+
+`doctor` verifies the pinned install on this host without mutating anything:
+venv, runtime CLI, runtime git sha, tokenizers pin, checkpoint dir + shard
+size, licence files. `capabilities` describes the decision surface.
+"""
+import json
+import re
+from pathlib import Path
+
+from . import pins
+
+LICENCE_FILES = ("LICENSE", "LICENSE_CODE.txt", "LICENSE_MEGATRON.txt")
+
+
+def _runtime_git_sha():
+    """Observed runtime commit from the venv's direct_url.json (uv metadata)."""
+    sp = pins.site_packages()
+    # dist-info dirs use the import name (underscores); the CLI/package name
+    # uses hyphens. Match either.
+    patterns = (f"{pins.RUNTIME_PACKAGE}-*.dist-info",
+                f"{pins.RUNTIME_PACKAGE.replace('-', '_')}-*.dist-info")
+    for pattern in patterns:
+        for dist in sp.glob(pattern):
+            url = dist / "direct_url.json"
+            if url.is_file():
+                try:
+                    doc = json.loads(url.read_text())
+                    return doc.get("vcs_info", {}).get("commit_id")
+                except (json.JSONDecodeError, OSError):
+                    return None
+    return None
+
+
+def _tokenizers_version():
+    sp = pins.site_packages()
+    for dist in sp.glob("tokenizers-*.dist-info"):
+        m = re.match(r"tokenizers-(\d+\.\d+\.\d+[^-]*)\.dist-info", dist.name)
+        if m:
+            return m.group(1)
+    return None
+
+
+def run_doctor() -> dict:
+    checks = {}
+    checks["venv_python"] = (pins.VENV_DIR / "bin" / "python").is_file()
+    checks["runtime_cli"] = pins.RUNTIME_CLI.is_file()
+    git_sha = _runtime_git_sha()
+    checks["runtime_git_sha"] = git_sha
+    checks["runtime_sha_match"] = git_sha == pins.RUNTIME_SHA
+    tok = _tokenizers_version()
+    checks["tokenizers_version"] = tok
+    checks["tokenizers_pin_ok"] = bool(tok) and int(tok.split(".")[0]) < 1
+    checks["checkpoint_dir"] = pins.MODEL_DIR.is_dir()
+    part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
+    part1_bytes = part1.stat().st_size if part1.is_file() else None
+    checks["checkpoint_part1_bytes"] = part1_bytes
+    checks["checkpoint_size_ok"] = part1_bytes == pins.CHECKPOINT_PART1_BYTES
+    checks["licence_files"] = {
+        name: (pins.MODEL_DIR / name).is_file() for name in LICENCE_FILES}
+    checks["licence_gate"] = ("weights CC BY-NC-SA 4.0 / code MIT — "
+                              "personal / non-commercial use only")
+    required = ("venv_python", "runtime_cli", "runtime_sha_match",
+                "tokenizers_pin_ok", "checkpoint_dir", "checkpoint_size_ok")
+    ok = all(checks[k] for k in required)
+    return {"status": "ok" if ok else "degraded", "checks": checks}
+
+
+def capabilities() -> dict:
+    return {
+        "engine": "Qwen-Audio-3.1-Jev-Tiny (audio encoder + decision heads; "
+                  "typed decisions, never generated text)",
+        "lifecycle": "one-shot start-and-exit; never a server, no port",
+        "input": {
+            "format": "wav mono 16 kHz Int16 PCM",
+            "max_audio": 1,
+        },
+        "schemas": {
+            "choice": {"min_labels": 2, "max_labels": 64,
+                       "note": "advisory head; presume speech presence"},
+            "noul": {"range": [0.0, 1.0],
+                     "note": "the speech gate; use this to gate other heads"},
+            "score": {"max_levels": 10,
+                      "note": "advisory head; presume speech presence"},
+        },
+        "pins": {
+            "checkpoint_repo": pins.CHECKPOINT_REPO,
+            "checkpoint_sha": pins.CHECKPOINT_SHA,
+            "runtime_package": pins.RUNTIME_PACKAGE,
+            "runtime_sha": pins.RUNTIME_SHA,
+            "tokenizers_pin": pins.TOKENIZERS_PIN,
+        },
+        "caveats": [
+            "licence gate: weights CC BY-NC-SA 4.0 / code MIT — personal / "
+            "non-commercial use only; commercial use stops this provider",
+            "noul is the gate; choice/score are advisory and presume speech",
+            "choice_64 adds ~0.8 GiB peak memory",
+            "tokenizers <1.0 pin mandatory",
+            "T1 spike samples were TTS-only",
+        ],
+    }

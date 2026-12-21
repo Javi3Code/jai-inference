@@ -1,0 +1,191 @@
+"""CLI surface tests (T3): doctor/capabilities read-only views, exit-status
+propagation from the pinned runtime, and one real one-shot decide.
+
+Runs against the installed pinned runtime on this host (T1 spike install);
+skips cleanly if the install is absent so the suite stays portable.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+from jev_audio import pins
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, "-m", "jev_audio"]
+
+
+def run_cli(*args, cwd=ROOT):
+    return subprocess.run(CLI + list(args), cwd=str(cwd),
+                          capture_output=True, text=True, timeout=120)
+
+
+def runtime_installed():
+    return pins.RUNTIME_CLI.exists() and pins.MODEL_DIR.is_dir()
+
+
+@unittest.skipUnless(runtime_installed(), "pinned jev runtime not installed")
+class DoctorCapabilities(unittest.TestCase):
+    def test_doctor_exit0_and_json(self):
+        p = run_cli("doctor")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["status"], "ok")
+        self.assertTrue(doc["checks"]["runtime_sha_match"])
+        self.assertTrue(doc["checks"]["tokenizers_pin_ok"])
+        self.assertTrue(doc["checks"]["checkpoint_size_ok"])
+
+    def test_doctor_is_read_only(self):
+        before = sorted(os.listdir(pins.MODEL_DIR))
+        p = run_cli("doctor")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        after = sorted(os.listdir(pins.MODEL_DIR))
+        self.assertEqual(before, after)
+
+    def test_capabilities_lists_schemas(self):
+        p = run_cli("capabilities")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(sorted(doc["schemas"]), ["choice", "noul", "score"])
+        self.assertEqual(doc["schemas"]["choice"]["max_labels"], 64)
+        self.assertIn("wav mono 16 kHz", doc["input"]["format"])
+        self.assertTrue(any("licence" in c.lower() or "non-commercial"
+                            in c.lower() for c in doc["caveats"]))
+
+
+@unittest.skipUnless(runtime_installed(), "pinned jev runtime not installed")
+class ExitStatusPropagation(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def test_missing_audio_is_validation_error(self):
+        # The wrapper validates input before spawning the runtime: a missing
+        # file exits 2 and records no receipt (the run never happened).
+        receipt = self.dir / "r.json"
+        p = run_cli("decide", "--schema", "noul", "--question", "Q?",
+                    "--audio", str(self.dir / "nope.wav"),
+                    "--receipt", str(receipt))
+        self.assertEqual(p.returncode, 2)
+        self.assertFalse(receipt.exists())
+
+    def test_score_values_on_noul_exits_2(self):
+        # R3-silent-score-values: an explicit --score-values on noul must be
+        # refused locally (exit 2, named error), never silently dropped.
+        import wave as _wave
+        wav = self.dir / "ok.wav"
+        with _wave.open(str(wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 160)
+        for bad_schema in ("noul", "choice"):
+            extra = (["--labels", "a,b"] if bad_schema == "choice" else [])
+            p = run_cli("decide", "--schema", bad_schema, "--question", "Q?",
+                        "--score-values", "1,2,3", "--audio", str(wav), *extra)
+            self.assertEqual(p.returncode, 2, f"{bad_schema}: {p.stderr}")
+            self.assertIn("score-values", p.stderr)
+
+    def test_runtime_failure_propagates_exit_status(self):
+        # A valid mono 16 kHz wav with zero frames passes the wrapper's
+        # format check but the runtime rejects it ("Decoded empty audio");
+        # the wrapper must propagate the runtime exit status and still
+        # record the failed run in the receipt.
+        empty = self.dir / "empty.wav"
+        import wave as _wave
+        with _wave.open(str(empty), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.setnframes(0)
+        receipt = self.dir / "r.json"
+        p = run_cli("decide", "--schema", "noul", "--question", "Q?",
+                    "--audio", str(empty), "--receipt", str(receipt))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertTrue(receipt.exists(), "receipt must record the failed run")
+        doc = json.loads(receipt.read_text())
+        self.assertNotEqual(doc["exit_status"], 0)
+        self.assertEqual(doc["exit_status"], p.returncode)
+        self.assertIsNone(doc["decision"])
+
+    def test_invalid_schema_exits_2_without_receipt(self):
+        receipt = self.dir / "r.json"
+        p = run_cli("decide", "--schema", "choice", "--question", "Q?",
+                    "--labels", "only", "--audio", str(self.dir / "x.wav"),
+                    "--receipt", str(receipt))
+        self.assertEqual(p.returncode, 2)
+        self.assertFalse(receipt.exists())
+
+    def test_non_wav_input_rejected(self):
+        bad = self.dir / "bad.txt"
+        bad.write_text("not audio")
+        p = run_cli("decide", "--schema", "noul", "--question", "Q?",
+                    "--audio", str(bad))
+        self.assertEqual(p.returncode, 2)
+
+
+@unittest.skipUnless(runtime_installed(), "pinned jev runtime not installed")
+class OneShotDecide(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.wav = self.dir / "tone.wav"
+        import math
+        import struct
+        with wave.open(str(self.wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            frames = b"".join(
+                struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i
+                                                       / 16000)))
+                for i in range(16000))
+            w.writeframes(frames)
+
+    def test_noul_decide_writes_receipt(self):
+        receipt = self.dir / "receipt.json"
+        p = run_cli("decide", "--schema", "noul",
+                    "--question", "Is there human speech in audio_0?",
+                    "--audio", str(self.wav), "--receipt", str(receipt))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        decision = json.loads(p.stdout)
+        self.assertEqual(decision["answer"]["type"], "noul")
+        self.assertTrue(receipt.exists())
+        doc = json.loads(receipt.read_text())
+        for field in ("checkpoint", "runtime", "input", "schema", "decision",
+                      "exit_status", "latency_ms", "peak_memory"):
+            self.assertIn(field, doc)
+        self.assertEqual(doc["exit_status"], 0)
+        self.assertEqual(doc["runtime"]["git_sha"], pins.RUNTIME_SHA)
+        self.assertEqual(doc["checkpoint"]["revision_sha"], pins.CHECKPOINT_SHA)
+        self.assertGreater(doc["latency_ms"], 0)
+
+    def test_choice_decide(self):
+        p = run_cli("decide", "--schema", "choice",
+                    "--question", "What language is spoken in audio_0?",
+                    "--labels", "Spanish,English,French,German",
+                    "--audio", str(self.wav))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        decision = json.loads(p.stdout)
+        self.assertEqual(decision["answer"]["type"], "choice")
+        self.assertIn("probabilities", decision["answer"])
+
+    def test_score_decide(self):
+        p = run_cli("decide", "--schema", "score",
+                    "--question", "Rate the speech quality.",
+                    "--labels", "Very poor,Poor,Fair,Good,Excellent",
+                    "--score-values", "1,2,3,4,5",
+                    "--audio", str(self.wav))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        decision = json.loads(p.stdout)
+        self.assertEqual(decision["answer"]["type"], "score")
+
+
+if __name__ == "__main__":
+    unittest.main()

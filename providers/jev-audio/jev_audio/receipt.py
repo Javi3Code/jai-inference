@@ -1,0 +1,91 @@
+"""Per-run JSON receipt: the contract a future OS_monitor consumer may read.
+
+Records the facts of one decide run: checkpoint sha, runtime sha, input
+provenance, schema, decision, exit status, and measured latency / peak memory
+from this wrapper's own run. Stats do NOT feed OS_monitor in this unit.
+"""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import __version__, pins
+
+CAVEATS = [
+    "noul is the speech gate; choice/score presume speech and are advisory "
+    "(T1 spike: choice misclassified 1 of 3 speech samples)",
+    "tokenizers <1.0 pin is mandatory (1.x breaks model loading)",
+    "choice with 64 labels adds ~0.8 GiB MLX peak memory",
+    "T1 spike samples were TTS-only; real-world speech untested",
+    "licence gate: weights CC BY-NC-SA 4.0 / code MIT — personal / "
+    "non-commercial use only",
+]
+
+
+def _tokenizers_pin_ok(version: str | None) -> bool:
+    if not version:
+        return False
+    try:
+        major = int(version.split(".")[0])
+    except ValueError:
+        return False
+    return major < 1
+
+
+def build_receipt(*, schema_name: str, question: str, labels, score_values,
+                  audio_info: dict, audio_sha256: str, decision, exit_status: int,
+                  latency_ms: float, peak_rss_gib: float,
+                  runtime_observed: dict) -> dict:
+    audio_path = Path(audio_info["path"])
+    part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
+    part1_bytes = part1.stat().st_size if part1.is_file() else None
+    observed_sha = runtime_observed.get("git_sha")
+    return {
+        "receipt_version": 1,
+        "wrapper_version": __version__,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "checkpoint": {
+            "repo": pins.CHECKPOINT_REPO,
+            "revision_sha": pins.CHECKPOINT_SHA,
+            "path": str(pins.MODEL_DIR),
+            "part1_bytes": part1_bytes,
+            "part1_bytes_expected": pins.CHECKPOINT_PART1_BYTES,
+            "size_ok": part1_bytes == pins.CHECKPOINT_PART1_BYTES,
+        },
+        "runtime": {
+            "package": pins.RUNTIME_PACKAGE,
+            "version": runtime_observed.get("version"),
+            "git_sha": observed_sha,
+            "pinned_sha": pins.RUNTIME_SHA,
+            "sha_match": observed_sha == pins.RUNTIME_SHA,
+            "tokenizers_version": runtime_observed.get("tokenizers_version"),
+            "tokenizers_pin_ok":
+                _tokenizers_pin_ok(runtime_observed.get("tokenizers_version")),
+        },
+        "input": {
+            "path": str(audio_path),
+            "sha256": audio_sha256,
+            "bytes": audio_info["bytes"],
+            "channels": audio_info["channels"],
+            "sample_rate_hz": audio_info["sample_rate_hz"],
+            "duration_s": audio_info["duration_s"],
+        },
+        "schema": {
+            "name": schema_name,
+            "question": question,
+            "labels": labels,
+            "score_values": score_values,
+        },
+        "decision": decision,
+        "exit_status": exit_status,
+        "latency_ms": round(latency_ms, 3),
+        "peak_memory": {
+            "ru_maxrss_gib": round(peak_rss_gib, 4),
+            "source": "resource.getrusage(RUSAGE_CHILDREN).ru_maxrss",
+        },
+        "caveats": list(CAVEATS),
+    }
+
+
+def write_receipt(receipt: dict, path) -> None:
+    Path(path).write_text(json.dumps(receipt, indent=2,
+                                     ensure_ascii=False) + "\n")

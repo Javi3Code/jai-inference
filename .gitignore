@@ -8,3 +8,7 @@
 # local-only working records
 /.agents/
 /design/
+
+# Python bytecode caches
+__pycache__/
+*.pyc

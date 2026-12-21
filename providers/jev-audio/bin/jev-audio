@@ -1,0 +1,7 @@
+#!/bin/sh
+# jev-audio — one-shot Jev audio-decision wrapper (providers/jev-audio).
+# Starts, decides, exits. Never a server.
+# Runtime: pinned venv ~/.local/share/jev-audio-decision/venv (see jev_audio/pins.py).
+DIR=$(cd "$(dirname "$0")/.." && pwd)
+PYTHON="${JEV_AUDIO_PYTHON:-$HOME/.local/share/jev-audio-decision/venv/bin/python}"
+PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PYTHON" -m jev_audio "$@"
