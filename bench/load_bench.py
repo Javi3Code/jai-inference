@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Reproducible load benchmark for the jai-inference provider endpoints.
+
+Stdlib only. Named profiles (low/mid/high) drive an OpenAI-compatible
+`/v1/chat/completions` endpoint with a fixed small prompt set and report
+per-request latency percentiles, throughput, and error counts by status,
+written as a JSON results document with host facts.
+
+Hard constraints (enforced here, documented in bench/README.md):
+  * The harness only LOADS endpoints that are already running. It never
+    starts a server, never touches launchd, never binds a port except the
+    in-process stub used by --stub self-tests.
+  * Max concurrency 8, max duration 60 s per profile (host budget).
+  * Never retries on its own: it measures what the target answers.
+  * Never invents or prints a credential: the only auth it can send is an
+    explicit --header or a --auth-env variable name (the value is read from
+    the environment at run time and never recorded).
+
+Usage examples:
+  python3 bench/load_bench.py --endpoint http://127.0.0.1:8082 \
+      --profile low --profile mid --model qwen4
+  NAN_API_KEY=... python3 bench/load_bench.py \
+      --endpoint http://127.0.0.1:8083 --profile low --model glm5.3-flash \
+      --auth-env NAN_API_KEY
+"""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+# --- hard caps (host budget; see bench/README.md) -------------------------
+MAX_CONCURRENCY = 8
+MAX_PROFILE_SECONDS = 60
+
+# Named profiles: profile name -> concurrency levels (each level runs
+# requests_per_level requests, all levels share the 60 s profile deadline).
+PROFILES = {
+    "low": [1, 2],
+    "mid": [4],
+    "high": [8],
+}
+
+# Fixed small prompt set, cycled round-robin across requests.
+PROMPTS = [
+    "Reply with ok.",
+    "Say hello in one word.",
+    "What is 2+2? Answer with the number only.",
+]
+
+DEFAULT_MAX_TOKENS = 32
+DEFAULT_TIMEOUT_S = 60.0
+DEFAULT_REQUESTS_PER_LEVEL = 10
+HEALTHZ_TIMEOUT_S = 5.0
+
+
+# --- pure helpers (unit-tested) -------------------------------------------
+
+def percentile(sorted_values, q):
+    """Nearest-rank percentile of a non-empty sorted list, q in (0, 1]."""
+    k = max(0, math.ceil(q * len(sorted_values)) - 1)
+    return sorted_values[k]
+
+
+def count_statuses(statuses):
+    """Count HTTP statuses exactly, keyed by their string form (JSON-friendly):
+    {"200": n, "429": n, ...}."""
+    counts = {}
+    for s in statuses:
+        key = str(s)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def build_payload(model, prompt, max_tokens):
+    return json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+    }).encode("utf-8")
+
+
+def collect_host_facts():
+    """Memory size, free-memory estimate, git sha, python version.
+
+    Best-effort: any probe that fails records None rather than guessing.
+    """
+    facts = {"memsize_bytes": None, "page_size_bytes": None,
+             "free_pages": None, "inactive_pages": None,
+             "free_estimate_bytes": None, "git_sha": None,
+             "python": sys.version.split()[0]}
+    try:
+        facts["memsize_bytes"] = int(subprocess.run(
+            ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+            timeout=5, check=True).stdout.strip())
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True,
+                             timeout=5, check=True).stdout
+        page_size = None
+        pages = {}
+        for line in out.splitlines():
+            if "page size of" in line:
+                page_size = int(line.split("page size of")[1].split("bytes")[0].strip())
+            elif ":" in line:
+                name, _, rest = line.partition(":")
+                rest = rest.strip().rstrip(".")
+                if rest.isdigit():
+                    pages[name.strip()] = int(rest)
+        facts["page_size_bytes"] = page_size
+        facts["free_pages"] = pages.get("Pages free")
+        facts["inactive_pages"] = pages.get("Pages inactive")
+        if page_size and facts["free_pages"] is not None:
+            facts["free_estimate_bytes"] = facts["free_pages"] * page_size
+    except Exception:
+        pass
+    try:
+        facts["git_sha"] = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+            timeout=5, check=True).stdout.strip() or None
+    except Exception:
+        pass
+    return facts
+
+
+# --- measurement ------------------------------------------------------------
+
+def one_request(url, payload, headers, timeout):
+    """Send exactly one POST. Never retries. Returns a result dict."""
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            return {
+                "status": resp.status,
+                "latency_ms": (time.perf_counter() - start) * 1000.0,
+                "retry_after": resp.headers.get("Retry-After"),
+            }
+    except urllib.error.HTTPError as e:
+        e.read()
+        return {
+            "status": e.code,
+            "latency_ms": (time.perf_counter() - start) * 1000.0,
+            "retry_after": e.headers.get("Retry-After"),
+        }
+    except Exception as e:
+        return {
+            "status": None,
+            "latency_ms": (time.perf_counter() - start) * 1000.0,
+            "retry_after": None,
+            "error": "%s: %s" % (type(e).__name__, e),
+        }
+
+
+def run_level(url, payloads, headers, concurrency, requests, deadline,
+              timeout=DEFAULT_TIMEOUT_S):
+    """Run one concurrency level. Requests past the deadline are skipped,
+    never sent. Returns the level's aggregate dict."""
+    started = time.perf_counter()
+    results = []
+    skipped = 0
+
+    def task(idx):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        payload = payloads[idx % len(payloads)]
+        # Cap the per-request timeout by the remaining profile deadline so a
+        # hung request can never push the profile past its duration cap.
+        return one_request(url, payload, headers, min(timeout, remaining))
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for r in pool.map(task, range(requests)):
+            if r is None:
+                skipped += 1
+            else:
+                results.append(r)
+    wall_s = time.perf_counter() - started
+
+    statuses = [r["status"] for r in results if r["status"] is not None]
+    transport_errors = sum(1 for r in results if r["status"] is None)
+    latencies = sorted(r["latency_ms"] for r in results)
+    completed = len(statuses)
+    return {
+        "concurrency": concurrency,
+        "wall_s": round(wall_s, 3),
+        "attempted": requests,
+        "completed": completed,
+        "deadline_skipped": skipped,
+        "transport_errors": transport_errors,
+        "status_counts": count_statuses(statuses),
+        "latency_ms": ({
+            "p50": round(percentile(latencies, 0.50), 1),
+            "p95": round(percentile(latencies, 0.95), 1),
+            "p99": round(percentile(latencies, 0.99), 1),
+        } if latencies else None),
+        "throughput_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        "retry_after_seen": sorted({r["retry_after"] for r in results
+                                    if r["retry_after"]}),
+        "error_samples": [r["error"] for r in results
+                          if r.get("error")][:3],
+    }
+
+
+def probe_health(endpoint):
+    """GET /healthz on the endpoint. Returns {"healthz_status": int|None,
+    "healthz_error": str|None}."""
+    url = endpoint.rstrip("/") + "/healthz"
+    try:
+        with urllib.request.urlopen(url, timeout=HEALTHZ_TIMEOUT_S) as resp:
+            return {"healthz_status": resp.status, "healthz_error": None}
+    except urllib.error.HTTPError as e:
+        return {"healthz_status": e.code, "healthz_error": None}
+    except Exception as e:
+        return {"healthz_status": None, "healthz_error": "%s: %s" % (type(e).__name__, e)}
+
+
+def build_result_document(profile, endpoint, model, prompts, max_tokens,
+                          timeout_s, requests_per_level, auth_source,
+                          health, levels, host):
+    return {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "measured": True,
+        "profile": profile,
+        "endpoint": endpoint,
+        "health": health,
+        "model": model,
+        "prompts": prompts,
+        "max_tokens": max_tokens,
+        "timeout_s": timeout_s,
+        "requests_per_level": requests_per_level,
+        "auth": {"source": auth_source},  # never a value
+        "host": host,
+        "levels": levels,
+    }
+
+
+# --- stub self-test mode ----------------------------------------------------
+
+def start_stub(delay_ms=10):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            time.sleep(delay_ms / 1000.0)
+            answer = {
+                "id": "chatcmpl-stub", "object": "chat.completion",
+                "model": "stub", "choices": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                          "total_tokens": 2},
+            }
+            payload = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+# --- CLI ---------------------------------------------------------------------
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="load_bench.py",
+        description="Reproducible load benchmark for the jai-inference "
+                    "provider endpoints. Loads only running endpoints; never "
+                    "starts a server; never retries; never records a "
+                    "credential value.")
+    p.add_argument("--endpoint",
+                   help="base URL of the endpoint to load, e.g. "
+                        "http://127.0.0.1:8082 (the omlx proxy) or "
+                        "http://127.0.0.1:8083 (the nan relay); required "
+                        "unless --stub")
+    p.add_argument("--profile", action="append", default=[],
+                   metavar="NAME",
+                   help="named profile to run, repeatable: low (c1-2), "
+                        "mid (c4), high (c8), or all. Default: low")
+    p.add_argument("--model", required=True, help="model name for the payload")
+    p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
+                   help="per-request timeout in seconds")
+    p.add_argument("--requests-per-level", type=int,
+                   default=DEFAULT_REQUESTS_PER_LEVEL)
+    p.add_argument("--header", action="append", default=[],
+                   metavar='"Name: value"',
+                   help="extra request header, repeatable (e.g. a caller "
+                        "credential); the harness never invents one")
+    p.add_argument("--auth-env", metavar="VAR",
+                   help="read a bearer credential from environment variable "
+                        "VAR and send it as Authorization: Bearer <value>; "
+                        "the value is never printed or recorded")
+    p.add_argument("--out-dir", default=None,
+                   help="directory for the JSON results file "
+                        "(default: bench/results/)")
+    p.add_argument("--stub", action="store_true",
+                   help="self-test: run against an in-process stub server "
+                        "instead of a live endpoint (harness verification "
+                        "only, not a provider measurement)")
+    args = p.parse_args(argv)
+
+    if not args.endpoint and not args.stub:
+        p.error("--endpoint is required unless --stub is given")
+    if args.stub and args.endpoint:
+        p.error("--endpoint and --stub are mutually exclusive: --stub picks "
+                "the target")
+    if not args.profile:
+        args.profile = ["low"]
+    if "all" in args.profile:
+        args.profile = ["low", "mid", "high"]
+    unknown = [x for x in args.profile if x not in PROFILES]
+    if unknown:
+        p.error("unknown profile(s): %s (known: %s)"
+                % (", ".join(unknown), ", ".join(sorted(PROFILES))))
+    if args.requests_per_level < 1:
+        p.error("--requests-per-level must be >= 1")
+    if args.max_tokens < 1:
+        p.error("--max-tokens must be >= 1")
+    if args.timeout <= 0:
+        p.error("--timeout must be > 0")
+    args.headers = {"Content-Type": "application/json"}
+    for raw in args.header:
+        if ":" not in raw:
+            p.error('--header must look like "Name: value", got: %r' % raw)
+        name, _, value = raw.partition(":")
+        args.headers[name.strip()] = value.strip()
+    args.auth_source = None
+    if args.auth_env:
+        value = os.environ.get(args.auth_env, "")
+        if not value:
+            p.error("--auth-env %s: environment variable is unset or empty"
+                    % args.auth_env)
+        args.headers["Authorization"] = "Bearer " + value
+        args.auth_source = "env:%s" % args.auth_env
+    return args
+
+
+def render_table(doc):
+    lines = [
+        "# load_bench: profile %s vs %s (model %s)" % (
+            doc["profile"], doc["endpoint"], doc["model"]),
+        "",
+        "| level | wall_s | completed | statuses | p50_ms | p95_ms | "
+        "p99_ms | rps | skipped | transport_err |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for lv in doc["levels"]:
+        lat = lv["latency_ms"] or {}
+        lines.append("| %d | %g | %d/%d | %s | %s | %s | %s | %g | %d | %d |" % (
+            lv["concurrency"], lv["wall_s"], lv["completed"],
+            lv["attempted"],
+            json.dumps(lv["status_counts"]),
+            lat.get("p50", "-"), lat.get("p95", "-"), lat.get("p99", "-"),
+            lv["throughput_rps"], lv["deadline_skipped"],
+            lv["transport_errors"]))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    out_dir = args.out_dir or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "results")
+    os.makedirs(out_dir, exist_ok=True)
+
+    if args.stub:
+        server = start_stub()
+        endpoint = "http://127.0.0.1:%d" % server.server_port
+        health = {"healthz_status": None, "healthz_error": "stub: no healthz"}
+    else:
+        server = None
+        endpoint = args.endpoint.rstrip("/")
+        health = probe_health(endpoint)
+        if health["healthz_status"] != 200:
+            # Not measured: the endpoint is not up. Record, do not start it.
+            doc = build_result_document(
+                profile="+".join(args.profile), endpoint=endpoint,
+                model=args.model, prompts=PROMPTS, max_tokens=args.max_tokens,
+                timeout_s=args.timeout,
+                requests_per_level=args.requests_per_level,
+                auth_source=args.auth_source, health=health, levels=[],
+                host=collect_host_facts())
+            doc["measured"] = False
+            doc["reason"] = ("endpoint not measured: GET /healthz did not "
+                             "answer 200 (status=%s error=%s); the harness "
+                             "never starts a server" % (
+                                 health["healthz_status"],
+                                 health["healthz_error"]))
+            path = os.path.join(
+                out_dir, "%s_not-measured.json"
+                % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+            with open(path, "w") as f:
+                json.dump(doc, f, indent=2)
+            print("NOT MEASURED: %s — %s (recorded in %s)"
+                  % (endpoint, doc["reason"], path), file=sys.stderr)
+            return 3
+
+    exit_code = 0
+    try:
+        target = endpoint + "/v1/chat/completions"
+        for profile in args.profile:
+            levels_cfg = PROFILES[profile]
+            deadline = time.monotonic() + MAX_PROFILE_SECONDS
+            levels = [run_level(target, [build_payload(args.model, p,
+                                                       args.max_tokens)
+                                         for p in PROMPTS],
+                                args.headers, c, args.requests_per_level,
+                                deadline, args.timeout)
+                      for c in levels_cfg]
+            doc = build_result_document(
+                profile=profile, endpoint=endpoint, model=args.model,
+                prompts=PROMPTS, max_tokens=args.max_tokens,
+                timeout_s=args.timeout,
+                requests_per_level=args.requests_per_level,
+                auth_source=args.auth_source, health=health, levels=levels,
+                host=collect_host_facts())
+            path = os.path.join(
+                out_dir,
+                "%s_%s_%s.json" % (
+                    time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+                    profile,
+                    endpoint.replace("http://", "").replace(":", "_").replace("/", "_")))
+            with open(path, "w") as f:
+                json.dump(doc, f, indent=2)
+            print(render_table(doc))
+            print("results: %s\n" % path)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

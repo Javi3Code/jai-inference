@@ -1,0 +1,67 @@
+{
+  "generated_at": "2026-12-21T21:10:05Z",
+  "measured": true,
+  "profile": "low",
+  "endpoint": "http://127.0.0.1:8083",
+  "health": {
+    "healthz_status": 200,
+    "healthz_error": null
+  },
+  "model": "glm5.3-flash",
+  "prompts": [
+    "Reply with ok.",
+    "Say hello in one word.",
+    "What is 2+2? Answer with the number only."
+  ],
+  "max_tokens": 32,
+  "timeout_s": 60.0,
+  "requests_per_level": 10,
+  "auth": {
+    "source": "env:NAN_API_KEY"
+  },
+  "host": {
+    "memsize_bytes": 137438953472,
+    "page_size_bytes": 16384,
+    "free_pages": 1968215,
+    "inactive_pages": 1842498,
+    "free_estimate_bytes": 32247234560,
+    "git_sha": "14619e5240a8e7dfe0b38bfbcb9d41f7a1da190a",
+    "python": "3.15.2"
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "wall_s": 68.045,
+      "attempted": 10,
+      "completed": 5,
+      "deadline_skipped": 4,
+      "transport_errors": 1,
+      "status_counts": {
+        "200": 5
+      },
+      "latency_ms": {
+        "p50": 1519.1,
+        "p95": 60001.4,
+        "p99": 60001.4
+      },
+      "throughput_rps": 0.07,
+      "retry_after_seen": [],
+      "error_samples": [
+        "TimeoutError: timed out"
+      ]
+    },
+    {
+      "concurrency": 2,
+      "wall_s": 0.0,
+      "attempted": 10,
+      "completed": 0,
+      "deadline_skipped": 10,
+      "transport_errors": 0,
+      "status_counts": {},
+      "latency_ms": null,
+      "throughput_rps": 0.0,
+      "retry_after_seen": [],
+      "error_samples": []
+    }
+  ]
+}

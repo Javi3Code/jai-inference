@@ -1,0 +1,71 @@
+{
+  "generated_at": "2026-12-21T21:08:05Z",
+  "measured": true,
+  "profile": "low",
+  "endpoint": "http://127.0.0.1:8082",
+  "health": {
+    "healthz_status": 200,
+    "healthz_error": null
+  },
+  "model": "qwen4",
+  "prompts": [
+    "Reply with ok.",
+    "Say hello in one word.",
+    "What is 2+2? Answer with the number only."
+  ],
+  "max_tokens": 32,
+  "timeout_s": 60.0,
+  "requests_per_level": 10,
+  "auth": {
+    "source": null
+  },
+  "host": {
+    "memsize_bytes": 137438953472,
+    "page_size_bytes": 16384,
+    "free_pages": 1999946,
+    "inactive_pages": 1831563,
+    "free_estimate_bytes": 32767115264,
+    "git_sha": "14619e5240a8e7dfe0b38bfbcb9d41f7a1da190a",
+    "python": "3.15.2"
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "wall_s": 0.034,
+      "attempted": 10,
+      "completed": 10,
+      "deadline_skipped": 0,
+      "transport_errors": 0,
+      "status_counts": {
+        "422": 10
+      },
+      "latency_ms": {
+        "p50": 2.9,
+        "p95": 4.9,
+        "p99": 4.9
+      },
+      "throughput_rps": 295.02,
+      "retry_after_seen": [],
+      "error_samples": []
+    },
+    {
+      "concurrency": 2,
+      "wall_s": 0.02,
+      "attempted": 10,
+      "completed": 10,
+      "deadline_skipped": 0,
+      "transport_errors": 0,
+      "status_counts": {
+        "422": 10
+      },
+      "latency_ms": {
+        "p50": 3.2,
+        "p95": 5.7,
+        "p99": 5.7
+      },
+      "throughput_rps": 512.81,
+      "retry_after_seen": [],
+      "error_samples": []
+    }
+  ]
+}
