@@ -4,6 +4,8 @@ propagation from the pinned runtime, and one real one-shot decide.
 Runs against the installed pinned runtime on this host (T1 spike install);
 skips cleanly if the install is absent so the suite stays portable.
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -12,8 +14,9 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
-from jev_audio import pins
+from jev_audio import cli, pins
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "jev_audio"]
@@ -185,6 +188,128 @@ class OneShotDecide(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         decision = json.loads(p.stdout)
         self.assertEqual(decision["answer"]["type"], "score")
+
+
+class StubRuntimeDecide(unittest.TestCase):
+    """Always-run decide tests against a stub runtime (no pinned MLX needed).
+
+    Covers the post-review findings: bounded runtime timeout
+    (R3-no-runtime-timeout / R4-002), non-fatal receipt write
+    (R3-receipt-write-order / R4-001), and a receipt on the malformed-output
+    path (R4-004).
+    """
+
+    GOOD = ('import json\n'
+            'print(json.dumps({"answers": {"q1": '
+            '{"type": "noul", "noul": 0.98}}}))\n')
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.wav = self.dir / "ok.wav"
+        with wave.open(str(self.wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 160)
+
+    def _stub(self, body):
+        stub = self.dir / "stub-runtime"
+        stub.write_text(f"#!{sys.executable}\n{body}")
+        stub.chmod(0o755)
+        return stub
+
+    def _run(self, runtime_body, *args):
+        stub = self._stub(runtime_body)
+        with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = cli.main(["decide", "--schema", "noul",
+                                 "--question", "Q?",
+                                 "--audio", str(self.wav), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_happy_path_stdout_decision_and_receipt(self):
+        # PRESERVE: the success contract — stdout carries the decision JSON,
+        # the receipt file is written, stderr names the receipt path.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 0, err)
+        decision = json.loads(out)
+        self.assertEqual(decision["answer"]["noul"], 0.98)
+        self.assertTrue(receipt.exists())
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["exit_status"], 0)
+        self.assertIn("receipt:", err)
+
+    def test_runtime_timeout_exits_4_with_receipt(self):
+        # R3-no-runtime-timeout: a hung runtime must not block forever; the
+        # wrapper bounds the child, exits non-zero, and records the timeout.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            "import time\ntime.sleep(30)\n",
+            "--receipt", str(receipt), "--timeout", "0.5")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(out, "")
+        self.assertIn("timeout", err.lower())
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["exit_status"], 4)
+        self.assertTrue(doc["timeout"]["exceeded"])
+        self.assertEqual(doc["timeout"]["limit_s"], 0.5)
+        self.assertIsNone(doc["decision"])
+
+    def test_timeout_must_be_positive(self):
+        code, out, err = self._run(self.GOOD, "--timeout", "0")
+        self.assertEqual(code, 2)
+        self.assertIn("timeout", err.lower())
+
+    def test_malformed_runtime_output_exits_3_with_receipt(self):
+        # R4-004: runtime exit 0 with unparseable stdout still records a
+        # receipt — a failed decision leaves an observability record.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run("print('not json')\n",
+                                   "--receipt", str(receipt))
+        self.assertEqual(code, 3, err)
+        self.assertEqual(out, "")
+        self.assertTrue(receipt.exists(),
+                        "malformed output must still record a receipt")
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["exit_status"], 3)
+        self.assertIsNone(doc["decision"])
+        self.assertFalse(doc["timeout"]["exceeded"])
+
+    def test_missing_answers_key_exits_3_with_receipt(self):
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            "import json\nprint(json.dumps({'answers': {}}))\n",
+            "--receipt", str(receipt))
+        self.assertEqual(code, 3, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["exit_status"], 3)
+        self.assertIsNone(doc["decision"])
+
+    def test_unwritable_receipt_path_does_not_lose_decision(self):
+        # R3-receipt-write-order: a receipt-path error must never lose the
+        # already-computed decision on stdout.
+        missing_parent = self.dir / "no" / "such" / "r.json"
+        code, out, err = self._run(self.GOOD, "--receipt",
+                                   str(missing_parent))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        decision = json.loads(out)
+        self.assertEqual(decision["answer"]["noul"], 0.98)
+        self.assertIn("warning", err.lower())
+
+    def test_receipt_path_is_directory_does_not_lose_decision(self):
+        dirpath = self.dir / "receipt-dir"
+        dirpath.mkdir()
+        code, out, err = self._run(self.GOOD, "--receipt", str(dirpath))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("answer", json.loads(out))
+        self.assertIn("warning", err.lower())
 
 
 if __name__ == "__main__":

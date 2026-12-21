@@ -81,6 +81,14 @@ class ReceiptFields(unittest.TestCase):
         self.assertIn("noul", joined)
         self.assertIn("advisory", joined)
 
+    def test_timeout_section_defaults(self):
+        r = make_receipt()
+        self.assertEqual(r["timeout"], {"limit_s": None, "exceeded": False})
+
+    def test_timeout_section_records_exceeded(self):
+        r = make_receipt(timeout_s=120.0, timed_out=True)
+        self.assertEqual(r["timeout"], {"limit_s": 120.0, "exceeded": True})
+
     def test_receipt_is_json_serializable(self):
         import json
         json.dumps(make_receipt())  # must not raise

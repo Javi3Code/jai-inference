@@ -34,7 +34,9 @@ def _tokenizers_pin_ok(version: str | None) -> bool:
 def build_receipt(*, schema_name: str, question: str, labels, score_values,
                   audio_info: dict, audio_sha256: str, decision, exit_status: int,
                   latency_ms: float, peak_rss_gib: float,
-                  runtime_observed: dict) -> dict:
+                  runtime_observed: dict,
+                  timeout_s: float | None = None,
+                  timed_out: bool = False) -> dict:
     audio_path = Path(audio_info["path"])
     part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
     part1_bytes = part1.stat().st_size if part1.is_file() else None
@@ -77,6 +79,7 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
         },
         "decision": decision,
         "exit_status": exit_status,
+        "timeout": {"limit_s": timeout_s, "exceeded": timed_out},
         "latency_ms": round(latency_ms, 3),
         "peak_memory": {
             "ru_maxrss_gib": round(peak_rss_gib, 4),
