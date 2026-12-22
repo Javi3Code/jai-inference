@@ -28,14 +28,18 @@ The December minor: two new components — the provisional Jev audio-decision pr
 
 - **jev-audio: bounded runtime** — `--timeout` bounds the runtime child (a hung runtime is killed and the wrapper exits 4); receipt writes are guarded so stdout never loses the decision, and malformed runtime output is recorded in the receipt.
 - **jev-audio: strict validation** — finite score values, a minimum of 2 score levels, and a platform-aware `ru_maxrss` divisor.
+- **jev-audio: process-group timeout kill** — a timed-out runtime is killed as a whole process group (SIGTERM, 2 s grace, SIGKILL; POSIX-gated) so spawned descendants cannot survive, and pipe descriptors are closed when the drain fails; the receipt and exit-4 behavior are unchanged.
 - **bench: failure semantics** — exit 4 on total failure, healthz error detail in the not-measured record, no header echo, guarded writes, and a 1000-request cap per level.
 - **bench: provenance and attribution** — a provenance field on every results document, unique result filenames, per-field host facts, `deadline_overrun` attribution, a stub `fail_after` hook, and always-run CLI contract tests.
 - **bench: hardening** — guarded host facts, atomic incremental writes with stop-on-write-failure, provenance on both write paths, a byte-bound truncation marker, totals recomputation, and an https-safe endpoint slug.
+- **bench: follow-up hardening** — the eight documented advisories closed: host facts sampled once per run, non-OSError write failures classified and reported (exit 2), fsync of the file before rename and of the directory after, temp files registered and swept at exit, a hermetic port probe, guarded health-close and summary keys; the requests-per-level cap refusal states the cap and how to change it (no override: an override would reintroduce the unbounded queue the cap prevents).
+- **bench: honest durability reporting** — a directory-fsync failure after a successful rename is reported as a distinct stderr durability warning instead of a false write failure; real write failures keep the same exit-code contract.
 
 ### Tests
 
 - **omlx proxy test ports** — allocated via an atomic counter instead of the racy `free_port()` probe.
 - **bench CLI contract** — the CLI contract tests run on every suite run.
+- **bench and jev-audio suites** — 74 and 75 tests: the new cases pin the follow-up behaviors (durability warning, process-group kill, pipe close) and PRESERVE cases pin the unchanged behavior.
 
 ## [Unreleased] - 2026-12-20
 
