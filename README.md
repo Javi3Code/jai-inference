@@ -5,12 +5,18 @@ components that sit in front of an inference provider and meter what reaches it.
 
 ## What JAI does
 
-JAI sits in front of an inference provider and controls how much work reaches
-it: concurrency, requests per minute, budgets, queues, and observability. It
-never selects or substitutes models — that stays the caller's and the
-provider's job ([ADR 0003](docs/adr/0003-proxy-not-router.md)). Two proxies
-share one dependency-free Rust rate-limiter core: `omlx` fronts the local
-OMLX server, `nan` fronts the nan cluster.
+JAI is a unified control and protection layer for local AI inference,
+independent of the underlying model and runtime
+([ADR 0004](docs/adr/0004-unified-control-layer.md)). It sits between
+applications and inference engines and manages what reaches them: concurrency
+and admission, consumption limits, saturation, execution lifecycle, loop
+protection, observability and resource management. It never selects or
+substitutes models — that stays the caller's and the provider's job
+([ADR 0003](docs/adr/0003-proxy-not-router.md)). The provider-kind taxonomy
+([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)) is how new runtimes and
+modalities join without modifying the core. Today two proxies share one
+dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
+`nan` fronts the nan cluster.
 
 | Path | What it is |
 | --- | --- |
@@ -29,7 +35,7 @@ OMLX server, `nan` fronts the nan cluster.
 [`providers/jev-audio/`](providers/jev-audio/) is a non-core sibling component:
 a one-shot execution wrapper, not a server or a proxy. The gateway core never
 depends on it and never assumes it exists; a local installation activates it
-through a configuration pointer only. Its model weights are CC BY-NC-SA 4.0 and
+through a configuration pointer only. Under the product identity ([ADR 0004](docs/adr/0004-unified-control-layer.md)) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime. Its model weights are CC BY-NC-SA 4.0 and
 its declared use is personal / non-commercial.
 
 ## Defaults and opt-in features
