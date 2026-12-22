@@ -108,6 +108,21 @@ class AdmissionCapTest(unittest.TestCase):
             {"refused": True, "reason": "concurrency_cap",
              "cap": 1, "active": 1})
 
+    def test_refusal_receipt_carries_envelope_fields(self):
+        # odd T2 / S2: the refusal receipt carries the same ADR 0002 shared
+        # envelope fields as a success receipt (wire kind + engine-scoped
+        # model identity), asserted against pins.py values.
+        self._seed([{"pid": os.getpid(), "started_at": time.time(),
+                     "decision_id": "held-by-other"}])
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 5, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["provider_kind"], "one-shot-cli")
+        self.assertEqual(
+            doc["model_identity"],
+            f"jev-audio+{pins.CHECKPOINT_REPO}@{pins.CHECKPOINT_SHA}")
+
     def test_refusal_does_not_start_runtime_subprocess(self):
         self._seed([{"pid": os.getpid(), "started_at": time.time(),
                      "decision_id": "held-by-other"}])

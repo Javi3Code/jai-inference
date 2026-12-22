@@ -10,6 +10,7 @@ from jev_audio import pins, receipt
 
 REQUIRED_TOP = {
     "receipt_version", "wrapper_version", "timestamp_utc",
+    "provider_kind", "model_identity",
     "checkpoint", "runtime", "input", "schema", "decision",
     "exit_status", "latency_ms", "peak_memory", "caveats",
 }
@@ -48,6 +49,16 @@ class ReceiptFields(unittest.TestCase):
         r = make_receipt()
         for field in REQUIRED_TOP:
             self.assertIn(field, r, f"missing receipt field: {field}")
+
+    def test_provider_kind_and_model_identity(self):
+        # odd T2 / S2: ADR 0002 shared envelope — wire kind (axis 1) and
+        # the engine-scoped cross-provider identity <provider>+<model-id>,
+        # never the bare model id. Asserted against pins.py values.
+        r = make_receipt()
+        self.assertEqual(r["provider_kind"], "one-shot-cli")
+        self.assertEqual(
+            r["model_identity"],
+            f"jev-audio+{pins.CHECKPOINT_REPO}@{pins.CHECKPOINT_SHA}")
 
     def test_checkpoint_section(self):
         r = make_receipt()

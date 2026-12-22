@@ -5,11 +5,20 @@ provenance, schema, decision, exit status, measured latency / peak memory
 from this wrapper's own run, and the admission outcome. Stats do NOT feed
 OS_monitor in this unit.
 
+Shared envelope (ADR 0002 axis 3, odd T2 / S2): every receipt carries the
+wire kind `provider_kind` (axis 1: jev-audio is `one-shot-cli` — a process
+started per run that exits at the end, no port, no server) and the
+cross-provider engine-scoped identity `model_identity` — the pair
+`<provider>+<model-id>`, here `jev-audio+<checkpoint repo>@<revision sha>`
+built from `pins.py`, never the bare model id. The audio-specific fields
+below are the per-kind payload inside that envelope.
+
 The `admission` field records the local concurrency-cap outcome (odd T1 /
 S1): a refused run carries
 `{"refused": true, "reason": "concurrency_cap", "cap": N, "active": M}`
 and exits 5 (the runtime was never started); a run that reached the runtime
-carries `{"refused": false, "cap": N, "decision_id": ...}`.
+carries `{"refused": false, "cap": N, "decision_id": ...}`. The refusal
+receipt carries the same envelope fields as any other receipt.
 """
 import json
 from datetime import datetime, timezone
@@ -27,6 +36,16 @@ CAVEATS = [
     "non-commercial use only",
 ]
 
+# ADR 0002 axis 1 wire kind for jev-audio: a process started per run that
+# exits at the end; no port, no server, no proxy.
+PROVIDER_KIND = "one-shot-cli"
+
+# ADR 0002 cross-provider model identity: the engine-scoped pair
+# <provider>+<model-id>, never the bare model id. The model-id here is the
+# pinned checkpoint repo@revision sha (pins.py).
+MODEL_IDENTITY = (f"jev-audio+{pins.CHECKPOINT_REPO}"
+                  f"@{pins.CHECKPOINT_SHA}")
+
 
 def build_receipt(*, schema_name: str, question: str, labels, score_values,
                   audio_info: dict, audio_sha256: str, decision, exit_status: int,
@@ -43,6 +62,8 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
         "receipt_version": 1,
         "wrapper_version": __version__,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "provider_kind": PROVIDER_KIND,
+        "model_identity": MODEL_IDENTITY,
         "checkpoint": {
             "repo": pins.CHECKPOINT_REPO,
             "revision_sha": pins.CHECKPOINT_SHA,
