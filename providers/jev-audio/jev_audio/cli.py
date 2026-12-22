@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, admission, doctor, pins, receipt, schema
+from . import __version__, admission, doctor, pins, profiles, receipt, schema
 
 
 def _child_rss_gib() -> float:
@@ -41,7 +41,9 @@ def _child_rss_gib() -> float:
 # Wall-clock bound for the one-shot runtime child (the test harness uses the
 # same 120 s). A hung runtime (model-load deadlock, stalled child) must never
 # block the wrapper forever: the one-shot contract is start, decide, exit.
-DEFAULT_TIMEOUT_S = 120.0
+# odd T1 / S1: the bound is declared by the runtime profile; this alias
+# keeps the historical module constant sourced from the default profile.
+DEFAULT_TIMEOUT_S = profiles.DEFAULT_PROFILE.default_timeout_s
 
 # Exit statuses owned by the wrapper itself (runtime statuses propagate).
 EXIT_VALIDATION = 2
@@ -201,7 +203,8 @@ def cmd_decide(args) -> int:
                              admission={"refused": True,
                                         "reason": "concurrency_cap",
                                         "cap": e.cap,
-                                        "active": e.active})
+                                        "active": e.active},
+                             profile=args.profile)
         _emit_receipt(rec, args.receipt)
         print(f"jev-audio: admission refused: concurrency cap {e.cap} "
               f"held ({e.active} active lease(s)); runtime not started",
@@ -240,7 +243,8 @@ def cmd_decide(args) -> int:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             rec = _build_receipt(req, audio, args, None, EXIT_TIMEOUT,
                                  latency_ms, timed_out=True,
-                                 admission=admission_info)
+                                 admission=admission_info,
+                                 profile=args.profile)
             _emit_receipt(rec, args.receipt)
             print(f"jev-audio: runtime timed out after {args.timeout:g}s "
                   f"(--timeout); child killed, no decision",
@@ -260,7 +264,8 @@ def cmd_decide(args) -> int:
                 exit_status = EXIT_MALFORMED_OUTPUT
 
         rec = _build_receipt(req, audio, args, decision, exit_status,
-                             latency_ms, admission=admission_info)
+                             latency_ms, admission=admission_info,
+                             profile=args.profile)
 
         if exit_status != 0:
             # Failed runs (runtime error, malformed output) still record a
@@ -283,9 +288,11 @@ def cmd_decide(args) -> int:
 
 
 def _build_receipt(req, audio, args, decision, exit_status, latency_ms,
-                   timed_out=False, admission=None):
-    observed = {"git_sha": doctor.runtime_git_sha(),
-                "version": pins.RUNTIME_VERSION,
+                   timed_out=False, admission=None, profile=None):
+    if profile is None:
+        profile = profiles.resolve_profile()
+    observed = {"git_sha": doctor.runtime_git_sha(profile),
+                "version": profile.runtime_version,
                 "tokenizers_version": doctor.tokenizers_version()}
     return receipt.build_receipt(
         schema_name=req["schema"], question=req["question"],
@@ -295,17 +302,18 @@ def _build_receipt(req, audio, args, decision, exit_status, latency_ms,
         latency_ms=latency_ms, peak_rss_gib=_child_rss_gib(),
         runtime_observed=observed,
         timeout_s=args.timeout, timed_out=timed_out,
-        admission=admission)
+        admission=admission, profile=profile)
 
 
-def cmd_doctor(_args) -> int:
-    doc = doctor.run_doctor()
+def cmd_doctor(args) -> int:
+    doc = doctor.run_doctor(args.profile)
     print(json.dumps(doc, indent=2, ensure_ascii=False))
     return 0 if doc["status"] == "ok" else 1
 
 
-def cmd_capabilities(_args) -> int:
-    print(json.dumps(doctor.capabilities(), indent=2, ensure_ascii=False))
+def cmd_capabilities(args) -> int:
+    print(json.dumps(doctor.capabilities(args.profile), indent=2,
+                     ensure_ascii=False))
     return 0
 
 
@@ -329,10 +337,11 @@ def main(argv=None) -> int:
                                           "--labels")
     d.add_argument("--question-id", default="q1")
     d.add_argument("--receipt", help="path to write the JSON receipt")
-    d.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
+    d.add_argument("--timeout", type=float, default=None,
                    metavar="SECONDS",
                    help=f"finite positive wall-clock bound for the runtime "
-                        f"child (default {DEFAULT_TIMEOUT_S:g}); on timeout "
+                        f"child (default {DEFAULT_TIMEOUT_S:g}, from the "
+                        f"active profile); on timeout "
                         f"the child's whole process group is killed and the "
                         f"wrapper exits 4 with a receipt recording the "
                         f"timeout")
@@ -355,6 +364,19 @@ def main(argv=None) -> int:
     cap.set_defaults(func=cmd_capabilities)
 
     args = p.parse_args(argv)
+    # odd T1 / S1: resolve the ACTIVE runtime profile once per run (explicit
+    # name -> registry; else JEV_AUDIO_PROFILE env; else the default
+    # profile). An unknown name is a clean exit-2 validation error, never a
+    # traceback. The profile is attached to args and passed explicitly to
+    # the command handlers.
+    try:
+        args.profile = profiles.resolve_profile()
+    except profiles.ProfileError as e:
+        print(f"jev-audio: {e}", file=sys.stderr)
+        return EXIT_VALIDATION
+    if getattr(args, "timeout", None) is None:
+        # The wall-clock bound defaults to the active profile's bound.
+        args.timeout = args.profile.default_timeout_s
     return args.func(args)
 
 

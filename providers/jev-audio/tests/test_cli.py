@@ -20,7 +20,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
-from jev_audio import admission, cli, doctor, pins
+from jev_audio import admission, cli, doctor, pins, profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "jev_audio"]
@@ -342,6 +342,46 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertIn("timeout", err.lower())
         self.assertFalse(rpath.exists(),
                          "timeout validation failure must write no receipt")
+
+    def test_timeout_default_from_active_profile(self):
+        # odd T1 / S1: with no --timeout the bound comes from the ACTIVE
+        # profile's default_timeout_s (default profile: today's 120 s).
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["timeout"]["limit_s"],
+                         profiles.DEFAULT_PROFILE.default_timeout_s)
+
+    def test_timeout_default_follows_env_profile(self):
+        # The core reads the active profile, not a hardcoded constant: an
+        # env-selected profile with a different default_timeout_s bounds
+        # the runtime child accordingly (no --timeout passed).
+        fixture = profiles.RuntimeProfile(
+            name="fixture",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=16000,
+            required_sample_width=2,
+            default_timeout_s=7.5,
+        )
+        receipt = self.dir / "r.json"
+        with mock.patch.dict(profiles.PROFILES, {"fixture": fixture}), \
+                mock.patch.dict(os.environ,
+                                {profiles.PROFILE_ENV_VAR: "fixture"}):
+            code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["timeout"]["limit_s"], 7.5)
+        # The receipt identity follows the active profile too.
+        self.assertEqual(doc["model_identity"],
+                         "jev-audio+example/fixture-model@" + "e" * 40)
 
     def test_malformed_runtime_output_exits_3_with_receipt(self):
         # R4-004: runtime exit 0 with unparseable stdout still records a

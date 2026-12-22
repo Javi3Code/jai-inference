@@ -10,8 +10,9 @@ wire kind `provider_kind` (axis 1: jev-audio is `one-shot-cli` — a process
 started per run that exits at the end, no port, no server) and the
 cross-provider engine-scoped identity `model_identity` — the pair
 `<provider>+<model-id>`, here `jev-audio+<checkpoint repo>@<revision sha>`
-built from `pins.py`, never the bare model id. The audio-specific fields
-below are the per-kind payload inside that envelope.
+built from the ACTIVE runtime profile (odd T1 / S1: the profile layer, not
+hardcoded pins constants), never the bare model id. The audio-specific
+fields below are the per-kind payload inside that envelope.
 
 The `admission` field records the local concurrency-cap outcome (odd T1 /
 S1): a refused run carries
@@ -24,7 +25,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, doctor, pins
+from . import __version__, doctor, pins, profiles
 
 CAVEATS = [
     "noul is the speech gate; choice/score presume speech and are advisory "
@@ -40,11 +41,12 @@ CAVEATS = [
 # exits at the end; no port, no server, no proxy.
 PROVIDER_KIND = "one-shot-cli"
 
-# ADR 0002 cross-provider model identity: the engine-scoped pair
-# <provider>+<model-id>, never the bare model id. The model-id here is the
-# pinned checkpoint repo@revision sha (pins.py).
-MODEL_IDENTITY = (f"jev-audio+{pins.CHECKPOINT_REPO}"
-                  f"@{pins.CHECKPOINT_SHA}")
+
+def model_identity(profile) -> str:
+    """ADR 0002 cross-provider model identity: the engine-scoped pair
+    <provider>+<model-id>, never the bare model id. The model-id here is
+    the active profile's checkpoint repo@revision sha (odd T1 / S1)."""
+    return f"jev-audio+{profile.checkpoint_repo}@{profile.checkpoint_sha}"
 
 
 def build_receipt(*, schema_name: str, question: str, labels, score_values,
@@ -53,7 +55,13 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
                   runtime_observed: dict,
                   timeout_s: float | None = None,
                   timed_out: bool = False,
-                  admission: dict | None = None) -> dict:
+                  admission: dict | None = None,
+                  profile=None) -> dict:
+    # odd T1 / S1: identity fields come from the ACTIVE runtime profile.
+    # The CLI resolves the profile once per run and passes it explicitly;
+    # the fallback keeps direct callers (and tests) working.
+    if profile is None:
+        profile = profiles.resolve_profile()
     audio_path = Path(audio_info["path"])
     part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
     part1_bytes = part1.stat().st_size if part1.is_file() else None
@@ -63,21 +71,21 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
         "wrapper_version": __version__,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "provider_kind": PROVIDER_KIND,
-        "model_identity": MODEL_IDENTITY,
+        "model_identity": model_identity(profile),
         "checkpoint": {
-            "repo": pins.CHECKPOINT_REPO,
-            "revision_sha": pins.CHECKPOINT_SHA,
+            "repo": profile.checkpoint_repo,
+            "revision_sha": profile.checkpoint_sha,
             "path": str(pins.MODEL_DIR),
             "part1_bytes": part1_bytes,
-            "part1_bytes_expected": pins.CHECKPOINT_PART1_BYTES,
-            "size_ok": part1_bytes == pins.CHECKPOINT_PART1_BYTES,
+            "part1_bytes_expected": profile.checkpoint_part1_bytes,
+            "size_ok": part1_bytes == profile.checkpoint_part1_bytes,
         },
         "runtime": {
-            "package": pins.RUNTIME_PACKAGE,
+            "package": profile.runtime_package,
             "version": runtime_observed.get("version"),
             "git_sha": observed_sha,
-            "pinned_sha": pins.RUNTIME_SHA,
-            "sha_match": observed_sha == pins.RUNTIME_SHA,
+            "pinned_sha": profile.runtime_sha,
+            "sha_match": observed_sha == profile.runtime_sha,
             "tokenizers_version": runtime_observed.get("tokenizers_version"),
             "tokenizers_pin_ok":
                 doctor.tokenizers_pin_ok(

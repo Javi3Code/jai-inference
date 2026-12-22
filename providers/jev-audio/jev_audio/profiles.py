@@ -1,0 +1,104 @@
+"""Runtime profile layer (odd jev-runtime-agnostic T1 / S1).
+
+The wrapper core (cli, receipt, doctor) reads the ACTIVE runtime profile
+instead of hardcoded identity constants: a profile declares the runtime
+identity (package, version, git sha, tokenizers pin), the checkpoint
+identity (repo, sha, part1 bytes) and the audio format requirements
+(channels, sample rate, sample width) plus the default wall-clock bound.
+
+Single source of truth: `pins.py` remains the verified pin record (its
+docstring requires host re-verification before any pin change) and is the
+declaration source for DEFAULT_PROFILE — this module imports the pins
+values exactly ONCE to build it. The core never reads the pins identity
+constants directly; it reads a profile. A new runtime is incorporated by
+declaring a new RuntimeProfile and registering it in PROFILES (operator
+configuration via the name / `JEV_AUDIO_PROFILE` env / default — never an
+automatic wrapper decision, ADR 0003).
+
+Format requirements mirror `schema.py`'s constants for now (imported once,
+no duplication); T2 moves WAV validation onto the active profile.
+
+Stdlib only — no new dependencies.
+"""
+import os
+from dataclasses import dataclass
+
+from . import pins, schema
+
+# Operator configuration: the active profile name may be set here. An
+# explicit name passed to resolve_profile wins over this env var.
+PROFILE_ENV_VAR = "JEV_AUDIO_PROFILE"
+
+
+class ProfileError(ValueError):
+    """Unknown profile name. The CLI turns this into a clean exit-2
+    validation message — never a traceback."""
+
+
+@dataclass(frozen=True)
+class RuntimeProfile:
+    """The runtime identity, checkpoint identity and format requirements
+    the wrapper core runs against."""
+
+    name: str
+    # Runtime (code) identity.
+    runtime_package: str
+    runtime_version: str
+    runtime_sha: str
+    tokenizers_pin: str
+    # Checkpoint (weights) identity.
+    checkpoint_repo: str
+    checkpoint_sha: str
+    checkpoint_part1_bytes: int
+    # Audio format requirements (validated against the active profile).
+    required_channels: int
+    required_sample_rate: int
+    required_sample_width: int
+    # Default wall-clock bound for the one-shot runtime child (seconds).
+    default_timeout_s: float
+
+
+# DEFAULT_PROFILE reproduces today's pins byte-for-byte: the values are
+# imported from pins.py once, never retyped here.
+DEFAULT_PROFILE = RuntimeProfile(
+    name="default",
+    runtime_package=pins.RUNTIME_PACKAGE,
+    runtime_version=pins.RUNTIME_VERSION,
+    runtime_sha=pins.RUNTIME_SHA,
+    tokenizers_pin=pins.TOKENIZERS_PIN,
+    checkpoint_repo=pins.CHECKPOINT_REPO,
+    checkpoint_sha=pins.CHECKPOINT_SHA,
+    checkpoint_part1_bytes=pins.CHECKPOINT_PART1_BYTES,
+    required_channels=schema.REQUIRED_CHANNELS,
+    required_sample_rate=schema.REQUIRED_SAMPLE_RATE,
+    required_sample_width=schema.REQUIRED_SAMPLE_WIDTH,
+    default_timeout_s=120.0,
+)
+
+# Registry of known profiles. The default profile is always present; a new
+# runtime is incorporated by registering its profile here (or via
+# mock.patch.dict in tests) — the core logic never changes.
+PROFILES = {
+    DEFAULT_PROFILE.name: DEFAULT_PROFILE,
+}
+
+
+def resolve_profile(name_or_none=None) -> RuntimeProfile:
+    """The active profile: explicit name -> registry entry; else the
+    JEV_AUDIO_PROFILE env var when set (non-empty); else DEFAULT_PROFILE.
+
+    Raises ProfileError (a clean ValueError) for an unknown name — the CLI
+    exits 2 with a named message, never a traceback.
+    """
+    name = name_or_none
+    if name is None:
+        name = os.environ.get(PROFILE_ENV_VAR)
+    if not name:
+        return DEFAULT_PROFILE
+    profile = PROFILES.get(name)
+    if profile is None:
+        known = ", ".join(sorted(PROFILES)) or "(none)"
+        raise ProfileError(
+            f"unknown profile {name!r}; known profiles: {known} "
+            f"(set via name or {PROFILE_ENV_VAR})")
+    return profile
