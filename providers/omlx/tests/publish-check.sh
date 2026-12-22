@@ -51,7 +51,9 @@ else
     ok "no internal engineering directories are tracked"
 fi
 
-for required in LICENSE README.md .gitignore; do
+# The crate ships the repository root license via license-file (Cargo.toml),
+# so the required license entry is the root LICENSE.md, not a crate-local one.
+for required in ../../LICENSE.md README.md .gitignore; do
     if [ -f "$required" ]; then
         ok "$required present"
     else

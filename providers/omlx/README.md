@@ -608,5 +608,6 @@ directly, or through the rate-limited proxy at `http://127.0.0.1:8082/v1`.
 ## Credits and license
 
 `omlx-client` grew inside [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell).
-MIT — see [LICENSE](LICENSE). The Jey Code and j.Ai names and logos are brand
-assets and are not covered by the MIT grant.
+MIT + NO CLAUDE restriction (MITNC-1.0) — see [LICENSE](../../LICENSE.md). The
+Jey Code and j.Ai names and logos are brand assets and are not covered by the
+MIT grant.

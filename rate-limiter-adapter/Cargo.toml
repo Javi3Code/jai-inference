@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
 description = "Thread-safe concurrency and RPM rate limiting adapter for inference providers — slot-based with TTL reclamation"
-license = "MIT"
+# Effective license: MIT + NO CLAUDE restriction (MITNC-1.0), not an SPDX
+# identifier — see the root LICENSE.md.
+license-file = "../LICENSE.md"
 
 [dependencies]

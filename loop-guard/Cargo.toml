@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
 description = "Dedicated, composable loop detection for inference providers — pure detectors, action verdicts, per-provider policies"
-license = "MIT"
+# Effective license: MIT + NO CLAUDE restriction (MITNC-1.0), not an SPDX
+# identifier — see the root LICENSE.md.
+license-file = "../LICENSE.md"
 
 [dependencies]

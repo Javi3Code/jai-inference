@@ -8,6 +8,11 @@ Provisional one-shot wrapper for the Jev audio-decision engine
 CLI. It is **never a server**: it starts, decides, exits — the single-server
 rule is untouched.
 
+**Boundary:** this is a non-core sibling component of the monorepo. The
+gateway core never depends on it and never assumes it; a local installation
+activates it through a configuration pointer only. It is a one-shot execution
+wrapper, not a server or a proxy.
+
 Licence gate (S4): weights CC BY-NC-SA 4.0, code MIT — **personal /
 non-commercial use only**. Commercial use stops this provider.
 

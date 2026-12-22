@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Augments the OMLX CLI: chat with reasoning control, model discovery, stats and Pi config sync"
-license = "MIT"
+# Effective license: MIT + NO CLAUDE restriction (MITNC-1.0), not an SPDX
+# identifier — see the root LICENSE.md.
+license-file = "../../LICENSE.md"
 readme = "README.md"
 
 [dependencies]

@@ -24,6 +24,14 @@ OMLX server, `nan` fronts the nan cluster.
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
 | [`bench/`](bench/) | Reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. `bench/README.md` documents reproduction; [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
 
+### Jev Audio: non-core sibling backend
+
+[`providers/jev-audio/`](providers/jev-audio/) is a non-core sibling component:
+a one-shot execution wrapper, not a server or a proxy. The gateway core never
+depends on it and never assumes it exists; a local installation activates it
+through a configuration pointer only. Its model weights are CC BY-NC-SA 4.0 and
+its declared use is personal / non-commercial.
+
 ## Defaults and opt-in features
 
 - `serve.max_connections` defaults to 256 (`0` opts out to unbounded). It
@@ -143,3 +151,8 @@ The Rust components keep their dependency surface minimal:
 
 MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE.md](LICENSE.md). The Jey Code and j.Ai names and logos are brand
 assets and are not covered by the MIT grant.
+
+Every component in this monorepo is covered by the root MITNC-1.0 declaration;
+the Rust crates reference it via `license-file` because MITNC-1.0 is not an
+SPDX identifier. `providers/jev-audio` additionally carries CC BY-NC-SA 4.0 on
+its model weights and is declared for personal / non-commercial use only.
