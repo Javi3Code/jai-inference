@@ -23,7 +23,7 @@ dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
 | [`rate-limiter-adapter/`](rate-limiter-adapter/) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
 | [`providers/omlx/`](providers/omlx/) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
 | [`providers/nan/`](providers/nan/) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider |
-| [`providers/jev-audio/`](providers/jev-audio/) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`). Local admission cap (default 1, refusal before the runtime is contacted, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
+| [`providers/jev-audio/`](providers/jev-audio/) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`). Runtime-profile layer: a declared profile carries runtime/checkpoint identity, format requirements and timeout bounds, so new runtimes join without core changes (`--profile` / `JEV_AUDIO_PROFILE`; operator configuration only, ADR 0003). Local admission cap (default 1, refusal before the runtime is contacted, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
 | [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
@@ -35,8 +35,18 @@ dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
 [`providers/jev-audio/`](providers/jev-audio/) is a non-core sibling component:
 a one-shot execution wrapper, not a server or a proxy. The gateway core never
 depends on it and never assumes it exists; a local installation activates it
-through a configuration pointer only. Under the product identity ([ADR 0004](docs/adr/0004-unified-control-layer.md)) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime. It is the first `one-shot-cli` provider-kind instance ([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)); its admission, run-record and observability discipline is recorded in [docs/provider-contract.md §7](docs/provider-contract.md). Its model weights are CC BY-NC-SA 4.0 and
+through a configuration pointer only. Under the product identity ([ADR 0004](docs/adr/0004-unified-control-layer.md)) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime — the runtime-profile layer is that evolution's first step. It is the first `one-shot-cli` provider-kind instance ([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)); its admission, run-record and observability discipline is recorded in [docs/provider-contract.md §7](docs/provider-contract.md). Its model weights are CC BY-NC-SA 4.0 and
 its declared use is personal / non-commercial.
+
+Runtime profile layer: the wrapper core reads an active runtime profile
+(`jev_audio/profiles.py`) — runtime identity, checkpoint identity, audio
+format requirements and the timeout bound — instead of hardcoded pins, so a
+new runtime joins by declaring a profile without modifying the core
+([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)). Select it with
+`--profile NAME`; precedence is flag > `JEV_AUDIO_PROFILE` env > default
+profile, and an unknown name is a clean exit 2. Profile choice is operator
+configuration: the wrapper never auto-selects or substitutes a profile or
+model from input content ([ADR 0003](docs/adr/0003-proxy-not-router.md)).
 
 Resource management: `decide` takes a lease under a conservative local
 admission cap (default 1; `--max-concurrent` / `JEV_AUDIO_MAX_CONCURRENT`)

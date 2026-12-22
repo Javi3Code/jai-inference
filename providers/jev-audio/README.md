@@ -5,7 +5,9 @@ Provisional one-shot wrapper for the Jev audio-decision engine
 (`choice` / `noul` / `score`). It wraps the pinned third-party MLX runtime
 `vanch007/mlx-qwen-audio-jev` and the pinned checkpoint
 `vanch007/Qwen-Audio-3.1-Jev-Tiny-MLX-8bit` (HF `d53cf105…`) behind a small
-CLI. It is **never a server**: it starts, decides, exits — the single-server
+CLI — through a **runtime profile layer** that declares those identities so
+new runtimes can join without modifying the core. It is **never a server**:
+it starts, decides, exits — the single-server
 rule is untouched.
 
 **Boundary:** this is a non-core sibling component of the monorepo. The
@@ -33,9 +35,13 @@ bin/jev-audio decide --schema score \
     --audio sample.wav
 bin/jev-audio decide --schema noul --question Q --audio sample.wav \
     --max-concurrent 2 --receipt receipt.json   # raise the local cap
+bin/jev-audio decide --schema noul --question Q --audio sample.wav \
+    --profile NAME                             # run against another runtime profile
 ```
 
-Input contract: wav, mono, 16 kHz, Int16 PCM. Validation happens locally —
+Input contract: wav, mono, 16 kHz, Int16 PCM (the default profile's
+requirements; the active profile's requirements drive validation). Validation
+happens locally —
 bad input exits 2 before any model load. `score` requires 2–10 levels (the
 runtime's own boundary, `protocol.py:52`) and `--score-values` must be finite
 numbers (`inf`/`nan` are rejected). A runtime failure propagates its
@@ -55,6 +61,34 @@ refused — the local concurrency cap is held, the runtime is never started
 own exit status propagates. The receipt write is non-fatal: any receipt-write
 error (unwritable path, non-serializable receipt, …) warns on stderr and
 stdout still carries the decision JSON.
+
+## Runtime profile layer
+
+The wrapper core (cli, receipt, doctor, schema validation) reads the ACTIVE
+runtime profile instead of hardcoded pins. `jev_audio/profiles.py` declares
+`RuntimeProfile`: the runtime identity (package, version, git sha,
+tokenizers pin), the checkpoint identity (repo, sha, part1 bytes), the audio
+format requirements (channels, sample rate, sample width) and the default
+timeout bound. `pins.py` remains the verified pin record and the declaration
+source of the default profile, which reproduces the original pins
+byte-for-byte.
+
+Selecting the active profile — operator configuration, in this precedence:
+
+1. `--profile NAME` flag (on `decide`, `doctor`, `capabilities`);
+2. `JEV_AUDIO_PROFILE` env var;
+3. the default profile.
+
+An unknown profile name is a clean exit-2 validation error, never a
+traceback. A new runtime joins by declaring and registering a profile — a
+test-only fixture profile runs decide/doctor/capabilities end to end with the
+core unmodified, proving the boundary.
+
+**Boundary (ADR 0003):** profile choice is operator configuration — the
+wrapper never auto-selects or substitutes a profile or model from input
+content (audio format, schema, question text). The profile layer unifies
+resource and lifecycle facts (identity, format requirements, timeout bounds);
+it never homogenizes inference semantics across providers.
 
 ## Admission (local concurrency cap)
 
@@ -126,7 +160,7 @@ future consumer may read.
 ~/.local/share/jev-audio-decision/venv/bin/python -m unittest discover -s tests
 ```
 
-99 stdlib-unittest cases (the runtime venv provides no pytest). Schema
+136 stdlib-unittest cases (the runtime venv provides no pytest). Schema
 boundary (choice 2–64, score 2–10), non-finite `--score-values` rejection,
 non-finite `--timeout` rejection, receipt contract (including the timeout
 section and the shared envelope / admission fields), local admission cap
@@ -135,13 +169,20 @@ lease reclaim, cap resolution), doctor/capabilities read-only including the
 additive `admission` block, exit-status propagation, stub-runtime
 tests for the timeout bound (including the process-group kill of a spawned
 descendant), non-fatal receipt write, malformed-output receipt,
-and the public doctor helpers / shared tokenizers pin check (always run), and
+runtime-profile tests (resolution precedence, unknown-name exit 2,
+profile-driven validation and reporting, and the second-profile end-to-end
+proof with a test-only fixture profile), and the public doctor helpers /
+shared tokenizers pin check (always run), and
 one real one-shot decide per schema against the installed pinned runtime.
 
 ## Layout
 
 - `jev_audio/pins.py` — the pins; a change here is a pin change, re-verify first.
-- `jev_audio/schema.py` — request + wav input validation.
+- `jev_audio/profiles.py` — the runtime profile layer: `RuntimeProfile`, the
+  default profile (from `pins.py`), the profile registry, and
+  `resolve_profile` (`--profile` > `JEV_AUDIO_PROFILE` > default).
+- `jev_audio/schema.py` — request + wav input validation (WAV requirements
+  come from the active profile).
 - `jev_audio/admission.py` — the local concurrency cap: durable lease state,
   refuse-before-contact, lazy stale-lease reclaim, `refused_total`.
 - `jev_audio/receipt.py` — receipt builder (shared envelope + per-kind payload).
