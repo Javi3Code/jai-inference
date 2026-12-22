@@ -166,6 +166,21 @@ def _resolve_cap(args):
     return admission.resolve_cap(getattr(args, "max_concurrent", None))
 
 
+def _add_profile_arg(p):
+    """The --profile NAME flag (odd T3 / S2+S3): operator configuration
+    selecting the ACTIVE runtime profile. Takes precedence over the
+    JEV_AUDIO_PROFILE env var and the default profile; an unknown name
+    keeps the clean exit-2 path. The wrapper never auto-selects or
+    substitutes a profile from input content (ADR 0003 / S3)."""
+    p.add_argument("--profile", dest="profile_name", default=None,
+                   metavar="NAME",
+                   help="runtime profile name (operator configuration; "
+                        "takes precedence over the JEV_AUDIO_PROFILE env "
+                        "var and the default profile). The wrapper never "
+                        "selects or substitutes a profile automatically "
+                        "(ADR 0003); an unknown name exits 2")
+
+
 def cmd_decide(args) -> int:
     try:
         # odd T2 / S1: the wav format contract is validated against the
@@ -357,23 +372,27 @@ def main(argv=None) -> int:
                         f"decide refuses BEFORE contacting the runtime, "
                         f"exits 5, and writes a receipt whose admission "
                         f"field records the refusal")
+    _add_profile_arg(d)
     d.set_defaults(func=cmd_decide)
 
     doc = sub.add_parser("doctor", help="read-only pin/install verification")
+    _add_profile_arg(doc)
     doc.set_defaults(func=cmd_doctor)
 
     cap = sub.add_parser("capabilities",
                          help="read-only decision-surface description")
+    _add_profile_arg(cap)
     cap.set_defaults(func=cmd_capabilities)
 
     args = p.parse_args(argv)
-    # odd T1 / S1: resolve the ACTIVE runtime profile once per run (explicit
-    # name -> registry; else JEV_AUDIO_PROFILE env; else the default
-    # profile). An unknown name is a clean exit-2 validation error, never a
-    # traceback. The profile is attached to args and passed explicitly to
-    # the command handlers.
+    # odd T1 / S1 + T3 / S2: resolve the ACTIVE runtime profile once per
+    # run (explicit --profile name -> registry; else JEV_AUDIO_PROFILE env;
+    # else the default profile). An unknown name is a clean exit-2
+    # validation error, never a traceback. The profile is attached to args
+    # and passed explicitly to the command handlers.
     try:
-        args.profile = profiles.resolve_profile()
+        args.profile = profiles.resolve_profile(
+            getattr(args, "profile_name", None))
     except profiles.ProfileError as e:
         print(f"jev-audio: {e}", file=sys.stderr)
         return EXIT_VALIDATION

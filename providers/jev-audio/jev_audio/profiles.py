@@ -15,6 +15,14 @@ declaring a new RuntimeProfile and registering it in PROFILES (operator
 configuration via the name / `JEV_AUDIO_PROFILE` env / default — never an
 automatic wrapper decision, ADR 0003).
 
+S3 boundary (odd jev-runtime-agnostic T3): profile choice is OPERATOR
+CONFIGURATION ONLY — the `--profile` flag, the `JEV_AUDIO_PROFILE` env var,
+or the default, in that order of precedence. The wrapper never auto-selects
+or substitutes a profile based on input content (audio format, schema,
+question text), and the profile layer unifies resource and lifecycle facts
+(identity, format requirements, timeout bounds) without homogenizing
+inference semantics across providers (ADR 0003).
+
 Format requirements mirror `schema.py`'s constants for now (imported once,
 no duplication); T2 moves WAV validation onto the active profile.
 

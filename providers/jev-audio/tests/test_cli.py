@@ -474,6 +474,203 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertIn("warning", err.lower())
 
 
+class ProfileFlagSecondProfileProof(unittest.TestCase):
+    """odd T3 / S2+S3: a test-only fixture profile runs the wrapper end to
+    end through the existing stub-runtime harness WITHOUT any change to the
+    core logic (cli/receipt/doctor/schema): the `--profile NAME` flag is
+    operator configuration taking precedence over JEV_AUDIO_PROFILE and the
+    default profile. The wrapper never auto-selects or substitutes a profile
+    from input content (ADR 0003 / S3)."""
+
+    GOOD = StubRuntimeDecide.GOOD
+
+    # Test-only fixture profile: registered into profiles.PROFILES from
+    # TEST CODE (mock.patch.dict) — the core registry is never modified.
+    FIXTURE_8K = profiles.RuntimeProfile(
+        name="fixture-8k",
+        runtime_package="stub-runtime",
+        runtime_version="9.9.9",
+        runtime_sha="f" * 40,
+        tokenizers_pin=">=0.20.0,<1.0",
+        checkpoint_repo="example/fixture-model",
+        checkpoint_sha="e" * 40,
+        checkpoint_part1_bytes=42,
+        required_channels=1,
+        required_sample_rate=8000,
+        required_sample_width=2,
+        default_timeout_s=30.0,
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        # Hermetic admission state (see StubRuntimeDecide.setUp).
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR:
+                               str(self.dir / "admission.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+        reg = mock.patch.dict(profiles.PROFILES,
+                              {"fixture-8k": self.FIXTURE_8K})
+        reg.start()
+        self.addCleanup(reg.stop)
+        self.wav8k = self._write_wav("ok8k.wav", rate=8000)
+        self.wav16k = self._write_wav("ok16k.wav", rate=16000)
+
+    def _write_wav(self, name, rate, frames=800):
+        p = self.dir / name
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"\x00\x00" * frames)
+        return p
+
+    def _run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _run(self, argv, runtime_body=None):
+        if runtime_body is None:
+            return self._run_main(argv)
+        stub = self.dir / "stub-runtime"
+        stub.write_text(f"#!{sys.executable}\n{runtime_body}")
+        stub.chmod(0o755)
+        with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            return self._run_main(argv)
+
+    def test_profile_flag_accepts_8k_mono_and_rejects_16k(self):
+        # S2: the fixture profile's format requirements drive validation
+        # end to end: an 8 kHz mono wav passes, a 16 kHz one is rejected
+        # locally (exit 2) with the fixture's requirement message.
+        receipt = self.dir / "r8k.json"
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav8k), "--profile", "fixture-8k",
+             "--receipt", str(receipt)], self.GOOD)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["answer"]["noul"], 0.98)
+
+        receipt16 = self.dir / "r16k.json"
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav16k), "--profile", "fixture-8k",
+             "--receipt", str(receipt16)], self.GOOD)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "")
+        self.assertIn("8000 Hz", err)
+        self.assertIn("16000", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(receipt16.exists(),
+                         "validation failure writes no receipt")
+
+    def test_profile_flag_receipt_identity_follows_fixture(self):
+        # The receipt's model_identity and runtime block carry the FIXTURE
+        # profile's identity, not the pins constants.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav8k), "--profile", "fixture-8k",
+             "--receipt", str(receipt)], self.GOOD)
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["model_identity"],
+                         "jev-audio+example/fixture-model@" + "e" * 40)
+        self.assertEqual(doc["checkpoint"]["repo"], "example/fixture-model")
+        self.assertEqual(doc["checkpoint"]["revision_sha"], "e" * 40)
+        self.assertEqual(doc["runtime"]["package"], "stub-runtime")
+        self.assertEqual(doc["runtime"]["pinned_sha"], "f" * 40)
+        self.assertEqual(doc["runtime"]["version"], "9.9.9")
+        # The fixture's default bound applies when --timeout is absent.
+        self.assertEqual(doc["timeout"]["limit_s"], 30.0)
+
+    def test_profile_flag_beats_env(self):
+        # Precedence: --profile wins over JEV_AUDIO_PROFILE. With the env
+        # pointing at the default profile (16 kHz contract), the 8 kHz wav
+        # is accepted only if the flag's fixture-8k profile is active.
+        with mock.patch.dict(os.environ,
+                             {profiles.PROFILE_ENV_VAR: "default"}):
+            code, out, err = self._run(
+                ["decide", "--schema", "noul", "--question", "Q?",
+                 "--audio", str(self.wav8k), "--profile", "fixture-8k"],
+                self.GOOD)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["answer"]["noul"], 0.98)
+
+    def test_unknown_profile_flag_exits_2_clean(self):
+        # Unknown name keeps the clean exit-2 path: named message, no
+        # traceback, no receipt, nothing on stdout.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav8k), "--profile", "no-such-profile",
+             "--receipt", str(receipt)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("no-such-profile", err)
+        self.assertIn("unknown profile", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(receipt.exists())
+
+    def test_doctor_and_capabilities_report_fixture_profile(self):
+        # doctor/capabilities resolve the profile too: the flag selects the
+        # fixture profile in both read-only views.
+        code, out, err = self._run(["doctor", "--profile", "fixture-8k"])
+        # Degraded on hosts without the fixture runtime install — only the
+        # exit-code set and the profile identity are asserted.
+        self.assertIn(code, (0, 1), err)
+        doc = json.loads(out)
+        self.assertEqual(doc["profile"], "fixture-8k")
+
+        code, out, err = self._run(["capabilities", "--profile",
+                                    "fixture-8k"])
+        self.assertEqual(code, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["profile"], "fixture-8k")
+        self.assertEqual(doc["input"]["format"], "wav mono 8 kHz Int16 PCM")
+        self.assertEqual(doc["pins"]["checkpoint_repo"],
+                         "example/fixture-model")
+        self.assertEqual(doc["pins"]["runtime_sha"], "f" * 40)
+
+    def test_default_profile_byte_identical_without_flag_or_env(self):
+        # Item 3: without the flag and without the env var, the default
+        # profile behavior is unchanged: 16 kHz accepted with the pins
+        # identity in the receipt, 8 kHz rejected with the pre-T2 message.
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav16k), "--receipt", str(receipt)],
+            self.GOOD)
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(
+            doc["model_identity"],
+            f"jev-audio+{pins.CHECKPOINT_REPO}@{pins.CHECKPOINT_SHA}")
+        self.assertEqual(doc["timeout"]["limit_s"],
+                         profiles.DEFAULT_PROFILE.default_timeout_s)
+
+        code, out, err = self._run(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(self.wav8k)], self.GOOD)
+        self.assertEqual(code, 2, err)
+        self.assertIn("audio must be 16000 Hz (got 8000)", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_profile_flag_documented_in_help(self):
+        # The flag is documented in --help.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["decide", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("--profile", out.getvalue())
+
+
 class PostReviewFindings(unittest.TestCase):
     """Always-run tests for the post-review findings: non-finite
     --score-values must exit 2 (R2-parse-numbers-finite), an empty score
