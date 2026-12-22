@@ -91,7 +91,17 @@ def _kill_process_group(proc, grace_s=KILL_GRACE_S):
     try:
         proc.communicate(timeout=grace_s)
     except Exception:
-        pass
+        # The drain itself failed (e.g. a descendant still holds the pipe
+        # write-end open, so communicate times out again): close the pipe
+        # fds explicitly so they do not leak until GC (advisory follow-up,
+        # lineage review-65b758aad361eec6). Closing is guarded — the
+        # helper never raises.
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 def _emit_receipt(rec: dict, path) -> None:

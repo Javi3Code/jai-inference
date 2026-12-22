@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s bench -p 'test_*.py'
 
 import builtins
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1232,6 +1233,60 @@ class TestAtomicWriteFsync(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)  # temp file fd + directory fd
         with open(path) as f:
             self.assertEqual(json.load(f), {"a": 1})
+
+    def test_directory_fsync_failure_after_rename_is_durability_warning(self):
+        # Advisory follow-up (lineage review-65b758aad361eec6): after
+        # os.replace succeeds the file is on disk. A directory-fsync
+        # failure (e.g. EINVAL on a filesystem without directory fsync)
+        # must not be reported as a write failure: the helper warns on
+        # stderr and returns normally, leaving the written file in place.
+        tmp = tempfile.mkdtemp(prefix="bench_dirsync_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "results.json")
+        real_fsync = os.fsync
+        state = {"calls": 0}
+
+        def flaky_fsync(fd):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                return real_fsync(fd)  # temp-file fsync succeeds
+            raise OSError(errno.EINVAL, "Invalid argument")  # directory fsync
+
+        err = io.StringIO()
+        with mock.patch.object(load_bench.os, "fsync",
+                               side_effect=flaky_fsync), \
+                contextlib.redirect_stderr(err):
+            load_bench.write_results_atomic(path, {"a": 1})  # must not raise
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"a": 1})
+        self.assertEqual(state["calls"], 2)
+        self.assertIn("WARNING", err.getvalue())
+        self.assertIn("fsync", err.getvalue())
+        self.assertEqual(load_bench._pending_tmp_files, set())
+        self.assertEqual(os.listdir(tmp), ["results.json"])
+
+    def test_real_write_failure_still_raises_and_cleans_temp(self):
+        # PRESERVE: a genuine write failure (before the rename) must still
+        # raise so the caller reports "cannot write results file" and the
+        # exit-code contract is unchanged; the temp file is unlinked and
+        # the target is never created.
+        tmp = tempfile.mkdtemp(prefix="bench_wrfail_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "results.json")
+
+        def failing_replace(src, dst):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        err = io.StringIO()
+        with mock.patch.object(load_bench.os, "replace",
+                               side_effect=failing_replace), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(OSError):
+                load_bench.write_results_atomic(path, {"a": 1})
+        self.assertEqual(err.getvalue(), "")  # no durability warning
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(load_bench._pending_tmp_files, set())
+        self.assertEqual(os.listdir(tmp), [])
 
 
 class TestTempFileCleanup(unittest.TestCase):

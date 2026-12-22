@@ -57,7 +57,7 @@ against the real providers.
 | Code | Meaning |
 | --- | --- |
 | 0 | Measured run completed with at least one completed request, and every results file written. |
-| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Each level's aggregate is written atomically as it completes (serialize the full document → temp file in the same directory → fsync → rename → fsync the directory), so a failed write preserves the previous on-disk content and a later write failure does not lose the levels already recorded. On a write failure the run stops immediately: no success-shaped summary is printed for a file that was not written, and the remaining profiles are not run. A write failure that is not an `OSError` (e.g. a serialization bug) is classified in the error message with its exception type and stops the run the same way — reported, never silently swallowed; control-flow exceptions (`KeyboardInterrupt`, `SystemExit`) are never caught. |
+| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Each level's aggregate is written atomically as it completes (serialize the full document → temp file in the same directory → fsync → rename → fsync the directory), so a failed write preserves the previous on-disk content and a later write failure does not lose the levels already recorded. The directory fsync runs after the rename, outside the temp-cleanup scope: if it fails (e.g. `EINVAL` on a filesystem without directory fsync) the file is already on disk, so the run prints a durability warning on stderr (written, but directory sync failed) instead of reporting a write failure — the exit-code contract for real write failures is unchanged. On a write failure the run stops immediately: no success-shaped summary is printed for a file that was not written, and the remaining profiles are not run. A write failure that is not an `OSError` (e.g. a serialization bug) is classified in the error message with its exception type and stops the run the same way — reported, never silently swallowed; control-flow exceptions (`KeyboardInterrupt`, `SystemExit`) are never caught. |
 | 3 | Endpoint not measured: `GET /healthz` did not answer 200. A `not-measured` file is recorded (with the health status and a truncated body snippet) and nothing is started. |
 | 4 | Measured run completed but every request failed: zero completed requests across all profiles (all 5xx, all timeouts, or every request deadline-skipped). Automation can distinguish a total-failure run from a clean one. |
 
@@ -101,7 +101,12 @@ atomically as it completes (serialize → temp file → fsync → rename → fsy
 the directory, so the document survives a host crash), so a write
 failure partway through a profile keeps the levels already recorded, and the
 run stops at the first write failure instead of printing a success-shaped
-summary for an unwritten file. Temp files are tracked and swept at
+summary for an unwritten file. The directory fsync runs after the rename,
+outside the temp-cleanup scope: if it fails (e.g. `EINVAL` on a filesystem
+without directory fsync) the file is already on disk, so the run prints a
+durability warning on stderr — written, but directory sync failed — instead
+of reporting a write failure; the exit-code contract for real write failures
+is unchanged. Temp files are tracked and swept at
 interpreter exit, so they do not leak on normal or exception paths; the
 residual window is uncatchable termination (SIGKILL, default SIGTERM, power
 loss), which never runs the exit sweep and can still leave a dot-prefixed

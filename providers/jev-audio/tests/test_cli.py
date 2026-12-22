@@ -523,6 +523,78 @@ class PostReviewFindings(unittest.TestCase):
         doc = json.loads(receipt.read_text())
         self.assertIn("ru_maxrss_gib", doc["peak_memory"])
 
+    def test_kill_process_group_closes_pipes_when_drain_fails(self):
+        # Advisory follow-up (lineage review-65b758aad361eec6): if the
+        # post-SIGKILL communicate() drain also times out (a descendant
+        # holding the pipe write-end open), the pipe fds must be closed
+        # explicitly instead of leaking until GC. The helper still never
+        # raises, even when a close() itself fails.
+        class FakePipe:
+            def __init__(self, close_raises=False):
+                self.closed = False
+                self._close_raises = close_raises
+
+            def close(self):
+                self.closed = True
+                if self._close_raises:
+                    raise OSError("close failed")
+
+        class FakeProc:
+            def __init__(self, stdout, stderr):
+                self.pid = 424242
+                self.stdout = stdout
+                self.stderr = stderr
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("stub", timeout)
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired("stub", timeout)
+
+        for close_raises in (False, True):
+            stdout, stderr = FakePipe(), FakePipe(close_raises=close_raises)
+            proc = FakeProc(stdout, stderr)
+            with mock.patch.object(cli.os, "killpg",
+                                   side_effect=OSError("no such process")):
+                cli._kill_process_group(proc, grace_s=0.01)  # never raises
+            self.assertTrue(stdout.closed)
+            self.assertTrue(stderr.closed)
+
+    def test_kill_process_group_leaves_pipes_to_communicate_on_success(self):
+        # PRESERVE: when the drain succeeds, communicate() already closed
+        # the pipes; the helper must not close them again.
+        class FakePipe:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 424242
+                self.stdout = FakePipe()
+                self.stderr = FakePipe()
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("stub", timeout)
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        proc = FakeProc()
+        with mock.patch.object(cli.os, "killpg",
+                               side_effect=OSError("no such process")):
+            cli._kill_process_group(proc, grace_s=0.01)
+        self.assertFalse(proc.stdout.closed)
+        self.assertFalse(proc.stderr.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

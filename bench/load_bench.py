@@ -422,7 +422,11 @@ def write_results_atomic(path, doc):
     the rename itself is durable (advisory L9 item 7). A failed write (e.g.
     ENOSPC mid-write) preserves the previous on-disk content instead of
     truncating it. The temp file is registered for the exit sweep so it
-    cannot leak on exception paths (advisory L9 item 8)."""
+    cannot leak on exception paths (advisory L9 item 8). The directory
+    fsync runs after the rename, outside the temp-cleanup scope: once the
+    rename succeeded the file is on disk, so a directory-fsync failure
+    (e.g. EINVAL on a filesystem without directory fsync) is reported as a
+    distinct durability warning on stderr, never as a write failure."""
     data = json.dumps(doc, indent=2)
     directory = os.path.dirname(os.path.abspath(path))
     tmp = os.path.join(directory, ".load_bench_tmp_%s.json" % uuid.uuid4().hex[:8])
@@ -433,12 +437,6 @@ def write_results_atomic(path, doc):
             f.flush()
             os.fsync(f.fileno())  # durable temp content before the rename
         os.replace(tmp, path)
-        _deregister_tmp_file(tmp)
-        dir_fd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)  # durable rename
-        finally:
-            os.close(dir_fd)
     except BaseException:
         _deregister_tmp_file(tmp)
         try:
@@ -446,6 +444,21 @@ def write_results_atomic(path, doc):
         except OSError:
             pass
         raise
+    _deregister_tmp_file(tmp)
+    # Durability step, not a write step: the file is already on disk. A
+    # failure here must not be reported as "cannot write results file"
+    # (advisory follow-up, lineage review-65b758aad361eec6).
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)  # durable rename
+        finally:
+            os.close(dir_fd)
+    except OSError as e:
+        print("WARNING: results file %s was written but the directory "
+              "fsync failed (%s: %s) — the file exists, but the rename may "
+              "not survive a host crash" % (path, type(e).__name__, e),
+              file=sys.stderr)
 
 
 # --- stub self-test mode ----------------------------------------------------
