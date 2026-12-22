@@ -14,7 +14,7 @@ import json
 import re
 from pathlib import Path
 
-from . import admission, pins, profiles
+from . import admission, pins, profiles, schema
 
 LICENCE_FILES = ("LICENSE", "LICENSE_CODE.txt", "LICENSE_MEGATRON.txt")
 
@@ -119,8 +119,14 @@ def capabilities(profile=None) -> dict:
         # odd T1 / S1: additive profile name field.
         "profile": profile.name,
         "input": {
-            "format": "wav mono 16 kHz Int16 PCM",
+            # odd T2 / S1: the format requirement is reported from the
+            # ACTIVE profile (byte-identical string for the default
+            # profile); the structured fields are additive.
+            "format": schema.describe_format(profile),
             "max_audio": 1,
+            "required_channels": profile.required_channels,
+            "required_sample_rate_hz": profile.required_sample_rate,
+            "required_sample_width": profile.required_sample_width,
         },
         "schemas": {
             "choice": {"min_labels": 2, "max_labels": 64,

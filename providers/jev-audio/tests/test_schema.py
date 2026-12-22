@@ -4,12 +4,14 @@ Covers the boundary the runtime protocol enforces (choice 2-64 labels,
 protocol.py:28-29 / config.py:119, re-verified by the T1 spike) plus the
 input contract: wav mono 16 kHz.
 """
+import os
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
-from jev_audio import schema
+from jev_audio import profiles, schema
 
 
 def write_wav(path: Path, nchannels: int, rate: int, sampwidth: int = 2,
@@ -18,7 +20,29 @@ def write_wav(path: Path, nchannels: int, rate: int, sampwidth: int = 2,
         w.setnchannels(nchannels)
         w.setsampwidth(sampwidth)
         w.setframerate(rate)
-        w.writeframes(b"\x00\x00" * nchannels * frames)
+        w.writeframes(b"\x00" * nchannels * sampwidth * frames)
+
+
+def make_fixture_profile(**overrides):
+    """A test-only fixture runtime profile with DIFFERENT format
+    requirements (8 kHz mono Int16) — odd T2 / S2 proof that the core
+    validates against the active profile, not module constants."""
+    base = dict(
+        name="fixture8k",
+        runtime_package="stub-runtime",
+        runtime_version="9.9.9",
+        runtime_sha="f" * 40,
+        tokenizers_pin=">=0.20.0,<1.0",
+        checkpoint_repo="example/fixture-model",
+        checkpoint_sha="e" * 40,
+        checkpoint_part1_bytes=42,
+        required_channels=1,
+        required_sample_rate=8000,
+        required_sample_width=2,
+        default_timeout_s=30.0,
+    )
+    base.update(overrides)
+    return profiles.RuntimeProfile(**base)
 
 
 class ChoiceBoundary(unittest.TestCase):
@@ -164,6 +188,103 @@ class WavInputValidation(unittest.TestCase):
     def test_missing_file_rejected(self):
         with self.assertRaises(schema.SchemaError):
             schema.validate_wav(self.dir / "nope.wav")
+
+
+class WavValidationFromActiveProfile(unittest.TestCase):
+    """odd T2 / S1+S2: WAV format requirements come from the ACTIVE runtime
+    profile, not module constants. A test-only fixture profile (8 kHz mono)
+    makes validate_wav accept/reject per THAT profile's requirements; the
+    default profile keeps byte-identical messages."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+
+    def test_fixture_profile_accepts_8k_mono(self):
+        fixture = make_fixture_profile()
+        p = self.dir / "ok8k.wav"
+        write_wav(p, nchannels=1, rate=8000)
+        info = schema.validate_wav(p, profile=fixture)
+        self.assertEqual(info["sample_rate_hz"], 8000)
+        self.assertEqual(info["channels"], 1)
+
+    def test_fixture_profile_rejects_16k_with_profile_requirement(self):
+        fixture = make_fixture_profile()
+        p = self.dir / "16k.wav"
+        write_wav(p, nchannels=1, rate=16000)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p, profile=fixture)
+        self.assertIn("8000 Hz", str(ctx.exception))
+        self.assertIn("16000", str(ctx.exception))
+
+    def test_fixture_profile_rejects_stereo(self):
+        fixture = make_fixture_profile()
+        p = self.dir / "stereo.wav"
+        write_wav(p, nchannels=2, rate=8000)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p, profile=fixture)
+        self.assertIn("mono", str(ctx.exception))
+
+    def test_fixture_profile_rejects_wrong_sample_width(self):
+        fixture = make_fixture_profile()
+        p = self.dir / "w1.wav"
+        write_wav(p, nchannels=1, rate=8000, sampwidth=1)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p, profile=fixture)
+        self.assertIn("sampwidth", str(ctx.exception))
+
+    def test_default_profile_rejects_44k1_with_byte_identical_message(self):
+        p = self.dir / "rate.wav"
+        write_wav(p, nchannels=1, rate=44100)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p)
+        self.assertEqual(str(ctx.exception),
+                         f"audio must be 16000 Hz (got 44100): {p}")
+
+    def test_default_profile_stereo_message_byte_identical(self):
+        p = self.dir / "stereo.wav"
+        write_wav(p, nchannels=2, rate=16000)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p)
+        self.assertEqual(str(ctx.exception),
+                         f"audio must be mono (got 2 channels): {p}")
+
+    def test_default_profile_sampwidth_message_byte_identical(self):
+        p = self.dir / "w1.wav"
+        write_wav(p, nchannels=1, rate=16000, sampwidth=1)
+        with self.assertRaises(schema.SchemaError) as ctx:
+            schema.validate_wav(p)
+        self.assertEqual(str(ctx.exception),
+                         f"audio must be Int16 PCM (got sampwidth 1): {p}")
+
+    def test_validate_wav_resolves_active_profile_from_env(self):
+        fixture = make_fixture_profile()
+        p = self.dir / "ok8k.wav"
+        write_wav(p, nchannels=1, rate=8000)
+        with mock.patch.dict(profiles.PROFILES, {"fixture8k": fixture}), \
+                mock.patch.dict(os.environ,
+                                {profiles.PROFILE_ENV_VAR: "fixture8k"}):
+            # No explicit profile: the active (env) profile decides.
+            info = schema.validate_wav(p)
+            self.assertEqual(info["sample_rate_hz"], 8000)
+            # The same file is rejected by the default profile.
+            with self.assertRaises(schema.SchemaError):
+                schema.validate_wav(p, profile=profiles.DEFAULT_PROFILE)
+
+    def test_constants_still_declare_default_requirements(self):
+        # Backward compatibility: the module constants remain the
+        # declaration source of DEFAULT_PROFILE's format requirements.
+        self.assertEqual(profiles.DEFAULT_PROFILE.required_channels,
+                         schema.REQUIRED_CHANNELS)
+        self.assertEqual(profiles.DEFAULT_PROFILE.required_sample_rate,
+                         schema.REQUIRED_SAMPLE_RATE)
+        self.assertEqual(profiles.DEFAULT_PROFILE.required_sample_width,
+                         schema.REQUIRED_SAMPLE_WIDTH)
 
 
 if __name__ == "__main__":

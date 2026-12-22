@@ -168,7 +168,10 @@ def _resolve_cap(args):
 
 def cmd_decide(args) -> int:
     try:
-        audio = schema.validate_wav(args.audio)
+        # odd T2 / S1: the wav format contract is validated against the
+        # ACTIVE profile (resolved once in main); validation errors keep
+        # exit 2 below.
+        audio = schema.validate_wav(args.audio, args.profile)
         req = schema.validate_request(
             args.schema, args.question,
             labels=_parse_labels(args.labels),

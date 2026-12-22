@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jev_audio import admission, cli, doctor
+from jev_audio import admission, cli, doctor, profiles
 
 
 class AdmissionObservabilityTest(unittest.TestCase):
@@ -84,6 +84,65 @@ class AdmissionObservabilityTest(unittest.TestCase):
         doc = json.loads(out.getvalue())
         self.assertEqual(doc["admission"],
                          {"cap": 1, "active": 0, "refused_total": 2})
+
+
+class FormatRequirementsFromActiveProfile(unittest.TestCase):
+    """odd T2 / S1+S2: capabilities report the ACTIVE profile's format
+    requirements (additive structured fields; the format string stays
+    byte-identical for the default profile)."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+
+    def _fixture(self, **overrides):
+        base = dict(
+            name="fixture8k",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=8000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+        )
+        base.update(overrides)
+        return profiles.RuntimeProfile(**base)
+
+    def test_capabilities_default_format_unchanged(self):
+        caps = doctor.capabilities()
+        self.assertEqual(caps["input"]["format"],
+                         "wav mono 16 kHz Int16 PCM")
+        self.assertEqual(caps["input"]["required_channels"], 1)
+        self.assertEqual(caps["input"]["required_sample_rate_hz"], 16000)
+        self.assertEqual(caps["input"]["required_sample_width"], 2)
+
+    def test_capabilities_report_fixture_profile_requirements(self):
+        fixture = self._fixture()
+        with mock.patch.dict(profiles.PROFILES, {"fixture8k": fixture}), \
+                mock.patch.dict(os.environ,
+                                {profiles.PROFILE_ENV_VAR: "fixture8k"}):
+            caps = doctor.capabilities()
+        self.assertEqual(caps["profile"], "fixture8k")
+        self.assertEqual(caps["input"]["format"],
+                         "wav mono 8 kHz Int16 PCM")
+        self.assertEqual(caps["input"]["required_channels"], 1)
+        self.assertEqual(caps["input"]["required_sample_rate_hz"], 8000)
+        self.assertEqual(caps["input"]["required_sample_width"], 2)
+
+    def test_doctor_reports_active_profile_name(self):
+        fixture = self._fixture()
+        with mock.patch.dict(profiles.PROFILES, {"fixture8k": fixture}), \
+                mock.patch.dict(os.environ,
+                                {profiles.PROFILE_ENV_VAR: "fixture8k"}):
+            doc = doctor.run_doctor()
+        self.assertEqual(doc["profile"], "fixture8k")
 
 
 if __name__ == "__main__":

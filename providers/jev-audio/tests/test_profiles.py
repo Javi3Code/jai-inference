@@ -12,7 +12,10 @@ import contextlib
 import io
 import json
 import os
+import tempfile
 import unittest
+import wave
+from pathlib import Path
 from unittest import mock
 
 from jev_audio import cli, doctor, pins, profiles, receipt
@@ -261,6 +264,82 @@ class DefaultReceiptByteIdentical(unittest.TestCase):
         self.assertEqual(caps["pins"]["checkpoint_repo"],
                          pins.CHECKPOINT_REPO)
         self.assertEqual(caps["pins"]["runtime_sha"], pins.RUNTIME_SHA)
+
+
+class DecideValidationUsesActiveProfile(unittest.TestCase):
+    """odd T2 / S1+S2: decide validates the wav against the ACTIVE profile
+    before the runtime is contacted; a format mismatch exits 2 with the
+    profile's requirement in the message. Unknown profiles still exit 2
+    (UnknownProfileCliExit2 above)."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _fixture(self):
+        return profiles.RuntimeProfile(
+            name="fixture8k",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=8000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+        )
+
+    def _write_wav(self, name, nchannels, rate, sampwidth=2, frames=800):
+        p = self.dir / name
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(nchannels)
+            w.setsampwidth(sampwidth)
+            w.setframerate(rate)
+            w.writeframes(b"\x00" * nchannels * sampwidth * frames)
+        return p
+
+    def test_decide_rejects_wrong_format_for_active_profile_exit_2(self):
+        # A 16 kHz wav is valid for the default profile but NOT for the
+        # active 8 kHz fixture profile: decide must exit 2 locally with the
+        # profile's requirement, before any runtime is contacted.
+        p = self._write_wav("16k.wav", nchannels=1, rate=16000)
+        with mock.patch.dict(profiles.PROFILES, {"fixture8k": self._fixture()}), \
+                mock.patch.dict(os.environ,
+                                {profiles.PROFILE_ENV_VAR: "fixture8k"}):
+            code, out, err = self._run_main(
+                ["decide", "--schema", "noul", "--question", "Q?",
+                 "--audio", str(p)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("8000 Hz", err)
+        self.assertIn("16000", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_decide_default_profile_rejects_44k1_exit_2_byte_identical(self):
+        # Byte-identical default behavior: the pre-T2 message and exit 2.
+        p = self._write_wav("44k1.wav", nchannels=1, rate=44100)
+        code, out, err = self._run_main(
+            ["decide", "--schema", "noul", "--question", "Q?",
+             "--audio", str(p)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"audio must be 16000 Hz (got 44100): {p}", err)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":
