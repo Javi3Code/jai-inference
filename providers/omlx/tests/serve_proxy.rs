@@ -2964,7 +2964,10 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
         stub_port,
         &home,
         &[
-            ("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string()),
+            (
+                "OMLX_LIMITS_JSON",
+                r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
+            ),
             ("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string()),
         ],
     );
@@ -3025,7 +3028,10 @@ fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
         stub_port,
         &home,
         &[
-            ("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string()),
+            (
+                "OMLX_LIMITS_JSON",
+                r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
+            ),
             ("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string()),
         ],
     );
