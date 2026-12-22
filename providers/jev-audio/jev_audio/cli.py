@@ -2,18 +2,21 @@
 
 decide validates the input (wav mono 16 kHz) and the schema locally, then
 spawns the pinned runtime CLI once (--local-files-only, --json) under a wall
-timeout (--timeout, default 120 s), parses the typed decision, measures wall
+timeout (--timeout, default 120 s) in its own process group (POSIX), parses the
+typed decision, measures wall
 latency and child peak RSS, and records a JSON receipt. Exit status propagates
 from the runtime; validation failures exit 2 without loading the model;
 exit 3 marks runtime output that is not a parseable decision; exit 4 marks a
-runtime timeout (child killed, receipt records it). The receipt write is
-non-fatal: a receipt-path error warns on stderr and stdout still carries the
-decision JSON.
+runtime timeout (the child's whole process group is killed — TERM then KILL
+after a short grace — receipt records it). The receipt write is non-fatal: a
+receipt-path error warns on stderr and stdout still carries the decision JSON.
 """
 import argparse
 import json
 import math
+import os
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -42,6 +45,53 @@ DEFAULT_TIMEOUT_S = 120.0
 EXIT_VALIDATION = 2
 EXIT_MALFORMED_OUTPUT = 3
 EXIT_TIMEOUT = 4
+
+# Grace period between SIGTERM and SIGKILL when tearing down a timed-out
+# runtime's process group (R4-timeout-group-kill).
+KILL_GRACE_S = 2.0
+
+# Process groups (os.killpg / start_new_session) exist on POSIX only; on
+# other platforms the teardown falls back to killing the direct child.
+_POSIX = hasattr(os, "killpg")
+
+
+def _kill_process_group(proc, grace_s=KILL_GRACE_S):
+    """Terminate a timed-out runtime child and its whole process group.
+
+    subprocess.run(timeout=) kills only the direct child; if the runtime
+    ever spawns descendants they would survive the timeout. The child is
+    started in its own session (start_new_session=True, POSIX), so the
+    group leader pid is the child pid: SIGTERM the group, wait a short
+    grace, then SIGKILL it. On non-POSIX platforms (no process groups)
+    fall back to killing the child only. Never raises: teardown must not
+    mask the timeout receipt.
+    """
+    if not _POSIX:
+        proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            # Already gone (or not killable): fall back to the direct child.
+            proc.kill()
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        if _POSIX:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
+    # The group is dead by now; drain and close the pipes so the wrapper
+    # does not leak descriptors. Never fatal.
+    try:
+        proc.communicate(timeout=grace_s)
+    except Exception:
+        pass
 
 
 def _emit_receipt(rec: dict, path) -> None:
@@ -126,10 +176,18 @@ def cmd_decide(args) -> int:
         cmd += ["--score-values", json.dumps(req["score_values"])]
 
     t0 = time.perf_counter()
+    popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                    "text": True}
+    if _POSIX:
+        # The runtime may fork descendants; put the child in its own
+        # process group so a timeout can kill the whole group
+        # (R4-timeout-group-kill).
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=args.timeout)
+        proc_stdout, proc_stderr = proc.communicate(timeout=args.timeout)
     except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         rec = _build_receipt(req, audio, args, None, EXIT_TIMEOUT,
                              latency_ms, timed_out=True)
@@ -143,7 +201,7 @@ def cmd_decide(args) -> int:
     exit_status = proc.returncode
     if proc.returncode == 0:
         try:
-            out = json.loads(proc.stdout)
+            out = json.loads(proc_stdout)
             decision = out["answers"][args.question_id]
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             print(f"jev-audio: unparseable runtime output: {e}",
@@ -156,8 +214,8 @@ def cmd_decide(args) -> int:
         # Failed runs (runtime error, malformed output) still record a
         # receipt: the receipt is the per-run observability contract.
         _emit_receipt(rec, args.receipt)
-        if proc.stderr.strip():
-            print(proc.stderr.strip()[:2000], file=sys.stderr)
+        if proc_stderr.strip():
+            print(proc_stderr.strip()[:2000], file=sys.stderr)
         return exit_status
 
     _emit_receipt(rec, args.receipt)
@@ -218,8 +276,9 @@ def main(argv=None) -> int:
                    metavar="SECONDS",
                    help=f"finite positive wall-clock bound for the runtime "
                         f"child (default {DEFAULT_TIMEOUT_S:g}); on timeout "
-                        f"the child is killed and the wrapper exits 4 with "
-                        f"a receipt recording the timeout")
+                        f"the child's whole process group is killed and the "
+                        f"wrapper exits 4 with a receipt recording the "
+                        f"timeout")
     d.set_defaults(func=cmd_decide)
 
     doc = sub.add_parser("doctor", help="read-only pin/install verification")

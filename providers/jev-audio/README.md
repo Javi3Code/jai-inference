@@ -36,7 +36,9 @@ exit status and is still recorded in the receipt.
 
 The runtime child is bounded by `--timeout SECONDS` (default 120; must be a
 **finite positive** number — `inf`/`nan` exit 2): a hung
-runtime is killed, the wrapper exits **4**, and the receipt records the
+runtime is killed — on POSIX the child's **whole process group** (TERM, then
+KILL after a short grace, so any descendant the runtime spawned dies too),
+the wrapper exits **4**, and the receipt records the
 timeout (`timeout.exceeded: true`). Exit statuses: **0** decision on stdout;
 **2** local validation failure (no model load, no receipt); **3** runtime
 exited 0 but its output was not a parseable decision (receipt records the
@@ -74,11 +76,12 @@ future consumer may read.
 ~/.local/share/jev-audio-decision/venv/bin/python -m unittest discover -s tests
 ```
 
-72 stdlib-unittest cases (the runtime venv provides no pytest). Schema
+73 stdlib-unittest cases (the runtime venv provides no pytest). Schema
 boundary (choice 2–64, score 2–10), non-finite `--score-values` rejection,
 non-finite `--timeout` rejection, receipt contract (including the timeout
 section), doctor/capabilities read-only, exit-status propagation, stub-runtime
-tests for the timeout bound, non-fatal receipt write, malformed-output receipt,
+tests for the timeout bound (including the process-group kill of a spawned
+descendant), non-fatal receipt write, malformed-output receipt,
 and the public doctor helpers / shared tokenizers pin check (always run), and
 one real one-shot decide per schema against the installed pinned runtime.
 

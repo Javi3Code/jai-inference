@@ -9,9 +9,11 @@ import io
 import json
 import os
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import wave
@@ -197,8 +199,9 @@ class StubRuntimeDecide(unittest.TestCase):
 
     Covers the post-review findings: bounded runtime timeout
     (R3-no-runtime-timeout / R4-002), non-fatal receipt write
-    (R3-receipt-write-order / R4-001), and a receipt on the malformed-output
-    path (R4-004).
+    (R3-receipt-write-order / R4-001), a receipt on the malformed-output
+    path (R4-004), and the process-group kill on timeout
+    (R4-timeout-group-kill).
     """
 
     GOOD = ('import json\n'
@@ -261,6 +264,65 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertTrue(doc["timeout"]["exceeded"])
         self.assertEqual(doc["timeout"]["limit_s"], 0.5)
         self.assertIsNone(doc["decision"])
+
+    def test_timeout_kills_spawned_descendants(self):
+        # R4-timeout-group-kill: subprocess.run(timeout=) kills only the
+        # direct child; a runtime that forks a descendant would leave it
+        # running after the timeout. The wrapper must kill the child's
+        # whole process group (TERM, then KILL after a short grace).
+        pidfile = self.dir / "grandchild.pid"
+        body = (
+            "import os, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(300)\n"
+            "    os._exit(0)\n"
+            f"open({str(pidfile)!r}, 'w').write(str(pid))\n"
+            "time.sleep(300)\n"
+        )
+
+        def _reap_leftover():
+            # If the grandchild survived (a regression), do not leave it
+            # running after the test.
+            try:
+                gpid = int(pidfile.read_text())
+            except (OSError, ValueError):
+                return
+            try:
+                os.kill(gpid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        self.addCleanup(_reap_leftover)
+        receipt = self.dir / "r.json"
+        code, out, err = self._run(body, "--receipt", str(receipt),
+                                   "--timeout", "0.5")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(out, "")
+        doc = json.loads(receipt.read_text())
+        self.assertTrue(doc["timeout"]["exceeded"])
+        # The stub records the grandchild pid before sleeping; wait for it
+        # (bounded), then require the grandchild to be gone within a
+        # bounded time after the timeout fired.
+        deadline = time.time() + 5.0
+        gpid = None
+        while time.time() < deadline and gpid is None:
+            try:
+                gpid = int(pidfile.read_text())
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.assertIsNotNone(gpid, "stub never recorded the grandchild pid")
+        deadline = time.time() + 5.0
+        alive = True
+        while time.time() < deadline:
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.1)
+        self.assertFalse(alive,
+                         f"forked grandchild {gpid} survived the timeout kill")
 
     def test_timeout_must_be_positive(self):
         # R3-timeout-zero-receipt-limit: a timeout validation failure must
