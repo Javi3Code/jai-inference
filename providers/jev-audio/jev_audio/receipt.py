@@ -1,8 +1,15 @@
 """Per-run JSON receipt: the contract a future OS_monitor consumer may read.
 
 Records the facts of one decide run: checkpoint sha, runtime sha, input
-provenance, schema, decision, exit status, and measured latency / peak memory
-from this wrapper's own run. Stats do NOT feed OS_monitor in this unit.
+provenance, schema, decision, exit status, measured latency / peak memory
+from this wrapper's own run, and the admission outcome. Stats do NOT feed
+OS_monitor in this unit.
+
+The `admission` field records the local concurrency-cap outcome (odd T1 /
+S1): a refused run carries
+`{"refused": true, "reason": "concurrency_cap", "cap": N, "active": M}`
+and exits 5 (the runtime was never started); a run that reached the runtime
+carries `{"refused": false, "cap": N, "decision_id": ...}`.
 """
 import json
 from datetime import datetime, timezone
@@ -26,7 +33,8 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
                   latency_ms: float, peak_rss_gib: float,
                   runtime_observed: dict,
                   timeout_s: float | None = None,
-                  timed_out: bool = False) -> dict:
+                  timed_out: bool = False,
+                  admission: dict | None = None) -> dict:
     audio_path = Path(audio_info["path"])
     part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
     part1_bytes = part1.stat().st_size if part1.is_file() else None
@@ -71,6 +79,7 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
         "decision": decision,
         "exit_status": exit_status,
         "timeout": {"limit_s": timeout_s, "exceeded": timed_out},
+        "admission": admission if admission is not None else {"refused": False},
         "latency_ms": round(latency_ms, 3),
         "peak_memory": {
             "ru_maxrss_gib": round(peak_rss_gib, 4),

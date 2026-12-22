@@ -8,7 +8,9 @@ latency and child peak RSS, and records a JSON receipt. Exit status propagates
 from the runtime; validation failures exit 2 without loading the model;
 exit 3 marks runtime output that is not a parseable decision; exit 4 marks a
 runtime timeout (the child's whole process group is killed — TERM then KILL
-after a short grace — receipt records it). The receipt write is non-fatal: a
+after a short grace — receipt records it); exit 5 marks an admission refusal
+(the local concurrency cap is held: the runtime is never started and the
+receipt records admission.refused). The receipt write is non-fatal: a
 receipt-path error warns on stderr and stdout still carries the decision JSON.
 """
 import argparse
@@ -21,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, doctor, pins, receipt, schema
+from . import __version__, admission, doctor, pins, receipt, schema
 
 
 def _child_rss_gib() -> float:
@@ -45,6 +47,7 @@ DEFAULT_TIMEOUT_S = 120.0
 EXIT_VALIDATION = 2
 EXIT_MALFORMED_OUTPUT = 3
 EXIT_TIMEOUT = 4
+EXIT_ADMISSION_REFUSED = 5
 
 # Grace period between SIGTERM and SIGKILL when tearing down a timed-out
 # runtime's process group (R4-timeout-group-kill).
@@ -153,6 +156,25 @@ def _parse_numbers(raw: str | None):
     return out
 
 
+def _resolve_cap(args):
+    """The effective admission cap: --max-concurrent, else the
+    JEV_AUDIO_MAX_CONCURRENT env var, else the conservative default.
+    None means invalid (the caller exits 2)."""
+    cap = getattr(args, "max_concurrent", None)
+    if cap is None:
+        env = os.environ.get(admission.CAP_ENV_VAR)
+        if env is not None:
+            try:
+                cap = int(env)
+            except ValueError:
+                return None
+    if cap is None:
+        cap = admission.DEFAULT_MAX_CONCURRENT
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        return None
+    return cap
+
+
 def cmd_decide(args) -> int:
     try:
         audio = schema.validate_wav(args.audio)
@@ -172,72 +194,107 @@ def cmd_decide(args) -> int:
               "seconds", file=sys.stderr)
         return EXIT_VALIDATION
 
-    cmd = [str(pins.RUNTIME_CLI),
-           "--model", str(pins.MODEL_DIR),
-           "--local-files-only",
-           "--mode", req["schema"],
-           "--question", req["question"],
-           "--audio", audio["path"],
-           "--question-id", args.question_id,
-           "--json"]
-    if req["schema"] in ("choice", "score"):
-        cmd += ["--choices", json.dumps(req["labels"])]
-    if req["schema"] == "score" and req["score_values"] is not None:
-        cmd += ["--score-values", json.dumps(req["score_values"])]
+    cap = _resolve_cap(args)
+    if cap is None:
+        print("jev-audio: --max-concurrent / "
+              f"{admission.CAP_ENV_VAR} must be an integer >= 1",
+              file=sys.stderr)
+        return EXIT_VALIDATION
 
-    t0 = time.perf_counter()
-    popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
-                    "text": True}
-    if _POSIX:
-        # The runtime may fork descendants; put the child in its own
-        # process group so a timeout can kill the whole group
-        # (R4-timeout-group-kill).
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    # Admission BEFORE the runtime is contacted (ADR 0002 axis 5): when the
+    # local concurrency cap is held, refuse with a receipt and never spawn
+    # the engine.
     try:
-        proc_stdout, proc_stderr = proc.communicate(timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        rec = _build_receipt(req, audio, args, None, EXIT_TIMEOUT,
-                             latency_ms, timed_out=True)
+        lease = admission.acquire(cap)
+    except admission.AdmissionRefused as e:
+        rec = _build_receipt(req, audio, args, None,
+                             EXIT_ADMISSION_REFUSED, 0.0,
+                             admission={"refused": True,
+                                        "reason": "concurrency_cap",
+                                        "cap": e.cap,
+                                        "active": e.active})
         _emit_receipt(rec, args.receipt)
-        print(f"jev-audio: runtime timed out after {args.timeout:g}s "
-              f"(--timeout); child killed, no decision", file=sys.stderr)
-        return EXIT_TIMEOUT
-    latency_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"jev-audio: admission refused: concurrency cap {e.cap} "
+              f"held ({e.active} active lease(s)); runtime not started",
+              file=sys.stderr)
+        return EXIT_ADMISSION_REFUSED
 
-    decision = None
-    exit_status = proc.returncode
-    if proc.returncode == 0:
+    admission_info = {"refused": False, "cap": cap,
+                      "decision_id": lease["decision_id"]}
+    try:
+        cmd = [str(pins.RUNTIME_CLI),
+               "--model", str(pins.MODEL_DIR),
+               "--local-files-only",
+               "--mode", req["schema"],
+               "--question", req["question"],
+               "--audio", audio["path"],
+               "--question-id", args.question_id,
+               "--json"]
+        if req["schema"] in ("choice", "score"):
+            cmd += ["--choices", json.dumps(req["labels"])]
+        if req["schema"] == "score" and req["score_values"] is not None:
+            cmd += ["--score-values", json.dumps(req["score_values"])]
+
+        t0 = time.perf_counter()
+        popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                        "text": True}
+        if _POSIX:
+            # The runtime may fork descendants; put the child in its own
+            # process group so a timeout can kill the whole group
+            # (R4-timeout-group-kill).
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
-            out = json.loads(proc_stdout)
-            decision = out["answers"][args.question_id]
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            print(f"jev-audio: unparseable runtime output: {e}",
+            proc_stdout, proc_stderr = proc.communicate(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            rec = _build_receipt(req, audio, args, None, EXIT_TIMEOUT,
+                                 latency_ms, timed_out=True,
+                                 admission=admission_info)
+            _emit_receipt(rec, args.receipt)
+            print(f"jev-audio: runtime timed out after {args.timeout:g}s "
+                  f"(--timeout); child killed, no decision",
                   file=sys.stderr)
-            exit_status = EXIT_MALFORMED_OUTPUT
+            return EXIT_TIMEOUT
+        latency_ms = (time.perf_counter() - t0) * 1000.0
 
-    rec = _build_receipt(req, audio, args, decision, exit_status, latency_ms)
+        decision = None
+        exit_status = proc.returncode
+        if proc.returncode == 0:
+            try:
+                out = json.loads(proc_stdout)
+                decision = out["answers"][args.question_id]
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                print(f"jev-audio: unparseable runtime output: {e}",
+                      file=sys.stderr)
+                exit_status = EXIT_MALFORMED_OUTPUT
 
-    if exit_status != 0:
-        # Failed runs (runtime error, malformed output) still record a
-        # receipt: the receipt is the per-run observability contract.
+        rec = _build_receipt(req, audio, args, decision, exit_status,
+                             latency_ms, admission=admission_info)
+
+        if exit_status != 0:
+            # Failed runs (runtime error, malformed output) still record a
+            # receipt: the receipt is the per-run observability contract.
+            _emit_receipt(rec, args.receipt)
+            if proc_stderr.strip():
+                print(proc_stderr.strip()[:2000], file=sys.stderr)
+            return exit_status
+
         _emit_receipt(rec, args.receipt)
-        if proc_stderr.strip():
-            print(proc_stderr.strip()[:2000], file=sys.stderr)
-        return exit_status
 
-    _emit_receipt(rec, args.receipt)
-
-    print(json.dumps({"schema": req["schema"],
-                      "question_id": args.question_id,
-                      "answer": decision}, ensure_ascii=False))
-    return 0
+        print(json.dumps({"schema": req["schema"],
+                          "question_id": args.question_id,
+                          "answer": decision}, ensure_ascii=False))
+        return 0
+    finally:
+        # Release in a finally path: a crash must not leak a lease beyond
+        # the TTL.
+        admission.release(lease)
 
 
 def _build_receipt(req, audio, args, decision, exit_status, latency_ms,
-                   timed_out=False):
+                   timed_out=False, admission=None):
     observed = {"git_sha": doctor.runtime_git_sha(),
                 "version": pins.RUNTIME_VERSION,
                 "tokenizers_version": doctor.tokenizers_version()}
@@ -248,7 +305,8 @@ def _build_receipt(req, audio, args, decision, exit_status, latency_ms,
         exit_status=exit_status,
         latency_ms=latency_ms, peak_rss_gib=_child_rss_gib(),
         runtime_observed=observed,
-        timeout_s=args.timeout, timed_out=timed_out)
+        timeout_s=args.timeout, timed_out=timed_out,
+        admission=admission)
 
 
 def cmd_doctor(_args) -> int:
@@ -289,6 +347,15 @@ def main(argv=None) -> int:
                         f"the child's whole process group is killed and the "
                         f"wrapper exits 4 with a receipt recording the "
                         f"timeout")
+    d.add_argument("--max-concurrent", type=int, default=None,
+                   metavar="N",
+                   help=f"local admission cap: at most N concurrent decide "
+                        f"runs (default "
+                        f"{admission.DEFAULT_MAX_CONCURRENT}; env "
+                        f"{admission.CAP_ENV_VAR}). When the cap is held, "
+                        f"decide refuses BEFORE contacting the runtime, "
+                        f"exits 5, and writes a receipt whose admission "
+                        f"field records the refusal")
     d.set_defaults(func=cmd_decide)
 
     doc = sub.add_parser("doctor", help="read-only pin/install verification")

@@ -20,7 +20,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
-from jev_audio import cli, doctor, pins
+from jev_audio import admission, cli, doctor, pins
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "jev_audio"]
@@ -212,6 +212,14 @@ class StubRuntimeDecide(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
+        # Hermetic admission state: in-process decide runs must not take
+        # leases in the real data dir (a real decide running concurrently
+        # would be refused by the cap, and the suite would pollute it).
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR:
+                               str(self.dir / "admission.json")})
+        env.start()
+        self.addCleanup(env.stop)
         self.wav = self.dir / "ok.wav"
         with wave.open(str(self.wav), "wb") as w:
             w.setnchannels(1)
@@ -440,6 +448,12 @@ class PostReviewFindings(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
+        # Hermetic admission state (see StubRuntimeDecide.setUp).
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR:
+                               str(self.dir / "admission.json")})
+        env.start()
+        self.addCleanup(env.stop)
         self.wav = self.dir / "ok.wav"
         with wave.open(str(self.wav), "wb") as w:
             w.setnchannels(1)
