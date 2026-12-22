@@ -8,12 +8,14 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
-| [Unreleased](#unreleased---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+| [0.2.0](#020---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
+| [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
 
-## [Unreleased] - 2026-12-22
+## [0.2.0] - 2026-12-22
 
 The December minor: two new components — the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers — plus the hardening passes that followed them and the omlx test port allocator.
+
+> **Highlight** — the load harness became the reproducible instrument of the stack: named profiles, hard caps, host facts and provenance on every results document, hardened by two follow-up passes and measured against the real provider endpoints.
 
 ### Added
 
@@ -41,7 +43,7 @@ The December minor: two new components — the provisional Jev audio-decision pr
 - **bench CLI contract** — the CLI contract tests run on every suite run.
 - **bench and jev-audio suites** — 74 and 75 tests: the new cases pin the follow-up behaviors (durability warning, process-group kill, pipe close) and PRESERVE cases pin the unchanged behavior.
 
-## [Unreleased] - 2026-12-20
+## [0.1.0] - 2026-12-20
 
 Everything merged since the repository began on 2026-11-29: the rate-limiter core, the two provider proxies, loop guard, shared telemetry and capability surfaces, plus the tools, scripts, docs, tests and benchmarks that went with them.
 
