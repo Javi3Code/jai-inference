@@ -34,6 +34,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 # --- hard caps (host budget; see bench/README.md) -------------------------
@@ -110,7 +111,10 @@ def build_payload(model, prompt, max_tokens):
 def collect_host_facts():
     """Memory size, free-memory estimate, git sha, python version.
 
-    Best-effort: any probe that fails records None rather than guessing.
+    Best-effort, per field: any probe that fails records None for that
+    field rather than dropping the whole block. A vm_stat header variant
+    that breaks one field (e.g. the page size) leaves the other fields
+    parsed and usable.
     """
     facts = {"memsize_bytes": None, "page_size_bytes": None,
              "free_pages": None, "inactive_pages": None,
@@ -122,14 +126,22 @@ def collect_host_facts():
             timeout=5, check=True).stdout.strip())
     except Exception:
         pass
+    vm_out = None
     try:
-        out = subprocess.run(["vm_stat"], capture_output=True, text=True,
-                             timeout=5, check=True).stdout
+        vm_out = subprocess.run(["vm_stat"], capture_output=True, text=True,
+                                timeout=5, check=True).stdout
+    except Exception:
+        pass
+    if vm_out is not None:
         page_size = None
         pages = {}
-        for line in out.splitlines():
+        for line in vm_out.splitlines():
             if "page size of" in line:
-                page_size = int(line.split("page size of")[1].split("bytes")[0].strip())
+                try:
+                    page_size = int(line.split("page size of")[1]
+                                    .split("bytes")[0].strip())
+                except (ValueError, IndexError):
+                    page_size = None  # header variant: keep the rest usable
             elif ":" in line:
                 name, _, rest = line.partition(":")
                 rest = rest.strip().rstrip(".")
@@ -140,8 +152,6 @@ def collect_host_facts():
         facts["inactive_pages"] = pages.get("Pages inactive")
         if page_size and facts["free_pages"] is not None:
             facts["free_estimate_bytes"] = facts["free_pages"] * page_size
-    except Exception:
-        pass
     try:
         facts["git_sha"] = subprocess.run(
             ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -149,6 +159,23 @@ def collect_host_facts():
     except Exception:
         pass
     return facts
+
+
+def result_filename(profile=None, endpoint=None, not_measured=False):
+    """Unique results filename for one run.
+
+    Keyed on the UTC second, the profile and the endpoint slug, plus 8 hex
+    chars of randomness, so two runs of the same profile and endpoint inside
+    one second never overwrite each other (the not-measured path keys on the
+    timestamp alone otherwise).
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    uniq = uuid.uuid4().hex[:8]
+    if not_measured:
+        return "%s_not-measured_%s.json" % (stamp, uniq)
+    slug = ((endpoint or "")
+            .replace("http://", "").replace(":", "_").replace("/", "_"))
+    return "%s_%s_%s_%s.json" % (stamp, profile, slug, uniq)
 
 
 # --- measurement ------------------------------------------------------------
@@ -184,24 +211,37 @@ def one_request(url, payload, headers, timeout):
 def run_level(url, payloads, headers, concurrency, requests, deadline,
               timeout=DEFAULT_TIMEOUT_S):
     """Run one concurrency level. Requests past the deadline are skipped,
-    never sent. Returns the level's aggregate dict."""
+    never sent. A request that was in flight when the deadline passed and
+    completed after it is attributed to the harness budget
+    (`deadline_overrun`), not to the target: the per-request timeout is a
+    socket timeout that restarts for each socket operation, so an in-flight
+    request can still cross the deadline. Returns the level's aggregate
+    dict."""
     started = time.perf_counter()
     results = []
     skipped = 0
+    overrun = 0
 
     def task(idx):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            return ("skipped", None)
         payload = payloads[idx % len(payloads)]
         # Cap the per-request timeout by the remaining profile deadline so a
-        # hung request can never push the profile past its duration cap.
-        return one_request(url, payload, headers, min(timeout, remaining))
+        # hung request cannot push the profile far past its duration cap.
+        result = one_request(url, payload, headers, min(timeout, remaining))
+        if time.monotonic() > deadline:
+            # Completed after the profile deadline: the harness budget ran
+            # out, not the target. Do not book it as a target measurement.
+            return ("overrun", None)
+        return ("result", result)
 
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        for r in pool.map(task, range(requests)):
-            if r is None:
+        for kind, r in pool.map(task, range(requests)):
+            if kind == "skipped":
                 skipped += 1
+            elif kind == "overrun":
+                overrun += 1
             else:
                 results.append(r)
     wall_s = time.perf_counter() - started
@@ -216,6 +256,7 @@ def run_level(url, payloads, headers, concurrency, requests, deadline,
         "attempted": requests,
         "completed": completed,
         "deadline_skipped": skipped,
+        "deadline_overrun": overrun,
         "transport_errors": transport_errors,
         "status_counts": count_statuses(statuses),
         "latency_ms": ({
@@ -258,10 +299,11 @@ def probe_health(endpoint):
 
 def build_result_document(profile, endpoint, model, prompts, max_tokens,
                           timeout_s, requests_per_level, auth_source,
-                          health, levels, host):
+                          health, levels, host, provenance="live-endpoint"):
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "measured": True,
+        "provenance": provenance,  # "live-endpoint" | "stub-self-test"
         "profile": profile,
         "endpoint": endpoint,
         "health": health,
@@ -453,9 +495,7 @@ def main(argv=None):
                              "never starts a server" % (
                                  health["healthz_status"],
                                  health["healthz_error"]))
-            path = os.path.join(
-                out_dir, "%s_not-measured.json"
-                % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+            path = os.path.join(out_dir, result_filename(not_measured=True))
             try:
                 with open(path, "w") as f:
                     json.dump(doc, f, indent=2)
@@ -482,13 +522,11 @@ def main(argv=None):
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
                 auth_source=args.auth_source, health=health, levels=[],
-                host=collect_host_facts())
+                host=collect_host_facts(),
+                provenance=("stub-self-test" if args.stub
+                            else "live-endpoint"))
             path = os.path.join(
-                out_dir,
-                "%s_%s_%s.json" % (
-                    time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
-                    profile,
-                    endpoint.replace("http://", "").replace(":", "_").replace("/", "_")))
+                out_dir, result_filename(profile=profile, endpoint=endpoint))
             for c in levels_cfg:
                 level = run_level(target, payloads, args.headers, c,
                                   args.requests_per_level, deadline,

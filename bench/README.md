@@ -24,7 +24,14 @@ against the real providers.
 2. **Modest load:** max concurrency 8, max duration 60 s per profile
    (`MAX_CONCURRENCY`, `MAX_PROFILE_SECONDS` in `load_bench.py`, enforced at
    parse time and by a per-profile deadline at run time). Requests past the
-   deadline are skipped and counted, never sent. `--requests-per-level` is
+   deadline are skipped and counted, never sent. A request that was already
+   in flight when the deadline passed and completed after it is attributed
+   to the harness budget, not to the target: it is counted in the level's
+   `deadline_overrun` and excluded from the measurement aggregates (the
+   per-request timeout is a socket timeout that restarts per socket
+   operation, so an in-flight request can still cross the deadline; the
+   document must not blame the target for the harness's own budget). See
+   Results document. `--requests-per-level` is
    bounded to 1..`MAX_REQUESTS_PER_LEVEL` (1000): the executor queue is
    bounded, because `ThreadPoolExecutor.map` submits every task up front and
    an unbounded value would queue that many callables and futures before the
@@ -78,8 +85,11 @@ python3 bench/load_bench.py --endpoint http://127.0.0.1:8083 \
     --auth-env NAN_API_KEY
 ```
 
-Results are written to `bench/results/<UTC timestamp>_<profile>_<endpoint>.json`
-(one file per profile per endpoint) and a markdown summary is printed. Each
+Results are written to `bench/results/<UTC timestamp>_<profile>_<endpoint>_<unique suffix>.json`
+(one file per profile per endpoint) and a markdown summary is printed. The
+unique suffix (8 hex chars) makes every filename unique per run, so two runs
+of the same profile and endpoint inside one second never overwrite each
+other; the `not-measured` file carries the same suffix. Each
 level's aggregate is written into the file as it completes, so a write failure
 partway through a profile keeps the levels already recorded. A `not-measured`
 file is written when the endpoint's `/healthz` does not answer 200; it records
@@ -99,15 +109,26 @@ python3 bench/load_bench.py --stub --profile low --model stub-model
 ```
 
 `--stub` runs the full pipeline against an in-process stub server; its
-numbers measure the harness, not a provider.
+numbers measure the harness, not a provider. Every document a `--stub` run
+emits carries `"provenance": "stub-self-test"` (live runs carry
+`"live-endpoint"`), so a self-test artifact is always distinguishable from a
+real measurement in the recorded JSON, even when `measured` is true. The test
+stub also implements a `fail_after` hook (a monotonic deadline after which it
+answers 500 instead of 200) so the unit tests can drive non-200 answers
+through `run_level`.
 
 ## Results document
 
-Each JSON file carries: `generated_at`, `profile`, `endpoint`, `health`,
+Each JSON file carries: `generated_at`, `profile`, `endpoint`, `provenance`
+(`live-endpoint` | `stub-self-test`), `health`,
 `model`, `prompts`, `max_tokens`, `timeout_s`, `requests_per_level`, `auth`
 (source only), `host` (`memsize_bytes`, `free_estimate_bytes` from
-`vm_stat`, `git_sha`, python version), and per-level aggregates: `wall_s`,
-`attempted`, `completed`, `deadline_skipped`, `transport_errors`,
+`vm_stat`, `git_sha`, python version — recorded per field: a probe that fails
+leaves that field `null` and keeps the rest usable), and per-level aggregates:
+`wall_s`, `attempted`, `completed`, `deadline_skipped` (requests never sent
+because the deadline had passed), `deadline_overrun` (requests that were in
+flight at the deadline and completed after it — attributed to the harness
+budget, excluded from the measurement aggregates), `transport_errors`,
 `status_counts` (exact HTTP statuses), `latency_ms` p50/p95/p99 (nearest
 rank, over all answered and transport-failed requests), `throughput_rps`,
 `retry_after_seen`, `error_samples`.

@@ -76,13 +76,23 @@ class TestPromptSet(unittest.TestCase):
 
 class _StubHandler(BaseHTTPRequestHandler):
     delay_s = 0.01
-    fail_after = None  # monotonic deadline after which the stub returns 500
+    # Monotonic deadline after which the stub answers 500 instead of 200,
+    # so tests can drive non-200 answers through run_level. None = never.
+    fail_after = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
         time.sleep(self.delay_s)
+        if self.fail_after is not None and time.monotonic() > self.fail_after:
+            payload = json.dumps({"error": "stub: fail_after deadline passed"}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         answer = {
             "id": "chatcmpl-stub", "object": "chat.completion",
             "model": "stub", "choices": [],
@@ -125,6 +135,8 @@ class TestRunAgainstStub(unittest.TestCase):
         self.assertIn("p95", res["latency_ms"])
         self.assertIn("p99", res["latency_ms"])
         self.assertGreater(res["throughput_rps"], 0.0)
+        # A clean run attributes nothing to the harness deadline budget.
+        self.assertEqual(res["deadline_overrun"], 0)
 
     def test_deadline_guard_skips_without_hanging(self):
         # A deadline already in the past: every request is skipped, none sent.
@@ -145,7 +157,10 @@ class TestRunAgainstStub(unittest.TestCase):
 
     def test_per_request_timeout_capped_by_deadline(self):
         # A slow stub (300 ms) with a 150 ms remaining deadline and a 30 s
-        # timeout: the request must be cut at ~150 ms, never run 30 s.
+        # timeout: the request must be cut at ~150 ms, never run 30 s. The
+        # cut happens because the harness budget ran out, so the request is
+        # attributed to the harness (deadline_overrun), not to the target as
+        # a transport error (finding R3-deadline-cap-not-absolute).
         _StubHandler.delay_s = 0.3
         try:
             payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
@@ -154,7 +169,9 @@ class TestRunAgainstStub(unittest.TestCase):
                                        deadline=start + 0.15, timeout=30.0)
             elapsed = time.monotonic() - start
             self.assertEqual(res["completed"], 0)
-            self.assertEqual(res["transport_errors"], 1)
+            self.assertEqual(res["transport_errors"], 0)
+            self.assertEqual(res["deadline_overrun"], 1)
+            self.assertEqual(res["deadline_skipped"], 0)
             self.assertLess(elapsed, 5.0)
         finally:
             _StubHandler.delay_s = 0.01
@@ -394,6 +411,277 @@ class TestRequestsPerLevelCap(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 load_bench.parse_args(self.BASE + ["--requests-per-level", "0"])
         self.assertEqual(cm.exception.code, 2)
+
+
+class TestResultFilenameUniqueness(unittest.TestCase):
+    """Finding R3-result-filename-collision: result filenames must be unique
+    per run, so two runs of the same profile and endpoint inside one second
+    never overwrite each other (measured and not-measured paths alike)."""
+
+    def test_same_second_runs_do_not_collide(self):
+        a = load_bench.result_filename(profile="low",
+                                       endpoint="http://127.0.0.1:8082")
+        b = load_bench.result_filename(profile="low",
+                                       endpoint="http://127.0.0.1:8082")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith(".json"))
+        self.assertTrue(b.endswith(".json"))
+
+    def test_not_measured_filenames_are_unique(self):
+        a = load_bench.result_filename(not_measured=True)
+        b = load_bench.result_filename(not_measured=True)
+        self.assertNotEqual(a, b)
+        self.assertIn("not-measured", a)
+
+    def test_name_carries_profile_and_endpoint_slug(self):
+        name = load_bench.result_filename(profile="mid",
+                                          endpoint="http://127.0.0.1:8083")
+        self.assertIn("mid", name)
+        self.assertIn("127.0.0.1_8083", name)
+
+
+class TestHostFactsPerField(unittest.TestCase):
+    """Finding R3-vm-stat-parse-fragile: a vm_stat header variant must not
+    drop the whole host-facts block; the unparseable field records None and
+    the remaining fields stay usable."""
+
+    VM_VARIANT = (
+        "Mach Virtual Memory Statistics: (page size of bytes)\n"
+        "Pages free:                              12345.\n"
+        "Pages inactive:                          23456.\n"
+    )
+    VM_VALID = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                              12345.\n"
+        "Pages inactive:                          23456.\n"
+    )
+
+    def _fake_run(self, vm_out):
+        def run(cmd, **kwargs):
+            class _R:
+                stdout = ""
+                returncode = 0
+            r = _R()
+            if cmd[0] == "sysctl":
+                r.stdout = "137438953472\n"
+            elif cmd[0] == "vm_stat":
+                r.stdout = vm_out
+            elif cmd[0] == "git":
+                r.stdout = "deadbeefcafe\n"
+            else:
+                raise AssertionError("unexpected command %r" % (cmd,))
+            return r
+        return run
+
+    def test_malformed_page_size_keeps_other_fields(self):
+        with mock.patch.object(load_bench.subprocess, "run",
+                               side_effect=self._fake_run(self.VM_VARIANT)):
+            facts = load_bench.collect_host_facts()
+        self.assertEqual(facts["memsize_bytes"], 137438953472)
+        self.assertIsNone(facts["page_size_bytes"])
+        self.assertEqual(facts["free_pages"], 12345)
+        self.assertEqual(facts["inactive_pages"], 23456)
+        self.assertIsNone(facts["free_estimate_bytes"])
+        self.assertEqual(facts["git_sha"], "deadbeefcafe")
+
+    def test_valid_output_still_parses_everything(self):
+        # PRESERVE: a well-formed vm_stat still yields every field.
+        with mock.patch.object(load_bench.subprocess, "run",
+                               side_effect=self._fake_run(self.VM_VALID)):
+            facts = load_bench.collect_host_facts()
+        self.assertEqual(facts["page_size_bytes"], 16384)
+        self.assertEqual(facts["free_pages"], 12345)
+        self.assertEqual(facts["free_estimate_bytes"], 12345 * 16384)
+
+
+class TestStubFailureHook(unittest.TestCase):
+    """Finding R3-dead-stub-failure-hook: _StubHandler.fail_after is
+    implemented — after the monotonic deadline the stub answers 500, so
+    tests can drive non-200 answers through run_level."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.url = "http://127.0.0.1:%d/v1/chat/completions" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        _StubHandler.fail_after = None
+        _StubHandler.delay_s = 0.01
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_fail_after_past_drives_500_through_run_level(self):
+        _StubHandler.fail_after = time.monotonic() - 1.0
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_level(self.url, payload, {}, 1, 3,
+                                   deadline=time.monotonic() + 30)
+        self.assertEqual(res["status_counts"], {"500": 3})
+        self.assertEqual(res["completed"], 3)
+        self.assertEqual(res["transport_errors"], 0)
+
+    def test_fail_after_unset_keeps_200(self):
+        # PRESERVE: without the hook the stub still answers 200.
+        _StubHandler.fail_after = None
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_level(self.url, payload, {}, 1, 2,
+                                   deadline=time.monotonic() + 30)
+        self.assertEqual(res["status_counts"], {"200": 2})
+
+
+class TestCliContract(unittest.TestCase):
+    """Finding R3-cli-path-untested: the CLI contract the README documents
+    is proved here — parse_args validation, --auth-env handling, and the
+    documented refusals. No network is touched."""
+
+    def test_endpoint_required_unless_stub(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                load_bench.parse_args(["--model", "m"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("--endpoint is required", stderr.getvalue())
+
+    def test_endpoint_and_stub_are_mutually_exclusive(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                load_bench.parse_args(["--stub", "--endpoint", "http://x",
+                                       "--model", "m"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("mutually exclusive", stderr.getvalue())
+
+    def test_unknown_profile_is_rejected(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                load_bench.parse_args(["--endpoint", "http://x",
+                                       "--model", "m", "--profile", "turbo"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("unknown profile", stderr.getvalue())
+
+    def test_default_profile_is_low_and_all_expands(self):
+        args = load_bench.parse_args(["--stub", "--model", "m"])
+        self.assertEqual(args.profile, ["low"])
+        args = load_bench.parse_args(["--stub", "--model", "m",
+                                      "--profile", "all"])
+        self.assertEqual(args.profile, ["low", "mid", "high"])
+
+    def test_repeated_headers_parse(self):
+        args = load_bench.parse_args(["--stub", "--model", "m",
+                                      "--header", "X-A: 1",
+                                      "--header", "X-B: 2"])
+        self.assertEqual(args.headers["X-A"], "1")
+        self.assertEqual(args.headers["X-B"], "2")
+
+    def test_auth_env_unset_is_rejected(self):
+        env = {k: v for k, v in os.environ.items() if k != "BENCH_TEST_KEY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as cm:
+                    load_bench.parse_args(["--stub", "--model", "m",
+                                           "--auth-env", "BENCH_TEST_KEY"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("BENCH_TEST_KEY", stderr.getvalue())
+
+    def test_auth_env_set_builds_bearer_and_records_source_only(self):
+        with mock.patch.dict(os.environ,
+                             {"BENCH_TEST_KEY": "s3cret-value"}, clear=True):
+            args = load_bench.parse_args(["--stub", "--model", "m",
+                                          "--auth-env", "BENCH_TEST_KEY"])
+        self.assertEqual(args.headers["Authorization"], "Bearer s3cret-value")
+        self.assertEqual(args.auth_source, "env:BENCH_TEST_KEY")
+        # The recorded auth record never carries the value.
+        self.assertNotIn("s3cret-value", json.dumps({"source": args.auth_source}))
+
+
+class TestRenderTable(unittest.TestCase):
+    """Finding R3-cli-path-untested: render_table must format a level whose
+    latency_ms is null (all requests failed) without raising."""
+
+    def _doc(self, latency):
+        level = {"concurrency": 1, "wall_s": 1.0, "attempted": 2,
+                 "completed": 1, "deadline_skipped": 0,
+                 "deadline_overrun": 0, "transport_errors": 1,
+                 "status_counts": {}, "latency_ms": latency,
+                 "throughput_rps": 1.0, "retry_after_seen": [],
+                 "error_samples": []}
+        return {"profile": "low", "endpoint": "http://x", "model": "m",
+                "levels": [level]}
+
+    def test_null_latency_renders_dashes(self):
+        out = load_bench.render_table(self._doc(None))
+        self.assertIn("| - | - | - |", out)
+
+    def test_latency_values_render(self):
+        # PRESERVE: real percentiles still render.
+        out = load_bench.render_table(
+            self._doc({"p50": 1.5, "p95": 2.5, "p99": 3.5}))
+        self.assertIn("1.5", out)
+        self.assertIn("3.5", out)
+
+
+class TestOneRequest(unittest.TestCase):
+    """Finding R3-cli-path-untested: one_request is exercised directly
+    against the in-process stub (no external network)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.url = "http://127.0.0.1:%d/v1/chat/completions" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_post_returns_status_and_latency(self):
+        payload = load_bench.build_payload("stub", "hi", 8)
+        res = load_bench.one_request(self.url, payload,
+                                     {"Content-Type": "application/json"}, 5.0)
+        self.assertEqual(res["status"], 200)
+        self.assertGreater(res["latency_ms"], 0.0)
+        self.assertIsNone(res["retry_after"])
+
+
+class TestStubProvenance(unittest.TestCase):
+    """Finding R3-stub-run-marked-measured / R4-STUB-RESULT-PROVENANCE: a
+    --stub run must record its provenance in the emitted document so a
+    self-test artifact is distinguishable from a real measurement."""
+
+    def test_stub_document_carries_stub_provenance(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_prov_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = load_bench.main(["--stub", "--profile", "low",
+                                  "--model", "stub-model",
+                                  "--out-dir", out_dir])
+        self.assertEqual(rc, 0)
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            doc = json.load(f)
+        self.assertTrue(doc["measured"])
+        self.assertEqual(doc["provenance"], "stub-self-test")
+        # The markdown summary and results path are still printed.
+        self.assertIn("| level |", stdout.getvalue())
+        self.assertIn("results:", stdout.getvalue())
+
+    def test_live_document_default_provenance(self):
+        doc = load_bench.build_result_document(
+            profile="low", endpoint="http://x", model="m",
+            prompts=load_bench.PROMPTS, max_tokens=16, timeout_s=5.0,
+            requests_per_level=2, auth_source=None,
+            health={"healthz_status": 200}, levels=[], host={})
+        self.assertEqual(doc["provenance"], "live-endpoint")
 
 
 if __name__ == "__main__":
