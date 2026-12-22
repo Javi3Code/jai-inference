@@ -8,10 +8,21 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
 | [0.2.2](#022---2026-12-22) | 2026-12-22 | The post-0.2.1 documentation pass: the product identity is stated as a unified control-and-protection layer for local inference (ADR 0004), and the omlx serve config table is corrected to the shipped retry default. |
 | [0.2.1](#021---2026-12-22) | 2026-12-22 | The post-0.2.0 consolidation: safe defaults (omlx retries off unless opted in), honest bench rate metrics, and package licensing aligned with the root MITNC-1.0 declaration. |
 | [0.2.0](#020---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [Unreleased]
+
+The single formatting fix after 0.2.2: the omlx serve-proxy test tuples are reformatted so the local fast gate passes end to end. No behavior changed.
+
+> **Highlight** — `cargo fmt` compliance restored in the omlx test suite: the two limits-env test tuples are reformatted; the fast gate (fmt, clippy, build, gofmt, vet) now passes end to end.
+
+### Tests
+
+- **serve_proxy test formatting** — the two limits-env tuples in `providers/omlx/tests/serve_proxy.rs` are reformatted to rustfmt style; no test logic, assertion or fixture changed.
 
 ## [0.2.2] - 2026-12-22
 
