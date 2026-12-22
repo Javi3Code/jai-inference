@@ -17,17 +17,37 @@ against the real providers.
    in-process stub used by `--stub` self-tests. Canonical installs: model
    server `:8000`, omlx proxy `:8082`, nan relay `:8083`. If an endpoint is
    not up (`GET /healthz` ≠ 200), the harness records a `not-measured`
-   results file and exits 3; it does not start anything.
+   results file — including the health answer's status and a truncated body
+   snippet (≤ 200 chars, so an operator can tell an endpoint that is up but
+   unhealthy from one that is unreachable) — and exits 3; it does not start
+   anything.
 2. **Modest load:** max concurrency 8, max duration 60 s per profile
    (`MAX_CONCURRENCY`, `MAX_PROFILE_SECONDS` in `load_bench.py`, enforced at
    parse time and by a per-profile deadline at run time). Requests past the
-   deadline are skipped and counted, never sent.
+   deadline are skipped and counted, never sent. `--requests-per-level` is
+   bounded to 1..`MAX_REQUESTS_PER_LEVEL` (1000): the executor queue is
+   bounded, because `ThreadPoolExecutor.map` submits every task up front and
+   an unbounded value would queue that many callables and futures before the
+   deadline gate can drop them. 1000 is 100× the default and far beyond what
+   the 60 s budget can complete at any realistic LLM latency, so the cap
+   cannot cut off a measurable run.
 3. **No retries:** the harness measures what the target answers, exactly as
    the target answers it.
 4. **No credential handling beyond passthrough:** the only auth it can send
    is an explicit `--header` or `--auth-env VAR` (reads the value from the
    environment at run time). The value is never printed, never written to
-   the results file — the JSON records only the source name.
+   the results file — the JSON records only the source name. A malformed
+   `--header` (missing `:`) is refused by naming only the offending argument
+   position; the argument's value is never echoed.
+
+## Exit statuses
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Measured run completed with at least one completed request, and every results file written. |
+| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Results may be partial: each level's aggregate is written as it completes, so a later write failure does not lose the levels already on disk. |
+| 3 | Endpoint not measured: `GET /healthz` did not answer 200. A `not-measured` file is recorded (with the health status and a truncated body snippet) and nothing is started. |
+| 4 | Measured run completed but every request failed: zero completed requests across all profiles (all 5xx, all timeouts, or every request deadline-skipped). Automation can distinguish a total-failure run from a clean one. |
 
 ## Profiles
 
@@ -59,9 +79,11 @@ python3 bench/load_bench.py --endpoint http://127.0.0.1:8083 \
 ```
 
 Results are written to `bench/results/<UTC timestamp>_<profile>_<endpoint>.json`
-(one file per profile per endpoint) and a markdown summary is printed.
-A `not-measured` file is written when the endpoint's `/healthz` does not
-answer 200.
+(one file per profile per endpoint) and a markdown summary is printed. Each
+level's aggregate is written into the file as it completes, so a write failure
+partway through a profile keeps the levels already recorded. A `not-measured`
+file is written when the endpoint's `/healthz` does not answer 200; it records
+the health status and a truncated body snippet (see Exit statuses).
 
 Verify no new listener appeared (the harness must never create one):
 

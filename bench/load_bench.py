@@ -39,6 +39,26 @@ from concurrent.futures import ThreadPoolExecutor
 # --- hard caps (host budget; see bench/README.md) -------------------------
 MAX_CONCURRENCY = 8
 MAX_PROFILE_SECONDS = 60
+# Upper bound on --requests-per-level: ThreadPoolExecutor.map submits every
+# task up front, so an unbounded value would queue that many callables and
+# futures before the deadline gate can drop them. 1000 is 100x the default
+# and far beyond what the 60 s per-profile deadline can complete at any
+# realistic LLM latency, so the cap cannot cut off a measurable run.
+MAX_REQUESTS_PER_LEVEL = 1000
+
+# Exit statuses (documented in bench/README.md):
+#   0  measured run completed with at least one completed request
+#   2  argument error, or output setup/write failure (results may be partial)
+#   3  endpoint not measured: GET /healthz did not answer 200
+#   4  measured run completed but every request failed (zero completed)
+EXIT_OK = 0
+EXIT_SETUP_ERROR = 2
+EXIT_NOT_MEASURED = 3
+EXIT_ALL_FAILED = 4
+
+# Truncation limit for the /healthz error body snippet recorded in the
+# not-measured document (status + snippet; never a credential).
+HEALTH_ERROR_BODY_LIMIT = 200
 
 # Named profiles: profile name -> concurrency levels (each level runs
 # requests_per_level requests, all levels share the 60 s profile deadline).
@@ -213,13 +233,25 @@ def run_level(url, payloads, headers, concurrency, requests, deadline,
 
 def probe_health(endpoint):
     """GET /healthz on the endpoint. Returns {"healthz_status": int|None,
-    "healthz_error": str|None}."""
+    "healthz_error": str|None}. A non-200 HTTP answer records the status and
+    a truncated body snippet so an operator can tell an endpoint that is up
+    but unhealthy from one that is unreachable; the snippet is never a
+    credential (it is the endpoint's own health answer)."""
     url = endpoint.rstrip("/") + "/healthz"
     try:
         with urllib.request.urlopen(url, timeout=HEALTHZ_TIMEOUT_S) as resp:
             return {"healthz_status": resp.status, "healthz_error": None}
     except urllib.error.HTTPError as e:
-        return {"healthz_status": e.code, "healthz_error": None}
+        detail = ""
+        try:
+            raw = e.read(HEALTH_ERROR_BODY_LIMIT + 1)
+            detail = raw.decode("utf-8", "replace").strip()
+        except Exception:
+            detail = ""
+        if len(detail) > HEALTH_ERROR_BODY_LIMIT:
+            detail = detail[:HEALTH_ERROR_BODY_LIMIT] + "..."
+        return {"healthz_status": e.code,
+                "healthz_error": "HTTP %d: %s" % (e.code, detail or "<empty body>")}
     except Exception as e:
         return {"healthz_status": None, "healthz_error": "%s: %s" % (type(e).__name__, e)}
 
@@ -300,7 +332,10 @@ def parse_args(argv):
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
                    help="per-request timeout in seconds")
     p.add_argument("--requests-per-level", type=int,
-                   default=DEFAULT_REQUESTS_PER_LEVEL)
+                   default=DEFAULT_REQUESTS_PER_LEVEL,
+                   help="requests per level, 1..%d (default %d); the upper "
+                        "bound keeps the executor queue bounded" % (
+                            MAX_REQUESTS_PER_LEVEL, DEFAULT_REQUESTS_PER_LEVEL))
     p.add_argument("--header", action="append", default=[],
                    metavar='"Name: value"',
                    help="extra request header, repeatable (e.g. a caller "
@@ -333,14 +368,23 @@ def parse_args(argv):
                 % (", ".join(unknown), ", ".join(sorted(PROFILES))))
     if args.requests_per_level < 1:
         p.error("--requests-per-level must be >= 1")
+    if args.requests_per_level > MAX_REQUESTS_PER_LEVEL:
+        p.error("--requests-per-level must be <= %d (got %d): the executor "
+                "queue is bounded to keep a huge value from queueing that "
+                "many tasks before the deadline gate can drop them"
+                % (MAX_REQUESTS_PER_LEVEL, args.requests_per_level))
     if args.max_tokens < 1:
         p.error("--max-tokens must be >= 1")
     if args.timeout <= 0:
         p.error("--timeout must be > 0")
     args.headers = {"Content-Type": "application/json"}
-    for raw in args.header:
+    for i, raw in enumerate(args.header):
         if ":" not in raw:
-            p.error('--header must look like "Name: value", got: %r' % raw)
+            # Never echo the argument: a credential-bearing header with a
+            # missing colon would otherwise print its value to stderr.
+            p.error('--header argument #%d is malformed: missing ":" separator '
+                    '(the argument value is not shown; fix position %d)'
+                    % (i + 1, i + 1))
         name, _, value = raw.partition(":")
         args.headers[name.strip()] = value.strip()
     args.auth_source = None
@@ -379,7 +423,12 @@ def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     out_dir = args.out_dir or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "results")
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        print("ERROR: cannot create output directory %s: %s"
+              % (out_dir, e), file=sys.stderr)
+        return EXIT_SETUP_ERROR
 
     if args.stub:
         server = start_stub()
@@ -407,30 +456,32 @@ def main(argv=None):
             path = os.path.join(
                 out_dir, "%s_not-measured.json"
                 % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
-            with open(path, "w") as f:
-                json.dump(doc, f, indent=2)
+            try:
+                with open(path, "w") as f:
+                    json.dump(doc, f, indent=2)
+            except OSError as e:
+                print("ERROR: cannot write not-measured record %s: %s"
+                      % (path, e), file=sys.stderr)
+                return EXIT_SETUP_ERROR
             print("NOT MEASURED: %s — %s (recorded in %s)"
                   % (endpoint, doc["reason"], path), file=sys.stderr)
-            return 3
+            return EXIT_NOT_MEASURED
 
-    exit_code = 0
+    total_completed = 0
+    write_failed = False
     try:
         target = endpoint + "/v1/chat/completions"
         for profile in args.profile:
             levels_cfg = PROFILES[profile]
             deadline = time.monotonic() + MAX_PROFILE_SECONDS
-            levels = [run_level(target, [build_payload(args.model, p,
-                                                       args.max_tokens)
-                                         for p in PROMPTS],
-                                args.headers, c, args.requests_per_level,
-                                deadline, args.timeout)
-                      for c in levels_cfg]
+            payloads = [build_payload(args.model, p, args.max_tokens)
+                        for p in PROMPTS]
             doc = build_result_document(
                 profile=profile, endpoint=endpoint, model=args.model,
                 prompts=PROMPTS, max_tokens=args.max_tokens,
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
-                auth_source=args.auth_source, health=health, levels=levels,
+                auth_source=args.auth_source, health=health, levels=[],
                 host=collect_host_facts())
             path = os.path.join(
                 out_dir,
@@ -438,15 +489,36 @@ def main(argv=None):
                     time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
                     profile,
                     endpoint.replace("http://", "").replace(":", "_").replace("/", "_")))
-            with open(path, "w") as f:
-                json.dump(doc, f, indent=2)
+            for c in levels_cfg:
+                level = run_level(target, payloads, args.headers, c,
+                                  args.requests_per_level, deadline,
+                                  args.timeout)
+                doc["levels"].append(level)
+                total_completed += level["completed"]
+                # Write each level's aggregate as it completes so a later
+                # write failure does not lose the levels already done.
+                try:
+                    with open(path, "w") as f:
+                        json.dump(doc, f, indent=2)
+                except OSError as e:
+                    print("ERROR: cannot write results file %s: %s"
+                          % (path, e), file=sys.stderr)
+                    write_failed = True
+                    break
             print(render_table(doc))
             print("results: %s\n" % path)
     finally:
         if server is not None:
             server.shutdown()
             server.server_close()
-    return exit_code
+    if write_failed:
+        return EXIT_SETUP_ERROR
+    if total_completed == 0:
+        print("ALL REQUESTS FAILED: measured run completed 0 requests across "
+              "profile(s) %s — see the results files for the error detail"
+              % "+".join(args.profile), file=sys.stderr)
+        return EXIT_ALL_FAILED
+    return EXIT_OK
 
 
 if __name__ == "__main__":
