@@ -13,6 +13,9 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# Repository root, resolved from the script's own location (via $0) so path
+# checks below never depend on the current working directory.
+REPO_ROOT=$(cd "$ROOT/../.." && pwd) || exit 1
 cd "$ROOT" || exit 1
 
 QUIET=0
@@ -53,7 +56,9 @@ fi
 
 # The crate ships the repository root license via license-file (Cargo.toml),
 # so the required license entry is the root LICENSE.md, not a crate-local one.
-for required in ../../LICENSE.md README.md .gitignore; do
+# The license path is resolved from the script's own location, so this check
+# is independent of the current working directory.
+for required in "$REPO_ROOT/LICENSE.md" README.md .gitignore; do
     if [ -f "$required" ]; then
         ok "$required present"
     else
