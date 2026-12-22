@@ -8,7 +8,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, pins
+from . import __version__, doctor, pins
 
 CAVEATS = [
     "noul is the speech gate; choice/score presume speech and are advisory "
@@ -19,16 +19,6 @@ CAVEATS = [
     "licence gate: weights CC BY-NC-SA 4.0 / code MIT — personal / "
     "non-commercial use only",
 ]
-
-
-def _tokenizers_pin_ok(version: str | None) -> bool:
-    if not version:
-        return False
-    try:
-        major = int(version.split(".")[0])
-    except ValueError:
-        return False
-    return major < 1
 
 
 def build_receipt(*, schema_name: str, question: str, labels, score_values,
@@ -61,7 +51,8 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
             "sha_match": observed_sha == pins.RUNTIME_SHA,
             "tokenizers_version": runtime_observed.get("tokenizers_version"),
             "tokenizers_pin_ok":
-                _tokenizers_pin_ok(runtime_observed.get("tokenizers_version")),
+                doctor.tokenizers_pin_ok(
+                    runtime_observed.get("tokenizers_version")),
         },
         "input": {
             "path": str(audio_path),

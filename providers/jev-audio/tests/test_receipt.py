@@ -93,6 +93,14 @@ class ReceiptFields(unittest.TestCase):
         import json
         json.dumps(make_receipt())  # must not raise
 
+    def test_non_numeric_tokenizers_version_pin_not_ok(self):
+        # R2-duplicate-tokenizers-check: receipt consumes the shared robust
+        # check; a non-numeric version fails the pin (False), never raises.
+        r = make_receipt(runtime_observed={"git_sha": pins.RUNTIME_SHA,
+                                           "version": "0.1.0",
+                                           "tokenizers_version": "abc"})
+        self.assertFalse(r["runtime"]["tokenizers_pin_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

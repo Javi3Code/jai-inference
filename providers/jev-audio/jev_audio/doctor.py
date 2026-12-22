@@ -13,8 +13,11 @@ from . import pins
 LICENCE_FILES = ("LICENSE", "LICENSE_CODE.txt", "LICENSE_MEGATRON.txt")
 
 
-def _runtime_git_sha():
-    """Observed runtime commit from the venv's direct_url.json (uv metadata)."""
+def runtime_git_sha():
+    """Observed runtime commit from the venv's direct_url.json (uv metadata).
+
+    Public: part of the inter-module API — cli.py records it in receipts.
+    """
     sp = pins.site_packages()
     # dist-info dirs use the import name (underscores); the CLI/package name
     # uses hyphens. Match either.
@@ -32,7 +35,11 @@ def _runtime_git_sha():
     return None
 
 
-def _tokenizers_version():
+def tokenizers_version():
+    """Observed tokenizers version from the venv's dist-info (or None).
+
+    Public: part of the inter-module API — cli.py records it in receipts.
+    """
     sp = pins.site_packages()
     for dist in sp.glob("tokenizers-*.dist-info"):
         m = re.match(r"tokenizers-(\d+\.\d+\.\d+[^-]*)\.dist-info", dist.name)
@@ -41,16 +48,32 @@ def _tokenizers_version():
     return None
 
 
+def tokenizers_pin_ok(version: str | None) -> bool:
+    """True iff `version` satisfies the tokenizers <1.0 pin.
+
+    The single shared implementation used by both doctor and receipt so the
+    two can never diverge (R2-duplicate-tokenizers-check): a missing or
+    non-numeric major version fails the pin (False) instead of raising.
+    """
+    if not version:
+        return False
+    try:
+        major = int(version.split(".")[0])
+    except ValueError:
+        return False
+    return major < 1
+
+
 def run_doctor() -> dict:
     checks = {}
     checks["venv_python"] = (pins.VENV_DIR / "bin" / "python").is_file()
     checks["runtime_cli"] = pins.RUNTIME_CLI.is_file()
-    git_sha = _runtime_git_sha()
+    git_sha = runtime_git_sha()
     checks["runtime_git_sha"] = git_sha
     checks["runtime_sha_match"] = git_sha == pins.RUNTIME_SHA
-    tok = _tokenizers_version()
+    tok = tokenizers_version()
     checks["tokenizers_version"] = tok
-    checks["tokenizers_pin_ok"] = bool(tok) and int(tok.split(".")[0]) < 1
+    checks["tokenizers_pin_ok"] = tokenizers_pin_ok(tok)
     checks["checkpoint_dir"] = pins.MODEL_DIR.is_dir()
     part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
     part1_bytes = part1.stat().st_size if part1.is_file() else None

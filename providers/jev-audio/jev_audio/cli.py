@@ -47,19 +47,22 @@ EXIT_TIMEOUT = 4
 def _emit_receipt(rec: dict, path) -> None:
     """Write the receipt (or print it to stderr); never fatal.
 
-    A receipt-path error (missing parent dir, path is a directory, ...) warns
-    on stderr instead of aborting: the already-computed decision on stdout is
-    the contract and must always be emitted.
+    A receipt error of any kind — missing parent dir, path is a directory,
+    a non-serializable receipt, or any other exception — warns on stderr
+    instead of aborting: the already-computed decision on stdout is the
+    contract and must always be emitted (R4-002: the guard is not limited
+    to OSError).
     """
-    if path:
-        try:
+    try:
+        if path:
             receipt.write_receipt(rec, path)
             print(f"receipt: {path}", file=sys.stderr)
-        except OSError as e:
-            print(f"jev-audio: warning: could not write receipt to "
-                  f"{path}: {e}", file=sys.stderr)
-    else:
-        print(json.dumps(rec, indent=2, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(json.dumps(rec, indent=2, ensure_ascii=False), file=sys.stderr)
+    except Exception as e:
+        target = f" to {path}" if path else " to stderr"
+        print(f"jev-audio: warning: could not write receipt{target}: {e}",
+              file=sys.stderr)
 
 
 def _parse_labels(raw: str | None):
@@ -103,9 +106,10 @@ def cmd_decide(args) -> int:
     except json.JSONDecodeError as e:
         print(f"jev-audio: invalid JSON list: {e}", file=sys.stderr)
         return EXIT_VALIDATION
-    if args.timeout is None or args.timeout <= 0:
-        print("jev-audio: --timeout must be a positive number of seconds",
-              file=sys.stderr)
+    if (args.timeout is None or not math.isfinite(args.timeout)
+            or args.timeout <= 0):
+        print("jev-audio: --timeout must be a finite positive number of "
+              "seconds", file=sys.stderr)
         return EXIT_VALIDATION
 
     cmd = [str(pins.RUNTIME_CLI),
@@ -166,9 +170,9 @@ def cmd_decide(args) -> int:
 
 def _build_receipt(req, audio, args, decision, exit_status, latency_ms,
                    timed_out=False):
-    observed = {"git_sha": doctor._runtime_git_sha(),
+    observed = {"git_sha": doctor.runtime_git_sha(),
                 "version": pins.RUNTIME_VERSION,
-                "tokenizers_version": doctor._tokenizers_version()}
+                "tokenizers_version": doctor.tokenizers_version()}
     return receipt.build_receipt(
         schema_name=req["schema"], question=req["question"],
         labels=req["labels"], score_values=req["score_values"],
@@ -212,10 +216,10 @@ def main(argv=None) -> int:
     d.add_argument("--receipt", help="path to write the JSON receipt")
     d.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
                    metavar="SECONDS",
-                   help=f"wall-clock bound for the runtime child "
-                        f"(default {DEFAULT_TIMEOUT_S:g}); on timeout the "
-                        f"child is killed and the wrapper exits 4 with a "
-                        f"receipt recording the timeout")
+                   help=f"finite positive wall-clock bound for the runtime "
+                        f"child (default {DEFAULT_TIMEOUT_S:g}); on timeout "
+                        f"the child is killed and the wrapper exits 4 with "
+                        f"a receipt recording the timeout")
     d.set_defaults(func=cmd_decide)
 
     doc = sub.add_parser("doctor", help="read-only pin/install verification")

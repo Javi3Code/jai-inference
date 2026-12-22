@@ -34,14 +34,16 @@ runtime's own boundary, `protocol.py:52`) and `--score-values` must be finite
 numbers (`inf`/`nan` are rejected). A runtime failure propagates its
 exit status and is still recorded in the receipt.
 
-The runtime child is bounded by `--timeout SECONDS` (default 120): a hung
+The runtime child is bounded by `--timeout SECONDS` (default 120; must be a
+**finite positive** number — `inf`/`nan` exit 2): a hung
 runtime is killed, the wrapper exits **4**, and the receipt records the
 timeout (`timeout.exceeded: true`). Exit statuses: **0** decision on stdout;
 **2** local validation failure (no model load, no receipt); **3** runtime
 exited 0 but its output was not a parseable decision (receipt records the
 failure); **4** runtime timeout (receipt records it); otherwise the runtime's
-own exit status propagates. The receipt write is non-fatal: an unwritable
-`--receipt` path warns on stderr and stdout still carries the decision JSON.
+own exit status propagates. The receipt write is non-fatal: any receipt-write
+error (unwritable path, non-serializable receipt, …) warns on stderr and
+stdout still carries the decision JSON.
 
 ## Receipt
 
@@ -54,7 +56,7 @@ standing caveats. Every
 run that reaches the runtime writes a receipt — including failed runs
 (runtime error, malformed output, timeout); only local validation failures
 (exit 2) write none. Without `--receipt` the receipt goes to stderr; stdout
-is always the decision JSON on success, and a receipt-path error never loses
+is always the decision JSON on success, and a receipt-write error never loses
 it. Stats do NOT feed OS_monitor in this unit — the receipt is the contract a
 future consumer may read.
 
@@ -72,13 +74,13 @@ future consumer may read.
 ~/.local/share/jev-audio-decision/venv/bin/python -m unittest discover -s tests
 ```
 
-61 stdlib-unittest cases (the runtime venv provides no pytest). Schema
+72 stdlib-unittest cases (the runtime venv provides no pytest). Schema
 boundary (choice 2–64, score 2–10), non-finite `--score-values` rejection,
-receipt contract (including the timeout section),
-doctor/capabilities read-only, exit-status propagation, stub-runtime tests
-for the timeout bound, non-fatal receipt write, and malformed-output receipt
-(always run), and one real one-shot decide per schema against the installed
-pinned runtime.
+non-finite `--timeout` rejection, receipt contract (including the timeout
+section), doctor/capabilities read-only, exit-status propagation, stub-runtime
+tests for the timeout bound, non-fatal receipt write, malformed-output receipt,
+and the public doctor helpers / shared tokenizers pin check (always run), and
+one real one-shot decide per schema against the installed pinned runtime.
 
 ## Layout
 

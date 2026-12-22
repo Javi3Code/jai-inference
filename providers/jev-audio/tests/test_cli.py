@@ -18,7 +18,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
-from jev_audio import cli, pins
+from jev_audio import cli, doctor, pins
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-m", "jev_audio"]
@@ -263,9 +263,15 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertIsNone(doc["decision"])
 
     def test_timeout_must_be_positive(self):
-        code, out, err = self._run(self.GOOD, "--timeout", "0")
+        # R3-timeout-zero-receipt-limit: a timeout validation failure must
+        # not write a receipt (the no-receipt-on-validation-failure contract).
+        rpath = self.dir / "r.json"
+        code, out, err = self._run(self.GOOD, "--timeout", "0",
+                                   "--receipt", str(rpath))
         self.assertEqual(code, 2)
         self.assertIn("timeout", err.lower())
+        self.assertFalse(rpath.exists(),
+                         "timeout validation failure must write no receipt")
 
     def test_malformed_runtime_output_exits_3_with_receipt(self):
         # R4-004: runtime exit 0 with unparseable stdout still records a
@@ -311,6 +317,50 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("Traceback", err)
         self.assertIn("answer", json.loads(out))
+        self.assertIn("warning", err.lower())
+
+    def test_non_finite_timeout_exits_2(self):
+        # R3-timeout-nonfinite-validation-gap: argparse type=float accepts
+        # 'inf'/'nan'; the guard must reject non-finite timeouts (exit 2,
+        # named error, no receipt) instead of disabling the bound ('inf'
+        # -> OverflowError) or undefining it ('nan' -> ValueError).
+        for bad in ("inf", "nan"):
+            receipt = self.dir / "r.json"
+            code, out, err = self._run(self.GOOD, "--timeout", bad,
+                                       "--receipt", str(receipt))
+            self.assertEqual(code, 2, f"{bad!r}: {err}")
+            self.assertIn("finite", err.lower())
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(out, "")
+            self.assertFalse(receipt.exists(),
+                             f"{bad!r}: validation failure writes no receipt")
+
+    def test_build_receipt_uses_public_doctor_helpers(self):
+        # R2-private-cross-module-deps: cli must call the PUBLIC doctor
+        # helpers; monkeypatching them must change the recorded receipt.
+        receipt = self.dir / "r.json"
+        with mock.patch.object(doctor, "runtime_git_sha",
+                               return_value="fake-sha"), \
+                mock.patch.object(doctor, "tokenizers_version",
+                                  return_value="9.9.9"):
+            code, out, err = self._run(self.GOOD, "--receipt", str(receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(receipt.read_text())
+        self.assertEqual(doc["runtime"]["git_sha"], "fake-sha")
+        self.assertEqual(doc["runtime"]["tokenizers_version"], "9.9.9")
+
+    def test_non_oserror_receipt_write_does_not_lose_decision(self):
+        # R4-002: a non-OSError while writing the receipt (a non-serializable
+        # receipt raising TypeError, or any other exception) must not crash
+        # the wrapper before the decision JSON is printed on stdout.
+        rpath = self.dir / "r.json"
+        with mock.patch.object(cli.receipt, "write_receipt",
+                               side_effect=RuntimeError("boom")):
+            code, out, err = self._run(self.GOOD, "--receipt", str(rpath))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        decision = json.loads(out)
+        self.assertEqual(decision["answer"]["noul"], 0.98)
         self.assertIn("warning", err.lower())
 
 
