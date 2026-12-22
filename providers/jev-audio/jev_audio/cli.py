@@ -159,20 +159,9 @@ def _parse_numbers(raw: str | None):
 def _resolve_cap(args):
     """The effective admission cap: --max-concurrent, else the
     JEV_AUDIO_MAX_CONCURRENT env var, else the conservative default.
-    None means invalid (the caller exits 2)."""
-    cap = getattr(args, "max_concurrent", None)
-    if cap is None:
-        env = os.environ.get(admission.CAP_ENV_VAR)
-        if env is not None:
-            try:
-                cap = int(env)
-            except ValueError:
-                return None
-    if cap is None:
-        cap = admission.DEFAULT_MAX_CONCURRENT
-    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
-        return None
-    return cap
+    None means invalid (the caller exits 2). Delegates to the shared
+    admission.resolve_cap so doctor/capabilities report the same cap."""
+    return admission.resolve_cap(getattr(args, "max_concurrent", None))
 
 
 def cmd_decide(args) -> int:

@@ -73,9 +73,14 @@ class AdmissionCapTest(unittest.TestCase):
         self.state.write_text(json.dumps(leases))
 
     def _leases(self):
+        """Lease list from the state file, normalised across formats:
+        the legacy bare list and the T3 {leases, refused_total} dict."""
         if not self.state.exists():
             return None
-        return json.loads(self.state.read_text())
+        doc = json.loads(self.state.read_text())
+        if isinstance(doc, dict):
+            return doc.get("leases", [])
+        return doc
 
     # --- refusal ---------------------------------------------------------
 
@@ -216,6 +221,56 @@ class AdmissionCapTest(unittest.TestCase):
                      "decision_id": "held-by-other"}])
         code, out, err = self._run(self.GOOD)
         self.assertEqual(code, 5, err)
+
+    # --- T3 observability: durable refusal counter -------------------------
+
+    def test_refused_total_increments_across_refusals_and_persists(self):
+        # Two sequential refused decides: the counter increments on every
+        # refusal and persists atomically in the state file; the held lease
+        # survives untouched.
+        self._seed([{"pid": os.getpid(), "started_at": time.time(),
+                     "decision_id": "held-by-other"}])
+        for expected in (1, 2):
+            code, out, err = self._run(self.GOOD)
+            self.assertEqual(code, 5, err)
+            doc = json.loads(self.state.read_text())
+            self.assertEqual(doc["refused_total"], expected)
+            self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                             ["held-by-other"])
+
+    def test_successful_run_does_not_increment_refused_total(self):
+        code, out, err = self._run(self.GOOD)
+        self.assertEqual(code, 0, err)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual(doc["refused_total"], 0)
+
+    def test_legacy_state_file_without_counter_loads_as_zero(self):
+        # A bare-list state file (pre-T3 format) loads with refused_total 0;
+        # a refused run migrates it to the counter format at 0 + 1.
+        self._seed([{"pid": os.getpid(), "started_at": time.time(),
+                     "decision_id": "held-by-other"}])
+        self.assertEqual(admission.status()["refused_total"], 0)
+        code, out, err = self._run(self.GOOD)
+        self.assertEqual(code, 5, err)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual(doc["refused_total"], 1)
+
+    def test_status_active_counts_live_seeded_leases(self):
+        now = time.time()
+        self._seed([{"pid": os.getpid(), "started_at": now,
+                     "decision_id": "a"},
+                    {"pid": os.getpid(), "started_at": now,
+                     "decision_id": "b"}])
+        status = admission.status()
+        self.assertEqual(status["active"], 2)
+        self.assertEqual(status["cap"], admission.DEFAULT_MAX_CONCURRENT)
+        self.assertEqual(status["refused_total"], 0)
+
+    def test_status_ignores_stale_leases_in_active_count(self):
+        aged = time.time() - (admission.DEFAULT_LEASE_TTL_S + 10)
+        self._seed([{"pid": os.getpid(), "started_at": aged,
+                     "decision_id": "stale-aged"}])
+        self.assertEqual(admission.status()["active"], 0)
 
 
 if __name__ == "__main__":

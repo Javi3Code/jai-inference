@@ -8,7 +8,7 @@ import json
 import re
 from pathlib import Path
 
-from . import pins
+from . import admission, pins
 
 LICENCE_FILES = ("LICENSE", "LICENSE_CODE.txt", "LICENSE_MEGATRON.txt")
 
@@ -86,7 +86,10 @@ def run_doctor() -> dict:
     required = ("venv_python", "runtime_cli", "runtime_sha_match",
                 "tokenizers_pin_ok", "checkpoint_dir", "checkpoint_size_ok")
     ok = all(checks[k] for k in required)
-    return {"status": "ok" if ok else "degraded", "checks": checks}
+    doc = {"status": "ok" if ok else "degraded", "checks": checks}
+    # odd T3 / S1: admission observability, additive to the existing shape.
+    doc["admission"] = admission.status()
+    return doc
 
 
 def capabilities() -> dict:
@@ -113,6 +116,9 @@ def capabilities() -> dict:
             "runtime_sha": pins.RUNTIME_SHA,
             "tokenizers_pin": pins.TOKENIZERS_PIN,
         },
+        # odd T3 / S1: read-only admission view (cap/active/refused_total),
+        # additive to the existing shape.
+        "admission": admission.status(),
         "caveats": [
             "licence gate: weights CC BY-NC-SA 4.0 / code MIT — personal / "
             "non-commercial use only; commercial use stops this provider",
