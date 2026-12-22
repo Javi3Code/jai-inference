@@ -18,8 +18,9 @@ against the real providers.
    server `:8000`, omlx proxy `:8082`, nan relay `:8083`. If an endpoint is
    not up (`GET /healthz` ≠ 200), the harness records a `not-measured`
    results file — including the health answer's status and a truncated body
-   snippet (≤ 200 chars, so an operator can tell an endpoint that is up but
-   unhealthy from one that is unreachable) — and exits 3; it does not start
+   snippet (cut at a 200-byte boundary with a `...` marker whenever content
+   was cut, so an operator can tell an endpoint that is up but unhealthy
+   from one that is unreachable) — and exits 3; it does not start
    anything.
 2. **Modest load:** max concurrency 8, max duration 60 s per profile
    (`MAX_CONCURRENCY`, `MAX_PROFILE_SECONDS` in `load_bench.py`, enforced at
@@ -52,7 +53,7 @@ against the real providers.
 | Code | Meaning |
 | --- | --- |
 | 0 | Measured run completed with at least one completed request, and every results file written. |
-| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Results may be partial: each level's aggregate is written as it completes, so a later write failure does not lose the levels already on disk. |
+| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Each level's aggregate is written atomically as it completes (serialize the full document → temp file in the same directory → rename), so a failed write preserves the previous on-disk content and a later write failure does not lose the levels already recorded. On a write failure the run stops immediately: no success-shaped summary is printed for a file that was not written, and the remaining profiles are not run. |
 | 3 | Endpoint not measured: `GET /healthz` did not answer 200. A `not-measured` file is recorded (with the health status and a truncated body snippet) and nothing is started. |
 | 4 | Measured run completed but every request failed: zero completed requests across all profiles (all 5xx, all timeouts, or every request deadline-skipped). Automation can distinguish a total-failure run from a clean one. |
 
@@ -87,13 +88,17 @@ python3 bench/load_bench.py --endpoint http://127.0.0.1:8083 \
 
 Results are written to `bench/results/<UTC timestamp>_<profile>_<endpoint>_<unique suffix>.json`
 (one file per profile per endpoint) and a markdown summary is printed. The
-unique suffix (8 hex chars) makes every filename unique per run, so two runs
-of the same profile and endpoint inside one second never overwrite each
-other; the `not-measured` file carries the same suffix. Each
-level's aggregate is written into the file as it completes, so a write failure
-partway through a profile keeps the levels already recorded. A `not-measured`
-file is written when the endpoint's `/healthz` does not answer 200; it records
-the health status and a truncated body snippet (see Exit statuses).
+endpoint segment is the endpoint URL with both `http://` and `https://`
+schemes stripped, `:` and `/` replaced by `_`. The unique suffix (8 hex
+chars) makes every filename unique per run, so two runs of the same profile
+and endpoint inside one second never overwrite each other; the `not-measured`
+file carries the same suffix. Each level's aggregate is written into the file
+atomically as it completes (serialize → temp file → rename), so a write
+failure partway through a profile keeps the levels already recorded, and the
+run stops at the first write failure instead of printing a success-shaped
+summary for an unwritten file. A `not-measured` file is written when the
+endpoint's `/healthz` does not answer 200; it records the health status and
+a truncated body snippet (see Exit statuses).
 
 Verify no new listener appeared (the harness must never create one):
 
@@ -111,8 +116,9 @@ python3 bench/load_bench.py --stub --profile low --model stub-model
 `--stub` runs the full pipeline against an in-process stub server; its
 numbers measure the harness, not a provider. Every document a `--stub` run
 emits carries `"provenance": "stub-self-test"` (live runs carry
-`"live-endpoint"`), so a self-test artifact is always distinguishable from a
-real measurement in the recorded JSON, even when `measured` is true. The test
+`"live-endpoint"`), on every write path — measured and `not-measured` alike
+— so a self-test artifact is always distinguishable from a real measurement
+in the recorded JSON, even when `measured` is true. The test
 stub also implements a `fail_after` hook (a monotonic deadline after which it
 answers 500 instead of 200) so the unit tests can drive non-200 answers
 through `run_level`.
@@ -124,7 +130,11 @@ Each JSON file carries: `generated_at`, `profile`, `endpoint`, `provenance`
 `model`, `prompts`, `max_tokens`, `timeout_s`, `requests_per_level`, `auth`
 (source only), `host` (`memsize_bytes`, `free_estimate_bytes` from
 `vm_stat`, `git_sha`, python version — recorded per field: a probe that fails
-leaves that field `null` and keeps the rest usable), and per-level aggregates:
+leaves that field `null` and keeps the rest usable; no host-facts probe or
+`vm_stat` variant can abort the run), `totals` (level count and summed
+`completed`/`attempted`/`deadline_skipped`/`deadline_overrun`/
+`transport_errors`, derived from the levels and recomputed on every write so
+it never lags the recorded levels), and per-level aggregates:
 `wall_s`, `attempted`, `completed`, `deadline_skipped` (requests never sent
 because the deadline had passed), `deadline_overrun` (requests that were in
 flight at the deadline and completed after it — attributed to the harness

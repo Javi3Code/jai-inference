@@ -30,6 +30,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -135,18 +136,30 @@ def collect_host_facts():
     if vm_out is not None:
         page_size = None
         pages = {}
-        for line in vm_out.splitlines():
-            if "page size of" in line:
-                try:
-                    page_size = int(line.split("page size of")[1]
-                                    .split("bytes")[0].strip())
-                except (ValueError, IndexError):
-                    page_size = None  # header variant: keep the rest usable
-            elif ":" in line:
-                name, _, rest = line.partition(":")
-                rest = rest.strip().rstrip(".")
-                if rest.isdigit():
-                    pages[name.strip()] = int(rest)
+        try:
+            for line in vm_out.splitlines():
+                if "page size of" in line:
+                    try:
+                        page_size = int(line.split("page size of")[1]
+                                        .split("bytes")[0].strip())
+                    except (ValueError, IndexError):
+                        page_size = None  # header variant: keep the rest usable
+                elif ":" in line:
+                    name, _, rest = line.partition(":")
+                    rest = rest.strip().rstrip(".")
+                    if rest.isdigit():
+                        try:
+                            pages[name.strip()] = int(rest)
+                        except ValueError:
+                            # Digit-like but not int-able (e.g. a superscript
+                            # digit): this field stays None, the rest parses.
+                            pass
+        except Exception:
+            # Whole-block guard (findings R3-001/R4-001): no vm_stat variant
+            # may raise out of collect_host_facts and abort the run; the vm
+            # fields degrade to None and the other facts stay usable.
+            page_size = None
+            pages = {}
         facts["page_size_bytes"] = page_size
         facts["free_pages"] = pages.get("Pages free")
         facts["inactive_pages"] = pages.get("Pages inactive")
@@ -174,7 +187,8 @@ def result_filename(profile=None, endpoint=None, not_measured=False):
     if not_measured:
         return "%s_not-measured_%s.json" % (stamp, uniq)
     slug = ((endpoint or "")
-            .replace("http://", "").replace(":", "_").replace("/", "_"))
+            .replace("https://", "").replace("http://", "")
+            .replace(":", "_").replace("/", "_"))
     return "%s_%s_%s_%s.json" % (stamp, profile, slug, uniq)
 
 
@@ -284,17 +298,42 @@ def probe_health(endpoint):
             return {"healthz_status": resp.status, "healthz_error": None}
     except urllib.error.HTTPError as e:
         detail = ""
+        truncated = False
         try:
             raw = e.read(HEALTH_ERROR_BODY_LIMIT + 1)
-            detail = raw.decode("utf-8", "replace").strip()
+            # Truncation is decided on the byte bound, not the decoded
+            # character count (finding R3-truncation-marker-missed): a
+            # multi-byte body cut at the byte bound decodes to far fewer
+            # characters than the limit, so a character test would miss it.
+            truncated = len(raw) > HEALTH_ERROR_BODY_LIMIT
+            detail = raw[:HEALTH_ERROR_BODY_LIMIT].decode(
+                "utf-8", "replace").strip()
         except Exception:
             detail = ""
-        if len(detail) > HEALTH_ERROR_BODY_LIMIT:
-            detail = detail[:HEALTH_ERROR_BODY_LIMIT] + "..."
+        finally:
+            # Release the connection deterministically on the failure path
+            # (finding R3-health-body-unclosed).
+            e.close()
+        if truncated:
+            detail = detail + "..."
         return {"healthz_status": e.code,
                 "healthz_error": "HTTP %d: %s" % (e.code, detail or "<empty body>")}
     except Exception as e:
         return {"healthz_status": None, "healthz_error": "%s: %s" % (type(e).__name__, e)}
+
+
+def summarize_levels(levels):
+    """Totals derived from the level aggregates. Recomputed from the current
+    levels on every write (finding R3-final-doc-unproved) so a document
+    never freezes totals from the empty build-time levels list."""
+    return {
+        "levels": len(levels),
+        "completed": sum(lv["completed"] for lv in levels),
+        "attempted": sum(lv["attempted"] for lv in levels),
+        "deadline_skipped": sum(lv["deadline_skipped"] for lv in levels),
+        "deadline_overrun": sum(lv["deadline_overrun"] for lv in levels),
+        "transport_errors": sum(lv["transport_errors"] for lv in levels),
+    }
 
 
 def build_result_document(profile, endpoint, model, prompts, max_tokens,
@@ -314,8 +353,29 @@ def build_result_document(profile, endpoint, model, prompts, max_tokens,
         "requests_per_level": requests_per_level,
         "auth": {"source": auth_source},  # never a value
         "host": host,
+        "totals": summarize_levels(levels),
         "levels": levels,
     }
+
+
+def write_results_atomic(path, doc):
+    """Write the results document atomically (finding R4-001): serialize the
+    full document, write it to a temp file in the same directory, then
+    os.replace it onto the target. A failed write (e.g. ENOSPC mid-write)
+    preserves the previous on-disk content instead of truncating it."""
+    data = json.dumps(doc, indent=2)
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(directory, ".load_bench_tmp_%s.json" % uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "w") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --- stub self-test mode ----------------------------------------------------
@@ -482,13 +542,17 @@ def main(argv=None):
         health = probe_health(endpoint)
         if health["healthz_status"] != 200:
             # Not measured: the endpoint is not up. Record, do not start it.
+            # Provenance is wired on this write path too (finding R3-003):
+            # a self-test artifact must never be labelled a live measurement.
             doc = build_result_document(
                 profile="+".join(args.profile), endpoint=endpoint,
                 model=args.model, prompts=PROMPTS, max_tokens=args.max_tokens,
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
                 auth_source=args.auth_source, health=health, levels=[],
-                host=collect_host_facts())
+                host=collect_host_facts(),
+                provenance=("stub-self-test" if args.stub
+                            else "live-endpoint"))
             doc["measured"] = False
             doc["reason"] = ("endpoint not measured: GET /healthz did not "
                              "answer 200 (status=%s error=%s); the harness "
@@ -533,16 +597,25 @@ def main(argv=None):
                                   args.timeout)
                 doc["levels"].append(level)
                 total_completed += level["completed"]
-                # Write each level's aggregate as it completes so a later
-                # write failure does not lose the levels already done.
+                # Recompute the derived totals from the levels written so
+                # far (finding R3-final-doc-unproved): never frozen from the
+                # empty build-time list.
+                doc["totals"] = summarize_levels(doc["levels"])
+                # Write each level's aggregate as it completes, atomically,
+                # so a later write failure does not lose the levels already
+                # done (finding R4-001).
                 try:
-                    with open(path, "w") as f:
-                        json.dump(doc, f, indent=2)
+                    write_results_atomic(path, doc)
                 except OSError as e:
                     print("ERROR: cannot write results file %s: %s"
                           % (path, e), file=sys.stderr)
                     write_failed = True
                     break
+            if write_failed:
+                # Stop the profile loop (finding R4-002): do not print a
+                # success-shaped summary for a file that was not written,
+                # and do not run the remaining profiles at full load.
+                break
             print(render_table(doc))
             print("results: %s\n" % path)
     finally:

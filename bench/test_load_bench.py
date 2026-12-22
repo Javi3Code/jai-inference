@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -343,7 +344,8 @@ class TestOutputDirGuarded(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="bench_partial_")
         self.addCleanup(shutil.rmtree, tmp, True)
         level_a = {"concurrency": 1, "wall_s": 1.0, "attempted": 2,
-                   "completed": 2, "deadline_skipped": 0, "transport_errors": 0,
+                   "completed": 2, "deadline_skipped": 0,
+                   "deadline_overrun": 0, "transport_errors": 0,
                    "status_counts": {"200": 2}, "latency_ms": None,
                    "throughput_rps": 2.0, "retry_after_seen": [],
                    "error_samples": []}
@@ -682,6 +684,372 @@ class TestStubProvenance(unittest.TestCase):
             requests_per_level=2, auth_source=None,
             health={"healthz_status": 200}, levels=[], host={})
         self.assertEqual(doc["provenance"], "live-endpoint")
+
+
+class TestHostFactsNeverAborts(unittest.TestCase):
+    """Findings R3-001/R4-001: collect_host_facts must never raise. A
+    vm_stat value that passes isdigit() but not int() (e.g. a superscript
+    digit) used to escape the parse and abort the whole run with a
+    traceback and no results file; the bad field must degrade to None and
+    the rest of the block stay usable."""
+
+    VM_SUPERSCRIPT = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                              12\u00b2.\n"
+        "Pages inactive:                          23456.\n"
+    )
+
+    def _fake_run(self, vm_out):
+        def run(cmd, **kwargs):
+            class _R:
+                stdout = ""
+                returncode = 0
+            r = _R()
+            if cmd[0] == "sysctl":
+                r.stdout = "137438953472\n"
+            elif cmd[0] == "vm_stat":
+                r.stdout = vm_out
+            elif cmd[0] == "git":
+                r.stdout = "deadbeefcafe\n"
+            else:
+                raise AssertionError("unexpected command %r" % (cmd,))
+            return r
+        return run
+
+    def test_digit_like_value_degrades_to_none_not_abort(self):
+        with mock.patch.object(load_bench.subprocess, "run",
+                               side_effect=self._fake_run(self.VM_SUPERSCRIPT)):
+            facts = load_bench.collect_host_facts()  # must not raise
+        self.assertEqual(facts["memsize_bytes"], 137438953472)
+        self.assertEqual(facts["git_sha"], "deadbeefcafe")
+        self.assertIsNone(facts["free_pages"])  # bad field: None
+        self.assertEqual(facts["inactive_pages"], 23456)  # rest usable
+        self.assertEqual(facts["page_size_bytes"], 16384)
+        self.assertIsNone(facts["free_estimate_bytes"])  # free missing
+
+
+class TestNotMeasuredProvenance(unittest.TestCase):
+    """Finding R3-003: the not-measured write path must pass the run's
+    provenance explicitly, like the measured path does. A --stub run that
+    reached the not-measured path would otherwise emit a self-test artifact
+    labelled "live-endpoint" (the build default). The stub branch never
+    probes health today, so the scenario is unreachable end-to-end; the
+    wiring is pinned at the call site and the live not-measured document's
+    recorded provenance is asserted from the written file."""
+
+    def test_not_measured_path_passes_provenance(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_notmeas_prov_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        health = {"healthz_status": 503, "healthz_error": "HTTP 503: down"}
+        real_build = load_bench.build_result_document
+        captured = {}
+
+        def spy_build(*a, **k):
+            captured.update(k)
+            return real_build(*a, **k)
+
+        argv = ["--endpoint", "http://127.0.0.1:9", "--profile", "low",
+                "--model", "stub-model", "--out-dir", out_dir]
+        with mock.patch.object(load_bench, "probe_health",
+                               return_value=dict(health)):
+            with mock.patch.object(load_bench, "build_result_document",
+                                   side_effect=spy_build):
+                rc = load_bench.main(argv)
+        self.assertEqual(rc, 3)
+        self.assertIn("provenance", captured)
+        self.assertEqual(captured["provenance"], "live-endpoint")
+        # The written document carries the provenance too.
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            doc = json.load(f)
+        self.assertEqual(doc["provenance"], "live-endpoint")
+        self.assertFalse(doc["measured"])
+
+
+class TestAtomicResultsWrite(unittest.TestCase):
+    """Finding R4-001: the incremental per-level write must be atomic —
+    serialize the full document, write a temp file in the same directory,
+    os.replace. A failed write must preserve the previous on-disk content;
+    the old mode "w" truncated before json.dump, so a failure mid-write
+    destroyed already-recorded levels."""
+
+    def test_failed_second_write_preserves_first_level(self):
+        tmp = tempfile.mkdtemp(prefix="bench_atomic_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        level_a = {"concurrency": 1, "wall_s": 1.0, "attempted": 2,
+                   "completed": 2, "deadline_skipped": 0,
+                   "deadline_overrun": 0, "transport_errors": 0,
+                   "status_counts": {"200": 2}, "latency_ms": None,
+                   "throughput_rps": 2.0, "retry_after_seen": [],
+                   "error_samples": []}
+        level_b = dict(level_a, concurrency=2)
+        levels = [level_a, level_b]
+
+        def fake_run_level(*a, **k):
+            return dict(levels.pop(0))
+
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst)
+
+        argv = ["--stub", "--profile", "low", "--model", "stub-model",
+                "--out-dir", tmp]
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "run_level", side_effect=fake_run_level):
+            with mock.patch.object(load_bench.os, "replace",
+                                   side_effect=flaky_replace):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("No space left", stderr.getvalue())
+        files = os.listdir(tmp)
+        self.assertEqual(len(files), 1)  # no leftover temp file
+        with open(os.path.join(tmp, files[0])) as f:
+            doc = json.load(f)
+        self.assertEqual(len(doc["levels"]), 1)  # level 1 preserved
+        self.assertEqual(doc["levels"][0]["concurrency"], 1)
+
+
+class TestWriteFailureStopsRun(unittest.TestCase):
+    """Finding R4-002/R3-partial-write-continues: after a results-write
+    failure the run must stop — no success-shaped table or "results:" line
+    for a file that was never written, and remaining profiles must not run
+    at full load. Exit stays 2."""
+
+    def test_first_write_failure_stops_profiles_and_hides_summary(self):
+        tmp = tempfile.mkdtemp(prefix="bench_stop_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        calls = {"n": 0}
+
+        def counting_run_level(*a, **k):
+            calls["n"] += 1
+            return {"concurrency": 1, "wall_s": 1.0, "attempted": 2,
+                    "completed": 2, "deadline_skipped": 0,
+                    "deadline_overrun": 0, "transport_errors": 0,
+                    "status_counts": {"200": 2}, "latency_ms": None,
+                    "throughput_rps": 2.0, "retry_after_seen": [],
+                    "error_samples": []}
+
+        real_open = builtins.open
+
+        def failing_open(path, mode="r", *a, **k):
+            if "w" in mode:
+                raise OSError(28, "No space left on device")
+            return real_open(path, mode, *a, **k)
+
+        argv = ["--stub", "--profile", "all", "--model", "stub-model",
+                "--out-dir", tmp]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "run_level",
+                               side_effect=counting_run_level):
+            with mock.patch.object(builtins, "open", side_effect=failing_open):
+                with contextlib.redirect_stdout(stdout):
+                    with contextlib.redirect_stderr(stderr):
+                        rc = load_bench.main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("No space left", stderr.getvalue())
+        # No success-shaped output for an unwritten file.
+        self.assertNotIn("results:", stdout.getvalue())
+        self.assertNotIn("| level |", stdout.getvalue())
+        # The profile loop stopped at the first failure: only the first
+        # level of the first profile ran (low c1), not the rest.
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(os.listdir(tmp), [])  # nothing was written
+
+
+class TestHealthErrorBodyClosed(unittest.TestCase):
+    """Finding R3-health-body-unclosed: the HTTPError branch of probe_health
+    must close the error response so the failure path releases the
+    connection deterministically."""
+
+    def test_http_error_response_is_closed(self):
+        fp = io.BytesIO(b"model loading: 42%")
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1/healthz", 503, "Service Unavailable", {}, fp)
+        with mock.patch.object(load_bench.urllib.request, "urlopen",
+                               side_effect=err):
+            health = load_bench.probe_health("http://127.0.0.1")
+        self.assertEqual(health["healthz_status"], 503)
+        self.assertIn("42%", health["healthz_error"])
+        self.assertTrue(fp.closed)
+
+
+class TestHealthBodyTruncationMarker(unittest.TestCase):
+    """Finding R3-truncation-marker-missed: the health-body read is bounded
+    in bytes but the truncation test compared decoded characters, so a
+    multi-byte body cut at the byte bound stored without a "..." marker.
+    The marker must be added when content was cut (byte-bound aware)."""
+
+    class _MultiByteStub(BaseHTTPRequestHandler):
+        body = b""
+        status = 503
+
+        def do_GET(self):
+            self.send_response(self.status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(self.body)))
+            self.end_headers()
+            self.wfile.write(self.body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    def setUp(self):
+        self._MultiByteStub.body = b""
+        self._MultiByteStub.status = 503
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._MultiByteStub)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.endpoint = "http://127.0.0.1:%d" % self.server.server_port
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_multibyte_body_cut_at_byte_bound_gets_marker(self):
+        # 300 two-byte chars = 600 bytes; the 201-byte read bound cuts it.
+        # Decoded that is ~100 chars, so a character-count test would not
+        # fire — the marker must come from the byte bound.
+        self._MultiByteStub.body = "é".encode("utf-8") * 300
+        health = load_bench.probe_health(self.endpoint)
+        self.assertEqual(health["healthz_status"], 503)
+        self.assertTrue(health["healthz_error"].endswith("..."),
+                        health["healthz_error"][-20:])
+
+    def test_short_body_gets_no_marker(self):
+        # PRESERVE: a body under the byte bound keeps its exact content.
+        self._MultiByteStub.body = "todo bien".encode("utf-8")
+        health = load_bench.probe_health(self.endpoint)
+        self.assertIn("todo bien", health["healthz_error"])
+        self.assertFalse(health["healthz_error"].endswith("..."))
+
+
+class TestWrittenDocumentContents(unittest.TestCase):
+    """Finding R3-final-doc-unproved: the happy-path written document must
+    carry totals derived from the levels actually written (recomputed after
+    levels are added, never frozen from the empty build-time list), and a
+    test must assert the written file's contents on a successful run."""
+
+    def test_summarize_levels_derives_from_levels(self):
+        levels = [
+            {"completed": 3, "attempted": 3, "deadline_skipped": 0,
+             "deadline_overrun": 0, "transport_errors": 0},
+            {"completed": 2, "attempted": 3, "deadline_skipped": 0,
+             "deadline_overrun": 1, "transport_errors": 0},
+        ]
+        t = load_bench.summarize_levels(levels)
+        self.assertEqual(t["levels"], 2)
+        self.assertEqual(t["completed"], 5)
+        self.assertEqual(t["attempted"], 6)
+        self.assertEqual(t["deadline_overrun"], 1)
+        self.assertEqual(load_bench.summarize_levels([]),
+                         {"levels": 0, "completed": 0, "attempted": 0,
+                          "deadline_skipped": 0, "deadline_overrun": 0,
+                          "transport_errors": 0})
+
+    def test_happy_path_file_carries_totals_and_all_levels(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_doc_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = load_bench.main(["--stub", "--profile", "low",
+                                  "--model", "stub-model",
+                                  "--out-dir", out_dir])
+        self.assertEqual(rc, 0)
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            doc = json.load(f)
+        # low profile = levels [1, 2]: both levels are in the written file.
+        self.assertEqual(len(doc["levels"]), 2)
+        self.assertEqual([lv["concurrency"] for lv in doc["levels"]], [1, 2])
+        # Totals are derived from the written levels, not frozen empty.
+        self.assertEqual(doc["totals"]["levels"], 2)
+        self.assertEqual(doc["totals"]["completed"],
+                         sum(lv["completed"] for lv in doc["levels"]))
+        self.assertEqual(doc["totals"]["attempted"],
+                         sum(lv["attempted"] for lv in doc["levels"]))
+        self.assertEqual(doc["totals"]["transport_errors"], 0)
+        for lv in doc["levels"]:
+            self.assertEqual(lv["status_counts"], {"200": 10})  # default rpl
+
+
+class TestResultFilenameSchemes(unittest.TestCase):
+    """Finding R3-004: result_filename stripped only http://, so https://
+    endpoints kept scheme characters in the filename. Both schemes must be
+    stripped."""
+
+    def test_https_endpoint_slug_strips_scheme(self):
+        name = load_bench.result_filename(
+            profile="low", endpoint="https://api.example.com:8443")
+        self.assertNotIn("https", name)
+        self.assertNotIn("http", name)
+        self.assertIn("api.example.com_8443", name)
+
+    def test_http_endpoint_slug_unchanged(self):
+        # PRESERVE: the http shape keeps its existing slug.
+        name = load_bench.result_filename(profile="mid",
+                                          endpoint="http://127.0.0.1:8083")
+        self.assertIn("mid", name)
+        self.assertIn("127.0.0.1_8083", name)
+
+
+class TestDeadlineOverrunBoundary(unittest.TestCase):
+    """Findings R3-005/R3-002: the overrun boundary must be pinned — a
+    request completing just before the deadline stays in the aggregates; a
+    request completing after is counted as deadline_overrun and excluded
+    from status_counts/latency_ms."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.url = "http://127.0.0.1:%d/v1/chat/completions" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        _StubHandler.delay_s = 0.01
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_request_completing_just_before_deadline_stays_in_aggregates(self):
+        # Stub answers in ~10 ms; deadline 0.5 s away: the request completes
+        # well before the deadline and must be booked as a measurement.
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_level(self.url, payload, {}, 1, 1,
+                                   deadline=time.monotonic() + 0.5)
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(res["deadline_overrun"], 0)
+        self.assertEqual(res["status_counts"], {"200": 1})
+        self.assertIsNotNone(res["latency_ms"])
+        self.assertIn("p50", res["latency_ms"])
+
+    def test_request_completing_after_deadline_is_overrun_not_measurement(self):
+        # Stub answers in ~300 ms; deadline 100 ms away: the in-flight
+        # request crosses the deadline. It must be counted as
+        # deadline_overrun and excluded from status_counts and latency_ms.
+        _StubHandler.delay_s = 0.3
+        try:
+            payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+            res = load_bench.run_level(self.url, payload, {}, 1, 1,
+                                       deadline=time.monotonic() + 0.1,
+                                       timeout=30.0)
+            self.assertEqual(res["completed"], 0)
+            self.assertEqual(res["deadline_overrun"], 1)
+            self.assertEqual(res["status_counts"], {})
+            self.assertIsNone(res["latency_ms"])
+            self.assertEqual(res["transport_errors"], 0)
+        finally:
+            _StubHandler.delay_s = 0.01
 
 
 if __name__ == "__main__":
