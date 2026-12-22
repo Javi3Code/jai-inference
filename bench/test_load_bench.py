@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -149,10 +150,21 @@ class TestRunAgainstStub(unittest.TestCase):
         self.assertEqual(res["status_counts"], {})
 
     def test_transport_errors_counted(self):
+        # Hermetic (advisory L9 item 3): never probe the fixed port 1 —
+        # its outcome depends on the ambient environment (whatever happens
+        # to listen there, plus proxy env vars). Bind an ephemeral port and
+        # close it: the port is closed now, and the cleared environment
+        # keeps any ambient proxy configuration out of the request.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
         payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
-        res = load_bench.run_level("http://127.0.0.1:1/v1/chat/completions",
-                                   payload, {}, 1, 2,
-                                   deadline=time.monotonic() + 10, timeout=1.0)
+        with mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"}, clear=True):
+            res = load_bench.run_level(
+                "http://127.0.0.1:%d/v1/chat/completions" % dead_port,
+                payload, {}, 1, 2,
+                deadline=time.monotonic() + 10, timeout=1.0)
         self.assertEqual(res["completed"], 0)
         self.assertEqual(res["transport_errors"], 2)
 
@@ -1050,6 +1062,213 @@ class TestDeadlineOverrunBoundary(unittest.TestCase):
             self.assertEqual(res["transport_errors"], 0)
         finally:
             _StubHandler.delay_s = 0.01
+
+
+class TestHostFactsSampledOnce(unittest.TestCase):
+    """Advisory L9 item 1: host facts describe the host state of the run;
+    they must be sampled once at run start, not once per profile/level."""
+
+    def test_stub_run_samples_host_facts_once(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_hostfacts_once_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        real = load_bench.collect_host_facts
+        calls = {"n": 0}
+
+        def counting():
+            calls["n"] += 1
+            return real()
+
+        with mock.patch.object(load_bench, "collect_host_facts",
+                               side_effect=counting):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = load_bench.main(["--stub", "--profile", "all",
+                                      "--model", "stub-model",
+                                      "--out-dir", out_dir])
+        self.assertEqual(rc, 0)
+        # --profile all runs three profiles; host facts are still sampled
+        # exactly once for the whole run.
+        self.assertEqual(calls["n"], 1)
+
+
+class TestCapRefusalStatesHowToChange(unittest.TestCase):
+    """Advisory L9 item 2: the hard cap stays (no CLI override by design —
+    an override would silently reintroduce the unbounded executor queue the
+    cap exists to prevent), but the refusal must state the cap value and
+    exactly how to change it."""
+
+    BASE = ["--endpoint", "http://127.0.0.1:8082", "--model", "m"]
+
+    def test_refusal_names_cap_and_change_path(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                load_bench.parse_args(self.BASE + [
+                    "--requests-per-level",
+                    str(load_bench.MAX_REQUESTS_PER_LEVEL + 1)])
+        self.assertEqual(cm.exception.code, 2)
+        out = stderr.getvalue()
+        self.assertIn(str(load_bench.MAX_REQUESTS_PER_LEVEL), out)
+        # "How to change it": the refusal names the constant to edit.
+        self.assertIn("MAX_REQUESTS_PER_LEVEL", out)
+
+
+class TestNonOSErrorWriteFailureClassified(unittest.TestCase):
+    """Advisory L9 item 4: the write callers caught only OSError, so a
+    non-OSError (e.g. a serialization TypeError) escaped as a traceback.
+    It must be caught, classified in the message with its exception type,
+    and exit 2 — reported, never silently swallowed. KeyboardInterrupt and
+    SystemExit are never caught (they are not write failures)."""
+
+    def _argv(self, out_dir):
+        return ["--stub", "--profile", "low", "--model", "stub-model",
+                "--out-dir", out_dir]
+
+    def test_non_oserror_from_replace_exits_two_with_classification(self):
+        tmp = tempfile.mkdtemp(prefix="bench_nonos_replace_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def boom(src, dst):
+            raise TypeError("document is not serializable")
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench.os, "replace", side_effect=boom):
+            with contextlib.redirect_stderr(stderr):
+                rc = load_bench.main(self._argv(tmp))
+        self.assertEqual(rc, 2)
+        out = stderr.getvalue()
+        self.assertIn("TypeError", out)
+        self.assertIn("not serializable", out)
+
+    def test_non_oserror_on_not_measured_write_exits_two(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_nonos_notmeasured_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        health = {"healthz_status": 503, "healthz_error": "HTTP 503: down"}
+        argv = ["--endpoint", "http://127.0.0.1:9", "--profile", "low",
+                "--model", "stub-model", "--out-dir", out_dir]
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "probe_health",
+                               return_value=dict(health)):
+            with mock.patch.object(load_bench.json, "dump",
+                                   side_effect=TypeError("not serializable")):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("TypeError", stderr.getvalue())
+
+    def test_keyboard_interrupt_still_propagates(self):
+        # The broadened handler must not swallow control-flow exceptions.
+        tmp = tempfile.mkdtemp(prefix="bench_nonos_ki_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def boom(src, dst):
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(load_bench.os, "replace", side_effect=boom):
+            with self.assertRaises(KeyboardInterrupt):
+                load_bench.main(self._argv(tmp))
+
+
+class TestHealthCloseGuard(unittest.TestCase):
+    """Advisory L9 item 5: the unguarded `finally: e.close()` in
+    probe_health let a close() failure mask the original read error and
+    escape the function entirely. The close must be guarded: the health
+    dict is still returned with the degraded detail."""
+
+    def test_close_failure_does_not_mask_read_failure(self):
+        class _BadFP:
+            def read(self, n=-1):
+                raise OSError("read failed")
+
+            def close(self):
+                raise RuntimeError("close failed")
+
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1/healthz", 503, "Service Unavailable", {},
+            _BadFP())
+        with mock.patch.object(load_bench.urllib.request, "urlopen",
+                               side_effect=err):
+            health = load_bench.probe_health("http://127.0.0.1")
+        self.assertEqual(health["healthz_status"], 503)
+        self.assertIn("503", health["healthz_error"])
+
+
+class TestSummarizeLevelsGuard(unittest.TestCase):
+    """Advisory L9 item 6: summarize_levels indexed lv[...] unguarded; a
+    level missing an aggregate key raised a bare KeyError. It must raise an
+    explicit, named error instead — honest: no fabricated zeros."""
+
+    def test_missing_key_raises_named_error(self):
+        with self.assertRaises(ValueError) as cm:
+            load_bench.summarize_levels([{"completed": 1}])
+        self.assertIn("attempted", str(cm.exception))
+
+    def test_full_levels_still_sum(self):
+        # PRESERVE: fully-shaped levels still aggregate exactly.
+        t = load_bench.summarize_levels([
+            {"completed": 1, "attempted": 2, "deadline_skipped": 0,
+             "deadline_overrun": 0, "transport_errors": 0}])
+        self.assertEqual(t["completed"], 1)
+        self.assertEqual(t["attempted"], 2)
+
+
+class TestAtomicWriteFsync(unittest.TestCase):
+    """Advisory L9 item 7: the atomic write must fsync the temp file before
+    the rename and fsync the directory after it, so a written results
+    document survives a host crash."""
+
+    def test_fsync_called_for_file_and_directory(self):
+        tmp = tempfile.mkdtemp(prefix="bench_fsync_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "results.json")
+        calls = []
+        real_fsync = os.fsync
+
+        def spy(fd):
+            calls.append(fd)
+            return real_fsync(fd)
+
+        with mock.patch.object(load_bench.os, "fsync", side_effect=spy):
+            load_bench.write_results_atomic(path, {"a": 1})
+        self.assertGreaterEqual(len(calls), 2)  # temp file fd + directory fd
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"a": 1})
+
+
+class TestTempFileCleanup(unittest.TestCase):
+    """Advisory L9 item 8: temp files must not leak on normal/exception
+    paths; an exit sweep covers paths that skip the local cleanup. The
+    residual window (SIGKILL / default SIGTERM / power loss, which never
+    run atexit handlers) is documented in the code and bench/README.md."""
+
+    def test_sweep_removes_registered_temp_files(self):
+        tmp = tempfile.mkdtemp(prefix="bench_sweep_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fake = os.path.join(tmp, ".load_bench_tmp_deadbeef.json")
+        with open(fake, "w") as f:
+            f.write("x")
+        load_bench._register_tmp_file(fake)
+        self.assertIn(fake, load_bench._pending_tmp_files)
+        load_bench._sweep_tmp_files()
+        self.assertFalse(os.path.exists(fake))
+        self.assertNotIn(fake, load_bench._pending_tmp_files)
+
+    def test_write_registers_and_deregisters(self):
+        tmp = tempfile.mkdtemp(prefix="bench_reg_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "results.json")
+        seen = {}
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            seen["registered_during_write"] = (
+                src in load_bench._pending_tmp_files)
+            return real_replace(src, dst)
+
+        with mock.patch.object(load_bench.os, "replace",
+                               side_effect=spy_replace):
+            load_bench.write_results_atomic(path, {"a": 1})
+        self.assertTrue(seen["registered_during_write"])
+        self.assertEqual(load_bench._pending_tmp_files, set())
 
 
 if __name__ == "__main__":

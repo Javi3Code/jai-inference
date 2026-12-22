@@ -25,6 +25,7 @@ Usage examples:
 """
 
 import argparse
+import atexit
 import json
 import math
 import os
@@ -312,8 +313,14 @@ def probe_health(endpoint):
             detail = ""
         finally:
             # Release the connection deterministically on the failure path
-            # (finding R3-health-body-unclosed).
-            e.close()
+            # (finding R3-health-body-unclosed). Guarded (advisory L9
+            # item 5): a close() failure must not mask the original read
+            # error or escape probe_health — the health dict is still
+            # returned with the degraded detail.
+            try:
+                e.close()
+            except Exception:
+                pass
         if truncated:
             detail = detail + "..."
         return {"healthz_status": e.code,
@@ -322,18 +329,30 @@ def probe_health(endpoint):
         return {"healthz_status": None, "healthz_error": "%s: %s" % (type(e).__name__, e)}
 
 
+# Aggregate keys every level must carry (advisory L9 item 6: a level
+# missing one raises an explicit named error, never a bare KeyError and
+# never a fabricated zero).
+_SUMMARY_FIELDS = ("completed", "attempted", "deadline_skipped",
+                   "deadline_overrun", "transport_errors")
+
+
 def summarize_levels(levels):
     """Totals derived from the level aggregates. Recomputed from the current
     levels on every write (finding R3-final-doc-unproved) so a document
-    never freezes totals from the empty build-time levels list."""
-    return {
-        "levels": len(levels),
-        "completed": sum(lv["completed"] for lv in levels),
-        "attempted": sum(lv["attempted"] for lv in levels),
-        "deadline_skipped": sum(lv["deadline_skipped"] for lv in levels),
-        "deadline_overrun": sum(lv["deadline_overrun"] for lv in levels),
-        "transport_errors": sum(lv["transport_errors"] for lv in levels),
-    }
+    never freezes totals from the empty build-time levels list. A level
+    missing a required aggregate key raises an explicit ValueError naming
+    the level index and the key (advisory L9 item 6)."""
+    totals = {"levels": len(levels)}
+    for field in _SUMMARY_FIELDS:
+        totals[field] = 0
+    for i, lv in enumerate(levels):
+        for field in _SUMMARY_FIELDS:
+            if field not in lv:
+                raise ValueError(
+                    "level %d is missing required aggregate key %r"
+                    % (i, field))
+            totals[field] += lv[field]
+    return totals
 
 
 def build_result_document(profile, endpoint, model, prompts, max_tokens,
@@ -358,19 +377,70 @@ def build_result_document(profile, endpoint, model, prompts, max_tokens,
     }
 
 
+# In-flight atomic-write temp files, swept at interpreter exit so a path
+# that skips the local cleanup cannot leak them (advisory L9 item 8).
+# Residual window: SIGKILL, default-SIGTERM and power loss never run
+# atexit handlers, so those can still leave a dot-prefixed
+# .load_bench_tmp_*.json in the results directory. Harmless: the file is
+# never a results document and nothing reads it back.
+_pending_tmp_files = set()
+_pending_tmp_lock = threading.Lock()
+_atexit_registered = False
+
+
+def _register_tmp_file(path):
+    """Track an in-flight temp file and ensure the exit sweep is armed."""
+    global _atexit_registered
+    with _pending_tmp_lock:
+        _pending_tmp_files.add(path)
+        if not _atexit_registered:
+            _atexit_registered = True
+            atexit.register(_sweep_tmp_files)
+
+
+def _deregister_tmp_file(path):
+    with _pending_tmp_lock:
+        _pending_tmp_files.discard(path)
+
+
+def _sweep_tmp_files():
+    """Remove any still-registered temp files (interpreter-exit sweep)."""
+    with _pending_tmp_lock:
+        paths = list(_pending_tmp_files)
+        _pending_tmp_files.clear()
+    for p in paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
 def write_results_atomic(path, doc):
     """Write the results document atomically (finding R4-001): serialize the
-    full document, write it to a temp file in the same directory, then
-    os.replace it onto the target. A failed write (e.g. ENOSPC mid-write)
-    preserves the previous on-disk content instead of truncating it."""
+    full document, write it to a temp file in the same directory, fsync the
+    temp file, os.replace it onto the target, then fsync the directory so
+    the rename itself is durable (advisory L9 item 7). A failed write (e.g.
+    ENOSPC mid-write) preserves the previous on-disk content instead of
+    truncating it. The temp file is registered for the exit sweep so it
+    cannot leak on exception paths (advisory L9 item 8)."""
     data = json.dumps(doc, indent=2)
     directory = os.path.dirname(os.path.abspath(path))
     tmp = os.path.join(directory, ".load_bench_tmp_%s.json" % uuid.uuid4().hex[:8])
+    _register_tmp_file(tmp)
     try:
         with open(tmp, "w") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())  # durable temp content before the rename
         os.replace(tmp, path)
+        _deregister_tmp_file(tmp)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)  # durable rename
+        finally:
+            os.close(dir_fd)
     except BaseException:
+        _deregister_tmp_file(tmp)
         try:
             os.unlink(tmp)
         except OSError:
@@ -473,7 +543,10 @@ def parse_args(argv):
     if args.requests_per_level > MAX_REQUESTS_PER_LEVEL:
         p.error("--requests-per-level must be <= %d (got %d): the executor "
                 "queue is bounded to keep a huge value from queueing that "
-                "many tasks before the deadline gate can drop them"
+                "many tasks before the deadline gate can drop them. The cap "
+                "is a hard limit by design (no CLI override): to change it, "
+                "edit MAX_REQUESTS_PER_LEVEL in bench/load_bench.py and "
+                "accept the executor-queue risk"
                 % (MAX_REQUESTS_PER_LEVEL, args.requests_per_level))
     if args.max_tokens < 1:
         p.error("--max-tokens must be >= 1")
@@ -532,6 +605,11 @@ def main(argv=None):
               % (out_dir, e), file=sys.stderr)
         return EXIT_SETUP_ERROR
 
+    # Host facts are sampled once per run, at run start (advisory L9
+    # item 1): the run is one measurement event against one host state;
+    # re-sampling per profile mixed host states inside a single run.
+    host_facts = collect_host_facts()
+
     if args.stub:
         server = start_stub()
         endpoint = "http://127.0.0.1:%d" % server.server_port
@@ -550,7 +628,7 @@ def main(argv=None):
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
                 auth_source=args.auth_source, health=health, levels=[],
-                host=collect_host_facts(),
+                host=host_facts,
                 provenance=("stub-self-test" if args.stub
                             else "live-endpoint"))
             doc["measured"] = False
@@ -566,6 +644,15 @@ def main(argv=None):
             except OSError as e:
                 print("ERROR: cannot write not-measured record %s: %s"
                       % (path, e), file=sys.stderr)
+                return EXIT_SETUP_ERROR
+            except Exception as e:
+                # Non-OSError (e.g. a serialization bug): a harness error,
+                # not a disk failure. Classified and reported, never
+                # silently swallowed (advisory L9 item 4); control-flow
+                # exceptions (KeyboardInterrupt/SystemExit) still propagate.
+                print("ERROR: internal error writing not-measured record "
+                      "%s (%s: %s)" % (path, type(e).__name__, e),
+                      file=sys.stderr)
                 return EXIT_SETUP_ERROR
             print("NOT MEASURED: %s — %s (recorded in %s)"
                   % (endpoint, doc["reason"], path), file=sys.stderr)
@@ -586,7 +673,7 @@ def main(argv=None):
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
                 auth_source=args.auth_source, health=health, levels=[],
-                host=collect_host_facts(),
+                host=host_facts,
                 provenance=("stub-self-test" if args.stub
                             else "live-endpoint"))
             path = os.path.join(
@@ -609,6 +696,15 @@ def main(argv=None):
                 except OSError as e:
                     print("ERROR: cannot write results file %s: %s"
                           % (path, e), file=sys.stderr)
+                    write_failed = True
+                    break
+                except Exception as e:
+                    # Non-OSError (e.g. a serialization bug): classified and
+                    # reported, never silently swallowed (advisory L9 item
+                    # 4). The run stops exactly like a disk failure.
+                    print("ERROR: internal error writing results file %s "
+                          "(%s: %s) — harness error, not a disk failure"
+                          % (path, type(e).__name__, e), file=sys.stderr)
                     write_failed = True
                     break
             if write_failed:

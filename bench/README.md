@@ -38,7 +38,11 @@ against the real providers.
    an unbounded value would queue that many callables and futures before the
    deadline gate can drop them. 1000 is 100× the default and far beyond what
    the 60 s budget can complete at any realistic LLM latency, so the cap
-   cannot cut off a measurable run.
+   cannot cut off a measurable run. The cap is a hard limit by design —
+   there is no CLI override (an override would silently reintroduce the
+   unbounded executor queue the cap exists to prevent). The refusal message
+   states the cap value and how to change it: edit `MAX_REQUESTS_PER_LEVEL`
+   in `load_bench.py` and accept the executor-queue risk.
 3. **No retries:** the harness measures what the target answers, exactly as
    the target answers it.
 4. **No credential handling beyond passthrough:** the only auth it can send
@@ -53,7 +57,7 @@ against the real providers.
 | Code | Meaning |
 | --- | --- |
 | 0 | Measured run completed with at least one completed request, and every results file written. |
-| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Each level's aggregate is written atomically as it completes (serialize the full document → temp file in the same directory → rename), so a failed write preserves the previous on-disk content and a later write failure does not lose the levels already recorded. On a write failure the run stops immediately: no success-shaped summary is printed for a file that was not written, and the remaining profiles are not run. |
+| 2 | Argument error (argparse), or output setup/write failure — an unwritable `--out-dir`, or a results file that could not be written. Each level's aggregate is written atomically as it completes (serialize the full document → temp file in the same directory → fsync → rename → fsync the directory), so a failed write preserves the previous on-disk content and a later write failure does not lose the levels already recorded. On a write failure the run stops immediately: no success-shaped summary is printed for a file that was not written, and the remaining profiles are not run. A write failure that is not an `OSError` (e.g. a serialization bug) is classified in the error message with its exception type and stops the run the same way — reported, never silently swallowed; control-flow exceptions (`KeyboardInterrupt`, `SystemExit`) are never caught. |
 | 3 | Endpoint not measured: `GET /healthz` did not answer 200. A `not-measured` file is recorded (with the health status and a truncated body snippet) and nothing is started. |
 | 4 | Measured run completed but every request failed: zero completed requests across all profiles (all 5xx, all timeouts, or every request deadline-skipped). Automation can distinguish a total-failure run from a clean one. |
 
@@ -93,12 +97,18 @@ schemes stripped, `:` and `/` replaced by `_`. The unique suffix (8 hex
 chars) makes every filename unique per run, so two runs of the same profile
 and endpoint inside one second never overwrite each other; the `not-measured`
 file carries the same suffix. Each level's aggregate is written into the file
-atomically as it completes (serialize → temp file → rename), so a write
+atomically as it completes (serialize → temp file → fsync → rename → fsync
+the directory, so the document survives a host crash), so a write
 failure partway through a profile keeps the levels already recorded, and the
 run stops at the first write failure instead of printing a success-shaped
-summary for an unwritten file. A `not-measured` file is written when the
-endpoint's `/healthz` does not answer 200; it records the health status and
-a truncated body snippet (see Exit statuses).
+summary for an unwritten file. Temp files are tracked and swept at
+interpreter exit, so they do not leak on normal or exception paths; the
+residual window is uncatchable termination (SIGKILL, default SIGTERM, power
+loss), which never runs the exit sweep and can still leave a dot-prefixed
+`.load_bench_tmp_*.json` in the results directory — harmless: it is never a
+results document and nothing reads it back. A `not-measured` file is written
+when the endpoint's `/healthz` does not answer 200; it records the health
+status and a truncated body snippet (see Exit statuses).
 
 Verify no new listener appeared (the harness must never create one):
 
@@ -112,6 +122,10 @@ lsof -nP -iTCP -sTCP:LISTEN | grep omlx
 python3 -m unittest discover -s bench -p 'test_*.py'   # deterministic unit tests
 python3 bench/load_bench.py --stub --profile low --model stub-model
 ```
+
+Without `--out-dir` a `--stub` run writes its artifact into `bench/results/`
+like any other run; pass `--out-dir <tmp>` to keep self-test artifacts out of
+the tracked results directory.
 
 `--stub` runs the full pipeline against an in-process stub server; its
 numbers measure the harness, not a provider. Every document a `--stub` run
@@ -129,9 +143,11 @@ Each JSON file carries: `generated_at`, `profile`, `endpoint`, `provenance`
 (`live-endpoint` | `stub-self-test`), `health`,
 `model`, `prompts`, `max_tokens`, `timeout_s`, `requests_per_level`, `auth`
 (source only), `host` (`memsize_bytes`, `free_estimate_bytes` from
-`vm_stat`, `git_sha`, python version — recorded per field: a probe that fails
-leaves that field `null` and keeps the rest usable; no host-facts probe or
-`vm_stat` variant can abort the run), `totals` (level count and summed
+`vm_stat`, `git_sha`, python version — sampled once per run at run start,
+since the run is one measurement event against one host state; recorded per
+field: a probe that fails leaves that field `null` and keeps the rest usable;
+no host-facts probe or `vm_stat` variant can abort the run), `totals` (level
+count and summed
 `completed`/`attempted`/`deadline_skipped`/`deadline_overrun`/
 `transport_errors`, derived from the levels and recomputed on every write so
 it never lags the recorded levels), and per-level aggregates:
