@@ -56,9 +56,9 @@ fi
 
 # The crate ships the repository root license via license-file (Cargo.toml),
 # so the required license entry is the root LICENSE.md, not a crate-local one.
-# The license path is resolved from the script's own location, so this check
+# The license path is crate-relative (../../LICENSE.md), so this check
 # is independent of the current working directory.
-for required in "$REPO_ROOT/LICENSE.md" README.md .gitignore; do
+for required in ../../LICENSE.md README.md .gitignore; do
     if [ -f "$required" ]; then
         ok "$required present"
     else
