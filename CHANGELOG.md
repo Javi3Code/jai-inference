@@ -8,7 +8,34 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
 | [Unreleased](#unreleased---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [Unreleased] - 2026-12-22
+
+The December minor: two new components — the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers — plus the hardening passes that followed them and the omlx test port allocator.
+
+### Added
+
+- **jev-audio provider** — a provisional one-shot audio-decision wrapper (`providers/jev-audio/`): audio in, typed decision out (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` and a per-run JSON receipt; never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only.
+- **bench: reproducible load harness** — `bench/load_bench.py`, stdlib only: drives the real provider endpoints with named profiles (low / mid / high), reports p50/p95/p99 and throughput, and writes JSON results with host facts and a provenance field under hard caps (concurrency ≤ 8, 60 s deadline per profile, ≤ 1000 requests per level); never starts a server, never retries, never records a credential value.
+
+### Changed
+
+- **jev-audio hygiene** — shared tokenizers pin check, public doctor helpers, a broader receipt guard, and `--timeout` validated finite.
+
+### Fixed
+
+- **jev-audio: bounded runtime** — `--timeout` bounds the runtime child (a hung runtime is killed and the wrapper exits 4); receipt writes are guarded so stdout never loses the decision, and malformed runtime output is recorded in the receipt.
+- **jev-audio: strict validation** — finite score values, a minimum of 2 score levels, and a platform-aware `ru_maxrss` divisor.
+- **bench: failure semantics** — exit 4 on total failure, healthz error detail in the not-measured record, no header echo, guarded writes, and a 1000-request cap per level.
+- **bench: provenance and attribution** — a provenance field on every results document, unique result filenames, per-field host facts, `deadline_overrun` attribution, a stub `fail_after` hook, and always-run CLI contract tests.
+- **bench: hardening** — guarded host facts, atomic incremental writes with stop-on-write-failure, provenance on both write paths, a byte-bound truncation marker, totals recomputation, and an https-safe endpoint slug.
+
+### Tests
+
+- **omlx proxy test ports** — allocated via an atomic counter instead of the racy `free_port()` probe.
+- **bench CLI contract** — the CLI contract tests run on every suite run.
 
 ## [Unreleased] - 2026-12-20
 
