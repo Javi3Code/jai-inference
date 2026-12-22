@@ -161,5 +161,7 @@ because the deadline had passed), `deadline_overrun` (requests that were in
 flight at the deadline and completed after it — attributed to the harness
 budget, excluded from the measurement aggregates), `transport_errors`,
 `status_counts` (exact HTTP statuses), `latency_ms` p50/p95/p99 (nearest
-rank, over all answered and transport-failed requests), `throughput_rps`,
-`retry_after_seen`, `error_samples`.
+rank, over all answered and transport-failed requests), `response_rps`
+(all answered responses per second, including 429/5xx — the rate of
+responses, not of useful work), `successful_rps` (2xx responses only per
+second), `retry_after_seen`, `error_samples`.

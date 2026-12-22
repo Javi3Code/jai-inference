@@ -137,7 +137,9 @@ class TestRunAgainstStub(unittest.TestCase):
         self.assertIn("p50", res["latency_ms"])
         self.assertIn("p95", res["latency_ms"])
         self.assertIn("p99", res["latency_ms"])
-        self.assertGreater(res["throughput_rps"], 0.0)
+        self.assertGreater(res["response_rps"], 0.0)
+        # Clean run: every answered response is 2xx, the rates match.
+        self.assertEqual(res["successful_rps"], res["response_rps"])
         # A clean run attributes nothing to the harness deadline budget.
         self.assertEqual(res["deadline_overrun"], 0)
 
@@ -360,8 +362,8 @@ class TestOutputDirGuarded(unittest.TestCase):
                    "completed": 2, "deadline_skipped": 0,
                    "deadline_overrun": 0, "transport_errors": 0,
                    "status_counts": {"200": 2}, "latency_ms": None,
-                   "throughput_rps": 2.0, "retry_after_seen": [],
-                   "error_samples": []}
+                   "response_rps": 2.0, "successful_rps": 2.0,
+                   "retry_after_seen": [], "error_samples": []}
         level_b = dict(level_a, concurrency=2, completed=1)
         levels = [level_a, level_b]
 
@@ -623,8 +625,8 @@ class TestRenderTable(unittest.TestCase):
                  "completed": 1, "deadline_skipped": 0,
                  "deadline_overrun": 0, "transport_errors": 1,
                  "status_counts": {}, "latency_ms": latency,
-                 "throughput_rps": 1.0, "retry_after_seen": [],
-                 "error_samples": []}
+                 "response_rps": 1.0, "successful_rps": 1.0,
+                 "retry_after_seen": [], "error_samples": []}
         return {"profile": "low", "endpoint": "http://x", "model": "m",
                 "levels": [level]}
 
@@ -794,8 +796,8 @@ class TestAtomicResultsWrite(unittest.TestCase):
                    "completed": 2, "deadline_skipped": 0,
                    "deadline_overrun": 0, "transport_errors": 0,
                    "status_counts": {"200": 2}, "latency_ms": None,
-                   "throughput_rps": 2.0, "retry_after_seen": [],
-                   "error_samples": []}
+                   "response_rps": 2.0, "successful_rps": 2.0,
+                   "retry_after_seen": [], "error_samples": []}
         level_b = dict(level_a, concurrency=2)
         levels = [level_a, level_b]
 
@@ -846,8 +848,8 @@ class TestWriteFailureStopsRun(unittest.TestCase):
                     "completed": 2, "deadline_skipped": 0,
                     "deadline_overrun": 0, "transport_errors": 0,
                     "status_counts": {"200": 2}, "latency_ms": None,
-                    "throughput_rps": 2.0, "retry_after_seen": [],
-                    "error_samples": []}
+                    "response_rps": 2.0, "successful_rps": 2.0,
+                    "retry_after_seen": [], "error_samples": []}
 
         real_open = builtins.open
 
@@ -1324,6 +1326,87 @@ class TestTempFileCleanup(unittest.TestCase):
             load_bench.write_results_atomic(path, {"a": 1})
         self.assertTrue(seen["registered_during_write"])
         self.assertEqual(load_bench._pending_tmp_files, set())
+
+
+class TestRateMetricsSplit(unittest.TestCase):
+    """External review 0.2.0 S3: the old `throughput_rps` counted every
+    answered HTTP response including 429/5xx, so the name overstated
+    useful work. The level aggregate must split the rate into
+    `response_rps` (all answered responses) and `successful_rps` (2xx
+    only); `completed` stays the total-response count; the ambiguous
+    `throughput_rps` name must be gone from the aggregate and the table."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.url = "http://127.0.0.1:%d/v1/chat/completions" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        _StubHandler.delay_s = 0.01
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _run_mixed(self):
+        # Deterministic mixed-status level: 2x 200, 1x 429, 1x 500.
+        scripted = [
+            {"status": 200, "latency_ms": 10.0, "retry_after": None},
+            {"status": 429, "latency_ms": 12.0, "retry_after": "1"},
+            {"status": 500, "latency_ms": 11.0, "retry_after": None},
+            {"status": 200, "latency_ms": 9.0, "retry_after": None},
+        ]
+        with mock.patch.object(load_bench, "one_request",
+                               side_effect=[dict(r) for r in scripted]):
+            return load_bench.run_level(
+                "http://stub.invalid/v1/chat/completions",
+                [load_bench.build_payload("m", "p", 8)], {}, 1, 4,
+                deadline=time.monotonic() + 30)
+
+    def test_mixed_statuses_split_response_and_successful_rps(self):
+        res = self._run_mixed()
+        # completed stays the total-response count (preserved semantics).
+        self.assertEqual(res["completed"], 4)
+        self.assertEqual(res["status_counts"],
+                         {"200": 2, "429": 1, "500": 1})
+        self.assertNotIn("throughput_rps", res)
+        self.assertIn("response_rps", res)
+        self.assertIn("successful_rps", res)
+        self.assertGreater(res["response_rps"], 0.0)
+        # 2 of 4 answered responses are 2xx: the successful rate is half
+        # the response rate (relative tolerance: wall_s is rounded in the
+        # aggregate, so an exact recomputation can drift).
+        self.assertAlmostEqual(res["successful_rps"],
+                               res["response_rps"] / 2.0,
+                               delta=max(0.02, res["response_rps"] * 0.01))
+
+    def test_all_2xx_successful_rps_equals_response_rps(self):
+        # Real stub, clean run: every answered response is 2xx, so the
+        # two rates coincide and both stay positive.
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_level(self.url, payload, {}, 1, 3,
+                                   deadline=time.monotonic() + 30)
+        self.assertEqual(res["status_counts"], {"200": 3})
+        self.assertEqual(res["completed"], 3)
+        self.assertGreater(res["response_rps"], 0.0)
+        self.assertEqual(res["successful_rps"], res["response_rps"])
+
+    def test_render_table_shows_both_rate_columns(self):
+        level = {"concurrency": 1, "wall_s": 1.0, "attempted": 2,
+                 "completed": 2, "deadline_skipped": 0,
+                 "deadline_overrun": 0, "transport_errors": 0,
+                 "status_counts": {"200": 1, "429": 1},
+                 "latency_ms": None,
+                 "response_rps": 2.0, "successful_rps": 1.0,
+                 "retry_after_seen": [], "error_samples": []}
+        out = load_bench.render_table(
+            {"profile": "low", "endpoint": "http://x", "model": "m",
+             "levels": [level]})
+        self.assertIn("response_rps", out)
+        self.assertIn("successful_rps", out)
+        self.assertNotIn("throughput_rps", out)
 
 
 if __name__ == "__main__":

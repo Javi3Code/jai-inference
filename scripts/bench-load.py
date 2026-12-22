@@ -186,7 +186,12 @@ def run_level(url, concurrency, requests, payload, headers, timeout):
             "p95": round(percentile(latencies, 0.95), 1),
             "p99": round(percentile(latencies, 0.99), 1),
         },
-        "throughput_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        # External review 0.2.0 S3: `completed`/the response rate count every
+        # answered response, including 429/5xx — honest about what was
+        # measured, but not about useful work. Split the rate: successful_rps
+        # counts only 2xx answers.
+        "response_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        "successful_rps": round(status_counts["2xx"] / wall_s, 2) if wall_s > 0 else 0.0,
         "retry_after_seen": retry_after,
     }
 
@@ -248,16 +253,16 @@ def render_markdown(meta, levels):
     lines += [
         "",
         "| concurrency | wall_s | completed | 2xx | 429 | 5xx | other | err "
-        "| p50_ms | p95_ms | p99_ms | req_per_s | Retry-After |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| p50_ms | p95_ms | p99_ms | response_rps | successful_rps | Retry-After |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for lv in levels:
-        lines.append("| %d | %g | %d | %d | %d | %d | %d | %d | %g | %g | %g | %g | %s |" % (
+        lines.append("| %d | %g | %d | %d | %d | %d | %d | %d | %g | %g | %g | %g | %g | %s |" % (
             lv["concurrency"], lv["wall_s"], lv["completed"],
             lv["status_counts"]["2xx"], lv["status_counts"]["429"],
             lv["status_counts"]["5xx"], lv["status_counts"]["other"], lv["errors"],
             lv["latency_ms"]["p50"], lv["latency_ms"]["p95"], lv["latency_ms"]["p99"],
-            lv["throughput_rps"],
+            lv["response_rps"], lv["successful_rps"],
             ", ".join(lv["retry_after_seen"]) if lv["retry_after_seen"] else "-"))
     return "\n".join(lines)
 

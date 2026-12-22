@@ -265,6 +265,11 @@ def run_level(url, payloads, headers, concurrency, requests, deadline,
     transport_errors = sum(1 for r in results if r["status"] is None)
     latencies = sorted(r["latency_ms"] for r in results)
     completed = len(statuses)
+    # External review 0.2.0 S3: `completed`/the response rate count every
+    # answered response, including 429/5xx — honest about what was
+    # measured, but not about useful work. Split the rate: successful_rps
+    # counts only 2xx answers.
+    successful = sum(1 for s in statuses if 200 <= s < 300)
     return {
         "concurrency": concurrency,
         "wall_s": round(wall_s, 3),
@@ -279,7 +284,8 @@ def run_level(url, payloads, headers, concurrency, requests, deadline,
             "p95": round(percentile(latencies, 0.95), 1),
             "p99": round(percentile(latencies, 0.99), 1),
         } if latencies else None),
-        "throughput_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        "response_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        "successful_rps": round(successful / wall_s, 2) if wall_s > 0 else 0.0,
         "retry_after_seen": sorted({r["retry_after"] for r in results
                                     if r["retry_after"]}),
         "error_samples": [r["error"] for r in results
@@ -592,18 +598,19 @@ def render_table(doc):
             doc["profile"], doc["endpoint"], doc["model"]),
         "",
         "| level | wall_s | completed | statuses | p50_ms | p95_ms | "
-        "p99_ms | rps | skipped | transport_err |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "p99_ms | response_rps | successful_rps | skipped | transport_err |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for lv in doc["levels"]:
         lat = lv["latency_ms"] or {}
-        lines.append("| %d | %g | %d/%d | %s | %s | %s | %s | %g | %d | %d |" % (
-            lv["concurrency"], lv["wall_s"], lv["completed"],
-            lv["attempted"],
-            json.dumps(lv["status_counts"]),
-            lat.get("p50", "-"), lat.get("p95", "-"), lat.get("p99", "-"),
-            lv["throughput_rps"], lv["deadline_skipped"],
-            lv["transport_errors"]))
+        lines.append(
+            "| %d | %g | %d/%d | %s | %s | %s | %s | %g | %g | %d | %d |" % (
+                lv["concurrency"], lv["wall_s"], lv["completed"],
+                lv["attempted"],
+                json.dumps(lv["status_counts"]),
+                lat.get("p50", "-"), lat.get("p95", "-"), lat.get("p99", "-"),
+                lv["response_rps"], lv["successful_rps"],
+                lv["deadline_skipped"], lv["transport_errors"]))
     return "\n".join(lines)
 
 
