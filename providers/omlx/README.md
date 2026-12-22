@@ -202,9 +202,11 @@ both counters are visible on `/stats` under `request_log`.
   (default off) turns on the adaptive overload controller — see
   [Adaptive overload control](#adaptive-overload-control).
 - **Upstream retry/backoff** (ODD omlx-retry-backoff, S1/S3/S4; idempotency
-  gate ODD jai-inference-audit-2026-12-20 T3, S3): retries are gated on
-  idempotency — a retryable upstream failure is retried **only when the
-  inbound request carries a syntactically valid `Idempotency-Key` header**:
+  gate ODD jai-inference-audit-2026-12-20 T3, S3): **off by default** (S1,
+  review-external-0.2.0) — enable with `serve.retry.enabled: true`. When
+  enabled, retries are gated on idempotency — a retryable upstream failure
+  is retried **only when the inbound request carries a syntactically valid
+  `Idempotency-Key` header**:
   present, non-empty, at most 255 bytes, every byte visible ASCII
   (`0x21..0x7E` — no CR/LF, no control characters, no space). The header
   travels upstream unchanged (the proxy forwards the caller's own headers and
@@ -222,7 +224,8 @@ both counters are visible on `/stats` under `request_log`.
   wait is a capped exponential backoff with full jitter (base 250 ms, max 2 s);
   an upstream `Retry-After` in whole seconds is honored, capped at 30 s.
   `max_retries` defaults to 2 (`0` disables the retry path) and `enabled`
-  defaults to true — configured under `serve.retry`. A retry happens only
+  defaults to **false** — retries are opt-in, configured under
+  `serve.retry`. A retry happens only
   **before** the first upstream byte is forwarded; a stream already started is
   never un-sent. The admission lease is released during the backoff wait and
   re-acquired before the next attempt — if re-acquisition fails under the gates

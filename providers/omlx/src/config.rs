@@ -82,7 +82,10 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// omlx-retry-backoff): the defaults mirror nan's relay policy
 /// (`providers/nan/internal/relay/relay.go:109-163`) — two additional
 /// attempts, an upstream `Retry-After` honoured up to 30 s, and a capped
-/// exponential backoff from 250 ms to 2 s. Overridable via `serve.retry`.
+/// exponential backoff from 250 ms to 2 s. The path is OFF by default
+/// (S1, review-external-0.2.0): `serve.retry.enabled: true` opens it, and
+/// a caller `Idempotency-Key` still gates every retry. Overridable via
+/// `serve.retry`.
 pub const DEFAULT_RETRY_MAX_RETRIES: u64 = 2;
 /// How long an upstream `Retry-After` may delay a retry.
 pub const DEFAULT_RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
@@ -859,13 +862,15 @@ impl Default for ServeConfig {
 /// the proxy's own header deadline which stays single-attempt. The retry
 /// path opens only for a request that carries a syntactically valid
 /// `Idempotency-Key` header (ODD jai-inference-audit-2026-12-20 S3): a
-/// missing or invalid key means a single attempt. Configured under
-/// `serve.retry` (config file or `OMLX_SERVE_JSON`); the defaults mirror
-/// nan's relay policy exactly.
+/// missing or invalid key means a single attempt. The path is OFF by
+/// default (S1, review-external-0.2.0) — `serve.retry.enabled: true`
+/// opens it. Configured under `serve.retry` (config file or
+/// `OMLX_SERVE_JSON`); the remaining defaults mirror nan's relay policy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServeRetryConfig {
-    /// Opt-in switch: `false` keeps the historical single-attempt
-    /// behaviour byte-identically. Default `true`.
+    /// Opt-in switch: `false` (the default, S1 review-external-0.2.0)
+    /// keeps the historical single-attempt behaviour byte-identically.
+    /// Default `false`.
     pub enabled: bool,
     /// Additional attempts after the first; `0` disables the retry path
     /// explicitly. Default [`DEFAULT_RETRY_MAX_RETRIES`].
@@ -884,7 +889,7 @@ pub struct ServeRetryConfig {
 impl Default for ServeRetryConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_retries: DEFAULT_RETRY_MAX_RETRIES,
             retry_after_cap: DEFAULT_RETRY_AFTER_CAP,
             backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
@@ -2726,13 +2731,16 @@ mod tests {
         );
     }
 
-    /// S3 (ODD omlx-retry-backoff): the retry policy defaults mirror nan's
-    /// relay — enabled, two additional attempts, `Retry-After` capped at
-    /// 30 s, capped exponential backoff 250 ms → 2 s.
+    /// S1 (review-external-0.2.0): the retry path is OFF by default — it
+    /// must be explicitly enabled (`serve.retry.enabled: true`) and a
+    /// caller Idempotency-Key still gates every retry the config opens.
+    /// The remaining defaults still mirror nan's relay: two additional
+    /// attempts, `Retry-After` capped at 30 s, capped exponential backoff
+    /// 250 ms → 2 s.
     #[test]
-    fn the_retry_policy_defaults_mirror_the_nan_relay() {
+    fn the_retry_policy_is_off_by_default() {
         let serve = decide_serve(None, None).unwrap();
-        assert!(serve.retry.enabled, "the retry path is on by default");
+        assert!(!serve.retry.enabled, "the retry path is off by default");
         assert_eq!(serve.retry.max_retries, DEFAULT_RETRY_MAX_RETRIES);
         assert_eq!(serve.retry.retry_after_cap, DEFAULT_RETRY_AFTER_CAP);
         assert_eq!(serve.retry.backoff_base, DEFAULT_RETRY_BACKOFF_BASE);
@@ -2749,7 +2757,7 @@ mod tests {
         assert_eq!(serve.retry.max_retries, 5);
         assert_eq!(serve.retry.backoff_base, Duration::from_millis(100));
         assert!(
-            serve.retry.enabled,
+            !serve.retry.enabled,
             "the untouched keys keep their defaults"
         );
         // Environment wins per field; the nested `serve` shape works too.

@@ -2345,6 +2345,10 @@ fn serve_routes_end_to_end() {
 // Every S6 observable is pinned here: the retry triggers and exclusions,
 // the no-retry-after-first-byte rule, Retry-After honoured and capped, the
 // lease release/re-acquire, the disconnect abort, and the /stats counters.
+//
+// The retry path is OFF by default (S1, review-external-0.2.0): every test
+// that pins the mechanism carries the explicit opt-in below.
+const RETRY_ENABLED_ENV: &str = r#"{"retry": {"enabled": true}}"#;
 
 /// What the retry stub did with one request the proxy forwarded.
 #[derive(Debug, Clone, PartialEq)]
@@ -2627,6 +2631,55 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
     home
 }
 
+/// S1 (review-external-0.2.0): the retry path is OFF by default. With the
+/// default config a retryable 5XX stays a single attempt even when the
+/// request carries a valid Idempotency-Key: the client gets the raw
+/// upstream response, the stub saw exactly one request, and no retry
+/// counter moved. Retries require `serve.retry.enabled: true`.
+#[test]
+fn serve_keeps_the_retry_path_off_by_default() {
+    let (stub_port, events) = start_retry_stub();
+    let home = temp_home("retry-default-off");
+    let mut proxy = start_proxy(stub_port, &home);
+    let proxy_port = proxy.port();
+    let _proxy_stderr = proxy.stderr().clone();
+
+    let (status, _headers, resp, _elapsed) = post_chat_timed_with_headers(
+        proxy_port,
+        &chat_body("always-502"),
+        &[("Idempotency-Key", TEST_IDEMPOTENCY_KEY)],
+    );
+    assert_eq!(
+        status, 502,
+        "the default config keeps the single attempt: {resp}"
+    );
+    assert!(
+        resp.contains("stub 502"),
+        "the raw upstream body rides through: {resp}"
+    );
+
+    let mut attempts = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        assert_eq!(event.model, "always-502");
+        attempts += 1;
+    }
+    assert_eq!(attempts, 1, "no retry decision fired: one attempt");
+    assert_eq!(
+        stats_counter(proxy_port, "upstream_retries"),
+        serde_json::json!(0),
+        "the retry path never opened"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "retry_exhausted"),
+        serde_json::json!(0),
+        "nothing was exhausted: the budget was never opened"
+    );
+
+    // Teardown: the test owns the child and its own temp directory.
+    proxy.reap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// S3/S6: a retryable 5XX (502, 503, 504) is retried before the first
 /// upstream byte is forwarded — the client gets the next attempt's answer,
 /// the stub saw the failed attempt and the retry, and `/stats` carries the
@@ -2636,7 +2689,11 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-5xx");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -2736,7 +2793,11 @@ fn serve_retries_retryable_5xx_and_never_retries_501_or_505() {
 fn serve_retries_a_transport_failure() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-transport");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -2787,7 +2848,11 @@ fn serve_retries_a_transport_failure() {
 fn serve_never_retries_after_the_first_upstream_byte() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-after-first-byte");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -2834,7 +2899,11 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
     // Phase 1: honoured.
     let (stub_port, _events) = start_retry_stub();
     let home = temp_home("retry-after-honoured");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
     let (status, _headers, resp, elapsed) = post_chat_timed_with_headers(
@@ -2858,7 +2927,7 @@ fn serve_honours_and_caps_the_upstream_retry_after() {
         &home,
         &[(
             "OMLX_SERVE_JSON",
-            r#"{"retry": {"retry_after_cap_secs": 1}}"#.to_string(),
+            r#"{"retry": {"enabled": true, "retry_after_cap_secs": 1}}"#.to_string(),
         )],
     );
     let proxy_port = proxy.port();
@@ -2894,10 +2963,10 @@ fn serve_releases_the_lease_during_the_backoff_wait() {
     let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
-        &[(
-            "OMLX_LIMITS_JSON",
-            r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
-        )],
+        &[
+            ("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string()),
+            ("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string()),
+        ],
     );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
@@ -2955,10 +3024,10 @@ fn serve_answers_a_classified_error_when_the_retry_cannot_reacquire() {
     let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
-        &[(
-            "OMLX_LIMITS_JSON",
-            r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string(),
-        )],
+        &[
+            ("OMLX_LIMITS_JSON", r#"{"max_concurrent": 1, "max_waiters": 0}"#.to_string()),
+            ("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string()),
+        ],
     );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
@@ -3076,7 +3145,10 @@ fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
     let mut proxy = start_proxy_with_env(
         stub_port,
         &home,
-        &[("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#.to_string())],
+        &[
+            ("OMLX_LIMITS_JSON", r#"{"max_concurrent": 4}"#.to_string()),
+            ("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string()),
+        ],
     );
     let proxy_port = proxy.port();
     let proxy_stderr = proxy.stderr().clone();
@@ -3148,7 +3220,11 @@ fn serve_aborts_the_retry_when_the_client_disconnects_during_the_backoff() {
 fn serve_answers_the_last_upstream_response_when_the_retry_budget_is_spent() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-budget-spent");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -3209,7 +3285,11 @@ const TEST_IDEMPOTENCY_KEY: &str = "test-idempotency-key-001";
 fn serve_stays_single_attempt_without_an_idempotency_key() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-gate-no-key");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -3258,7 +3338,11 @@ fn serve_stays_single_attempt_without_an_idempotency_key() {
 fn serve_retries_with_a_valid_idempotency_key() {
     let (stub_port, events) = start_retry_stub();
     let home = temp_home("retry-gate-valid-key");
-    let mut proxy = start_proxy(stub_port, &home);
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+    );
     let proxy_port = proxy.port();
     let _proxy_stderr = proxy.stderr().clone();
 
@@ -3347,7 +3431,11 @@ fn serve_stays_single_attempt_with_an_invalid_idempotency_key() {
     ] {
         let (stub_port, events) = start_retry_stub();
         let home = temp_home(&format!("retry-gate-invalid-{tag}"));
-        let mut proxy = start_proxy(stub_port, &home);
+        let mut proxy = start_proxy_with_env(
+            stub_port,
+            &home,
+            &[("OMLX_SERVE_JSON", RETRY_ENABLED_ENV.to_string())],
+        );
         let proxy_port = proxy.port();
         let _proxy_stderr = proxy.stderr().clone();
 
