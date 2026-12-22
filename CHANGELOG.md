@@ -8,8 +8,28 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [0.2.1](#021---2026-12-22) | 2026-12-22 | The post-0.2.0 consolidation: safe defaults (omlx retries off unless opted in), honest bench rate metrics, and package licensing aligned with the root MITNC-1.0 declaration. |
 | [0.2.0](#020---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [0.2.1] - 2026-12-22
+
+The consolidation pass after the external 0.2.0 review: the risky default became a safe one, the load harness stopped overstating its throughput, and every package now declares the license the repository actually ships.
+
+> **Highlight** — omlx serve retries are off by default: a retry can re-execute a generation the provider may already have run, so re-enabling it is now an explicit opt-in gated on a valid Idempotency-Key.
+
+### Changed
+
+- **omlx: retries off by default** — `serve.retry.enabled` now defaults to false; the retry mechanism is unchanged (still gated on a syntactically valid Idempotency-Key and only before the first upstream byte), and an end-to-end test pins the off-by-default path.
+- **bench: honest rate metrics** — the ambiguous `throughput_rps` (which counted 429 and 5xx answers as work) is split into `response_rps` (all HTTP responses per second) and `successful_rps` (2xx only) in both `bench/load_bench.py` and the sibling harness `scripts/bench-load.py`; no-retry behavior, provenance, atomic writes and exit codes are unchanged.
+- **license: manifests aligned with MITNC-1.0** — rate-limiter-adapter, loop-guard and omlx-client now declare `license-file` pointing at the root LICENSE.md instead of a plain MIT that misdeclared the NO CLAUDE restriction; the stale plain-MIT `providers/omlx/LICENSE` is removed and the README states per-component licensing.
+- **jev-audio: sibling boundary documented** — the wrapper is declared a non-core sibling backend: the gateway core never depends on it, local installations activate it through configuration only, and its weights stay CC BY-NC-SA 4.0 (personal / non-commercial use).
+
+### Fixed
+
+- **publish-check: license path contract** — the required-license check states its crate-relative contract explicitly (resolved after the script changes into the crate directory, so it is independent of the caller's working directory) while keeping its observable output unchanged; verified from three working directories.
+
+---
 
 ## [0.2.0] - 2026-12-22
 
