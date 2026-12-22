@@ -8,11 +8,33 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
 | [0.2.2](#022---2026-12-22) | 2026-12-22 | The post-0.2.1 documentation pass: the product identity is stated as a unified control-and-protection layer for local inference (ADR 0004), and the omlx serve config table is corrected to the shipped retry default. |
 | [0.2.1](#021---2026-12-22) | 2026-12-22 | The post-0.2.0 consolidation: safe defaults (omlx retries off unless opted in), honest bench rate metrics, and package licensing aligned with the root MITNC-1.0 declaration. |
 | [0.2.0](#020---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [0.3.0] - 2026-12-22
+
+The jev-audio infrastructure release: admission, observability and a shared run-record envelope for the first non-HTTP local execution, plus a runtime-profile layer that makes the wrapper runtime-agnostic without touching the core.
+
+> **Highlight** — jev-audio became the first non-HTTP local execution under JAI's shared admission discipline: a durable concurrency cap that refuses before the runtime is contacted, observable through doctor/capabilities, with a runtime-profile layer (--profile / JEV_AUDIO_PROFILE) that lets new runtimes join without modifying the core.
+
+### Added
+
+- **local admission cap** — a durable lease state outside the repo with a conservative default cap (1, `--max-concurrent` / `JEV_AUDIO_MAX_CONCURRENT`), refusal before the runtime is contacted (exit 5 with an `admission` receipt field), and lazy stale-lease reclaim by pid/TTL.
+- **admission observability** — `doctor` and `capabilities` carry an additive `admission: {cap, active, refused_total}` block with a durable refusal counter.
+- **shared run-record envelope** — receipts carry `provider_kind: "one-shot-cli"` and the engine-scoped `model_identity` (`jev-audio+<repo>@<sha>`, never the bare model id) on success and refusal receipts, per the ADR 0002 envelope.
+- **runtime profile layer** — `RuntimeProfile` declares runtime/checkpoint identity and format requirements; the core reads the active profile (`--profile` > `JEV_AUDIO_PROFILE` > default); a test-only fixture profile proves new runtimes join without modifying the core.
+
+### Docs
+
+- **boundary stated everywhere** — admission and profiles are resource/operator decisions only: they never select, substitute or rewrite the model (ADR 0003), documented in both READMEs, provider-contract §7 and the jev-audio-master skill.
+
+### Tests
+
+- **suite 75 → 136** — admission (11), envelope (3), observability (11), profile layer (16), profile-driven validation (14) and second-profile proof (7) cases, with default-profile byte-identity pinned.
 
 ## [0.2.3] - 2026-12-22
 
