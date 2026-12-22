@@ -31,6 +31,8 @@ bin/jev-audio decide --schema score \
     --question "Rate the speech quality." \
     --labels "Very poor,Poor,Fair,Good,Excellent" --score-values 1,2,3,4,5 \
     --audio sample.wav
+bin/jev-audio decide --schema noul --question Q --audio sample.wav \
+    --max-concurrent 2 --receipt receipt.json   # raise the local cap
 ```
 
 Input contract: wav, mono, 16 kHz, Int16 PCM. Validation happens locally —
@@ -47,21 +49,64 @@ the wrapper exits **4**, and the receipt records the
 timeout (`timeout.exceeded: true`). Exit statuses: **0** decision on stdout;
 **2** local validation failure (no model load, no receipt); **3** runtime
 exited 0 but its output was not a parseable decision (receipt records the
-failure); **4** runtime timeout (receipt records it); otherwise the runtime's
+failure); **4** runtime timeout (receipt records it); **5** admission
+refused — the local concurrency cap is held, the runtime is never started
+(refusal receipt records it); otherwise the runtime's
 own exit status propagates. The receipt write is non-fatal: any receipt-write
 error (unwritable path, non-serializable receipt, …) warns on stderr and
 stdout still carries the decision JSON.
 
+## Admission (local concurrency cap)
+
+`decide` takes a lease under a conservative local cap before the runtime is
+contacted (ADR 0002 axis-5 discipline for local engines: the ceiling lives
+in the provider module, durable state lives outside the repo, refusal happens
+before the engine is contacted):
+
+- **Cap:** default **1** concurrent `decide` run; override with
+  `--max-concurrent N` or `JEV_AUDIO_MAX_CONCURRENT` (integer ≥ 1; invalid
+  values exit 2).
+- **State:** `admission.json` under the data dir
+  (`~/.local/share/jev-audio-decision/admission.json`), override with
+  `JEV_AUDIO_ADMISSION_STATE`. Holds the held leases (`pid`, `started_at`,
+  `decision_id`) and the durable `refused_total` counter — no credentials,
+  no audio content. Writes are atomic.
+- **Refusal:** when the cap is held, `decide` refuses **before** the runtime
+  is contacted: exit **5**, a refusal receipt
+  (`admission: {refused: true, reason: "concurrency_cap", cap, active}`),
+  and a durable `refused_total` increment.
+- **Stale leases** are reclaimed lazily at acquire time: a lease whose pid
+  is dead (POSIX) or whose age exceeds the TTL (180 s = the 120 s decide
+  bound + 60 s grace) is dropped. A crash never leaks a lease beyond the
+  TTL; the lease is also released in a `finally` path.
+
+**Boundary (ADR 0003):** admission and caps are resource decisions only —
+they never select, substitute or rewrite the model, checkpoint or parameters.
+A refusal is a resource decision with a named kind, never a model decision.
+
+`doctor` and `capabilities` carry an additive read-only
+`admission: {cap, active, refused_total}` block; they never mutate the state
+file.
+
 ## Receipt
 
-`--receipt PATH` writes the per-run JSON receipt: checkpoint sha, runtime
-sha (verified against the venv's `direct_url.json`), input provenance
+`--receipt PATH` writes the per-run JSON receipt. Every receipt carries the
+shared run-record envelope (ADR 0002 axis 3): `provider_kind:
+"one-shot-cli"` and the engine-scoped cross-provider identity
+`model_identity: "jev-audio+<checkpoint repo>@<revision sha>"` (never the
+bare model id), plus an `admission` field on every receipt — a refused run
+carries `{"refused": true, "reason": "concurrency_cap", "cap": N,
+"active": M}`; a run that reached the runtime carries
+`{"refused": false, "cap": N, "decision_id": ...}`. The audio-specific
+fields are the per-kind payload inside that envelope: checkpoint sha,
+runtime sha (verified against the venv's `direct_url.json`), input provenance
 (sha256), schema, decision, exit status, timeout bound/flag, measured latency
 and peak RSS from this wrapper's own run (`peak_memory.ru_maxrss_gib`,
 platform-aware: Linux reports `ru_maxrss` in KB, macOS in bytes), plus the
 standing caveats. Every
 run that reaches the runtime writes a receipt — including failed runs
-(runtime error, malformed output, timeout); only local validation failures
+(runtime error, malformed output, timeout) — and an admission refusal writes
+one too; only local validation failures
 (exit 2) write none. Without `--receipt` the receipt goes to stderr; stdout
 is always the decision JSON on success, and a receipt-write error never loses
 it. Stats do NOT feed OS_monitor in this unit — the receipt is the contract a
@@ -81,10 +126,13 @@ future consumer may read.
 ~/.local/share/jev-audio-decision/venv/bin/python -m unittest discover -s tests
 ```
 
-73 stdlib-unittest cases (the runtime venv provides no pytest). Schema
+99 stdlib-unittest cases (the runtime venv provides no pytest). Schema
 boundary (choice 2–64, score 2–10), non-finite `--score-values` rejection,
 non-finite `--timeout` rejection, receipt contract (including the timeout
-section), doctor/capabilities read-only, exit-status propagation, stub-runtime
+section and the shared envelope / admission fields), local admission cap
+(refusal before the runtime, exit 5, durable `refused_total`, lazy stale
+lease reclaim, cap resolution), doctor/capabilities read-only including the
+additive `admission` block, exit-status propagation, stub-runtime
 tests for the timeout bound (including the process-group kill of a spawned
 descendant), non-fatal receipt write, malformed-output receipt,
 and the public doctor helpers / shared tokenizers pin check (always run), and
@@ -94,7 +142,9 @@ one real one-shot decide per schema against the installed pinned runtime.
 
 - `jev_audio/pins.py` — the pins; a change here is a pin change, re-verify first.
 - `jev_audio/schema.py` — request + wav input validation.
-- `jev_audio/receipt.py` — receipt builder.
+- `jev_audio/admission.py` — the local concurrency cap: durable lease state,
+  refuse-before-contact, lazy stale-lease reclaim, `refused_total`.
+- `jev_audio/receipt.py` — receipt builder (shared envelope + per-kind payload).
 - `jev_audio/doctor.py` — doctor/capabilities (read-only).
 - `jev_audio/cli.py` — the CLI.
 - `bin/jev-audio` — launcher (uses the pinned venv's python; override with
