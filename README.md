@@ -17,11 +17,12 @@ OMLX server, `nan` fronts the nan cluster.
 | [`rate-limiter-adapter/`](rate-limiter-adapter/) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
 | [`providers/omlx/`](providers/omlx/) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
 | [`providers/nan/`](providers/nan/) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider |
+| [`providers/jev-audio/`](providers/jev-audio/) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
 | [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
-| [`scripts/bench-load.py`](scripts/bench-load.py) | reproducible load harness (python3 stdlib only) with an in-process stub baseline; the method, commands and the recorded baseline live in the script's `--help` and in the local `docs/benchmarks.md` record |
+| [`bench/`](bench/) | Reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. `bench/README.md` documents reproduction; [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
 
 ## Defaults and opt-in features
 
