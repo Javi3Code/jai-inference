@@ -320,8 +320,20 @@ class StubRuntimeDecide(unittest.TestCase):
         for p in children:
             out, err = p.communicate(timeout=120)
             codes.append(p.returncode)
+        # Classify child outcomes: WIN (exit 0) / REFUSED (exit 5) /
+        # OTHER. OTHER must be zero — an unexpected exit code is an
+        # infrastructure fault (e.g. a state-write error on a loaded
+        # runner), NOT a cap violation, and must not be misreported as
+        # one.
+        wins = [c for c in codes if c == 0]
+        refused = [c for c in codes if c == 5]
+        other = [c for c in codes if c not in (0, 5)]
         self.assertEqual(
-            sorted(codes), [0] + [5] * 4,
+            other, [],
+            f"child outcome OTHER — an infrastructure fault (not a cap "
+            f"violation), got codes {codes}")
+        self.assertEqual(
+            (len(wins), len(refused)), (1, 4),
             f"expected exactly one run (exit 0) and four refusals "
             f"(exit 5), got {codes}")
         doc = json.loads(state.read_text())

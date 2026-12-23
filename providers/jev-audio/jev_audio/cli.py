@@ -41,7 +41,7 @@ def _child_rss_gib() -> float:
 # Wall-clock bound for the one-shot runtime child (the test harness uses the
 # same 120 s). A hung runtime (model-load deadlock, stalled child) must never
 # block the wrapper forever: the one-shot contract is start, decide, exit.
-# odd T1 / S1: the bound is declared by the runtime profile; this alias
+# 1826578: the bound is declared by the runtime profile; this alias
 # keeps the historical module constant sourced from the default profile.
 DEFAULT_TIMEOUT_S = profiles.DEFAULT_PROFILE.default_timeout_s
 
@@ -167,7 +167,7 @@ def _resolve_cap(args):
 
 
 def _add_profile_arg(p):
-    """The --profile NAME flag (odd T3 / S2+S3): operator configuration
+    """The --profile NAME flag (b9dee19): operator configuration
     selecting the ACTIVE runtime profile. Takes precedence over the
     JEV_AUDIO_PROFILE env var and the default profile; an unknown name
     keeps the clean exit-2 path. The wrapper never auto-selects or
@@ -183,7 +183,7 @@ def _add_profile_arg(p):
 
 def cmd_decide(args) -> int:
     try:
-        # odd T2 / S1: the wav format contract is validated against the
+        # 0bf877f: the wav format contract is validated against the
         # ACTIVE profile (resolved once in main); validation errors keep
         # exit 2 below.
         audio = schema.validate_wav(args.audio, args.profile)
@@ -212,30 +212,41 @@ def cmd_decide(args) -> int:
 
     # Admission BEFORE the runtime is contacted (ADR 0002 axis 5): when the
     # local concurrency cap is held, refuse with a receipt and never spawn
-    # the engine. The lease TTL is derived from the run bound (odd T1 / S3):
+    # the engine. The lease TTL is derived from the run bound (1e2b322):
     # a lease is never stale while this run is alive and within --timeout.
+    # The state-lock wait is bounded (LOCK_WAIT_S): a lock held elsewhere
+    # beyond the bound refuses on the same exit-5 path with reason
+    # "lock_timeout" — the runtime is never started either way.
     try:
         lease = admission.acquire(cap, timeout_s=args.timeout)
     except admission.AdmissionRefused as e:
+        if e.reason == "lock_timeout":
+            admission_field = {"refused": True, "reason": "lock_timeout"}
+            message = (f"admission refused: admission state lock held "
+                       f"elsewhere beyond {admission.LOCK_WAIT_S:g}s; "
+                       f"runtime not started")
+        else:
+            admission_field = {"refused": True,
+                               "reason": "concurrency_cap",
+                               "cap": e.cap,
+                               "active": e.active}
+            message = (f"admission refused: concurrency cap {e.cap} held "
+                       f"({e.active} active lease(s)); runtime not started")
         rec = _build_receipt(req, audio, args, None,
                              EXIT_ADMISSION_REFUSED, 0.0,
-                             admission={"refused": True,
-                                        "reason": "concurrency_cap",
-                                        "cap": e.cap,
-                                        "active": e.active},
+                             admission=admission_field,
                              profile=args.profile)
         _emit_receipt(rec, args.receipt)
-        print(f"jev-audio: admission refused: concurrency cap {e.cap} "
-              f"held ({e.active} active lease(s)); runtime not started",
-              file=sys.stderr)
+        print(f"jev-audio: {message}", file=sys.stderr)
         return EXIT_ADMISSION_REFUSED
 
     admission_info = {"refused": False, "cap": cap,
                       "decision_id": lease["decision_id"]}
     try:
-        # odd jev-audit-hardening T2 / S1: the subprocess command is built
-        # from the ACTIVE resolved profile only — the profile declares how
-        # to execute its runtime (launch_contract resolves the declared
+        # a73b792 (odd/tasks/jev-audit-hardening.md S1): the subprocess
+        # command is built from the ACTIVE resolved profile only — the
+        # profile declares how to execute its runtime (launch_contract
+        # resolves the declared
         # command/model dir, inheriting the pins-declared contract when the
         # profile does not declare one, at call time). The launch path never
         # reads the pins constants directly: the wrapper executes the
@@ -383,7 +394,10 @@ def main(argv=None) -> int:
                         f"{admission.CAP_ENV_VAR}). When the cap is held, "
                         f"decide refuses BEFORE contacting the runtime, "
                         f"exits 5, and writes a receipt whose admission "
-                        f"field records the refusal")
+                        f"field records the refusal. A state lock held "
+                        f"elsewhere beyond the bounded wait "
+                        f"({admission.LOCK_WAIT_S:g}s) refuses the same "
+                        f"way (reason lock_timeout)")
     _add_profile_arg(d)
     d.set_defaults(func=cmd_decide)
 
@@ -397,7 +411,7 @@ def main(argv=None) -> int:
     cap.set_defaults(func=cmd_capabilities)
 
     args = p.parse_args(argv)
-    # odd T1 / S1 + T3 / S2: resolve the ACTIVE runtime profile once per
+    # 1826578 + b9dee19: resolve the ACTIVE runtime profile once per
     # run (explicit --profile name -> registry; else JEV_AUDIO_PROFILE env;
     # else the default profile). An unknown name is a clean exit-2
     # validation error, never a traceback. The profile is attached to args

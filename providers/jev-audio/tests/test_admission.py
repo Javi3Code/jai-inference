@@ -386,6 +386,12 @@ class AdmissionConcurrencyTest(unittest.TestCase):
                 outs.append(out.strip())
             wins = [o for o in outs if o == "WIN"]
             refused = [o for o in outs if o == "REFUSED"]
+            other = [o for o in outs if o not in ("WIN", "REFUSED")]
+            self.assertEqual(
+                other, [],
+                f"round {rnd}: child outcome OTHER — an infrastructure "
+                f"fault (e.g. a state-write error on a loaded runner), "
+                f"NOT a cap violation: {outs}")
             self.assertEqual(
                 (len(wins), len(refused)),
                 (1, self.RACE_CHILDREN - 1),
@@ -441,6 +447,129 @@ class AdmissionConcurrencyTest(unittest.TestCase):
         for bad in (0, -1.0, float("inf"), float("nan")):
             with self.assertRaises(ValueError):
                 admission.acquire(1, timeout_s=bad)
+
+
+@unittest.skipUnless(
+    fcntl is not None and hasattr(fcntl, "flock") and admission._POSIX,
+    "inter-process flock and pid liveness probe are POSIX")
+class AdmissionLockWaitTest(unittest.TestCase):
+    """R4-admission-lock-wait-unbounded: the state lock wait is BOUNDED.
+    While another holder keeps the lock, acquire() refuses with the typed
+    AdmissionRefused(reason="lock_timeout") instead of blocking forever;
+    the runtime is never started (the CLI keeps its exit-5 refusal path).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.state = self.dir / "admission.json"
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR: str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.wav = self.dir / "ok.wav"
+        with wave.open(str(self.wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 160)
+
+    def test_lock_timeout_refuses_with_typed_reason(self):
+        # Hold the state lock externally; acquire() must give up after the
+        # bounded wait and raise AdmissionRefused with reason lock_timeout.
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            with mock.patch.object(admission, "LOCK_WAIT_S", 0.2):
+                t0 = time.monotonic()
+                with self.assertRaises(admission.AdmissionRefused) as ctx:
+                    admission.acquire(1)
+                elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.reason, "lock_timeout")
+            self.assertLess(elapsed, 5.0,
+                            "the bounded wait must not block indefinitely")
+            # A lock_timeout refusal writes no lease and no state file.
+            self.assertFalse(self.state.exists())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_cli_lock_timeout_exits_5_without_starting_runtime(self):
+        # The CLI keeps its exit-5 refusal-receipt path on a lock timeout:
+        # the receipt records admission.refused with reason lock_timeout
+        # and the runtime is never started.
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            stub = self.dir / "stub-runtime"
+            stub.write_text(
+                f"#!{sys.executable}\nprint('runtime must not run')\n")
+            stub.chmod(0o755)
+            receipt = self.dir / "r.json"
+            env = {**os.environ,
+                   admission.STATE_ENV_VAR: str(self.state)}
+            script = (
+                "import sys\n"
+                "from unittest import mock\n"
+                "from jev_audio import admission, cli\n"
+                "with mock.patch.object(admission, 'LOCK_WAIT_S', 0.2), "
+                "mock.patch.object(cli.subprocess, 'Popen') as popen:\n"
+                "    code = cli.main(['decide', '--schema', 'noul',"
+                " '--question', 'Q?', '--audio',"
+                f" {str(self.wav)!r}, '--receipt', {str(receipt)!r}])\n"
+                "    popen.assert_not_called()\n"
+                "sys.exit(code)\n"
+            )
+            p = subprocess.run([sys.executable, "-c", script],
+                               cwd=str(ROOT), env=env, capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(p.returncode, 5, p.stderr)
+            doc = json.loads(receipt.read_text())
+            self.assertEqual(doc["exit_status"], 5)
+            self.assertIsNone(doc["decision"])
+            self.assertTrue(doc["admission"]["refused"])
+            self.assertEqual(doc["admission"]["reason"], "lock_timeout")
+            self.assertIn("lock", p.stderr.lower())
+            self.assertNotIn("Traceback", p.stderr)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+class LeaseTtlObservabilityTest(unittest.TestCase):
+    """R4-lease-ttl-no-observability: every lease record carries its
+    EFFECTIVE ttl_s (the value used for staleness), additive in the state
+    file, so an operator inspecting admission.json can tell a 120 s-bounded
+    lease from a multi-hour one."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.state = self.dir / "admission.json"
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR: str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_lease_record_carries_default_ttl(self):
+        lease = admission.acquire(1)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual(doc["leases"][0]["ttl_s"],
+                         admission.DEFAULT_LEASE_TTL_S)
+        self.assertEqual(lease["ttl_s"], admission.DEFAULT_LEASE_TTL_S)
+
+    def test_lease_record_carries_derived_ttl_from_run_bound(self):
+        # With timeout_s=300 the effective TTL is 300 + LEASE_GRACE_S, and
+        # the record carries exactly that derived value.
+        lease = admission.acquire(1, timeout_s=300.0)
+        doc = json.loads(self.state.read_text())
+        expected = 300.0 + admission.LEASE_GRACE_S
+        self.assertEqual(doc["leases"][0]["ttl_s"], expected)
+        self.assertEqual(lease["ttl_s"], expected)
 
 
 if __name__ == "__main__":

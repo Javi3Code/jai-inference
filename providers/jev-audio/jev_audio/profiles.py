@@ -1,4 +1,4 @@
-"""Runtime profile layer (odd jev-runtime-agnostic T1 / S1).
+"""Runtime profile layer (1826578).
 
 The wrapper core (cli, receipt, doctor) reads the ACTIVE runtime profile
 instead of hardcoded identity constants: a profile declares the runtime
@@ -15,7 +15,7 @@ declaring a new RuntimeProfile and registering it in PROFILES (operator
 configuration via the name / `JEV_AUDIO_PROFILE` env / default — never an
 automatic wrapper decision, ADR 0003).
 
-S3 boundary (odd jev-runtime-agnostic T3): profile choice is OPERATOR
+S3 boundary (b9dee19): profile choice is OPERATOR
 CONFIGURATION ONLY — the `--profile` flag, the `JEV_AUDIO_PROFILE` env var,
 or the default, in that order of precedence. The wrapper never auto-selects
 or substitutes a profile based on input content (audio format, schema,
@@ -26,7 +26,7 @@ inference semantics across providers (ADR 0003).
 Format requirements mirror `schema.py`'s constants for now (imported once,
 no duplication).
 
-Launch contract (odd jev-audit-hardening T2 / S1): a profile also declares
+Launch contract (a73b792, odd/tasks/jev-audit-hardening.md S1): a profile also declares
 HOW the wrapper executes its runtime. The normative rule lives in
 `launch_contract()`'s docstring — it is the only pins launch reader outside
 pins.py, and the wrapper EXECUTES the active profile, never pins directly.
@@ -69,7 +69,7 @@ class RuntimeProfile:
     required_sample_width: int
     # Default wall-clock bound for the one-shot runtime child (seconds).
     default_timeout_s: float
-    # Launch contract (odd jev-audit-hardening T2 / S1): how the wrapper
+    # Launch contract (a73b792): how the wrapper
     # EXECUTES this profile's runtime. `runtime_cli` is the command /
     # executable to spawn; `model_dir` is the model directory passed as
     # --model. None means "inherit the pins-declared launch contract"

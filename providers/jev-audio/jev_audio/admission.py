@@ -1,21 +1,25 @@
-"""Local admission cap for one-shot decide runs (odd T1 / S1).
+"""Local admission cap for one-shot decide runs (fc638c3).
 
 ADR 0002 axis-5 discipline for local engines: a conservative ceiling lives
 in the provider module, durable state lives outside the repo, and refusal
 happens BEFORE the engine is contacted. The state file
 (``~/.local/share/jev-audio-decision/admission.json``, overridable with
 ``JEV_AUDIO_ADMISSION_STATE``) holds the held leases, each
-``{pid, started_at, decision_id}``, and the durable refusal counter
-``refused_total`` (odd T3) — no credentials, no audio content. The file is
-``{"leases": [...], "refused_total": N}``; a legacy bare-list file (pre-T3)
-loads with ``refused_total`` 0. Writes are atomic (temp file +
-``os.replace``); stale leases are reclaimed lazily at acquire time (dead pid
-on POSIX, or age beyond the TTL). Atomicity is not a transaction: the whole
-read→check→write lease cycle is serialized by an inter-process ``flock`` on
-a lock file next to the state file (odd T1 / S2), and the lease TTL is
-derived from the configured run bound when the caller supplies one (odd T1 /
-S3): a lease is never stale while its owner pid is alive and its age is
-within the TTL (derived from the run bound when supplied).
+``{pid, started_at, decision_id, ttl_s}`` (``ttl_s`` is the effective TTL
+used for staleness — per-lease observability), and the durable
+refusal counter ``refused_total`` (140cda1) — no credentials, no audio
+content. The file is ``{"leases": [...], "refused_total": N}``; a legacy
+bare-list file (pre-counter) loads with ``refused_total`` 0. Writes are
+atomic (temp file + ``os.replace``); stale leases are reclaimed lazily at
+acquire time (dead pid on POSIX, or age beyond the TTL). Atomicity is not a
+transaction: the whole read→check→write lease cycle is serialized by an
+inter-process ``flock`` on a lock file next to the state file (1e2b322),
+with a BOUNDED wait — a lock held elsewhere beyond ``LOCK_WAIT_S`` refuses
+with ``AdmissionRefused(reason="lock_timeout")`` instead of blocking
+forever. The lease TTL is derived from the configured run bound when the
+caller supplies one (1e2b322): a lease is never stale while its owner pid
+is alive and its age is within the TTL (derived from the run bound when
+supplied).
 """
 import contextlib
 import json
@@ -29,15 +33,15 @@ from pathlib import Path
 from . import pins, profiles
 
 try:
-    import fcntl  # POSIX inter-process locking (odd T1 / S2)
+    import fcntl  # POSIX inter-process locking (1e2b322)
 except ImportError:  # non-POSIX: the state lock degrades to a no-op
     fcntl = None
 
 # Conservative default: one local one-shot run at a time (ADR 0002 axis 5).
 DEFAULT_MAX_CONCURRENT = 1
 
-# Grace added to the configured run bound to derive the lease TTL (odd T1 /
-# S3): with a bound of ``timeout_s``, the lease TTL is ``timeout_s +
+# Grace added to the configured run bound to derive the lease TTL (1e2b322):
+# with a bound of ``timeout_s``, the lease TTL is ``timeout_s +
 # LEASE_GRACE_S``, so a run inside its bound is never reclaimed while its
 # pid is alive. DEFAULT_LEASE_TTL_S is DERIVED from the default run bound —
 # the default profile's bound, the same source cli.DEFAULT_TIMEOUT_S aliases
@@ -51,6 +55,13 @@ STATE_FILENAME = "admission.json"
 STATE_ENV_VAR = "JEV_AUDIO_ADMISSION_STATE"
 CAP_ENV_VAR = "JEV_AUDIO_MAX_CONCURRENT"
 
+# Upper bound on the state-lock wait: a holder that never releases must not
+# block every future decide forever. After LOCK_WAIT_S the caller refuses
+# with AdmissionRefused(reason="lock_timeout") and the runtime is never
+# started (exit-5 refusal-receipt path in the CLI).
+LOCK_WAIT_S = 10.0
+LOCK_POLL_S = 0.05
+
 # Process groups (os.killpg) exist on POSIX only; the same marker decides
 # whether pid liveness can be probed with os.kill(pid, 0) (POSIX) or leases
 # must be reclaimed by age alone (non-POSIX).
@@ -58,13 +69,22 @@ _POSIX = hasattr(os, "killpg")
 
 
 class AdmissionRefused(Exception):
-    """The concurrency cap is held: refuse BEFORE contacting the runtime."""
+    """Refuse BEFORE contacting the runtime: either the concurrency cap is
+    held (reason ``"concurrency_cap"``) or the state lock could not be
+    acquired within ``LOCK_WAIT_S`` (reason ``"lock_timeout"``)."""
 
-    def __init__(self, cap: int, active: int):
-        super().__init__(
-            f"concurrency cap {cap} held ({active} active lease(s))")
+    def __init__(self, cap: int | None, active: int | None,
+                 reason: str = "concurrency_cap"):
+        if reason == "lock_timeout":
+            super().__init__(
+                f"admission state lock held elsewhere beyond "
+                f"{LOCK_WAIT_S:g}s")
+        else:
+            super().__init__(
+                f"concurrency cap {cap} held ({active} active lease(s))")
         self.cap = cap
         self.active = active
+        self.reason = reason
 
 
 def state_path() -> Path:
@@ -154,17 +174,19 @@ def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
 @contextlib.contextmanager
 def _state_lock(path: Path):
     """Inter-process lock guarding the read→check→write lease cycle
-    (odd T1 / S2).
+    (1e2b322).
 
     ``os.replace`` keeps the state file from ever being read partially,
     but it is not a transaction: without this lock two processes can both
     read the same lease list, both pass the cap check, and both write a
     lease. An exclusive ``flock`` on a sibling ``<state>.lock`` file
     (e.g. ``admission.json.lock``) serializes the whole read→check→write
-    cycle. The lock is ADVISORY: the lock file is never cleaned up, and
-    flock is not honoured across NFS (single-host semantics). On platforms
-    without ``fcntl`` the lock degrades to a no-op (single-process
-    semantics only).
+    cycle. The wait is BOUNDED (LOCK_WAIT_S): a lock held elsewhere beyond
+    the bound raises AdmissionRefused(reason="lock_timeout") instead of
+    blocking forever. The lock is ADVISORY: the lock file is never cleaned
+    up, and flock is not honoured across NFS (single-host semantics). On
+    platforms without ``fcntl`` the lock degrades to a no-op (single-
+    process semantics only).
     """
     if fcntl is None:
         yield
@@ -173,7 +195,16 @@ def _state_lock(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise AdmissionRefused(None, None,
+                                           reason="lock_timeout")
+                time.sleep(LOCK_POLL_S)
         yield
     finally:
         os.close(fd)
@@ -203,9 +234,11 @@ def resolve_cap(explicit: int | None = None) -> int | None:
 
 
 def status() -> dict:
-    """Read-only admission observability block (odd T3 / S1): the effective
+    """Read-only admission observability block (140cda1): the effective
     cap (flag/env/default), the number of live (non-stale) leases, and the
-    durable refusal counter. Never mutates the state file."""
+    durable refusal counter. Never mutates the state file. Each lease
+    record carries its own effective ``ttl_s`` in the state file (the
+    per-lease TTL observability)."""
     leases, refused_total = _load(state_path())
     now = time.time()
     active = sum(1 for l in leases
@@ -231,10 +264,11 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
     with the reclaimed lease list.
 
     The whole read→check→write cycle runs under the inter-process state
-    lock (odd T1 / S2), so concurrent processes can never both pass the
-    cap check.
+    lock (1e2b322), so concurrent processes can never both pass the
+    cap check; the lock wait is bounded (LOCK_WAIT_S) and a lock held
+    elsewhere beyond the bound refuses with reason "lock_timeout".
 
-    odd T1 / S3: when ``timeout_s`` (the configured run bound, e.g.
+    Run-bound TTL (1e2b322): when ``timeout_s`` (the configured run bound, e.g.
     ``--timeout``) is given, ``ttl_s`` is derived from it
     (``timeout_s + LEASE_GRACE_S``) instead of the fixed default. The
     liveness guarantee: a lease is never stale while its owner pid is
@@ -262,7 +296,7 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
             _save_atomic(path, kept, refused_total + 1)
             raise AdmissionRefused(max_concurrent, len(kept))
         lease = {"pid": os.getpid(), "started_at": now,
-                 "decision_id": decision_id}
+                 "decision_id": decision_id, "ttl_s": ttl_s}
         kept.append(lease)
         _save_atomic(path, kept, refused_total)
     return lease
@@ -271,7 +305,7 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
 def release(lease: dict, *, state_file=None) -> None:
     """Drop this run's lease (called in a finally path: a crash must not
     leak a lease beyond the TTL). Runs under the inter-process state lock
-    (odd T1 / S2): the read→filter→write cycle is a transaction."""
+    (1e2b322): the read→filter→write cycle is a transaction."""
     path = Path(state_file) if state_file is not None else state_path()
     with _state_lock(path):
         leases, refused_total = _load(path)
