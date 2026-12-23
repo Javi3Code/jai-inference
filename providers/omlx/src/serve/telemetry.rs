@@ -521,22 +521,24 @@ pub(super) fn backpressure_headers(
     wait_time_ms: u64,
     stats: &ProxyStats,
     limiter: &RateLimiter,
+    model_pool: Option<&ModelPool>,
 ) -> Vec<(&'static str, String)> {
+    // S3 (audit #3): the LIVE effective max from the limiter snapshot —
+    // not a value captured at construction. ODD omlx-per-model-limits
+    // T2 (R2-001): `limiter` is the pool the request resolved to, and the
+    // in_use half is that pool's OWN live counter — the same value
+    // /stats `models.<model>.in_use` reports — never the default pool's
+    // global counter: the pair can never contradict /stats nor exceed the
+    // resolved pool's cap. `None` is the default pool (today's behavior).
+    let in_use = match model_pool {
+        Some(pool) => pool.in_use.load(Ordering::Relaxed),
+        None => stats.in_use.load(Ordering::Relaxed),
+    };
     vec![
         ("X-Omlx-Queue-Wait-Ms", wait_time_ms.to_string()),
         (
             "X-Omlx-Limiter-In-Use",
-            // S3 (audit #3): the LIVE effective max from the limiter
-            // snapshot — the same in_use/max pair /stats reports — not a
-            // value captured at construction. ODD omlx-per-model-limits
-            // T2: `limiter` is the pool the request resolved to, so a
-            // request admitted against a model pool reports that pool's
-            // live max, never the default's.
-            format!(
-                "{}/{}",
-                stats.in_use.load(Ordering::Relaxed),
-                limiter.stats().max_concurrent
-            ),
+            format!("{in_use}/{}", limiter.stats().max_concurrent),
         ),
     ]
 }

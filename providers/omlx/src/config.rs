@@ -226,7 +226,10 @@ impl Default for Limits {
 /// entry per configured model id inside `limits.models`. Each entry
 /// overrides only the keys it names; every unnamed key — and an explicit
 /// `null`, the conventional unset marker — inherits the top-level `limits`
-/// value (S3). The value types mirror [`Limits`]: `max_concurrent`,
+/// value (S3). Across layers, an explicit `null` in the higher layer
+/// resets the key (the model inherits the top-level value even when the
+/// lower layer overrode it); an absent key keeps the lower layer's value
+/// (R2-002). The value types mirror [`Limits`]: `max_concurrent`,
 /// `max_requests_per_minute`, `max_tokens_per_minute` and `max_waiters`
 /// are wrapped in `Option` so an entry can tell "named" from "not named".
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1241,35 +1244,44 @@ fn apply_models(models: &mut BTreeMap<String, ModelLimits>, value: &Value) -> Re
 }
 
 /// Apply one model entry over the entry the previous layer declared. A
-/// named key overrides; an unnamed key (or an explicit `null`, the
-/// conventional unset marker) keeps the inherited value. A set-but-invalid
-/// value is refused naming `limits.models.<model>.<key>`.
+/// named key overrides; an absent key keeps the lower layer's value; an
+/// explicit `null` is the documented reset (R2-002/R3-001): it clears the
+/// key so the model inherits the top-level value even when the lower layer
+/// overrode it — `Option<usize>` alone conflates "unset" and "skip", and
+/// the null must clear, not skip. A set-but-invalid value is refused
+/// naming `limits.models.<model>.<key>`.
 fn apply_model_limits(
     limits: &mut ModelLimits,
     object: &serde_json::Map<String, Value>,
     model: &str,
 ) -> Result<(), String> {
     if let Some(value) = object.get("max_concurrent") {
-        if !value.is_null() {
-            limits.max_concurrent = Some(model_nonnegative_u64(value, model, "max_concurrent")?);
-        }
+        limits.max_concurrent = if value.is_null() {
+            None
+        } else {
+            Some(model_nonnegative_u64(value, model, "max_concurrent")?)
+        };
     }
     if let Some(value) = object.get("max_requests_per_minute") {
-        if !value.is_null() {
-            limits.max_requests_per_minute =
-                Some(model_nonnegative_u64(value, model, "max_requests_per_minute")?);
-        }
+        limits.max_requests_per_minute = if value.is_null() {
+            None
+        } else {
+            Some(model_nonnegative_u64(value, model, "max_requests_per_minute")?)
+        };
     }
     if let Some(value) = object.get("max_tokens_per_minute") {
-        if !value.is_null() {
-            limits.max_tokens_per_minute =
-                Some(model_nonnegative_u64(value, model, "max_tokens_per_minute")?);
-        }
+        limits.max_tokens_per_minute = if value.is_null() {
+            None
+        } else {
+            Some(model_nonnegative_u64(value, model, "max_tokens_per_minute")?)
+        };
     }
     if let Some(value) = object.get("max_waiters") {
-        if !value.is_null() {
-            limits.max_waiters = Some(model_nonnegative_u64(value, model, "max_waiters")?);
-        }
+        limits.max_waiters = if value.is_null() {
+            None
+        } else {
+            Some(model_nonnegative_u64(value, model, "max_waiters")?)
+        };
     }
     Ok(())
 }
@@ -3586,6 +3598,48 @@ mod tests {
                 .limits_for_model("bge-reranker")
                 .max_waiters,
             Some(64)
+        );
+    }
+
+    /// R2-002/R3-001: an explicit `null` in the higher layer is the
+    /// documented reset (README "Per-model limits"): it clears the lower
+    /// layer's override so the model inherits the top-level value, while an
+    /// absent key keeps the lower layer's value. `Option<usize>` alone
+    /// conflates "unset" and "skip" — the null must clear, not skip.
+    #[test]
+    fn an_explicit_null_in_the_env_layer_resets_the_model_override() {
+        let file = json!({"limits": {
+            "max_concurrent": 16,
+            "max_requests_per_minute": 120,
+            "max_waiters": 64,
+            "models": {
+                "bge-reranker": {
+                    "max_concurrent": 2,
+                    "max_requests_per_minute": 60,
+                    "max_waiters": 8
+                }
+            }
+        }});
+        let env = json!({"limits": {"models": {"bge-reranker": {
+            "max_concurrent": null,
+            "max_waiters": null
+        }}}});
+        let reranker = decide_limits(Some(&env), Some(&file))
+            .unwrap()
+            .limits_for_model("bge-reranker");
+        assert_eq!(
+            reranker.max_concurrent, 16,
+            "the env's explicit null resets the file's override: the model inherits the top-level limit"
+        );
+        assert_eq!(
+            reranker.max_waiters,
+            Some(64),
+            "the same reset for the waiter bound"
+        );
+        assert_eq!(
+            reranker.max_requests_per_minute,
+            Some(60),
+            "an absent key keeps the lower layer's value"
         );
     }
 }

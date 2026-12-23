@@ -1086,7 +1086,7 @@ fn backpressure_headers_carry_the_wait_and_the_occupancy() {
     let four = limiter(4);
     let stats = ProxyStats::new(None, Arc::new(four.clone()));
     stats.in_use.fetch_add(2, Ordering::Relaxed);
-    let headers = backpressure_headers(12, &stats, &four);
+    let headers = backpressure_headers(12, &stats, &four, None);
     let header = |name: &str| {
         headers
             .iter()
@@ -1101,7 +1101,8 @@ fn backpressure_headers_carry_the_wait_and_the_occupancy() {
         backpressure_headers(
             0,
             &ProxyStats::new(None, Arc::new(idle.clone())),
-            &idle
+            &idle,
+            None
         )[0],
         ("X-Omlx-Queue-Wait-Ms", "0".to_string())
     );
@@ -1151,7 +1152,7 @@ fn the_in_use_header_carries_the_live_concurrency() {
     let stats = ProxyStats::new(None, Arc::clone(&limiter));
     stats.in_use.fetch_add(2, Ordering::Relaxed);
     limiter.set_max_concurrent(8).expect("raise concurrency");
-    let headers = backpressure_headers(0, &stats, &limiter);
+    let headers = backpressure_headers(0, &stats, &limiter, None);
     let in_use = headers
         .iter()
         .find(|(key, _)| *key == "X-Omlx-Limiter-In-Use")
@@ -1159,9 +1160,11 @@ fn the_in_use_header_carries_the_live_concurrency() {
     assert_eq!(in_use, Some("2/8"), "live max, the same pair as /stats");
 }
 
-/// ODD omlx-per-model-limits T2: the backpressure header carries the
-/// resolved pool's live max — a request admitted against a model pool
-/// reports that pool's `max_concurrent`, never the default's.
+/// ODD omlx-per-model-limits T2 (R2-001): the backpressure header carries
+/// the resolved pool's OWN live pair — its `in_use` counter and its live
+/// `max_concurrent` — the same pair `/stats` `models.<model>` reports, never
+/// the default pool's global `in_use`: the header can never contradict
+/// `/stats` nor exceed the resolved pool's cap.
 #[test]
 fn the_in_use_header_reports_the_resolved_pool() {
     let default = limiter(4);
@@ -1175,14 +1178,33 @@ fn the_in_use_header_reports_the_resolved_pool() {
     );
     let pools = Arc::new(ModelPools::build(&config).expect("the configured models build"));
     let stats = ProxyStats::new(None, Arc::new(default.clone())).with_model_pools(Arc::clone(&pools));
-    stats.in_use.fetch_add(2, Ordering::Relaxed);
+    // The default pool's global counter is busy — a decoy a model-pool
+    // request must never report.
+    stats.in_use.fetch_add(3, Ordering::Relaxed);
     let pool = pools.pool_for("rrf-dedicated").expect("configured");
-    let headers = backpressure_headers(0, &stats, &pool.limiter);
+    // The model pool carries one live holder of its own.
+    pool.in_use.fetch_add(1, Ordering::Relaxed);
+    let headers = backpressure_headers(0, &stats, &pool.limiter, Some(pool));
     let in_use = headers
         .iter()
         .find(|(key, _)| *key == "X-Omlx-Limiter-In-Use")
         .map(|(_, value)| value.as_str());
-    assert_eq!(in_use, Some("2/1"), "the model pool's own live max");
+    assert_eq!(
+        in_use,
+        Some("1/1"),
+        "the model pool's own live pair, never the default's global counter"
+    );
+    // The same live pair /stats reports for the pool.
+    let snap = stats.snapshot();
+    assert_eq!(
+        format!(
+            "{}/{}",
+            snap["models"]["rrf-dedicated"]["in_use"],
+            snap["models"]["rrf-dedicated"]["max_concurrent"]
+        ),
+        in_use.unwrap(),
+        "the header is the same live pair /stats reports"
+    );
 }
 
 #[test]

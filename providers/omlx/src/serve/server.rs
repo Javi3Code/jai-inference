@@ -429,7 +429,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         "too many concurrent connections (limit {}); retry shortly",
                         gate.max
                     );
-                    let mut headers = backpressure_headers(0, &stats, &limiter);
+                    let mut headers =
+                        backpressure_headers(0, &stats, &limiter, None);
                     headers.extend(rate_limit_headers(&limiter));
                     let _ = write_json_headers(
                         &mut stream,
@@ -821,7 +822,8 @@ pub(super) fn route(
                     // counter records the exhaustion.
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                     stats.error();
-                    let mut headers = backpressure_headers(wait_time_ms, stats, limiter);
+                    let mut headers =
+                        backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                     headers.extend(rate_limit_headers(limiter));
                     let message = "the retry could not be re-acquired under the gates".to_string();
                     let _ = write_json_headers(
@@ -834,7 +836,8 @@ pub(super) fn route(
                 }
                 let wait_time_ms = admission_start.elapsed().as_millis() as u64;
                 stats.error();
-                let mut headers = backpressure_headers(wait_time_ms, stats, limiter);
+                let mut headers =
+                    backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 // A shed (Overloaded) carries the Retry-After hint so the
                 // client backs off instead of hammering a full queue (S9).
                 if let Some(secs) = refusal.retry_after {
@@ -938,7 +941,8 @@ pub(super) fn route(
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                 }
                 stats.error();
-                let mut extra = backpressure_headers(wait_time_ms, stats, limiter);
+                let mut extra =
+                    backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 extra.extend(rate_limit_headers(limiter));
                 let _ =
                     write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
@@ -967,7 +971,8 @@ pub(super) fn route(
                 "the upstream answered {} and the request carries no valid Idempotency-Key, so the retry path does not open",
                 upstream.head.status
             );
-            let mut extra = backpressure_headers(wait_time_ms, stats, limiter);
+            let mut extra =
+                backpressure_headers(wait_time_ms, stats, limiter, model_pool);
             extra.extend(rate_limit_headers(limiter));
             let _ =
                 write_json_headers(client, 502, &json!({"error": {"message": message}}), &extra);
@@ -981,7 +986,8 @@ pub(super) fn route(
         .header("content-type")
         .unwrap_or("application/json")
         .to_string();
-    let mut extra = backpressure_headers(wait_time_ms, stats, limiter);
+    let mut extra =
+        backpressure_headers(wait_time_ms, stats, limiter, model_pool);
     extra.extend(passthrough_headers(&upstream.head));
     // The draft-12 rate-limit report rides the proxied response too (S8): the
     // snapshot is taken here, after the grant this very request made.
