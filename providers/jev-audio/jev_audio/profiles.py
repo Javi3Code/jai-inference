@@ -24,19 +24,12 @@ question text), and the profile layer unifies resource and lifecycle facts
 inference semantics across providers (ADR 0003).
 
 Format requirements mirror `schema.py`'s constants for now (imported once,
-no duplication); T2 moves WAV validation onto the active profile.
+no duplication).
 
 Launch contract (odd jev-audit-hardening T2 / S1): a profile also declares
-HOW the wrapper executes its runtime — `runtime_cli` (the command /
-executable to spawn) and `model_dir` (the model directory passed as
---model). An unset field (None) inherits the pins-declared value, resolved
-AT CALL TIME by `launch_contract` so the single source of truth stays
-pins.py and call-time patches (the stub mechanism T1's admission tests use)
-keep working. `launch_contract` is the ONLY reader of the pins launch
-constants outside pins.py; the core (cli) reads the profile through it and
-never touches pins directly — the wrapper EXECUTES the active profile
-instead of merely describing it (ADR 0003: profile choice remains operator
-configuration only).
+HOW the wrapper executes its runtime. The normative rule lives in
+`launch_contract()`'s docstring — it is the only pins launch reader outside
+pins.py, and the wrapper EXECUTES the active profile, never pins directly.
 
 Stdlib only — no new dependencies.
 """

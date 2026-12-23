@@ -2,10 +2,9 @@
 
 decide validates the input (wav mono 16 kHz) and the schema locally, then
 spawns the ACTIVE profile's runtime CLI once (--local-files-only, --json)
-under a wall
-timeout (--timeout, default 120 s) in its own process group (POSIX), parses the
-typed decision, measures wall
-latency and child peak RSS, and records a JSON receipt. Exit status propagates
+under a wall timeout (--timeout, default 120 s) in its own process group
+(POSIX), parses the typed decision, measures wall latency and child peak
+RSS, and records a JSON receipt. Exit status propagates
 from the runtime; validation failures exit 2 without loading the model;
 exit 3 marks runtime output that is not a parseable decision; exit 4 marks a
 runtime timeout (the child's whole process group is killed — TERM then KILL

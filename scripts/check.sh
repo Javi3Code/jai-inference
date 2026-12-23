@@ -136,14 +136,13 @@ run_python() {
   # pytest, no new dependencies):
   #   - providers/jev-audio unittest suite (stdlib unittest)
   #   - bench load_bench self-tests (in-process stub, no network)
-  # The three runtime-bound classes in providers/jev-audio/tests/test_cli.py
-  # (DoctorCapabilities, ExitStatusPropagation, OneShotDecide — 11 cases)
-  # drive the pinned MLX runtime + model under ~/.local/share/jev-audio-decision
-  # and self-skip via skipUnless(runtime_installed()) when that install is
-  # absent. They are therefore double-gated: the suites only run in full mode
-  # (JAI_ALLOW_HEAVY_CHECKS=1), and the runtime-bound classes only run on a
-  # host that actually has the runtime installed. CI (ubuntu) never has it,
-  # so they never run there.
+  # The suites run in full mode only (the --full flag); full mode is gated
+  # globally by JAI_ALLOW_HEAVY_CHECKS=1 (require_heavy_opt_in above).
+  # The jev-audio runtime-bound tests drive the pinned MLX runtime + model
+  # under ~/.local/share/jev-audio-decision and self-skip via
+  # skipUnless(runtime_installed()) when that install is absent, so they
+  # are double-gated: full mode, plus a host that actually has the runtime
+  # installed. CI (ubuntu) never has it, so they never run there.
   if [ "$mode" = "full" ]; then
     local py
     py="$(resolve_python)"

@@ -771,13 +771,14 @@ class ProfileDrivenLaunch(unittest.TestCase):
             w.writeframes(b"\x00\x00" * 160)
 
     def _recording_stub(self, name="recording-runtime"):
-        """A stub runtime that records its argv (JSON) then decides."""
+        """A stub runtime that records its FULL argv (JSON, including the
+        spawned executable at index 0) then decides."""
         record = self.dir / f"{name}.argv.json"
         stub = self.dir / name
         stub.write_text(
             f"#!{sys.executable}\n"
             "import json, sys\n"
-            f"open({str(record)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            f"open({str(record)!r}, 'w').write(json.dumps(sys.argv))\n"
             "print(json.dumps({'answers': {'q1': "
             "{'type': 'noul', 'noul': 0.9}}}))\n")
         stub.chmod(0o755)
@@ -821,7 +822,9 @@ class ProfileDrivenLaunch(unittest.TestCase):
         self.assertTrue(record.exists(),
                         "the profile's runtime CLI was never launched")
         argv = json.loads(record.read_text())
-        self.assertEqual(argv, [
+        # argv[0] is the spawned executable: the fixture's runtime_cli.
+        self.assertEqual(argv[0], str(stub))
+        self.assertEqual(argv[1:], [
             "--model", str(model_dir),
             "--local-files-only",
             "--mode", "noul",
@@ -835,48 +838,51 @@ class ProfileDrivenLaunch(unittest.TestCase):
 
     def test_default_profile_launch_cmd_matches_historical_pins_shape(self):
         # PRESERVE: with the default profile the built command is
-        # byte-identical to the historical pins-based command. The stub is
-        # installed through the existing call-time pins patch mechanism
-        # (the same one T1's admission tests use); the default profile
-        # inherits the pins-declared launch contract at call time.
+        # byte-identical to the historical pins-based command — the FULL
+        # argv including the spawned executable (historical[0], R2-PRESERVE-
+        # TEST-OFF-BY-ONE). The stub is installed through the existing
+        # call-time pins patch mechanism (the same one T1's admission tests
+        # use); the default profile inherits the pins-declared launch
+        # contract at call time.
         stub, record = self._recording_stub()
         with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            historical = [
+                str(pins.RUNTIME_CLI),
+                "--model", str(pins.MODEL_DIR),
+                "--local-files-only",
+                "--mode", "noul",
+                "--question", "Q?",
+                "--audio", str(self.wav),
+                "--question-id", "q1",
+                "--json"]
             code, out, err = self._run_main(
                 ["decide", "--schema", "noul", "--question", "Q?",
                  "--audio", str(self.wav)])
         self.assertEqual(code, 0, err)
         argv = json.loads(record.read_text())
-        historical = [
-            str(pins.RUNTIME_CLI),
-            "--model", str(pins.MODEL_DIR),
-            "--local-files-only",
-            "--mode", "noul",
-            "--question", "Q?",
-            "--audio", str(self.wav),
-            "--question-id", "q1",
-            "--json"]
-        self.assertEqual(argv, historical[1:])
+        self.assertEqual(argv, historical)
 
     def test_default_profile_choice_cmd_matches_historical_pins_shape(self):
-        # Same byte-identical check for the choice branch (--choices).
+        # Same full-argv byte-identical check for the choice branch
+        # (--choices), including the spawned executable (historical[0]).
         stub, record = self._recording_stub()
         with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            historical = [
+                str(pins.RUNTIME_CLI),
+                "--model", str(pins.MODEL_DIR),
+                "--local-files-only",
+                "--mode", "choice",
+                "--question", "Q?",
+                "--audio", str(self.wav),
+                "--question-id", "q1",
+                "--json",
+                "--choices", json.dumps(["a", "b"])]
             code, out, err = self._run_main(
                 ["decide", "--schema", "choice", "--question", "Q?",
                  "--labels", "a,b", "--audio", str(self.wav)])
         self.assertEqual(code, 0, err)
         argv = json.loads(record.read_text())
-        historical = [
-            str(pins.RUNTIME_CLI),
-            "--model", str(pins.MODEL_DIR),
-            "--local-files-only",
-            "--mode", "choice",
-            "--question", "Q?",
-            "--audio", str(self.wav),
-            "--question-id", "q1",
-            "--json",
-            "--choices", json.dumps(["a", "b"])]
-        self.assertEqual(argv, historical[1:])
+        self.assertEqual(argv, historical)
 
 
 class PostReviewFindings(unittest.TestCase):
