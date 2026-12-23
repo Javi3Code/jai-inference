@@ -567,7 +567,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that states a cap enforces it against requests already in flight. The
 	// peeked prefix is re-wrapped over the rest of the body, so the wire body
 	// is still read exactly once. Rate and concurrency now share this one
-	// admission path, so a rate refusal carries the same model context.
+	// admission path; a rate refusal still omits model from its usage record,
+	// exactly as the baseline did.
 	model := ""
 	if r.Body != nil {
 		model, r.Body = peekModel(r)
@@ -596,7 +597,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if header := retryAfterHeader(limiter.RetryAfter(caller)); header != "" {
 				w.Header().Set("Retry-After", header)
 			}
-			s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests, caller, requestID, model, result.queueWaitMillis)
+			s.recordRefusal(r, started, "rate_limit", http.StatusTooManyRequests, caller, requestID, "", result.queueWaitMillis)
 			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "per-minute budget for this caller is spent")
 			return
 		}
@@ -898,12 +899,13 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		}
 	}
 	waiter := &slotWaiter{
-		model: model,
-		caller: caller,
-		seq:   s.waiterSeq,
-		state: slotWaiting,
-		block: block,
-		ready: make(chan struct{}),
+		model:    model,
+		caller:   caller,
+		seq:      s.waiterSeq,
+		state:    slotWaiting,
+		block:    block,
+		skipRate: limiter == nil,
+		ready:    make(chan struct{}),
 	}
 	// A rate wait is woken when the bucket refills, not only on a slot release.
 	s.scheduleRateWakeLocked(waiter, block.rateWait)
@@ -1022,7 +1024,14 @@ func (s *Server) wakeWaitersLocked() {
 		if waiter.state != slotWaiting {
 			continue
 		}
-		block := s.admissionBlockLocked(waiter.model, waiter.caller, limiter)
+		// A retry re-acquires only the concurrency slot; its rate token was
+		// spent on the initial admission. Never meter it on wake against the
+		// synthetic empty caller key.
+		waiterLimiter := limiter
+		if waiter.skipRate {
+			waiterLimiter = nil
+		}
+		block := s.admissionBlockLocked(waiter.model, waiter.caller, waiterLimiter)
 		if block.bound != nil || block.rateBlocked {
 			waiter.block = block
 			if block.rateBlocked {
@@ -1032,9 +1041,9 @@ func (s *Server) wakeWaitersLocked() {
 			continue
 		}
 		rateConsumed := false
-		if limiter != nil && limiter.Enabled() {
-			if !limiter.Allow(waiter.caller) {
-				waiter.block = admissionBlock{rateBlocked: true, rateWait: limiter.RetryAfter(waiter.caller)}
+		if waiterLimiter != nil && waiterLimiter.Enabled() {
+			if !waiterLimiter.Allow(waiter.caller) {
+				waiter.block = admissionBlock{rateBlocked: true, rateWait: waiterLimiter.RetryAfter(waiter.caller)}
 				s.scheduleRateWakeLocked(waiter, waiter.block.rateWait)
 				stillWaiting = append(stillWaiting, waiter)
 				continue
@@ -1085,6 +1094,7 @@ type slotWaiter struct {
 	block        admissionBlock // the bound that made it wait, refreshed on each wake
 	release      func()         // set on admission: the release a held request would hold
 	rateConsumed bool           // set on admission when a rate token was spent
+	skipRate     bool           // true for retry re-admissions: the rate token was already spent
 	rateTimer    *time.Timer    // refill wake for a rate-blocked waiter
 	ready        chan struct{}
 }

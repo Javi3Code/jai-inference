@@ -432,8 +432,8 @@ func TestRefusalRecordCarriesTheRequestedModel(t *testing.T) {
 	barrier.unblock()
 	<-heldDone
 
-	// Rate and concurrency now share one admission path, so a rate refusal
-	// carries the same peeked model in its usage record.
+	// A rate refusal still omits model from its usage record, exactly as the
+	// baseline did: the model peek is used for concurrency admission only.
 	rateUpstream := newHeaderCapturingUpstream(t)
 	rateLogger, ratePath := logIn(t)
 	rateOne := 1
@@ -449,8 +449,8 @@ func TestRefusalRecordCarriesTheRequestedModel(t *testing.T) {
 	rateServer.ServeHTTP(refused, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemma4"}`)))
 	assertErrorShape(t, refused, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limit_error", "per-minute budget for this caller is spent")
 	rateRecord := lastRawRecord(t, ratePath)
-	if rateRecord["model"] != "gemma4" {
-		t.Fatalf("a rate refusal on the shared admission path must carry the peeked model, got %v", rateRecord["model"])
+	if _, present := rateRecord["model"]; present {
+		t.Fatalf("a rate refusal must omit model, got %v", rateRecord["model"])
 	}
 }
 

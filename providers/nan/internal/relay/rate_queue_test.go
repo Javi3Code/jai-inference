@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -236,6 +237,81 @@ func TestRateWaiterCancellationLeavesNoTokenSpent(t *testing.T) {
 	if code := probe(server, `{}`).Code; code != http.StatusTooManyRequests {
 		t.Fatalf("a cancelled waiter must not have spent a token: got %d on the next request", code)
 	}
+}
+
+// A retry re-acquires only the concurrency slot: its rate token was spent on
+// the initial admission. With two retries queued behind a held slot and a low
+// requestsPerMinute, waking them must not meter a synthetic empty caller key
+// (which would block the second retry for a full minute).
+func TestRetryReacquisitionNeverMetersEmptyCallerKey(t *testing.T) {
+	const testIdempotencyKey = "retry-rate-queue-key"
+	var attempted sync.Map
+	holderRelease := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer HOLDER" {
+			select {
+			case <-holderRelease:
+			}
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		key := r.Header.Get("Authorization")
+		if _, seen := attempted.LoadOrStore(key, true); !seen {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	one := 1
+	waitMs := 2000
+	server := serverWith(t, upstream, enforcing(gates.Limits{
+		MaxConcurrent:     &one,
+		RequestsPerMinute: &one,
+		QueueWaitMs:       &waitMs,
+		MaxQueued:         ptr(4),
+	}), func(cfg *Config) { cfg.Retry = Retry{MaxRetries: 1} })
+
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer HOLDER")
+		server.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	waitUntil(t, "the holder to take the concurrency slot", 3*time.Second, func() bool {
+		return server.globalInFlight() == 1
+	})
+
+	results := make(chan int, 2)
+	for _, auth := range []string{"Bearer RETRY-A", "Bearer RETRY-B"} {
+		go func(auth string) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`))
+			req.Header.Set("Authorization", auth)
+			req.Header.Set("Idempotency-Key", testIdempotencyKey)
+			recorder := httptest.NewRecorder()
+			server.ServeHTTP(recorder, req)
+			results <- recorder.Code
+		}(auth)
+	}
+	waitUntil(t, "both retries to queue for the concurrency slot", 3*time.Second, func() bool {
+		return server.queuedWaiters() == 2
+	})
+	close(holderRelease)
+	for i := 0; i < 2; i++ {
+		select {
+		case code := <-results:
+			if code != http.StatusOK {
+				t.Fatalf("retry %d must be admitted after the slot frees without a synthetic rate bucket, got %d", i+1, code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("queued retries must finish once the slot frees")
+		}
+	}
+	<-holderDone
 }
 
 func TestRateWaiterStillWaitsForConcurrencySlot(t *testing.T) {
