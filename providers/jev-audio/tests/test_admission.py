@@ -428,13 +428,15 @@ class AdmissionConcurrencyTest(unittest.TestCase):
 
     def test_lease_within_run_bound_not_reclaimed_when_timeout_exceeds_default_ttl(self):
         # S3: a lease must never be considered stale while its owner pid is
-        # alive and within its run bound. With timeout_s=300 the lease TTL
-        # is 300 + grace, so a 200 s old lease (older than the fixed
-        # DEFAULT_LEASE_TTL_S) with a live pid is still held -> refusal.
+        # alive and within its run bound. The long-bound run's lease
+        # carries its own derived TTL (300 + grace), so a 200 s old lease
+        # (older than the fixed DEFAULT_LEASE_TTL_S) is still held ->
+        # refusal.
         aged = time.time() - 200.0
         self.state.write_text(json.dumps(
             [{"pid": os.getpid(), "started_at": aged,
-              "decision_id": "long-bound"}]))
+              "decision_id": "long-bound",
+              "ttl_s": 300.0 + admission.LEASE_GRACE_S}]))
         with self.assertRaises(admission.AdmissionRefused):
             admission.acquire(1, timeout_s=300.0)
         doc = json.loads(self.state.read_text())
@@ -442,14 +444,48 @@ class AdmissionConcurrencyTest(unittest.TestCase):
                          ["long-bound"])
 
     def test_lease_beyond_its_own_run_bound_is_reclaimed(self):
-        # Boundary: with timeout_s=10 the TTL is 10 + LEASE_GRACE_S (60) =
-        # 70 s. A 100 s old lease with a live pid is beyond its bound and
-        # must be reclaimed, so the new run acquires.
+        # Boundary: a lease whose own bound was timeout_s=10 carries TTL
+        # 10 + LEASE_GRACE_S (60) = 70 s. A 100 s old lease with a live
+        # pid is beyond ITS OWN bound and must be reclaimed, so the new
+        # run acquires.
         aged = time.time() - 100.0
         self.state.write_text(json.dumps(
             [{"pid": os.getpid(), "started_at": aged,
-              "decision_id": "over-bound"}]))
+              "decision_id": "over-bound",
+              "ttl_s": 10.0 + admission.LEASE_GRACE_S}]))
         lease = admission.acquire(1, timeout_s=10.0)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         [lease["decision_id"]])
+
+    def test_short_bound_caller_does_not_reclaim_long_bound_live_lease(self):
+        # R4-derived-ttl-reclaim-cap-violation: staleness must be judged
+        # with EACH stored lease's OWN effective ttl_s, never the caller's
+        # derived TTL. A long-bound lease (stored ttl_s=360, aged 200 s,
+        # live owner pid) is still within its bound, so a short-bound
+        # caller (timeout_s=10 -> caller ttl 70) must NOT reclaim it: the
+        # cap stays held and the call refuses.
+        aged = time.time() - 200.0
+        self.state.write_text(json.dumps(
+            [{"pid": os.getpid(), "started_at": aged,
+              "decision_id": "long-bound", "ttl_s": 360.0}]))
+        with self.assertRaises(admission.AdmissionRefused):
+            admission.acquire(1, timeout_s=10.0)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         ["long-bound"])
+        self.assertEqual(doc["refused_total"], 1)
+
+    def test_legacy_lease_without_ttl_s_falls_back_to_default_ttl(self):
+        # A legacy lease with no stored ttl_s is judged with
+        # DEFAULT_LEASE_TTL_S even when the caller supplies a much larger
+        # run bound: aged past the default TTL with a live pid, it is
+        # reclaimed and the new run acquires.
+        aged = time.time() - (admission.DEFAULT_LEASE_TTL_S + 10)
+        self.state.write_text(json.dumps(
+            [{"pid": os.getpid(), "started_at": aged,
+              "decision_id": "legacy"}]))
+        lease = admission.acquire(1, timeout_s=300.0)
         doc = json.loads(self.state.read_text())
         self.assertEqual([l["decision_id"] for l in doc["leases"]],
                          [lease["decision_id"]])

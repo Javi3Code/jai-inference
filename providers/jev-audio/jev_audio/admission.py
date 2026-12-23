@@ -125,6 +125,16 @@ def _is_stale(lease: dict, now: float, ttl_s: float) -> bool:
     return _POSIX and not _pid_alive(int(lease.get("pid", -1)))
 
 
+def _effective_ttl(lease: dict) -> float:
+    """The lease's OWN effective TTL for staleness: the stored ``ttl_s``
+    field; a legacy lease without one (or a malformed entry) falls back to
+    ``DEFAULT_LEASE_TTL_S`` — the same fallback ``status()`` reports."""
+    try:
+        return float(lease.get("ttl_s", DEFAULT_LEASE_TTL_S))
+    except (TypeError, ValueError):
+        return DEFAULT_LEASE_TTL_S
+
+
 def _valid_leases(raw) -> list:
     """Keep only well-formed lease entries; anything else is ignored."""
     if not isinstance(raw, list):
@@ -297,7 +307,11 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
     liveness guarantee: a lease is never stale while its owner pid is
     alive AND its age is <= ``ttl_s`` — with a run bound supplied, that
     covers the whole bound plus grace. ``timeout_s`` must be a finite
-    positive number.
+    positive number. The derived ttl_s applies to the CALLER's own new
+    lease only: lazy reclaim judges each STORED lease with its own stored
+    ``ttl_s`` (legacy leases fall back to ``DEFAULT_LEASE_TTL_S``), so a
+    short-bound caller never reclaims a still-alive long-bound lease
+    (R4-derived-ttl-reclaim-cap-violation).
     """
     if timeout_s is not None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -312,7 +326,13 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
         # list was read under the lock.
         now = time.time() if now is None else now
         leases, refused_total = _load(path)
-        kept = [l for l in leases if not _is_stale(l, now, ttl_s)]
+        # Judge each stored lease's staleness with THAT lease's own
+        # effective ttl_s (R4-derived-ttl-reclaim-cap-violation): the
+        # caller-derived ttl_s belongs to the caller's own new lease, and
+        # using it for every stored lease would let a short-bound run
+        # reclaim a still-alive long-bound run's lease, violating the cap.
+        kept = [l for l in leases
+                if not _is_stale(l, now, _effective_ttl(l))]
         if len(kept) >= max_concurrent:
             # Refusal is a durable resource decision: persist the counter
             # with the (possibly reclaimed) lease list before raising.

@@ -258,15 +258,19 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertIn("receipt:", err)
 
     def test_decide_long_timeout_does_not_reclaim_live_lease(self):
-        # S3: decide passes the configured run bound to admission, so the
-        # lease TTL is derived from it. A live lease older than the fixed
-        # 180 s default TTL must NOT be reclaimed when --timeout is 300:
-        # the run is refused (exit 5) and the lease survives untouched.
+        # S3 under per-lease TTL semantics: a live long-bound lease is
+        # NOT reclaimed. The seeded lease carries its own derived TTL
+        # (300 + grace, matching the --timeout 300 run bound), so even
+        # though its age exceeds the fixed 180 s default TTL, a decide
+        # with --timeout 300 is refused (exit 5) and the lease survives
+        # untouched — staleness is judged with the lease's own ttl_s,
+        # never the caller's (R4-derived-ttl-reclaim-cap-violation).
         aged = time.time() - 200.0
         state = self.dir / "admission.json"
         state.write_text(json.dumps(
             [{"pid": os.getpid(), "started_at": aged,
-              "decision_id": "long-bound"}]))
+              "decision_id": "long-bound",
+              "ttl_s": 300.0 + admission.LEASE_GRACE_S}]))
         code, out, err = self._run(self.GOOD, "--timeout", "300")
         self.assertEqual(code, 5, err)
         doc = json.loads(state.read_text())
