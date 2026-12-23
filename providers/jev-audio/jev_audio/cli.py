@@ -242,7 +242,7 @@ def cmd_decide(args) -> int:
     admission_info = {"refused": False, "cap": cap,
                       "decision_id": lease["decision_id"]}
     try:
-        # a73b792 (odd/tasks/jev-audit-hardening.md S1): the subprocess
+        # a73b792 (profile-driven launch): the subprocess
         # command is built from the ACTIVE resolved profile only — the
         # profile declares how to execute its runtime (launch_contract
         # resolves the declared

@@ -8,7 +8,10 @@ happens BEFORE the engine is contacted. The state file
 ``{pid, started_at, decision_id, ttl_s}`` (``ttl_s`` is the effective TTL
 used for staleness — per-lease observability), and the durable
 refusal counter ``refused_total`` (140cda1) — no credentials, no audio
-content. The file is ``{"leases": [...], "refused_total": N}``; a legacy
+content. The read-only observability block (``status()``, embedded in
+doctor/capabilities) additionally reports the live lease records with
+their effective ``ttl_s`` (per-lease TTL observability). The file is
+``{"leases": [...], "refused_total": N}``; a legacy
 bare-list file (pre-counter) loads with ``refused_total`` 0. Writes are
 atomic (temp file + ``os.replace``); stale leases are reclaimed lazily at
 acquire time (dead pid on POSIX, or age beyond the TTL). Atomicity is not a
@@ -247,18 +250,26 @@ def resolve_cap(explicit: int | None = None) -> int | None:
 
 def status() -> dict:
     """Read-only admission observability block (140cda1): the effective
-    cap (flag/env/default), the number of live (non-stale) leases, and the
-    durable refusal counter. Never mutates the state file. Each lease
-    record carries its own effective ``ttl_s`` in the state file (the
-    per-lease TTL observability)."""
+    cap (flag/env/default), the number of live (non-stale) leases, the
+    durable refusal counter, and the live lease records with their
+    effective ``ttl_s`` (per-lease TTL observability, additive: existing
+    keys unchanged). Never mutates the state file. Each lease record
+    carries its own effective ``ttl_s`` in the state file; a legacy lease
+    without one reports ``DEFAULT_LEASE_TTL_S`` — the same TTL the
+    staleness check below uses."""
     leases, refused_total = _load(state_path())
     now = time.time()
-    active = sum(1 for l in leases
-                 if not _is_stale(l, now, DEFAULT_LEASE_TTL_S))
+    live = [l for l in leases
+            if not _is_stale(l, now, DEFAULT_LEASE_TTL_S)]
+    active = len(live)
     cap = resolve_cap()
     if cap is None:
         cap = DEFAULT_MAX_CONCURRENT
-    return {"cap": cap, "active": active, "refused_total": refused_total}
+    return {"cap": cap, "active": active, "refused_total": refused_total,
+            "leases": [{"pid": l["pid"], "started_at": l["started_at"],
+                        "decision_id": l.get("decision_id"),
+                        "ttl_s": l.get("ttl_s", DEFAULT_LEASE_TTL_S)}
+                       for l in live]}
 
 
 def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,

@@ -5,17 +5,17 @@ provenance, schema, decision, exit status, measured latency / peak memory
 from this wrapper's own run, and the admission outcome. Stats do NOT feed
 OS_monitor in this unit.
 
-Shared envelope (ADR 0002 axis 3, odd T2 / S2): every receipt carries the
+Shared envelope (ADR 0002 axis 3, 179a15a): every receipt carries the
 wire kind `provider_kind` (axis 1: jev-audio is `one-shot-cli` — a process
 started per run that exits at the end, no port, no server) and the
 cross-provider engine-scoped identity `model_identity` — the pair
 `<provider>+<model-id>`, here `jev-audio+<checkpoint repo>@<revision sha>`
-built from the ACTIVE runtime profile (odd T1 / S1: the profile layer, not
+built from the ACTIVE runtime profile (1826578: the profile layer, not
 hardcoded pins constants), never the bare model id. The audio-specific
 fields below are the per-kind payload inside that envelope.
 
-The `admission` field records the local concurrency-cap outcome (odd T1 /
-S1): a refused run carries
+The `admission` field records the local concurrency-cap outcome
+(fc638c3): a refused run carries
 `{"refused": true, "reason": "concurrency_cap", "cap": N, "active": M}`
 and exits 5 (the runtime was never started); a run that reached the runtime
 carries `{"refused": false, "cap": N, "decision_id": ...}`. The refusal
@@ -45,7 +45,7 @@ PROVIDER_KIND = "one-shot-cli"
 def model_identity(profile) -> str:
     """ADR 0002 cross-provider model identity: the engine-scoped pair
     <provider>+<model-id>, never the bare model id. The model-id here is
-    the active profile's checkpoint repo@revision sha (odd T1 / S1)."""
+    the active profile's checkpoint repo@revision sha (179a15a, 1826578)."""
     return f"jev-audio+{profile.checkpoint_repo}@{profile.checkpoint_sha}"
 
 
@@ -57,12 +57,12 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
                   timed_out: bool = False,
                   admission: dict | None = None,
                   profile=None) -> dict:
-    # odd T1 / S1: identity fields come from the ACTIVE runtime profile.
+    # 1826578: identity fields come from the ACTIVE runtime profile.
     # The CLI resolves the profile once per run and passes it explicitly;
     # the fallback keeps direct callers (and tests) working.
     if profile is None:
         profile = profiles.resolve_profile()
-    # odd jev-audit-hardening T6 + review-a75def1bcd71ddf4 fix 1:
+    # 5eb3ace + 91adde4 (review-a75def1bcd71ddf4 fix 1):
     # checkpoint provenance has ONE source — the ACTIVE profile's
     # launch-contract model dir (the same pair the wrapper executes).
     # checkpoint.path records it, and part1_bytes / size_ok are measured

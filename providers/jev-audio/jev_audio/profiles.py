@@ -26,7 +26,7 @@ inference semantics across providers (ADR 0003).
 Format requirements mirror `schema.py`'s constants for now (imported once,
 no duplication).
 
-Launch contract (a73b792, odd/tasks/jev-audit-hardening.md S1): a profile also declares
+Launch contract (a73b792): a profile also declares
 HOW the wrapper executes its runtime. The normative rule lives in
 `launch_contract()`'s docstring — it is the only pins launch reader outside
 pins.py, and the wrapper EXECUTES the active profile, never pins directly.

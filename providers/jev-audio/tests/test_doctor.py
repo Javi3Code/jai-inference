@@ -1,6 +1,7 @@
 """Doctor/capabilities admission observability tests (odd T3 / S1):
 `doctor` and `capabilities` report the admission block
-`{cap, active, refused_total}` as an additive, backward-compatible key.
+`{cap, active, refused_total, leases}` as an additive, backward-compatible
+key.
 
 Hermetic: the admission state is redirected to a temp file and the cap
 env var is cleared, so no pinned runtime install is required — the
@@ -39,15 +40,23 @@ class AdmissionObservabilityTest(unittest.TestCase):
     def _seed_counter_format(self, leases, refused_total=0):
         self._seed({"leases": leases, "refused_total": refused_total})
 
-    def _live_lease(self, decision_id="held"):
-        return {"pid": os.getpid(), "started_at": time.time(),
-                "decision_id": decision_id}
+    def _live_lease(self, decision_id="held", ttl_s=None):
+        lease = {"pid": os.getpid(), "started_at": time.time(),
+                 "decision_id": decision_id}
+        if ttl_s is not None:
+            lease["ttl_s"] = ttl_s
+        return lease
 
     def test_doctor_reports_admission_block(self):
-        self._seed_counter_format([self._live_lease()], refused_total=3)
+        lease = self._live_lease(ttl_s=360.0)
+        self._seed_counter_format([lease], refused_total=3)
         doc = doctor.run_doctor()
         self.assertEqual(doc["admission"],
-                         {"cap": 1, "active": 1, "refused_total": 3})
+                         {"cap": 1, "active": 1, "refused_total": 3,
+                          "leases": [{"pid": os.getpid(),
+                                      "started_at": lease["started_at"],
+                                      "decision_id": "held",
+                                      "ttl_s": 360.0}]})
 
     def test_doctor_admission_cap_reflects_env_override(self):
         with mock.patch.dict(os.environ, {admission.CAP_ENV_VAR: "3"}):
@@ -56,12 +65,12 @@ class AdmissionObservabilityTest(unittest.TestCase):
 
     def test_doctor_admission_is_additive(self):
         # Backward compatibility: the existing doctor keys stay, and the
-        # admission block carries exactly cap/active/refused_total.
+        # admission block carries exactly cap/active/refused_total/leases.
         doc = doctor.run_doctor()
         self.assertIn("status", doc)
         self.assertIn("checks", doc)
         self.assertEqual(sorted(doc["admission"]),
-                         ["active", "cap", "refused_total"])
+                         ["active", "cap", "leases", "refused_total"])
 
     def test_legacy_state_file_reports_zero_refused_total(self):
         # A bare-list state file (pre-T3 format) loads as refused_total 0.
@@ -71,10 +80,42 @@ class AdmissionObservabilityTest(unittest.TestCase):
         self.assertEqual(doc["admission"]["active"], 1)
 
     def test_capabilities_includes_admission_block(self):
-        self._seed_counter_format([self._live_lease()], refused_total=7)
+        # A legacy lease without ttl_s reports the default effective TTL.
+        lease = self._live_lease()
+        self._seed_counter_format([lease], refused_total=7)
         doc = doctor.capabilities()
         self.assertEqual(doc["admission"],
-                         {"cap": 1, "active": 1, "refused_total": 7})
+                         {"cap": 1, "active": 1, "refused_total": 7,
+                          "leases": [{"pid": os.getpid(),
+                                      "started_at": lease["started_at"],
+                                      "decision_id": "held",
+                                      "ttl_s": admission.DEFAULT_LEASE_TTL_S}]})
+
+    def test_doctor_reports_per_lease_effective_ttl(self):
+        # R4-lease-ttl-no-observability residual: the read-only admission
+        # block exposes every held lease's EFFECTIVE ttl_s alongside
+        # cap/active/refused_total (additive), so an operator can tell a
+        # 120 s-bounded lease from a multi-hour one without reading the
+        # state file. A legacy lease without ttl_s reports the default.
+        now = time.time()
+        self._seed_counter_format([
+            {"pid": os.getpid(), "started_at": now,
+             "decision_id": "bounded", "ttl_s": 360.0},
+            {"pid": os.getpid(), "started_at": now,
+             "decision_id": "legacy"},
+        ])
+        block = doctor.run_doctor()["admission"]
+        self.assertEqual(block["active"], 2)
+        self.assertEqual({l["decision_id"]: l["ttl_s"]
+                          for l in block["leases"]},
+                         {"bounded": 360.0,
+                          "legacy": admission.DEFAULT_LEASE_TTL_S})
+        # Stale leases are not held: excluded from the entries.
+        aged = now - (admission.DEFAULT_LEASE_TTL_S + 10)
+        self._seed_counter_format([
+            {"pid": os.getpid(), "started_at": aged,
+             "decision_id": "stale"}])
+        self.assertEqual(doctor.run_doctor()["admission"]["leases"], [])
 
     def test_cli_doctor_json_carries_admission_block(self):
         self._seed_counter_format([], refused_total=2)
@@ -83,7 +124,8 @@ class AdmissionObservabilityTest(unittest.TestCase):
             cli.main(["doctor"])
         doc = json.loads(out.getvalue())
         self.assertEqual(doc["admission"],
-                         {"cap": 1, "active": 0, "refused_total": 2})
+                         {"cap": 1, "active": 0, "refused_total": 2,
+                          "leases": []})
 
 
 class FormatRequirementsFromActiveProfile(unittest.TestCase):
