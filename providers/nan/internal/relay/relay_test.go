@@ -279,7 +279,7 @@ func TestPerMinuteLimitAnswers429WithHonestRetryAfter(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	server := mustServer(t, upstream, enforcing(gates.Limits{RequestsPerMinute: ptr(1)}))
+	server := mustServer(t, upstream, enforcing(gates.Limits{RequestsPerMinute: ptr(1), QueueWaitMs: ptr(0)}))
 	call := func() *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}")))
@@ -897,7 +897,7 @@ func TestRerankRoutesStayBehindTheGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bad upstream url: %v", err)
 	}
-	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: ptr(1)}), Upstream: target, Transport: upstream.Client().Transport, Budget: guard})
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: ptr(1), QueueWaitMs: ptr(0)}), Upstream: target, Transport: upstream.Client().Transport, Budget: guard})
 	if err != nil {
 		t.Fatalf("build relay: %v", err)
 	}

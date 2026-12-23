@@ -352,7 +352,7 @@ func TestRateLimitRefusalIsRecorded(t *testing.T) {
 		t.Fatalf("bad upstream url: %v", err)
 	}
 	one := 1
-	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	server, err := New(Config{Gate: enforcing(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
 	if err != nil {
 		t.Fatalf("relay refused a valid configuration: %v", err)
 	}
@@ -513,7 +513,7 @@ func TestLocalGateRefusalNeverGainsUpstreamError(t *testing.T) {
 
 	logger, path := logIn(t)
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}), func(cfg *Config) {
 		cfg.Usage = logger
 	})
 

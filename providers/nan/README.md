@@ -146,15 +146,28 @@ spends that bucket, capped at 2; a request naming `deepseek-v4-pro` spends its o
 bucket, also capped at 2 — never the whole 7.
 
 A refusal names the bound that refused; a spent bound is waited on first, not
-answered at once by default: a request that finds its model's bucket or the global
-queue full waits up to `queueWaitMs` (default `30000`, `0` keeps instant refusal)
-for a slot, and at most `maxQueued` requests may wait at once (default `32`, `0`
-means no queueing — a request arriving when the queue is full is refused at once).
-A negative value in either field is an invalid config, refused at startup and at
-reload like every other stated number. A refusal keeps the same `429` shape and
-adds a `Retry-After` header (whole seconds, at least 1) and refunds the caller's
-rate token; the usage log records `concurrency:<normalized-model>` when a model's
-bucket is full and `concurrency` when the global queue is. The relay refuses to
+answered at once by default. The one bounded admission queue serves both
+concurrency and rate: a request that finds its model's bucket, the global queue,
+or its caller's `requestsPerMinute` bucket full waits up to `queueWaitMs`
+(default `30000`, `0` keeps instant refusal) and at most `maxQueued` requests may
+wait at once (default `32`, `0` means no queueing — a request arriving when the
+queue is full is refused at once). Nothing is consumed while a request waits;
+a rate token and a concurrency slot are taken together only when both are
+satisfiable, and a rate-blocked waiter is woken when its bucket refills. A
+negative value in either field is an invalid config, refused at startup and at
+reload like every other stated number.
+
+A refusal keeps the same `429` shape (`rate_limit_exceeded` on the rate bound,
+`concurrency_limit` on a concurrency bound) and a `Retry-After` header: whole
+seconds, at least 1, carrying the rate bucket's honest refill time on a rate
+refusal (omitted if the bucket has already refilled by the time a wait expires)
+and the slot-wait window on a concurrency refusal. Only a request that actually
+spent a rate token on admission refunds it when cancelled or refused; a waiter
+that never consumed one refunds nothing. `nan_proxy_queued_total` counts rate
+waiters too, `nan_proxy_rejected_rate_total` moves only on real rate refusals,
+and `queue_wait_ms` records the wait on admission or wait-expiry refusal. The
+usage log records `rate_limit` on a rate refusal and
+`concurrency:<normalized-model>` or `concurrency` on a concurrency refusal. The relay refuses to
 start when a stated `maxConcurrentPerModel` is below 1, when it is stated without
 `maxConcurrent`, when it exceeds `maxConcurrent`, or when the removed shapes
 `maxConcurrentUnlisted` or a `maxConcurrentPerModel` object are stated.
@@ -260,9 +273,10 @@ Relay-generated errors keep the `code` that names the exact limit or failure
 `upstream_error`, `upstream_rate_limit`), and the
 `type` follows the status: `429` is `rate_limit_error`, any other `4xx` is
 `invalid_request_error`, and `5xx` is `server_error`. Rate and concurrency
-refusals carry a `Retry-After` header: the rate bucket's refill time, or the
-slot-wait window still ahead of the caller (whole seconds, at least 1) for a
-concurrency refusal — instant, queue-full or expired wait alike. An exhausted
+refusals carry a `Retry-After` header: the rate bucket's honest refill time
+(omitted when a wait expired just as the bucket refilled), or the slot-wait
+window still ahead of the caller (whole seconds, at least 1) for a concurrency
+refusal — instant, queue-full or expired wait alike. An exhausted
 retry budget — or a request the idempotency gate kept single-attempt — is
 answered with the relay's own classified error (`upstream_error`
 on `502`, `upstream_rate_limit` on `429`) naming the upstream status and the

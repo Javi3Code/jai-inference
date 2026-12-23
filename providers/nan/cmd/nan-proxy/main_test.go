@@ -325,7 +325,7 @@ func TestMetricsExposeTheCommonMetricNames(t *testing.T) {
 		defer upstream.Close()
 
 		// One request per minute: the second is refused by the rate budget.
-		mux := meteringMux(t, artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":1,"slotTtlSecs":300}`), "", upstream)
+		mux := meteringMux(t, artifactWithLimits(t, `{"maxConcurrent":5,"requestsPerMinute":1,"slotTtlSecs":300,"queueWaitMs":0}`), "", upstream)
 		for i := 0; i < 2; i++ {
 			recorder := httptest.NewRecorder()
 			mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
@@ -1227,7 +1227,7 @@ func TestNoOverrideKeepsTheGatesOwnLimits(t *testing.T) {
 	})
 
 	t.Run("the gates own numbers decide", func(t *testing.T) {
-		mux := meteringMux(t, artifactWithLimits(t, `{"requestsPerMinute":1}`), "", instantUpstream(t))
+		mux := meteringMux(t, artifactWithLimits(t, `{"requestsPerMinute":1,"queueWaitMs":0}`), "", instantUpstream(t))
 		if recorder := send(mux); recorder.Code != http.StatusOK {
 			t.Fatalf("the first request is inside the gate's budget, got %d", recorder.Code)
 		}
@@ -1292,7 +1292,7 @@ func TestValidOverrideMetersAtTheStatedConcurrency(t *testing.T) {
 // budget the documented numbers give, and the bucket must refuse the third
 // request while telling the caller when to retry.
 func TestValidOverrideMetersAtTheStatedRPM(t *testing.T) {
-	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"requestsPerMinute":2}`), instantUpstream(t))
+	mux := meteringMux(t, artifactWithLimits(t, `{}`), limitsOverrideFile(t, `{"requestsPerMinute":2,"queueWaitMs":0}`), instantUpstream(t))
 
 	for i := 0; i < 2; i++ {
 		if recorder := send(mux); recorder.Code != http.StatusOK {

@@ -57,7 +57,7 @@ func TestReloadAppliesRateLimitChange(t *testing.T) {
 	one := 1
 	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &sixty}), nil)
 
-	if err := server.ApplyLimits(gates.Limits{RequestsPerMinute: &one}); err != nil {
+	if err := server.ApplyLimits(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}); err != nil {
 		t.Fatalf("a valid reload must apply: %v", err)
 	}
 	first := probe(server, `{"model":"glm5.3"}`)
