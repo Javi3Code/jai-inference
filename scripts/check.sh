@@ -6,9 +6,9 @@
 # cap below still applies in CI). Running it locally here is identical.
 #
 # Usage:
-#   scripts/check.sh [rust|go|all] [--full]
+#   scripts/check.sh [rust|go|python|all] [--full]
 #
-#   component   rust | go | all (default: all)
+#   component   rust | go | python | all (default: all)
 #   --full      include the test suites (Go relay tests run under the race
 #               detector, go test -race ./...); without it, fast mode skips tests
 #
@@ -29,12 +29,12 @@ component="all"
 mode="fast"
 
 usage() {
-  echo "usage: scripts/check.sh [rust|go|all] [--full]" >&2
+  echo "usage: scripts/check.sh [rust|go|python|all] [--full]" >&2
 }
 
 for arg in "$@"; do
   case "$arg" in
-    rust|go|all) component="$arg" ;;
+    rust|go|python|all) component="$arg" ;;
     --full)      mode="full" ;;
     *)           echo "unknown argument: $arg" >&2; usage; exit 2 ;;
   esac
@@ -113,6 +113,49 @@ run_go() {
   fi
 }
 
+resolve_python() {
+  # The python gate runs stdlib-only suites; prefer a python3 on PATH that
+  # can run them. The host venv used by the jev runtime
+  # (~/.local/share/jev-audio-decision/venv/bin/python) is host-specific and
+  # must not be assumed here. JAI_PYTHON overrides the interpreter choice.
+  local py="${JAI_PYTHON:-python3}"
+  if ! command -v "$py" >/dev/null 2>&1; then
+    echo "python component: no usable interpreter (tried: $py)." >&2
+    echo "Install python3 or export JAI_PYTHON=<path> first." >&2
+    exit 4
+  fi
+  if ! "$py" -c 'import unittest' >/dev/null 2>&1; then
+    echo "python component: $py cannot run stdlib unittest." >&2
+    exit 4
+  fi
+  printf '%s\n' "$py"
+}
+
+run_python() {
+  # S4: the portable Python suites join the gate (stdlib unittest only, no
+  # pytest, no new dependencies):
+  #   - providers/jev-audio unittest suite (stdlib unittest)
+  #   - bench load_bench self-tests (in-process stub, no network)
+  # The three runtime-bound classes in providers/jev-audio/tests/test_cli.py
+  # (DoctorCapabilities, ExitStatusPropagation, OneShotDecide — 11 cases)
+  # drive the pinned MLX runtime + model under ~/.local/share/jev-audio-decision
+  # and self-skip via skipUnless(runtime_installed()) when that install is
+  # absent. They are therefore double-gated: the suites only run in full mode
+  # (JAI_ALLOW_HEAVY_CHECKS=1), and the runtime-bound classes only run on a
+  # host that actually has the runtime installed. CI (ubuntu) never has it,
+  # so they never run there.
+  if [ "$mode" = "full" ]; then
+    local py
+    py="$(resolve_python)"
+    run_step "python -m unittest discover -s tests" "providers/jev-audio" \
+      "$py" -m unittest discover -s tests
+    run_step "python -m unittest discover -s bench -p test_*.py" "." \
+      "$py" -m unittest discover -s bench -p 'test_*.py'
+  else
+    skip_notice "python unittest suites (jev-audio + bench)"
+  fi
+}
+
 printf 'jai-inference validation gate — mode: %s, component: %s\n' "$mode" "$component"
 
 # Full mode runs the test suites; refuse the whole mode up front unless the
@@ -122,9 +165,10 @@ if [ "$mode" = "full" ]; then
 fi
 
 case "$component" in
-  rust) run_rust ;;
-  go)   run_go ;;
-  all)  run_rust; run_go ;;
+  rust)   run_rust ;;
+  go)     run_go ;;
+  python) run_python ;;
+  all)    run_rust; run_go; run_python ;;
 esac
 
 printf '\nAll selected steps passed.\n'
