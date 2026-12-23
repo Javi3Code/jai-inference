@@ -8,7 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The jev-audit-hardening wave: serialized admission leases with a bounded lock wait, profile-driven execution end to end, the portable Python suites gated in CI, and rerank coverage across the omlx e2e harness, capabilities and doctor. |
+| [Unreleased](#unreleased) | — | The jev-audit-hardening wave plus per-model omlx limits and rate-queueing in nan: dedicated rerank/embeddings pools, template/install coherence, and overflow parked in the relay's bounded queue. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
 | [0.2.2](#022---2026-12-22) | 2026-12-22 | The post-0.2.1 documentation pass: the product identity is stated as a unified control-and-protection layer for local inference (ADR 0004), and the omlx serve config table is corrected to the shipped retry default. |
@@ -18,7 +18,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
-The jev-audit-hardening wave: admission leases become a real transaction with a bounded wait, the wrapper executes the active runtime profile end to end, the portable Python suites join the CI gate, and the omlx proxy now observes the local reranker end to end.
+The jev-audit-hardening wave and the per-model limits wave: admission leases become a real transaction with a bounded wait, the wrapper executes the active runtime profile end to end, the portable Python suites join the CI gate, the omlx proxy now observes the local reranker end to end, and local installs declare their own per-model pools and queue rate overflow instead of refusing it.
 
 > **Highlight** — admission leases are now serialized: the read-check-write cycle runs under an exclusive flock with a bounded wait that refuses instead of blocking forever, and each lease's TTL is derived from its run bound, so a lease is never stale while its owner pid is alive and within bound.
 
@@ -44,6 +44,31 @@ The jev-audit-hardening wave: admission leases become a real transaction with a 
 
 - **admission/profile docs reconciled** — one normative staleness rule in `acquire()`, advisory-flock semantics documented, docstring drift removed, and the `check.sh` `run_python` comment matched to code.
 - **unified change-context refs** — code comments across the wave use one resolvable reference form (bare commit SHAs) instead of audit tokens.
+
+### Per-model limits and rate queueing (omlx + nan)
+
+> **Highlight** — dedicated rerank and embeddings models get their own configured limiter pool in the omlx proxy, the local install templates that shape from the first run, and the nan relay parks rate-limited callers in its existing bounded admission queue instead of refusing them instantly.
+
+#### Added
+
+- **per-model limits in the config layer** — `Limits.models` (`BTreeMap<String, ModelLimits>`) with `max_concurrent`, `max_requests_per_minute`, `max_tokens_per_minute` and `max_waiters`, merged per model and per key, with an explicit `null` keeping the inherited value; new API `model_ids()`, `limits_for_model()`, `try_adapter_config_for_model()` leaves `try_adapter_config()` unchanged for the default pool.
+- **per-model limiter pools in serve** — each configured model resolves to its own `RateLimiter` and token budget; `/stats` gains an additive `models` object and `/admin/limits` (+ `/reset`) accepts an optional `model`; `X-Omlx-Limiter-In-Use` carries the resolved pool's live `max`. Adaptive governing stays on the default pool only.
+- **install template for per-model pools** — `init-config.sh` emits `limits.max_concurrent` mirroring the server's `scheduler.max_concurrent_requests` and one `{"max_concurrent": 2, "max_requests_per_minute": 120}` entry per detected rerank/embeddings model; with neither present the config stays byte-identical to a template without `limits`.
+- **rate-limited requests park in nan's bounded queue** — rate and concurrency share one admission queue (`queueWaitMs`, `maxQueued`); a rate-blocked caller waits for a refill timer and consumes neither a rate token nor a concurrency slot until both bounds are satisfiable. Queue-full, wait expiry, client departure and stated zeros (`queueWaitMs: 0` or `maxQueued: 0`) keep `429 rate_limit_exceeded` + honest `Retry-After`; `nan_proxy_queued_total` counts rate waiters, `nan_proxy_rejected_rate_total` moves only on real refusals, and `queue_wait_ms` records the wait.
+
+#### Fixed
+
+- **explicit-null model limit resets and exclusive pool headers** — per-model `null` resets honor the inherited value and `X-Omlx-Limiter-In-Use` reports the resolved pool's `in_use` numerator (`85b0227`).
+- **malformed scheduler value in init-config** — a non-object `scheduler` no longer crashes the template; the heuristic and the 2/120 bounds are documented inline and the README states the scheduler precondition for the byte-identical no-limits shape (`c48d55c`).
+- **mixed-None AdmissionRefused messages** — keep the known value when one side of the message is `None` (`95bd285`).
+
+#### Docs
+
+- **nan 60 RPM scope** — the observed upstream bound (60 RPM / 7 concurrent) is per API key (`cred:<fingerprint>`), never a global ceiling; headerless callers use `ip:<address>`, and unstated dimensions, unproxied 404 paths, `/healthz` and `/metrics` never spend it. Local `limits.json` sets `maxConcurrent: 7` so overflow parks at the relay instead of the upstream answering 429. README, omlx-provider-master, nan-master and limits-contract updated alongside the code.
+
+#### Tests
+
+- **per-model and rate-queue coverage** — Rust unit/integration tests for `limits.models`, serve pools and `/admin/limits`; three bash tests pin the init-config template, no-dedicated-models byte identity and independent sub-key gating (41 passed, 0 failed); six Go tests in `internal/relay/rate_queue_test.go` pin queue admission on refill, honest expiry refusal, instant refusal with `queueWaitMs: 0`, queue-full refusal, cancellation with no token spent and combined rate/concurrency bounds (`go test ./...` green).
 
 ### Tests
 
