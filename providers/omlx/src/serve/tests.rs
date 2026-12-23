@@ -1083,9 +1083,10 @@ fn the_stats_snapshot_is_null_before_any_request() {
 
 #[test]
 fn backpressure_headers_carry_the_wait_and_the_occupancy() {
-    let stats = proxy_stats(4, None);
+    let four = limiter(4);
+    let stats = ProxyStats::new(None, Arc::new(four.clone()));
     stats.in_use.fetch_add(2, Ordering::Relaxed);
-    let headers = backpressure_headers(12, &stats);
+    let headers = backpressure_headers(12, &stats, &four);
     let header = |name: &str| {
         headers
             .iter()
@@ -1095,8 +1096,13 @@ fn backpressure_headers_carry_the_wait_and_the_occupancy() {
     assert_eq!(header("X-Omlx-Queue-Wait-Ms"), Some("12"));
     assert_eq!(header("X-Omlx-Limiter-In-Use"), Some("2/4"));
     // A request that did not queue measures 0; the header is always present.
+    let idle = limiter(16);
     assert_eq!(
-        backpressure_headers(0, &proxy_stats(16, None))[0],
+        backpressure_headers(
+            0,
+            &ProxyStats::new(None, Arc::new(idle.clone())),
+            &idle
+        )[0],
         ("X-Omlx-Queue-Wait-Ms", "0".to_string())
     );
 }
@@ -1145,12 +1151,38 @@ fn the_in_use_header_carries_the_live_concurrency() {
     let stats = ProxyStats::new(None, Arc::clone(&limiter));
     stats.in_use.fetch_add(2, Ordering::Relaxed);
     limiter.set_max_concurrent(8).expect("raise concurrency");
-    let headers = backpressure_headers(0, &stats);
+    let headers = backpressure_headers(0, &stats, &limiter);
     let in_use = headers
         .iter()
         .find(|(key, _)| *key == "X-Omlx-Limiter-In-Use")
         .map(|(_, value)| value.as_str());
     assert_eq!(in_use, Some("2/8"), "live max, the same pair as /stats");
+}
+
+/// ODD omlx-per-model-limits T2: the backpressure header carries the
+/// resolved pool's live max — a request admitted against a model pool
+/// reports that pool's `max_concurrent`, never the default's.
+#[test]
+fn the_in_use_header_reports_the_resolved_pool() {
+    let default = limiter(4);
+    let mut config = test_config(start_stub_upstream());
+    config.limits.models.insert(
+        "rrf-dedicated".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(1),
+            ..Default::default()
+        },
+    );
+    let pools = Arc::new(ModelPools::build(&config).expect("the configured models build"));
+    let stats = ProxyStats::new(None, Arc::new(default.clone())).with_model_pools(Arc::clone(&pools));
+    stats.in_use.fetch_add(2, Ordering::Relaxed);
+    let pool = pools.pool_for("rrf-dedicated").expect("configured");
+    let headers = backpressure_headers(0, &stats, &pool.limiter);
+    let in_use = headers
+        .iter()
+        .find(|(key, _)| *key == "X-Omlx-Limiter-In-Use")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(in_use, Some("2/1"), "the model pool's own live max");
 }
 
 #[test]
@@ -3554,6 +3586,232 @@ fn admin_limits_reset_restores_the_configured_defaults() {
     assert_eq!(response["ok"], true);
     assert_eq!(response["limiter"]["max_concurrent"], 6);
     assert_eq!(response["limiter"]["rpm_limit"], 30);
+}
+
+/// ODD omlx-per-model-limits T2 (S1/S3): the pools are config-declared —
+/// a configured model resolves to its own pool (its limiter from the
+/// model's effective limits, its own token budget when the block names
+/// `max_tokens_per_minute`), an unknown model id never resolves (the map
+/// can never be minted from a request body), and a degenerate per-model
+/// limit fails the build naming the model, like the default pool's.
+#[test]
+fn model_pools_resolve_configured_models_and_default_for_the_rest() {
+    let mut config = test_config(start_stub_upstream());
+    config.limits.models.insert(
+        "rrf-dedicated".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(1),
+            max_tokens_per_minute: Some(5000),
+            ..Default::default()
+        },
+    );
+    config.limits.models.insert(
+        "embed-xyz".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(3),
+            ..Default::default()
+        },
+    );
+    let pools = ModelPools::build(&config).expect("the configured models build");
+    // The configured models resolve to their own pools ...
+    let rrf = pools.pool_for("rrf-dedicated").expect("a configured model");
+    assert_eq!(rrf.limiter.stats().max_concurrent, 1, "the model's cap");
+    assert!(
+        rrf.budget.is_some(),
+        "the block names TPM: the model carries its own budget"
+    );
+    let embed = pools.pool_for("embed-xyz").expect("a configured model");
+    assert_eq!(embed.limiter.stats().max_concurrent, 3);
+    assert!(
+        embed.budget.is_none(),
+        "a block without TPM uses the default budget"
+    );
+    // An unknown model id never resolves — the default pool serves it.
+    assert!(pools.pool_for("no-such-model").is_none());
+    assert_eq!(pools.len(), 2);
+
+    // A degenerate per-model limit fails the build naming the model, the
+    // same startup refusal the default pool's config gives.
+    let mut bad = test_config(start_stub_upstream());
+    bad.limits.models.insert(
+        "bad-model".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(0),
+            ..Default::default()
+        },
+    );
+    let err = match ModelPools::build(&bad) {
+        Ok(_) => panic!("zero capacity must be refused at build, not built"),
+        Err(err) => err,
+    };
+    assert!(err.contains("bad-model"), "{err}");
+    assert!(err.contains("max_concurrent"), "{err}");
+}
+
+/// ODD omlx-per-model-limits T2 (S4): `/stats`' additive `models` section
+/// reports each configured pool's live state — the same limiter fields the
+/// top-level section carries, read from that pool's own `Stats` — plus a
+/// `tokens` block only when the model carries its own budget. A runtime
+/// setter moves the section immediately; an empty (or absent) map means no
+/// section at all, byte-identical /stats.
+#[test]
+fn stats_reports_the_configured_model_pools_live() {
+    let mut config = test_config(start_stub_upstream());
+    config.limits.models.insert(
+        "rrf-dedicated".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(1),
+            max_tokens_per_minute: Some(5000),
+            ..Default::default()
+        },
+    );
+    config.limits.models.insert(
+        "embed-xyz".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(3),
+            ..Default::default()
+        },
+    );
+    let pools = Arc::new(ModelPools::build(&config).expect("the configured models build"));
+    let stats = ProxyStats::new(None, Arc::new(limiter(4))).with_model_pools(Arc::clone(&pools));
+
+    let snap = stats.snapshot();
+    let models = &snap["models"];
+    let rrf = &models["rrf-dedicated"];
+    assert_eq!(rrf["max_concurrent"], 1);
+    assert_eq!(rrf["in_use"], 0);
+    assert_eq!(rrf["enforced"], true);
+    assert!(rrf.get("rpm_limit").is_some(), "the section carries every limiter field");
+    assert_eq!(rrf["tokens"]["max_tokens_per_minute"], 5000);
+    assert_eq!(rrf["tokens"]["reserved"], 0);
+    let embed = &models["embed-xyz"];
+    assert_eq!(embed["max_concurrent"], 3);
+    assert!(
+        embed.get("tokens").is_none(),
+        "a model without its own budget carries no tokens block"
+    );
+
+    // The section is live: a runtime setter on the pool moves it, and the
+    // pool's own in-flight counter rides it.
+    pools
+        .pool_for("rrf-dedicated")
+        .expect("configured")
+        .limiter
+        .set_max_concurrent(2)
+        .expect("valid");
+    pools
+        .pool_for("rrf-dedicated")
+        .expect("configured")
+        .in_use
+        .fetch_add(1, Ordering::Relaxed);
+    let snap = stats.snapshot();
+    assert_eq!(snap["models"]["rrf-dedicated"]["max_concurrent"], 2);
+    assert_eq!(snap["models"]["rrf-dedicated"]["in_use"], 1);
+
+    // No map configured: no section at all (byte-identical /stats).
+    let empty = ProxyStats::new(None, Arc::new(limiter(4)));
+    assert!(empty.snapshot().get("models").is_none());
+}
+
+/// (f) ODD omlx-per-model-limits T2 (S4/S6): `/admin/limits` with `model`
+/// tunes the configured pool only — the response reports the affected
+/// pool, the default pool never moves; an unknown model id is a 400 naming
+/// it and changes nothing; `/admin/limits/reset` with `model` restores
+/// that pool from config (the adaptive controller, when any, governs only
+/// the default pool and stays untouched by a model reset).
+#[test]
+fn admin_limits_with_model_tunes_only_that_pool() {
+    let default_limiter = Arc::new(limiter(2));
+    let mut config = test_config(start_stub_upstream());
+    config.limits.models.insert(
+        "rrf-dedicated".to_string(),
+        crate::config::ModelLimits {
+            max_concurrent: Some(1),
+            ..Default::default()
+        },
+    );
+    let pools = Arc::new(ModelPools::build(&config).expect("the configured models build"));
+    let stats = Arc::new(
+        ProxyStats::new(None, Arc::clone(&default_limiter)).with_model_pools(Arc::clone(&pools)),
+    );
+
+    // Present: tunes the model pool, and the response reports it.
+    let (status, _headers, body, route_result) = admin_route_call(
+        config.clone(),
+        Arc::clone(&default_limiter),
+        Arc::clone(&stats),
+        None,
+        "/admin/limits",
+        Some(r#"{"model":"rrf-dedicated","max_concurrent":3}"#),
+    );
+    assert_eq!(status, 200, "the model limits call is answered: {body}");
+    route_result.expect("the route succeeds");
+    assert_eq!(
+        pools
+            .pool_for("rrf-dedicated")
+            .expect("configured")
+            .limiter
+            .stats()
+            .max_concurrent,
+        3
+    );
+    assert_eq!(
+        default_limiter.stats().max_concurrent, 2,
+        "the default pool is untouched"
+    );
+    let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
+    assert_eq!(response["limiter"]["max_concurrent"], 3);
+
+    // Unknown model id: 400 naming it, nothing changes.
+    let (status, _headers, body, _) = admin_route_call(
+        config.clone(),
+        Arc::clone(&default_limiter),
+        Arc::clone(&stats),
+        None,
+        "/admin/limits",
+        Some(r#"{"model":"no-such-model","max_concurrent":9}"#),
+    );
+    assert_eq!(status, 400, "the unknown model is refused: {body}");
+    assert!(
+        body.contains("no-such-model"),
+        "the refusal names the unknown model: {body}"
+    );
+    assert_eq!(
+        pools
+            .pool_for("rrf-dedicated")
+            .expect("configured")
+            .limiter
+            .stats()
+            .max_concurrent,
+        3,
+        "the refused call changed nothing"
+    );
+
+    // Reset restores the model pool from config — only that pool.
+    let (status, _headers, body, route_result) = admin_route_call(
+        config.clone(),
+        Arc::clone(&default_limiter),
+        Arc::clone(&stats),
+        None,
+        "/admin/limits/reset",
+        Some(r#"{"model":"rrf-dedicated"}"#),
+    );
+    assert_eq!(status, 200, "the reset is answered: {body}");
+    route_result.expect("the route succeeds");
+    assert_eq!(
+        pools
+            .pool_for("rrf-dedicated")
+            .expect("configured")
+            .limiter
+            .stats()
+            .max_concurrent,
+        1,
+        "the configured model default"
+    );
+    assert_eq!(
+        default_limiter.stats().max_concurrent, 2,
+        "the default pool is untouched by the model reset"
+    );
 }
 
 /// (c) `POST /admin/admission/unblock` raises the concurrency via the

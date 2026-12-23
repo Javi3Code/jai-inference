@@ -12,7 +12,7 @@ use jai_inference_rate_limiter_adapter::RateLimiter;
 
 use super::adaptive::AdaptiveController;
 use super::admission::{drain_announced_body, read_request_body};
-use super::server::write_json;
+use super::server::{write_json, ModelPool};
 use super::telemetry::ProxyStats;
 
 /// Dispatch one `/admin` request: guard the peer and the method, read the
@@ -74,12 +74,48 @@ pub(super) fn handle_admin(
         }
     };
     let path = head.path.split('?').next().unwrap_or("");
+    // The affected pool (ODD omlx-per-model-limits T2): the two limits
+    // endpoints accept an optional `model` field — absent is the default
+    // pool (today's behavior), present is that configured pool; every
+    // other endpoint keeps governing the default pool only (S6: the
+    // adaptive controller never rewrites a per-model pool, and the
+    // unblock/pause controls ride the same scope).
+    let model_pool: Option<&ModelPool>;
     let result = match path {
-        "/admin/limits" => admin_set_limits(limiter, &value),
-        "/admin/limits/reset" => admin_reset_limits(config, limiter, adaptive),
-        "/admin/admission/unblock" => admin_unblock(config, limiter, adaptive, &value),
-        "/admin/adaptive/pause" => admin_adaptive(adaptive, true),
-        "/admin/adaptive/resume" => admin_adaptive(adaptive, false),
+        "/admin/limits" => {
+            let (pool, target, _model) = match admin_limits_target(stats, limiter, &value) {
+                Ok(target) => target,
+                Err((status, message)) => {
+                    let _ = write_json(client, status, &json!({"error": {"message": message}}));
+                    return Err(message);
+                }
+            };
+            model_pool = pool;
+            admin_set_limits(target, &value)
+        }
+        "/admin/limits/reset" => {
+            let (pool, target, model) = match admin_limits_target(stats, limiter, &value) {
+                Ok(target) => target,
+                Err((status, message)) => {
+                    let _ = write_json(client, status, &json!({"error": {"message": message}}));
+                    return Err(message);
+                }
+            };
+            model_pool = pool;
+            admin_reset_limits(config, target, adaptive, model.as_deref())
+        }
+        "/admin/admission/unblock" => {
+            model_pool = None;
+            admin_unblock(config, limiter, adaptive, &value)
+        }
+        "/admin/adaptive/pause" => {
+            model_pool = None;
+            admin_adaptive(adaptive, true)
+        }
+        "/admin/adaptive/resume" => {
+            model_pool = None;
+            admin_adaptive(adaptive, false)
+        }
         _ => {
             let message = format!("unknown admin endpoint {path}");
             let _ = write_json(client, 404, &json!({"error": {"message": message}}));
@@ -87,7 +123,7 @@ pub(super) fn handle_admin(
         }
     };
     match result {
-        Ok(()) => write_json(client, 200, &stats.admin_effective_state()),
+        Ok(()) => write_json(client, 200, &stats.admin_effective_state(model_pool)),
         Err((status, message)) => {
             let _ = write_json(client, status, &json!({"error": {"message": message}}));
             Err(message)
@@ -143,6 +179,59 @@ pub(super) fn admin_u64_member(
     }
 }
 
+/// Resolve the target of a limits admin call (ODD omlx-per-model-limits
+/// T2): the `model` member plus the pool it names (`None` = the default
+/// pool) and the limiter to operate on, or the refusal for a malformed or
+/// unknown model — nothing changes on refusal.
+fn admin_limits_target<'a>(
+    stats: &'a ProxyStats,
+    default: &'a RateLimiter,
+    value: &serde_json::Value,
+) -> Result<(Option<&'a ModelPool>, &'a RateLimiter, Option<String>), (u16, String)> {
+    let model = admin_model_member(value)?;
+    let pool = admin_model_pool(stats, model.as_deref())?;
+    let limiter = pool.map_or(default, |pool| &*pool.limiter);
+    Ok((pool, limiter, model))
+}
+
+/// Read the optional `model` member of an admin body (ODD
+/// omlx-per-model-limits T2): absent is `None` — the default pool, today's
+/// behavior — and present must be a non-empty string naming a configured
+/// model. Anything else (null, a non-string, an empty string) is a 400.
+pub(super) fn admin_model_member(
+    value: &serde_json::Value,
+) -> Result<Option<String>, (u16, String)> {
+    match value.get("model") {
+        None => Ok(None),
+        Some(serde_json::Value::String(model)) if !model.is_empty() => Ok(Some(model.clone())),
+        Some(_) => Err((
+            400,
+            "model must be a non-empty string naming a configured model".to_string(),
+        )),
+    }
+}
+
+/// Resolve the admin body's `model` member to its configured pool: absent
+/// is the default pool (`None`); present must name a configured model — an
+/// unknown id is a 400 naming it, and nothing changes. The pools are
+/// config-declared (L2): the map can never be minted from a request body.
+pub(super) fn admin_model_pool<'a>(
+    stats: &'a ProxyStats,
+    model: Option<&str>,
+) -> Result<Option<&'a ModelPool>, (u16, String)> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    stats
+        .model_pools()
+        .and_then(|pools| pools.pool_for(model))
+        .map(Some)
+        .ok_or((
+            400u16,
+            format!("unknown model {model:?}: it is not configured under limits.models"),
+        ))
+}
+
 /// `POST /admin/limits` — set max_concurrent and/or
 /// max_requests_per_minute. The adapter's own validation is the gate
 /// (zero concurrency and `Some(0)` RPM are refused, nothing changes); a
@@ -196,21 +285,38 @@ pub(super) fn admin_set_limits(
 /// adaptive override: the controller's pause flags reset, and its next
 /// tick adapts from the restored limits (the limiter is the source of
 /// truth, so the restored values are never overwritten by a stale one).
+///
+/// ODD omlx-per-model-limits T2: `model` names the configured pool a
+/// model reset restores — the model's effective limits from the config,
+/// exactly the values the pool was built from. The adaptive controller
+/// governs only the default pool (S6): a model reset never touches it, and
+/// only a default reset clears the pause.
 pub(super) fn admin_reset_limits(
     config: &Config,
     limiter: &RateLimiter,
     adaptive: Option<&AdaptiveController>,
+    model: Option<&str>,
 ) -> Result<(), (u16, String)> {
+    let limits = match model {
+        Some(model) => config.limits.limits_for_model(model),
+        None => config.limits.clone(),
+    };
     // The configured limits passed startup validation, so the setters
-    // cannot refuse them; the 500 is a defensive backstop, never a path.
+    // cannot refuse them; the 500 is a defensive backstop, never a path —
+    // and a rejected second setter rolls the first back, so the call is
+    // all-or-nothing like the limits setter above.
+    let previous = limiter.stats().max_concurrent;
     limiter
-        .set_max_concurrent(config.limits.max_concurrent)
+        .set_max_concurrent(limits.max_concurrent)
         .map_err(|err| (500u16, err.to_string()))?;
-    limiter
-        .set_max_requests_per_minute(config.limits.max_requests_per_minute)
-        .map_err(|err| (500u16, err.to_string()))?;
-    if let Some(controller) = adaptive {
-        controller.manual_resume();
+    if let Err(err) = limiter.set_max_requests_per_minute(limits.max_requests_per_minute) {
+        let _ = limiter.set_max_concurrent(previous);
+        return Err((500u16, err.to_string()));
+    }
+    if model.is_none() {
+        if let Some(controller) = adaptive {
+            controller.manual_resume();
+        }
     }
     Ok(())
 }

@@ -3672,3 +3672,240 @@ Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n",
     proxy.reap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// POST one JSON body to an admin path and read the whole response as
+/// JSON: the admin surface answers locally, so the read never blocks on a
+/// gated stream.
+fn post_admin_json(port: u16, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .expect("the admin request is sent");
+    let (status, _headers, text) = read_response(&stream);
+    (
+        status,
+        serde_json::from_str(&text).expect("the admin response is JSON"),
+    )
+}
+
+/// POST a chat body and read the response head and headers only, stopping
+/// at the blank line: a refusal answers immediately, and an admitted
+/// request whose stream is still gated never blocks the caller on its body.
+fn post_chat_head(port: u16, body: &str) -> (u16, Vec<(String, String)>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout applies");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("the request head is sent");
+    stream
+        .write_all(body.as_bytes())
+        .expect("the request body is sent");
+    let mut reader = BufReader::new(stream.try_clone().expect("the client clones"));
+    let mut line = String::new();
+    let mut status = 0u16;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => panic!("reading the response head: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        } else if let Some((name, value)) = trimmed.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    (status, headers)
+}
+
+/// ODD omlx-per-model-limits T2 (S1/S4): a configured model runs on its
+/// own pool — the second concurrent request for that model is refused 503
+/// (its block names `max_waiters: 0`, "never park") while the default pool
+/// still admits another model; `/stats` reports the model pool live;
+/// `/admin/limits` with `model` tunes that pool only; an unknown model id
+/// is a 400 naming it and changes nothing; reset restores the pool from
+/// config. The default pool's own section never moves.
+#[test]
+fn serve_runs_a_configured_model_on_its_own_pool() {
+    let (stub_port, _requests, _gate_tx) = start_stub();
+    let home = temp_home("per-model-pools");
+    let mut proxy = start_proxy_with_env(
+        stub_port,
+        &home,
+        &[(
+            "OMLX_LIMITS_JSON",
+            r#"{"max_concurrent": 4, "models": {"rrf-dedicated": {"max_concurrent": 1, "max_waiters": 0}}}"#
+                .to_string(),
+        )],
+    );
+    let proxy_port = proxy.port();
+
+    // The holder keeps the model pool's only slot: a gated stream whose
+    // client stays connected for the whole phase (the same holder shape
+    // the parked-waiter test uses).
+    let (holder_status, holder) = post_chat_keep(proxy_port, &chat_body("rrf-dedicated"));
+    assert_eq!(holder_status, 200, "the pool holder passes through");
+
+    // The second concurrent request for the same model: its pool is full
+    // and its block names `max_waiters: 0` ("never park"), so it is shed
+    // 503 with the retry hint — refused against the MODEL pool, at once.
+    let (status, headers) = post_chat_head(proxy_port, &chat_body("rrf-dedicated"));
+    assert_eq!(
+        status, 503,
+        "the model pool refuses the second concurrent request"
+    );
+    assert_eq!(
+        header_of(&headers, "retry-after"),
+        Some("1"),
+        "the shed carries the retry hint"
+    );
+
+    // The default pool still admits: another model shares neither the
+    // model's cap nor its full queue.
+    let (other_status, _other_headers) = post_chat_head(proxy_port, &chat_body("fake-small"));
+    assert_eq!(other_status, 200, "the default pool still admits");
+
+    // /stats reports the model pool live: the same limiter fields the
+    // top-level section carries, plus the shed the refusal above counted.
+    let models = stats_counter(proxy_port, "models");
+    let pool = &models["rrf-dedicated"];
+    assert_eq!(pool["max_concurrent"], 1, "the configured cap");
+    assert_eq!(pool["in_use"], 1, "the holder occupies the model pool");
+    assert_eq!(pool["shed_total"], 1, "the refusal counted on the pool");
+    assert_eq!(pool["enforced"], true);
+    // The default pool's own section is untouched by the model's pool.
+    assert_eq!(
+        stats_counter(proxy_port, "limiter")["max_concurrent"],
+        4
+    );
+
+    // /admin/limits with the model tunes THAT pool only, and the response
+    // reports the affected pool's live state.
+    let (status, resp) = post_admin_json(
+        proxy_port,
+        "/admin/limits",
+        r#"{"model":"rrf-dedicated","max_concurrent":2}"#,
+    );
+    assert_eq!(status, 200, "the model limits call is answered: {resp}");
+    assert_eq!(
+        resp["limiter"]["max_concurrent"], 2,
+        "the response reports the affected pool"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "models")["rrf-dedicated"]["max_concurrent"],
+        2
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "limiter")["max_concurrent"],
+        4,
+        "the default pool is untouched"
+    );
+
+    // An unknown model id: 400 naming it, nothing changes.
+    let (status, resp) = post_admin_json(
+        proxy_port,
+        "/admin/limits",
+        r#"{"model":"no-such-model","max_concurrent":9}"#,
+    );
+    assert_eq!(status, 400, "the unknown model is refused: {resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no-such-model"),
+        "the refusal names the unknown model: {resp}"
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "models")["rrf-dedicated"]["max_concurrent"],
+        2,
+        "the refused call changed nothing"
+    );
+
+    // Reset restores the model pool from config — only that pool.
+    let (status, resp) = post_admin_json(
+        proxy_port,
+        "/admin/limits/reset",
+        r#"{"model":"rrf-dedicated"}"#,
+    );
+    assert_eq!(status, 200, "the reset is answered: {resp}");
+    assert_eq!(resp["limiter"]["max_concurrent"], 1);
+    assert_eq!(
+        stats_counter(proxy_port, "models")["rrf-dedicated"]["max_concurrent"],
+        1
+    );
+    assert_eq!(
+        stats_counter(proxy_port, "limiter")["max_concurrent"],
+        4,
+        "the default pool is untouched by the model reset"
+    );
+
+    drop(holder);
+    // Teardown: the test owns the child and its own temp directory.
+    proxy.reap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// S3 preservation pin (ODD omlx-per-model-limits): with no `models` map
+/// configured, `/stats` carries no `models` section, a chat request passes
+/// through unchanged, and `/admin/limits` / reset without `model` keep
+/// today's default-pool behavior exactly.
+#[test]
+fn serve_without_models_config_keeps_the_default_surface() {
+    let (stub_port, _requests, _gate_tx) = start_stub();
+    let home = temp_home("no-models-config");
+    // The harness default limits: {"max_concurrent": 4}, no models map.
+    let mut proxy = start_proxy_with_env(stub_port, &home, &[]);
+    let proxy_port = proxy.port();
+
+    assert!(
+        stats_counter(proxy_port, "models").is_null(),
+        "no models map: no models section in /stats"
+    );
+    let (status, _headers) = post_chat_head(proxy_port, &chat_body("fake-small"));
+    assert_eq!(status, 200, "the chat request passes through unchanged");
+
+    // /admin/limits without `model` still tunes the default pool ...
+    let (status, resp) = post_admin_json(proxy_port, "/admin/limits", r#"{"max_concurrent":8}"#);
+    assert_eq!(status, 200, "the limits call is answered: {resp}");
+    assert_eq!(resp["limiter"]["max_concurrent"], 8);
+    // ... and reset restores the configured default.
+    let (status, resp) = post_admin_json(proxy_port, "/admin/limits/reset", "");
+    assert_eq!(status, 200, "the reset is answered: {resp}");
+    assert_eq!(resp["limiter"]["max_concurrent"], 4);
+
+    // Teardown: the test owns the child and its own temp directory.
+    proxy.reap();
+    let _ = std::fs::remove_dir_all(&home);
+}
