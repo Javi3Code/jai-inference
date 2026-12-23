@@ -19,7 +19,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
-from jev_audio import admission, cli, pins
+from jev_audio import admission, cli, pins, profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -394,6 +394,18 @@ class AdmissionConcurrencyTest(unittest.TestCase):
             self.assertEqual(len(doc["leases"]), 1)
 
     # --- S3: TTL derived from the configured run bound ---------------------
+
+    def test_default_lease_ttl_derived_from_default_profile_bound(self):
+        # R3-TTL-DRIFT-UNPROVED: DEFAULT_LEASE_TTL_S must stay DERIVED from
+        # the default profile's run bound plus the grace, and equal the
+        # historical baseline (120.0 + 60.0 = 180.0). If a future profile
+        # change moves the bound, this fails instead of silently changing
+        # every default lease lifetime.
+        self.assertEqual(
+            admission.DEFAULT_LEASE_TTL_S,
+            profiles.DEFAULT_PROFILE.default_timeout_s
+            + admission.LEASE_GRACE_S)
+        self.assertEqual(admission.DEFAULT_LEASE_TTL_S, 180.0)
 
     def test_lease_within_run_bound_not_reclaimed_when_timeout_exceeds_default_ttl(self):
         # S3: a lease must never be considered stale while its owner pid is
