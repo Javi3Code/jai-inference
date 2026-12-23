@@ -8,12 +8,47 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The jev-audit-hardening wave: serialized admission leases with a bounded lock wait, profile-driven execution end to end, and the portable Python suites gated in CI. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
 | [0.2.2](#022---2026-12-22) | 2026-12-22 | The post-0.2.1 documentation pass: the product identity is stated as a unified control-and-protection layer for local inference (ADR 0004), and the omlx serve config table is corrected to the shipped retry default. |
 | [0.2.1](#021---2026-12-22) | 2026-12-22 | The post-0.2.0 consolidation: safe defaults (omlx retries off unless opted in), honest bench rate metrics, and package licensing aligned with the root MITNC-1.0 declaration. |
 | [0.2.0](#020---2026-12-22) | 2026-12-22 | The December minor: the provisional Jev audio-decision provider wrapper and the reproducible load harness for the real providers, with their hardening passes and the omlx test port allocator. |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
+
+## [Unreleased]
+
+The jev-audit-hardening wave: admission leases become a real transaction with a bounded wait, the wrapper executes the active runtime profile end to end, and the portable Python suites join the CI gate.
+
+> **Highlight** — admission leases are now serialized: the read-check-write cycle runs under an exclusive flock with a bounded wait that refuses instead of blocking forever, and each lease's TTL is derived from its run bound, so a lease is never stale while its owner pid is alive and within bound.
+
+### Added
+
+- **serialized admission leases** — the read-check-write lease cycle in acquire()/release() now runs under an exclusive flock on `<state>.lock`; TTL is derived from the run bound (`timeout_s + 60 s` grace), so a lease is never stale while its owner pid is alive and within its bound.
+- **bounded admission lock wait** — a state lock held elsewhere beyond `LOCK_WAIT_S` (10 s) refuses with `AdmissionRefused(reason="lock_timeout")` on the exit-5 refusal-receipt path instead of blocking indefinitely; the runtime is never started.
+- **profile launch contract** — `RuntimeProfile` declares `runtime_cli`/`model_dir`; `launch_contract()` resolves declared-or-pins at call time and the wrapper executes the active profile, never pins directly; the default profile's command stays byte-identical.
+- **per-lease TTL observability** — `admission.status()` reports live leases with their effective `ttl_s` additively; the existing `cap`/`active`/`refused_total` keys are unchanged.
+- **python suites gated in CI** — `check.sh` gains a python component (rust|go|python|all): the stdlib-only jev-audio unittest and bench suites run in full mode behind `JAI_ALLOW_HEAVY_CHECKS=1`, fast mode runs a compileall smoke, and SHA-pinned `setup-python` joins the fast and full CI jobs; MLX/runtime-bound tests stay double-gated and never run on ubuntu CI.
+
+### Changed
+
+- **receipt checkpoint follows the active profile** — `build_receipt` resolves the model dir through `profiles.launch_contract()` instead of `pins.MODEL_DIR` directly (the default profile keeps the pins path), and checkpoint `part1_bytes`/`size_ok` are measured from the same active-profile source; `model_identity` is untouched.
+
+### Fixed
+
+- **contention-only lock retry** — `_state_lock` retries only lock contention and re-raises other OSErrors with their real cause; `release()` is best-effort and swallows the typed lock timeout; the refusal message is single-sourced via `str(e)`. Closes 5 advisories of review-a75def1bcd71ddf4.
+
+### Docs
+
+- **admission/profile docs reconciled** — one normative staleness rule in `acquire()`, advisory-flock semantics documented, docstring drift removed, and the `check.sh` `run_python` comment matched to code.
+- **unified change-context refs** — code comments across the wave use one resolvable reference form (bare commit SHAs) instead of audit tokens.
+
+### Tests
+
+- **derived lease TTL invariant** — `DEFAULT_LEASE_TTL_S` is asserted equal to the default profile bound + `LEASE_GRACE_S` and to 180.0, so profile drift that changes admission lease lifetime fails a test (closes advisory R3-TTL-DRIFT-UNPROVED).
+- **launch and race coverage** — launch PRESERVE tests assert the full argv including the spawned executable; a 6-process barrier race vs cap 1, the retry-then-succeed lock branch, and WIN/REFUSED/OTHER race classification are pinned so infrastructure faults are not misreported as cap violations.
+
+---
 
 ## [0.3.0] - 2026-12-22
 
