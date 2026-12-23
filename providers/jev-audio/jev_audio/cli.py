@@ -220,24 +220,23 @@ def cmd_decide(args) -> int:
     try:
         lease = admission.acquire(cap, timeout_s=args.timeout)
     except admission.AdmissionRefused as e:
+        # R2-duplicated-refusal-message: the operator-facing text is the
+        # typed exception's own message (str(e)) — single source in
+        # AdmissionRefused.__init__; the CLI only adds its prefix/suffix.
         if e.reason == "lock_timeout":
             admission_field = {"refused": True, "reason": "lock_timeout"}
-            message = (f"admission refused: admission state lock held "
-                       f"elsewhere beyond {admission.LOCK_WAIT_S:g}s; "
-                       f"runtime not started")
         else:
             admission_field = {"refused": True,
                                "reason": "concurrency_cap",
                                "cap": e.cap,
                                "active": e.active}
-            message = (f"admission refused: concurrency cap {e.cap} held "
-                       f"({e.active} active lease(s)); runtime not started")
         rec = _build_receipt(req, audio, args, None,
                              EXIT_ADMISSION_REFUSED, 0.0,
                              admission=admission_field,
                              profile=args.profile)
         _emit_receipt(rec, args.receipt)
-        print(f"jev-audio: {message}", file=sys.stderr)
+        print(f"jev-audio: admission refused: {e}; runtime not started",
+              file=sys.stderr)
         return EXIT_ADMISSION_REFUSED
 
     admission_info = {"refused": False, "cap": cap,

@@ -147,6 +147,19 @@ class AdmissionCapTest(unittest.TestCase):
         self.assertEqual(code, 5, err)
         popen.assert_not_called()
 
+    def test_refusal_message_single_source(self):
+        # R2-duplicated-refusal-message: the operator-facing refusal text
+        # is the AdmissionRefused message itself (str(e)), not a rebuilt
+        # copy in cli.py — the stderr line is the exception's own text
+        # wrapped by the CLI prefix/suffix.
+        self._seed([{"pid": os.getpid(), "started_at": time.time(),
+                     "decision_id": "held-by-other"}])
+        code, out, err = self._run(self.GOOD)
+        self.assertEqual(code, 5, err)
+        refusal = admission.AdmissionRefused(1, 1)
+        self.assertIn(f"admission refused: {refusal}; runtime not started",
+                      err)
+
     # --- stale lease reclaim ----------------------------------------------
 
     @unittest.skipUnless(admission._POSIX, "pid liveness probe is POSIX")
@@ -534,6 +547,107 @@ class AdmissionLockWaitTest(unittest.TestCase):
             self.assertEqual(doc["admission"]["reason"], "lock_timeout")
             self.assertIn("lock", p.stderr.lower())
             self.assertNotIn("Traceback", p.stderr)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_acquire_retries_until_lock_released(self):
+        # R3-lock-retry-success-path-untested: the bounded wait RETRIES on
+        # contention; a holder that releases before the deadline lets
+        # acquire() succeed with a lease instead of refusing.
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        result = []
+
+        def _worker():
+            result.append(admission.acquire(1))
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        # The holder releases well within LOCK_WAIT_S (10 s default).
+        time.sleep(0.3)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive(), "acquire() never completed")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["pid"], os.getpid())
+        doc = json.loads(self.state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         [result[0]["decision_id"]])
+
+    def test_non_contention_oserror_propagates_immediately(self):
+        # R2-lock-wait-broad-oserror-mislabel: only lock contention
+        # (flock LOCK_NB raising BlockingIOError / EWOULDBLOCK) is
+        # retried; any other OSError from flock re-raises immediately
+        # with its real cause — never burned through the bounded wait and
+        # mislabelled a lock_timeout refusal.
+        import errno as _errno
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            with mock.patch.object(
+                    admission.fcntl, "flock",
+                    side_effect=OSError(_errno.EBADF, "bad descriptor")), \
+                    mock.patch.object(admission, "LOCK_WAIT_S", 0.2):
+                t0 = time.monotonic()
+                with self.assertRaises(OSError) as ctx:
+                    admission.acquire(1)
+                elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.errno, _errno.EBADF)
+            self.assertNotIsInstance(ctx.exception,
+                                    admission.AdmissionRefused)
+            self.assertLess(elapsed, 1.0,
+                            "non-contention errors must not wait out the "
+                            "bounded lock wait")
+        finally:
+            os.close(fd)
+
+    def test_release_swallows_lock_timeout(self):
+        # R3-release-lock-timeout-new-exception: release() is best-effort
+        # cleanup from a finally path — a lock timeout there must NOT
+        # raise AdmissionRefused (the typed lock_timeout refusal stays
+        # acquire-only semantics).
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        lease = {"pid": os.getpid(), "started_at": time.time(),
+                 "decision_id": "held-by-other"}
+        try:
+            with mock.patch.object(admission, "LOCK_WAIT_S", 0.2):
+                # Must return without raising, even though the lock is
+                # held and the bounded wait expires.
+                admission.release(lease, state_file=self.state)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_lock_timeout_message_single_source(self):
+        # R2-duplicated-refusal-message: the operator-facing lock_timeout
+        # refusal text is the typed exception's own message (str(e)), not
+        # a rebuilt copy in cli.py.
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            stub = self.dir / "stub-runtime"
+            stub.write_text(f"#!{sys.executable}\nprint('no')\n")
+            stub.chmod(0o755)
+            with mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                    mock.patch.object(pins, "RUNTIME_CLI", stub), \
+                    mock.patch.object(cli.subprocess, "Popen") as popen:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = cli.main(["decide", "--schema", "noul",
+                                     "--question", "Q?",
+                                     "--audio", str(self.wav)])
+                refusal = admission.AdmissionRefused(
+                    None, None, reason="lock_timeout")
+            self.assertEqual(code, 5)
+            popen.assert_not_called()
+            self.assertIn(f"admission refused: {refusal}; runtime not "
+                          f"started", err.getvalue())
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)

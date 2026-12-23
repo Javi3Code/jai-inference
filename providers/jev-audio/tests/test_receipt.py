@@ -5,7 +5,9 @@ input provenance, schema, decision, exit status, measured latency and peak
 memory.
 """
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from jev_audio import pins, profiles, receipt
@@ -167,6 +169,77 @@ class CheckpointPathFollowsProfile(unittest.TestCase):
         fixture = self._fixture()
         r = make_receipt(profile=fixture)
         self.assertEqual(r["checkpoint"]["path"], str(pins.MODEL_DIR))
+
+
+class CheckpointPart1BytesFollowsProfile(unittest.TestCase):
+    """R3-receipt-part1-bytes-model-dir-mismatch /
+    R2-receipt-checkpoint-mixed-sources: part1_bytes (and size_ok) are
+    measured from the ACTIVE profile's launch-contract model dir — the
+    same single source as checkpoint.path — never pins.MODEL_DIR
+    directly. A profile that swaps the model dir swaps the measured
+    checkpoint with it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _fixture(self, **overrides):
+        base = dict(
+            name="fixture",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=16000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+        )
+        base.update(overrides)
+        return profiles.RuntimeProfile(**base)
+
+    def test_part1_bytes_measured_from_profile_model_dir(self):
+        model_dir = self.dir / "model"
+        model_dir.mkdir()
+        (model_dir / pins.CHECKPOINT_PART1).write_bytes(b"\x00" * 42)
+        fixture = self._fixture(model_dir=str(model_dir),
+                                checkpoint_part1_bytes=42)
+        r = make_receipt(profile=fixture)
+        self.assertEqual(r["checkpoint"]["path"], str(model_dir))
+        self.assertEqual(r["checkpoint"]["part1_bytes"], 42)
+        self.assertTrue(r["checkpoint"]["size_ok"])
+
+    def test_size_ok_false_when_profile_model_dir_size_differs(self):
+        model_dir = self.dir / "model"
+        model_dir.mkdir()
+        (model_dir / pins.CHECKPOINT_PART1).write_bytes(b"\x00" * 7)
+        fixture = self._fixture(model_dir=str(model_dir),
+                                checkpoint_part1_bytes=42)
+        r = make_receipt(profile=fixture)
+        self.assertEqual(r["checkpoint"]["part1_bytes"], 7)
+        self.assertFalse(r["checkpoint"]["size_ok"])
+
+    def test_missing_part1_in_profile_model_dir_is_none(self):
+        model_dir = self.dir / "empty-model"
+        model_dir.mkdir()
+        fixture = self._fixture(model_dir=str(model_dir))
+        r = make_receipt(profile=fixture)
+        self.assertIsNone(r["checkpoint"]["part1_bytes"])
+        self.assertFalse(r["checkpoint"]["size_ok"])
+
+    def test_default_profile_part1_bytes_from_pins_model_dir(self):
+        # PRESERVE: the default profile inherits the pins-declared model
+        # dir via launch_contract, so part1_bytes keeps measuring the
+        # pins path exactly as before (call-time patch of pins.MODEL_DIR).
+        with mock.patch.object(pins, "MODEL_DIR", self.dir):
+            (self.dir / pins.CHECKPOINT_PART1).write_bytes(b"\x00" * 7)
+            r = make_receipt()
+        self.assertEqual(r["checkpoint"]["path"], str(self.dir))
+        self.assertEqual(r["checkpoint"]["part1_bytes"], 7)
 
 
 if __name__ == "__main__":

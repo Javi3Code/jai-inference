@@ -22,6 +22,7 @@ is alive and its age is within the TTL (derived from the run bound when
 supplied).
 """
 import contextlib
+import errno
 import json
 import math
 import os
@@ -200,7 +201,18 @@ def _state_lock(path: Path):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except OSError as exc:
+                # R2-lock-wait-broad-oserror-mislabel: retry ONLY lock
+                # contention — flock LOCK_NB raises BlockingIOError /
+                # EWOULDBLOCK while the lock is held. Any other OSError
+                # (bad descriptor, etc.) is a real fault: re-raise it
+                # immediately with its real cause instead of burning the
+                # bounded wait and mislabelling it a lock_timeout refusal.
+                contention = (isinstance(exc, BlockingIOError)
+                              or exc.errno in (errno.EWOULDBLOCK,
+                                               errno.EAGAIN))
+                if not contention:
+                    raise
                 if time.monotonic() >= deadline:
                     raise AdmissionRefused(None, None,
                                            reason="lock_timeout")
@@ -305,12 +317,23 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
 def release(lease: dict, *, state_file=None) -> None:
     """Drop this run's lease (called in a finally path: a crash must not
     leak a lease beyond the TTL). Runs under the inter-process state lock
-    (1e2b322): the read→filter→write cycle is a transaction."""
+    (1e2b322): the read→filter→write cycle is a transaction.
+
+    Best-effort cleanup (R3-release-lock-timeout-new-exception): a lock
+    timeout here must never raise — release() runs from a finally path and
+    must not mask the run's outcome. The typed lock_timeout refusal stays
+    acquire-only semantics; a lease the release could not drop is reclaimed
+    lazily by the TTL / dead-pid rules at the next acquire."""
     path = Path(state_file) if state_file is not None else state_path()
-    with _state_lock(path):
-        leases, refused_total = _load(path)
-        kept = [l for l in leases
-                if not (l.get("pid") == lease.get("pid")
-                        and l.get("decision_id") == lease.get("decision_id"))]
-        if len(kept) != len(leases):
-            _save_atomic(path, kept, refused_total)
+    try:
+        with _state_lock(path):
+            leases, refused_total = _load(path)
+            kept = [l for l in leases
+                    if not (l.get("pid") == lease.get("pid")
+                            and l.get("decision_id") == lease.get("decision_id"))]
+            if len(kept) != len(leases):
+                _save_atomic(path, kept, refused_total)
+    except AdmissionRefused:
+        # Lock held elsewhere beyond LOCK_WAIT_S: best-effort cleanup gives
+        # up silently; the lease is reclaimed lazily at the next acquire.
+        pass
