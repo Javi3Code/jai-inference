@@ -42,7 +42,7 @@ flags:
 
 probes:
     quick  health, models, chat
-    full   adds stream, tools, admission
+    full   adds stream, tools, admission, rerank
 
 Optional capabilities (embeddings, vision, audio) are always reported as a
 skip naming the model that would serve them: the harness never loads one to
@@ -181,6 +181,20 @@ const STRUCTURED_MAX_TOKENS: u64 = 128;
 const GUARD_REJECTION: &str = "prefill memory guard rejected";
 /// `/tokenize` sits under the API prefix or at the root, depending on version.
 const TOKENIZE_PATH: &str = "/tokenize";
+/// The rerank route under the API prefix, like `/models` and
+/// `/chat/completions` (omlx-proxy-rerank T1).
+const RERANK_PATH: &str = "/rerank";
+/// The tiny deterministic rerank fixture: one query and three documents with
+/// an unambiguous top match, so the probe never depends on model quality.
+const RERANK_QUERY: &str = "What is the capital of France?";
+const RERANK_DOCUMENTS: [&str; 3] = [
+    "Paris is the capital of France.",
+    "Lyon is a city in France.",
+    "Bananas are yellow.",
+];
+/// Why the rerank probe skips when nothing listed is a reranker: the harness
+/// only observes and never loads a model to find out whether it works.
+const NO_RERANKER_LISTED: &str = "no reranker model listed; the harness never loads one";
 /// Characters per token assumed only when no `/tokenize` answers.
 const CHARS_PER_TOKEN: u64 = 4;
 
@@ -425,7 +439,10 @@ impl Profile {
 }
 
 /// The probes, in spec order, against the one answering server. Slots outside
-/// the profile say so, and the capability slots always close the run.
+/// the profile say so, and the capability slots always close the run. The
+/// rerank probe is a full-profile slot appended before the capabilities: the
+/// quick profile keeps exactly the three probes it has always run, so its
+/// output never changes under it.
 fn run_probes(
     config: &Config,
     model_flag: Option<&str>,
@@ -446,6 +463,9 @@ fn run_probes(
             "tools" => tools_probe(config, model_flag),
             _ => admission_probe(config, model_flag, admission_tokens),
         });
+    }
+    if profile == Profile::Full {
+        probes.push(rerank_probe(config, model_flag));
     }
     probes.extend(capability_probes(config));
     probes
@@ -1172,6 +1192,114 @@ fn reused_text(cached: Option<u64>, prompt: u64) -> String {
     }
 }
 
+/// The rerank probe (omlx-proxy-rerank T1): one tiny deterministic
+/// query+documents request to the rerank route. It asserts HTTP 200,
+/// non-empty `results`, and scores that are present and ordered. The model is
+/// the configured one when it is a reranker, else the first reranker the
+/// model list carries; with no reranker listed the probe skips — the harness
+/// only observes and never loads a model to find out whether it works.
+fn rerank_probe(config: &Config, model_flag: Option<&str>) -> Probe {
+    let configured = model_flag.or(config.model.as_deref());
+    // The configured model only saves the model list when it is a reranker.
+    let model = match configured {
+        Some(model) if is_reranker_id(model) => model.to_string(),
+        _ => match catalog::fetch(config) {
+            Ok(entries) => match rerank_model_from_list(&entries) {
+                Some(model) => model,
+                None => return Probe::skip("rerank", NO_RERANKER_LISTED),
+            },
+            Err(err) => return Probe::fail("rerank", err),
+        },
+    };
+    let payload = json!({
+        "model": model.clone(),
+        "query": RERANK_QUERY,
+        "documents": RERANK_DOCUMENTS,
+    });
+    let path = config.endpoint.joined(RERANK_PATH);
+    match post_json(config, &path, &payload) {
+        Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => rerank_verdict(&model, &value),
+            Err(err) => Probe::fail("rerank", format!("unreadable answer from {path}: {err}")),
+        },
+        Ok((status, body)) => Probe::fail("rerank", http::upstream_error(status, &body)),
+        Err(err) => Probe::fail("rerank", err),
+    }
+}
+
+/// The id needle that marks a model as a reranker, like the capability
+/// needles: `Qwen3-Reranker-0.6B` matches on `rerank`.
+fn is_reranker_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("rerank")
+}
+
+/// The first listed reranker's id: the `model_type` field first, then the id
+/// needle, so a server that reports the type is believed over a name guess.
+fn rerank_model_from_list(entries: &[Value]) -> Option<String> {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.get("model_type").and_then(Value::as_str) == Some("reranker")
+                || entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_reranker_id)
+        })
+        .and_then(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string))
+}
+
+/// Pure verdict: non-empty `results`, a numeric `relevance_score` on every
+/// entry, and the scores ordered (non-increasing, the rerank contract). A
+/// miss quotes what the server actually sent.
+fn rerank_verdict(model: &str, value: &Value) -> Probe {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty());
+    let Some(results) = results else {
+        return Probe::fail(
+            "rerank",
+            format!(
+                "{model}: the answer carries no results; observed {}",
+                compact(value, 120)
+            ),
+        );
+    };
+    let mut scores: Vec<f64> = Vec::with_capacity(results.len());
+    for (position, row) in results.iter().enumerate() {
+        match row.get("relevance_score").and_then(Value::as_f64) {
+            Some(score) => scores.push(score),
+            None => {
+                return Probe::fail(
+                    "rerank",
+                    format!(
+                        "{model}: result {position} carries no relevance_score; observed {}",
+                        compact(row, 120)
+                    ),
+                )
+            }
+        }
+    }
+    if let Some(position) = scores.windows(2).position(|pair| pair[1] > pair[0]) {
+        return Probe::fail(
+            "rerank",
+            format!(
+                "{model}: scores are not ordered: {:.4} before {:.4}",
+                scores[position],
+                scores[position + 1]
+            ),
+        );
+    }
+    Probe::pass(
+        "rerank",
+        format!(
+            "{model}: {} results, top relevance_score {:.3}",
+            results.len(),
+            scores[0]
+        ),
+    )
+}
+
 /// S4.2: the list must include the configured id or the alias it is served
 /// under; `--model` beats the configured default.
 fn models_probe(config: &Config, model_flag: Option<&str>) -> Probe {
@@ -1894,6 +2022,100 @@ mod tests {
             assert_eq!(caps[kind]["supported"], json!(false), "{kind}");
             assert_eq!(caps[kind]["model"], json!(null), "{kind}");
         }
+    }
+
+    #[test]
+    fn rerank_verdict_passes_non_empty_ordered_scores() {
+        let answered = json!({
+            "id": "rerank-test",
+            "results": [
+                {"index": 0, "relevance_score": 0.99, "document": {"text": "Paris is the capital of France."}},
+                {"index": 1, "relevance_score": 0.11, "document": {"text": "Lyon is a city in France."}},
+                {"index": 2, "relevance_score": 0.0001, "document": {"text": "Bananas are yellow."}},
+            ],
+            "model": "Qwen3-Reranker-0.6B",
+        });
+        let pass = rerank_verdict("Qwen3-Reranker-0.6B", &answered);
+        assert_eq!(pass.status, "pass");
+        assert!(
+            pass.reason.contains("Qwen3-Reranker-0.6B"),
+            "{}",
+            pass.reason
+        );
+        assert!(pass.reason.contains("3 results"), "{}", pass.reason);
+        assert!(
+            pass.reason.contains("top relevance_score 0.990"),
+            "{}",
+            pass.reason
+        );
+    }
+
+    #[test]
+    fn rerank_verdict_fails_on_empty_missing_unscored_or_unordered_results() {
+        // An empty `results` array is not coverage.
+        let empty = rerank_verdict("fake-reranker", &json!({"results": []}));
+        assert_eq!(empty.status, "fail");
+        assert!(empty.reason.contains("no results"), "{}", empty.reason);
+        // A missing `results` key fails the same way, quoting the answer.
+        let missing = rerank_verdict("fake-reranker", &json!({"id": "rerank-x"}));
+        assert_eq!(missing.status, "fail");
+        assert!(missing.reason.contains("no results"), "{}", missing.reason);
+        // A result without a numeric score fails, naming the position.
+        let unscored = rerank_verdict(
+            "fake-reranker",
+            &json!({"results": [{"index": 0, "document": {"text": "x"}}]}),
+        );
+        assert_eq!(unscored.status, "fail");
+        assert!(
+            unscored.reason.contains("result 0 carries no relevance_score"),
+            "{}",
+            unscored.reason
+        );
+        // Scores in the wrong order fail, quoting the pair.
+        let unordered = rerank_verdict(
+            "fake-reranker",
+            &json!({"results": [
+                {"index": 0, "relevance_score": 0.11},
+                {"index": 1, "relevance_score": 0.99},
+            ]}),
+        );
+        assert_eq!(unordered.status, "fail");
+        assert!(
+            unordered.reason.contains("not ordered"),
+            "{}",
+            unordered.reason
+        );
+    }
+
+    #[test]
+    fn reranker_ids_are_named_by_the_rerank_needle() {
+        assert!(is_reranker_id("Qwen3-Reranker-0.6B"));
+        assert!(is_reranker_id("bge-reranker-v2-m3"));
+        assert!(!is_reranker_id("qwen4"));
+        assert!(!is_reranker_id("Qwen3-Embedding-8B"));
+    }
+
+    #[test]
+    fn rerank_model_pick_falls_back_to_the_listed_reranker() {
+        let entries = vec![
+            json!({"id": "qwen4", "model_type": "vlm"}),
+            json!({"id": "Qwen3-Reranker-0.6B", "model_type": "reranker"}),
+        ];
+        assert_eq!(
+            rerank_model_from_list(&entries).as_deref(),
+            Some("Qwen3-Reranker-0.6B")
+        );
+        // The type field alone is enough, even without the id needle.
+        let typed = vec![json!({"id": "cross-encoder", "model_type": "reranker"})];
+        assert_eq!(
+            rerank_model_from_list(&typed).as_deref(),
+            Some("cross-encoder")
+        );
+        // Nothing listed is a reranker: None, which the probe turns into a
+        // skip, never a failure.
+        let none = vec![json!({"id": "qwen4", "model_type": "vlm"})];
+        assert_eq!(rerank_model_from_list(&none), None);
+        assert_eq!(rerank_model_from_list(&[]), None);
     }
 
     #[test]
