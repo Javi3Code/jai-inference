@@ -342,5 +342,79 @@ class DecideValidationUsesActiveProfile(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class LaunchContract(unittest.TestCase):
+    """odd jev-audit-hardening T2 / S1: the launch contract (runtime CLI +
+    model dir) is part of the profile. A profile may declare its own;
+    an unset field inherits the pins-declared value, resolved AT CALL TIME
+    so the single source of truth stays pins.py and call-time patches (the
+    stub mechanism T1's admission tests use) keep working. The core reads
+    the profile through launch_contract, never pins directly."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+
+    def _fixture(self, **overrides):
+        base = dict(
+            name="fixture-launch",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=16000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+        )
+        base.update(overrides)
+        return profiles.RuntimeProfile(**base)
+
+    def test_default_profile_inherits_pins_launch_at_call_time(self):
+        # The default profile declares no launch contract of its own: it
+        # inherits the pins-declared pair, byte-identical to the historical
+        # pins-based command inputs.
+        self.assertIsNone(profiles.DEFAULT_PROFILE.runtime_cli)
+        self.assertIsNone(profiles.DEFAULT_PROFILE.model_dir)
+        cli_path, model_dir = profiles.launch_contract(
+            profiles.DEFAULT_PROFILE)
+        self.assertEqual(cli_path, str(pins.RUNTIME_CLI))
+        self.assertEqual(model_dir, str(pins.MODEL_DIR))
+
+    def test_launch_contract_reflects_call_time_pins_values(self):
+        # The pins fallback resolves at CALL time: patching the pins
+        # constants (the mechanism T1's admission tests use to stub the
+        # runtime) changes the resolved launch contract. An import-time
+        # snapshot would miss this — the contract must not snapshot.
+        with mock.patch.object(pins, "RUNTIME_CLI", "/tmp/fake-cli"), \
+                mock.patch.object(pins, "MODEL_DIR", "/tmp/fake-model"):
+            cli_path, model_dir = profiles.launch_contract(
+                profiles.DEFAULT_PROFILE)
+        self.assertEqual(cli_path, "/tmp/fake-cli")
+        self.assertEqual(model_dir, "/tmp/fake-model")
+
+    def test_declared_launch_contract_wins_over_pins(self):
+        # A profile that declares its own launch contract executes THAT
+        # engine/checkpoint — the audit's P1 ask: swap engine and
+        # checkpoint by configuration.
+        fixture = self._fixture(runtime_cli="/opt/other-runtime",
+                                model_dir="/opt/other-model")
+        cli_path, model_dir = profiles.launch_contract(fixture)
+        self.assertEqual(cli_path, "/opt/other-runtime")
+        self.assertEqual(model_dir, "/opt/other-model")
+
+    def test_partial_declaration_inherits_per_field(self):
+        # Each field inherits independently: a declared runtime_cli with
+        # an unset model_dir keeps the pins-declared model dir.
+        fixture = self._fixture(runtime_cli="/opt/other-runtime")
+        cli_path, model_dir = profiles.launch_contract(fixture)
+        self.assertEqual(cli_path, "/opt/other-runtime")
+        self.assertEqual(model_dir, str(pins.MODEL_DIR))
+
+
 if __name__ == "__main__":
     unittest.main()

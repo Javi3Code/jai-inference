@@ -26,6 +26,18 @@ inference semantics across providers (ADR 0003).
 Format requirements mirror `schema.py`'s constants for now (imported once,
 no duplication); T2 moves WAV validation onto the active profile.
 
+Launch contract (odd jev-audit-hardening T2 / S1): a profile also declares
+HOW the wrapper executes its runtime — `runtime_cli` (the command /
+executable to spawn) and `model_dir` (the model directory passed as
+--model). An unset field (None) inherits the pins-declared value, resolved
+AT CALL TIME by `launch_contract` so the single source of truth stays
+pins.py and call-time patches (the stub mechanism T1's admission tests use)
+keep working. `launch_contract` is the ONLY reader of the pins launch
+constants outside pins.py; the core (cli) reads the profile through it and
+never touches pins directly — the wrapper EXECUTES the active profile
+instead of merely describing it (ADR 0003: profile choice remains operator
+configuration only).
+
 Stdlib only — no new dependencies.
 """
 import os
@@ -64,6 +76,15 @@ class RuntimeProfile:
     required_sample_width: int
     # Default wall-clock bound for the one-shot runtime child (seconds).
     default_timeout_s: float
+    # Launch contract (odd jev-audit-hardening T2 / S1): how the wrapper
+    # EXECUTES this profile's runtime. `runtime_cli` is the command /
+    # executable to spawn; `model_dir` is the model directory passed as
+    # --model. None means "inherit the pins-declared launch contract"
+    # (resolved at call time by launch_contract — the single source of
+    # truth stays pins.py). The core never reads the pins launch constants
+    # directly: it reads the profile through launch_contract.
+    runtime_cli: str | None = None
+    model_dir: str | None = None
 
 
 # DEFAULT_PROFILE reproduces today's pins byte-for-byte: the values are
@@ -89,6 +110,25 @@ DEFAULT_PROFILE = RuntimeProfile(
 PROFILES = {
     DEFAULT_PROFILE.name: DEFAULT_PROFILE,
 }
+
+
+def launch_contract(profile) -> tuple[str, str]:
+    """The (runtime_cli, model_dir) pair the wrapper executes for `profile`.
+
+    A profile that declares its own launch contract uses it; an unset field
+    (None) inherits the pins-declared value, resolved AT CALL TIME so the
+    single source of truth stays pins.py and call-time patches (the stub
+    mechanism T1's admission tests use) keep working. This is the only
+    place outside pins.py that reads the pins launch constants; the core
+    (cli) reads the profile through this function, never pins directly.
+    """
+    cli_path = profile.runtime_cli
+    if cli_path is None:
+        cli_path = str(pins.RUNTIME_CLI)
+    model_dir = profile.model_dir
+    if model_dir is None:
+        model_dir = str(pins.MODEL_DIR)
+    return cli_path, model_dir
 
 
 def resolve_profile(name_or_none=None) -> RuntimeProfile:

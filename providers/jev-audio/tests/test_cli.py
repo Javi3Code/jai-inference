@@ -257,6 +257,78 @@ class StubRuntimeDecide(unittest.TestCase):
         self.assertEqual(doc["exit_status"], 0)
         self.assertIn("receipt:", err)
 
+    def test_decide_long_timeout_does_not_reclaim_live_lease(self):
+        # S3: decide passes the configured run bound to admission, so the
+        # lease TTL is derived from it. A live lease older than the fixed
+        # 180 s default TTL must NOT be reclaimed when --timeout is 300:
+        # the run is refused (exit 5) and the lease survives untouched.
+        aged = time.time() - 200.0
+        state = self.dir / "admission.json"
+        state.write_text(json.dumps(
+            [{"pid": os.getpid(), "started_at": aged,
+              "decision_id": "long-bound"}]))
+        code, out, err = self._run(self.GOOD, "--timeout", "300")
+        self.assertEqual(code, 5, err)
+        doc = json.loads(state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         ["long-bound"])
+
+    def test_concurrent_decide_processes_exactly_one_runs(self):
+        # S2: five real processes race `decide` against cap 1 (start-file
+        # barrier). Exactly one runs to completion (exit 0, decision on
+        # stdout); the others take the refusal path (exit 5, runtime never
+        # started for them). Without the inter-process lock two children
+        # can both pass the cap check and both run.
+        stub = self._stub(
+            "import time\n"
+            "time.sleep(0.4)\n"
+            "print('{\"answers\": {\"q1\": {\"type\": \"noul\", "
+            "\"noul\": 0.9}}}')\n")
+        state = self.dir / "admission.json"
+        go = self.dir / "go"
+        ready = self.dir / "ready"
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "from jev_audio import cli, pins\n"
+            f"stub = {str(stub)!r}\n"
+            "go, ready = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "ready.write_text('x')\n"
+            "while not go.exists():\n"
+            "    time.sleep(0.002)\n"
+            "with mock.patch.object(pins, 'RUNTIME_CLI', stub):\n"
+            "    sys.exit(cli.main(['decide', '--schema', 'noul',"
+            " '--question', 'Q?', '--audio',"
+            f" {str(self.wav)!r}, '--timeout', '30']))\n"
+        )
+        env = {**os.environ, admission.STATE_ENV_VAR: str(state)}
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(go), str(ready)],
+                cwd=str(ROOT), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(5)]
+        deadline = time.time() + 60
+        for _ in children:
+            while not ready.exists():
+                if time.time() > deadline:
+                    self.fail("decide child never signalled ready")
+                time.sleep(0.01)
+        go.touch()
+        codes = []
+        for p in children:
+            out, err = p.communicate(timeout=120)
+            codes.append(p.returncode)
+        self.assertEqual(
+            sorted(codes), [0] + [5] * 4,
+            f"expected exactly one run (exit 0) and four refusals "
+            f"(exit 5), got {codes}")
+        doc = json.loads(state.read_text())
+        # The winner released its lease in its finally path.
+        self.assertEqual(doc["leases"], [])
+        self.assertEqual(doc["refused_total"], 4)
+
     def test_runtime_timeout_exits_4_with_receipt(self):
         # R3-no-runtime-timeout: a hung runtime must not block forever; the
         # wrapper bounds the child, exits non-zero, and records the timeout.
@@ -669,6 +741,142 @@ class ProfileFlagSecondProfileProof(unittest.TestCase):
                 cli.main(["decide", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--profile", out.getvalue())
+
+
+class ProfileDrivenLaunch(unittest.TestCase):
+    """odd jev-audit-hardening T2 / S1: the subprocess command is built from
+    the ACTIVE resolved profile only — a profile can actually swap the
+    engine/checkpoint by configuration. The fixture profile below declares a
+    DIFFERENT runtime CLI (a stub that records its argv) and model dir; the
+    wrapper must EXECUTE the profile, not the pins constants (the audit's P1
+    finding: "el proceso se lanza utilizando directamente pins.RUNTIME_CLI,
+    pins.MODEL_DIR")."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        # Hermetic admission state (see StubRuntimeDecide.setUp).
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR:
+                               str(self.dir / "admission.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+        self.wav = self.dir / "ok.wav"
+        with wave.open(str(self.wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 160)
+
+    def _recording_stub(self, name="recording-runtime"):
+        """A stub runtime that records its argv (JSON) then decides."""
+        record = self.dir / f"{name}.argv.json"
+        stub = self.dir / name
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"open({str(record)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            "print(json.dumps({'answers': {'q1': "
+            "{'type': 'noul', 'noul': 0.9}}}))\n")
+        stub.chmod(0o755)
+        return stub, record
+
+    def _run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_decide_launches_profile_runtime_cli_and_model_dir(self):
+        # The fixture profile declares a DIFFERENT runtime CLI and model
+        # dir: decide must launch the stub with the profile's command and
+        # model dir — not the pins values.
+        stub, record = self._recording_stub()
+        model_dir = self.dir / "fixture-model"
+        fixture = profiles.RuntimeProfile(
+            name="fixture-launch",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=16000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+            runtime_cli=str(stub),
+            model_dir=str(model_dir),
+        )
+        with mock.patch.dict(profiles.PROFILES,
+                             {"fixture-launch": fixture}):
+            code, out, err = self._run_main(
+                ["decide", "--schema", "noul", "--question", "Q?",
+                 "--audio", str(self.wav), "--profile", "fixture-launch"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(record.exists(),
+                        "the profile's runtime CLI was never launched")
+        argv = json.loads(record.read_text())
+        self.assertEqual(argv, [
+            "--model", str(model_dir),
+            "--local-files-only",
+            "--mode", "noul",
+            "--question", "Q?",
+            "--audio", str(self.wav),
+            "--question-id", "q1",
+            "--json"])
+        # Not the pins values: the profile actually swapped the launch.
+        self.assertNotEqual(argv[argv.index("--model") + 1],
+                            str(pins.MODEL_DIR))
+
+    def test_default_profile_launch_cmd_matches_historical_pins_shape(self):
+        # PRESERVE: with the default profile the built command is
+        # byte-identical to the historical pins-based command. The stub is
+        # installed through the existing call-time pins patch mechanism
+        # (the same one T1's admission tests use); the default profile
+        # inherits the pins-declared launch contract at call time.
+        stub, record = self._recording_stub()
+        with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            code, out, err = self._run_main(
+                ["decide", "--schema", "noul", "--question", "Q?",
+                 "--audio", str(self.wav)])
+        self.assertEqual(code, 0, err)
+        argv = json.loads(record.read_text())
+        historical = [
+            str(pins.RUNTIME_CLI),
+            "--model", str(pins.MODEL_DIR),
+            "--local-files-only",
+            "--mode", "noul",
+            "--question", "Q?",
+            "--audio", str(self.wav),
+            "--question-id", "q1",
+            "--json"]
+        self.assertEqual(argv, historical[1:])
+
+    def test_default_profile_choice_cmd_matches_historical_pins_shape(self):
+        # Same byte-identical check for the choice branch (--choices).
+        stub, record = self._recording_stub()
+        with mock.patch.object(pins, "RUNTIME_CLI", stub):
+            code, out, err = self._run_main(
+                ["decide", "--schema", "choice", "--question", "Q?",
+                 "--labels", "a,b", "--audio", str(self.wav)])
+        self.assertEqual(code, 0, err)
+        argv = json.loads(record.read_text())
+        historical = [
+            str(pins.RUNTIME_CLI),
+            "--model", str(pins.MODEL_DIR),
+            "--local-files-only",
+            "--mode", "choice",
+            "--question", "Q?",
+            "--audio", str(self.wav),
+            "--question-id", "q1",
+            "--json",
+            "--choices", json.dumps(["a", "b"])]
+        self.assertEqual(argv, historical[1:])
 
 
 class PostReviewFindings(unittest.TestCase):

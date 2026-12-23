@@ -1,7 +1,8 @@
 """jev-audio CLI: one-shot decide + read-only doctor/capabilities.
 
 decide validates the input (wav mono 16 kHz) and the schema locally, then
-spawns the pinned runtime CLI once (--local-files-only, --json) under a wall
+spawns the ACTIVE profile's runtime CLI once (--local-files-only, --json)
+under a wall
 timeout (--timeout, default 120 s) in its own process group (POSIX), parses the
 typed decision, measures wall
 latency and child peak RSS, and records a JSON receipt. Exit status propagates
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, admission, doctor, pins, profiles, receipt, schema
+from . import __version__, admission, doctor, profiles, receipt, schema
 
 
 def _child_rss_gib() -> float:
@@ -212,9 +213,10 @@ def cmd_decide(args) -> int:
 
     # Admission BEFORE the runtime is contacted (ADR 0002 axis 5): when the
     # local concurrency cap is held, refuse with a receipt and never spawn
-    # the engine.
+    # the engine. The lease TTL is derived from the run bound (odd T1 / S3):
+    # a lease is never stale while this run is alive and within --timeout.
     try:
-        lease = admission.acquire(cap)
+        lease = admission.acquire(cap, timeout_s=args.timeout)
     except admission.AdmissionRefused as e:
         rec = _build_receipt(req, audio, args, None,
                              EXIT_ADMISSION_REFUSED, 0.0,
@@ -232,8 +234,16 @@ def cmd_decide(args) -> int:
     admission_info = {"refused": False, "cap": cap,
                       "decision_id": lease["decision_id"]}
     try:
-        cmd = [str(pins.RUNTIME_CLI),
-               "--model", str(pins.MODEL_DIR),
+        # odd jev-audit-hardening T2 / S1: the subprocess command is built
+        # from the ACTIVE resolved profile only — the profile declares how
+        # to execute its runtime (launch_contract resolves the declared
+        # command/model dir, inheriting the pins-declared contract when the
+        # profile does not declare one, at call time). The launch path never
+        # reads the pins constants directly: the wrapper executes the
+        # profile, not merely describes it.
+        runtime_cli, model_dir = profiles.launch_contract(args.profile)
+        cmd = [runtime_cli,
+               "--model", model_dir,
                "--local-files-only",
                "--mode", req["schema"],
                "--question", req["question"],
@@ -362,7 +372,10 @@ def main(argv=None) -> int:
                         f"active profile); on timeout "
                         f"the child's whole process group is killed and the "
                         f"wrapper exits 4 with a receipt recording the "
-                        f"timeout")
+                        f"timeout. The admission lease for this run is "
+                        f"bounded by this timeout plus a grace period (it "
+                        f"is never reclaimed while this run is alive and "
+                        f"within its bound)")
     d.add_argument("--max-concurrent", type=int, default=None,
                    metavar="N",
                    help=f"local admission cap: at most N concurrent decide "
