@@ -588,8 +588,9 @@ top-level `limits.max_concurrent` mirroring the server's
 `scheduler.max_concurrent_requests`, and a `limits.models` entry
 (`max_concurrent: 2`, `max_requests_per_minute: 120`) per detected rerank or
 embeddings model, so dedicated systems get their own pool from the first
-install. With no such model listed the config stays byte-identical to a
-template without the key.
+install. With no such model listed — and no positive
+`scheduler.max_concurrent_requests` in the server settings — the config stays
+byte-identical to a template without the key.
 
 | Key | Meaning |
 | --- | --- |

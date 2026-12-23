@@ -1088,6 +1088,36 @@ PY
     fi
 }
 
+test_init_config_limits_gate_independently() {
+    local dir_a="$TMP/init-gate-a" dir_b="$TMP/init-gate-b"
+    rm -rf "$dir_a" "$dir_b"
+    # Dedicated models with no scheduler: models set, max_concurrent absent.
+    init_config_models_stub '[{"id": "Qwen3-Reranker-0.6B"}]'
+    printf '{"server": {"host": "127.0.0.1", "port": 8000}}' >"$TMP/settings-gate-a.json"
+    env OMLX_CONFIG_DIR="$dir_a" OMLX_BIN="$TMP/stub-bin/omlx-models-stub" \
+        OMLX_SETTINGS_PATH="$TMP/settings-gate-a.json" \
+        bash "$ROOT/bash/init-config.sh" >/dev/null 2>&1
+    # Scheduler concurrency with no dedicated models: max_concurrent set, models absent.
+    init_config_models_stub '[{"id": "qwen4"}]'
+    printf '{"server": {"host": "127.0.0.1", "port": 8000}, "scheduler": {"max_concurrent_requests": 6}}' >"$TMP/settings-gate-b.json"
+    env OMLX_CONFIG_DIR="$dir_b" OMLX_BIN="$TMP/stub-bin/omlx-models-stub" \
+        OMLX_SETTINGS_PATH="$TMP/settings-gate-b.json" \
+        bash "$ROOT/bash/init-config.sh" >/dev/null 2>&1
+    if python3 - "$dir_a/env.json" "$dir_b/env.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1], encoding="utf-8")).get("limits") or {}
+b = json.load(open(sys.argv[2], encoding="utf-8")).get("limits") or {}
+assert "models" in a and "max_concurrent" not in a, a
+assert "max_concurrent" in b and b["max_concurrent"] == 6 and "models" not in b, b
+PY
+    then
+        pass "init-config: the two limits sub-keys gate independently"
+    else
+        fail "init-config: the two limits sub-keys gate independently" \
+            "a=$(cat "$dir_a/env.json" 2>/dev/null) b=$(cat "$dir_b/env.json" 2>/dev/null)"
+    fi
+}
+
 test_install_puts_binary_on_prefix
 test_install_adds_doc_subagent
 test_install_subagent_is_idempotent
@@ -1099,6 +1129,7 @@ test_uninstall_removes_both
 test_install_launchd_is_isolated
 test_init_config_templates_per_model_limits
 test_init_config_without_dedicated_models_keeps_shape
+test_init_config_limits_gate_independently
 test_bash_functions_defined
 test_bash_wrapper_uses_binary
 test_bash_health_ok

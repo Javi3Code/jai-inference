@@ -63,7 +63,6 @@ for model in data:
 }
 
 MODELS=$(detect_models)
-MODEL=$(printf '%s\n' "$MODELS" | sed -n '1p')
 
 render() {
     python3 - "$SETTINGS" "$MODELS" <<'PY'
@@ -81,7 +80,12 @@ try:
     host = server.get("host") or "127.0.0.1"
     port = server.get("port") or 8000
     base_url = "http://%s:%s/v1" % (host, port)
-    scheduler = data.get("scheduler") or {}
+    # A malformed scheduler value (present but not an object) must not crash
+    # the template: the baseline never read the key, so it kept generating
+    # from the same file.
+    candidate = data.get("scheduler")
+    if isinstance(candidate, dict):
+        scheduler = candidate
 except (OSError, ValueError):
     pass
 
@@ -102,12 +106,21 @@ limits = {}
 concurrency = scheduler.get("max_concurrent_requests")
 if isinstance(concurrency, int) and not isinstance(concurrency, bool) and concurrency > 0:
     limits["max_concurrent"] = concurrency
+# A model id whose name carries "rerank" or "embed" is treated as a dedicated
+# system: the local OMLX ids follow that convention (Qwen3-Reranker-*,
+# Qwen3-Embedding-*). The substring rule is deliberately broad; a host whose
+# ids do not follow it edits limits.models by hand in the config file.
 dedicated = [
     model_id
     for model_id in model_ids
     if "rerank" in model_id.lower() or "embed" in model_id.lower()
 ]
 if dedicated:
+    # Conservative dedicated-pool bounds: 2 concurrent keeps a rerank or
+    # embeddings burst from starving the LLM pool while staying above one
+    # client's serial usage, and 120 RPM is two minutes of a 60 RPM client —
+    # generous for local batch calls. Both are tunable per host in the
+    # config file; they are a starting shape, not a hard constraint.
     limits["models"] = {
         model_id: {"max_concurrent": 2, "max_requests_per_minute": 120}
         for model_id in dedicated
