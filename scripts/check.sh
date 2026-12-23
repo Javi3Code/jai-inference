@@ -137,9 +137,10 @@ run_python() {
   #   - providers/jev-audio unittest suite (stdlib unittest)
   #   - bench load_bench self-tests (in-process stub, no network)
   # Fast mode runs a cheap compile-only smoke of the same portable sources
-  # (python -m compileall -q over jev_audio, its tests, and bench): no test
-  # execution, no runtime, no MLX, no model — just proof the Python surface
-  # parses under the resolved interpreter. Full mode runs the actual suites;
+  # (python -m compileall -q over every top-level source directory under
+  # providers/jev-audio plus bench): no test execution, no runtime, no MLX,
+  # no model — just proof the Python surface parses under the resolved
+  # interpreter. Full mode runs the actual suites;
   # full mode is gated globally by JAI_ALLOW_HEAVY_CHECKS=1
   # (require_heavy_opt_in above).
   # The jev-audio runtime-bound tests drive the pinned MLX runtime + model
@@ -155,9 +156,24 @@ run_python() {
     run_step "python -m unittest discover -s bench -p test_*.py" "." \
       "$py" -m unittest discover -s bench -p 'test_*.py'
   else
+    # S2 (R2-check-sh-python-component-silent-on-unknown): enumerate the
+    # portable source directories dynamically — every top-level directory
+    # under providers/jev-audio (so a new subpackage or test dir is covered
+    # without editing this script) plus bench — instead of a fixed list that
+    # would silently skip new portable sources while full mode exercises them.
+    local smoke_paths=()
+    local d
+    for d in providers/jev-audio/*/; do
+      d="${d%/}"
+      [ -d "$d" ] || continue
+      case "$d" in
+        */__pycache__) continue ;;
+      esac
+      smoke_paths+=("$d")
+    done
+    smoke_paths+=(bench)
     run_step "python -m compileall -q (smoke)" "." \
-      "$py" -m compileall -q \
-      providers/jev-audio/jev_audio providers/jev-audio/tests bench
+      "$py" -m compileall -q "${smoke_paths[@]}"
   fi
 }
 
