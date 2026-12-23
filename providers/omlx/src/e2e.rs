@@ -60,8 +60,8 @@ Exit codes:
 /// `omlx-client capabilities`: the read-only capability probe (ODD
 /// gateway-production-readiness T7, S9). It reports what the local stack
 /// supports — the registered models and which optional capabilities
-/// (embeddings, vision, audio) have a model that would serve them — by
-/// reading the model list once and applying the same needles the e2e
+/// (embeddings, vision, audio, rerank) have a model that would serve them —
+/// by reading the model list once and applying the same needles the e2e
 /// capability probes use, so the two surfaces never disagree. It never
 /// starts, stops or reloads a server, never loads a model and never prints
 /// the key.
@@ -91,7 +91,7 @@ pub fn run_capabilities(args: &[String]) -> Result<(), String> {
         "ok": true,
         "base_url": config.base_url,
         "models": ids,
-        "capabilities": capability_report(&ids)["capabilities"].clone(),
+        "capabilities": capability_report(&entries)["capabilities"].clone(),
     });
 
     if as_json {
@@ -99,7 +99,7 @@ pub fn run_capabilities(args: &[String]) -> Result<(), String> {
     } else {
         println!("base   {}", config.base_url);
         println!("models {}", ids.join(", "));
-        for &kind in &CAPABILITIES {
+        for kind in CAPABILITIES.iter().copied().chain([RERANK_CAPABILITY]) {
             let entry = &payload["capabilities"][kind];
             match (
                 entry["supported"].as_bool().unwrap_or(false),
@@ -117,9 +117,9 @@ const CAPABILITIES_USAGE: &str = "\
 usage: omlx-client capabilities [--json]
 
 Reports what the local stack supports: the registered models and which
-optional capabilities (embeddings, vision, audio) have a model that would
-serve them. Read-only: it reads the model list once and never starts, stops
-or reloads a server, never loads a model and never prints the key.
+optional capabilities (embeddings, vision, audio, rerank) have a model that
+would serve them. Read-only: it reads the model list once and never starts,
+stops or reloads a server, never loads a model and never prints the key.
 
 flags:
         --json      print the single result object instead of lines
@@ -128,9 +128,12 @@ flags:
 
 /// Pure report builder: one entry per optional capability, each naming the
 /// registered model that would serve it or saying there is none. The same
-/// needles as the e2e capability probes (`capability_matches`), so the probe
-/// surface and the e2e harness never disagree about what is registered.
-fn capability_report(ids: &[String]) -> Value {
+/// needles as the e2e capability probes (`capability_matches` for the
+/// optional capabilities, `rerank_model_from_list` for rerank — the very
+/// pick the e2e rerank probe uses), so the probe surface and the e2e harness
+/// never disagree about what is registered.
+fn capability_report(entries: &[Value]) -> Value {
+    let ids = model_ids(entries);
     let mut capabilities = serde_json::Map::new();
     for &kind in &CAPABILITIES {
         let model = ids.iter().find(|id| capability_matches(kind, id));
@@ -139,6 +142,13 @@ fn capability_report(ids: &[String]) -> Value {
             json!({"supported": model.is_some(), "model": model}),
         );
     }
+    // The rerank entry (omlx-proxy-rerank T2) uses the same pick as the e2e
+    // rerank probe, so the two surfaces never disagree about a reranker.
+    let model = rerank_model_from_list(entries);
+    capabilities.insert(
+        RERANK_CAPABILITY.to_string(),
+        json!({"supported": model.is_some(), "model": model}),
+    );
     json!({"capabilities": capabilities})
 }
 
@@ -146,6 +156,10 @@ fn capability_report(ids: &[String]) -> Value {
 const PROBES: [&str; 6] = ["health", "models", "chat", "stream", "tools", "admission"];
 /// Optional capabilities (S5): reported, never exercised, never a failure.
 const CAPABILITIES: [&str; 3] = ["embeddings", "vision", "audio"];
+/// The rerank capability the `capabilities` subcommand reports alongside
+/// them (omlx-proxy-rerank T2). It is not an e2e capability slot: the e2e
+/// harness exercises rerank as a full-profile probe instead.
+const RERANK_CAPABILITY: &str = "rerank";
 /// Why a probe outside the selected profile did not run (S5).
 const NOT_IN_PROFILE: &str = "not in profile";
 /// `/api/status` lives at the server root, not under the API path prefix.
@@ -1235,7 +1249,9 @@ fn is_reranker_id(id: &str) -> bool {
 
 /// The first listed reranker's id: the `model_type` field first, then the id
 /// needle, so a server that reports the type is believed over a name guess.
-fn rerank_model_from_list(entries: &[Value]) -> Option<String> {
+/// `pub(crate)` so the doctor rerank line (omlx-proxy-rerank T2) uses the
+/// very same pick and the surfaces never disagree.
+pub(crate) fn rerank_model_from_list(entries: &[Value]) -> Option<String> {
     entries
         .iter()
         .find(|entry| {
@@ -1962,18 +1978,18 @@ mod tests {
 
     #[test]
     fn capability_report_names_the_registered_models_per_capability() {
-        let ids = vec![
-            "fake-small".to_string(),
-            "fake-embed".to_string(),
-            "fake-tts".to_string(),
+        let entries = vec![
+            json!({"id": "fake-small"}),
+            json!({"id": "fake-embed"}),
+            json!({"id": "fake-tts"}),
         ];
-        let report = capability_report(&ids);
+        let report = capability_report(&entries);
         let caps = report
             .get("capabilities")
             .and_then(Value::as_object)
             .expect("capabilities object");
-        // One entry per optional capability, no more and no less.
-        assert_eq!(caps.len(), CAPABILITIES.len());
+        // One entry per optional capability plus the rerank line, no more.
+        assert_eq!(caps.len(), CAPABILITIES.len() + 1);
         let embeddings = caps.get("embeddings").expect("embeddings entry");
         assert_eq!(embeddings["supported"], json!(true));
         assert_eq!(embeddings["model"], json!("fake-embed"));
@@ -1984,19 +2000,25 @@ mod tests {
         let vision = caps.get("vision").expect("vision entry");
         assert_eq!(vision["supported"], json!(false));
         assert_eq!(vision["model"], json!(null));
+        // No reranker listed here either.
+        let rerank = caps.get("rerank").expect("rerank entry");
+        assert_eq!(rerank["supported"], json!(false));
+        assert_eq!(rerank["model"], json!(null));
     }
 
     #[test]
     fn capability_report_agrees_with_the_probe_verdicts() {
         // The report and the e2e capability probes must never disagree:
         // the same needles mark the same model for the same capability.
-        let ids = vec![
-            "fake-small".to_string(),
-            "fake-embed".to_string(),
-            "fake-vision".to_string(),
-            "fake-tts".to_string(),
+        let entries = vec![
+            json!({"id": "fake-small"}),
+            json!({"id": "fake-embed"}),
+            json!({"id": "fake-vision"}),
+            json!({"id": "fake-tts"}),
+            json!({"id": "Qwen3-Reranker-0.6B", "model_type": "reranker"}),
         ];
-        let report = capability_report(&ids);
+        let ids = model_ids(&entries);
+        let report = capability_report(&entries);
         let caps = report["capabilities"]
             .as_object()
             .expect("capabilities object");
@@ -2010,6 +2032,54 @@ mod tests {
             );
             assert_eq!(entry["model"], json!(expected), "{kind} model must match");
         }
+        // The rerank entry must match the e2e rerank probe's own pick.
+        let rerank = caps.get("rerank").unwrap_or_else(|| panic!("rerank entry"));
+        let expected = rerank_model_from_list(&entries);
+        assert_eq!(
+            rerank["supported"],
+            json!(expected.is_some()),
+            "rerank support must match rerank_model_from_list"
+        );
+        assert_eq!(rerank["model"], json!(expected), "rerank model must match");
+    }
+
+    /// T2 (omlx-proxy-rerank): the capabilities report must carry a `rerank`
+    /// entry with the same {supported, model} shape, picked by the same
+    /// needle the e2e rerank probe uses.
+    #[test]
+    fn capability_report_includes_a_rerank_entry() {
+        let entries = vec![
+            json!({"id": "fake-small"}),
+            json!({"id": "Qwen3-Reranker-0.6B"}),
+        ];
+        let report = capability_report(&entries);
+        let rerank = report["capabilities"]["rerank"]
+            .as_object()
+            .expect("a rerank entry with the same {supported, model} shape");
+        assert_eq!(rerank["supported"], json!(true));
+        assert_eq!(rerank["model"], json!("Qwen3-Reranker-0.6B"));
+    }
+
+    /// T2: the rerank entry believes the `model_type` field over a name
+    /// guess, exactly like the e2e rerank probe's pick, and stays honestly
+    /// false when nothing listed is a reranker.
+    #[test]
+    fn capability_report_rerank_believes_the_type_then_the_needle() {
+        // The type field alone is enough, even without the id needle.
+        let typed = vec![json!({"id": "cross-encoder", "model_type": "reranker"})];
+        let rerank = &capability_report(&typed)["capabilities"]["rerank"];
+        assert_eq!(rerank["supported"], json!(true));
+        assert_eq!(rerank["model"], json!("cross-encoder"));
+        // The id needle alone is enough too.
+        let by_id = vec![json!({"id": "bge-reranker-v2-m3"})];
+        let rerank = &capability_report(&by_id)["capabilities"]["rerank"];
+        assert_eq!(rerank["supported"], json!(true));
+        assert_eq!(rerank["model"], json!("bge-reranker-v2-m3"));
+        // Nothing listed is a reranker: honest false, null model.
+        let none = vec![json!({"id": "qwen4", "model_type": "vlm"})];
+        let rerank = &capability_report(&none)["capabilities"]["rerank"];
+        assert_eq!(rerank["supported"], json!(false));
+        assert_eq!(rerank["model"], json!(null));
     }
 
     #[test]
@@ -2022,6 +2092,8 @@ mod tests {
             assert_eq!(caps[kind]["supported"], json!(false), "{kind}");
             assert_eq!(caps[kind]["model"], json!(null), "{kind}");
         }
+        assert_eq!(caps["rerank"]["supported"], json!(false));
+        assert_eq!(caps["rerank"]["model"], json!(null));
     }
 
     #[test]

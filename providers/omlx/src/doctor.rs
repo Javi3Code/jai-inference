@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::catalog;
 use crate::config::{self, Config};
+use crate::e2e;
 use crate::http::{self, Request};
 use crate::tools;
 
@@ -35,9 +36,10 @@ checks, in order:
     6. memory.memory_guard_tier is balanced
     7. the server answers and reports models
     8. the default model exists on the server
-    9. the endpoint names answer
-   10. the serve proxy answers (only when the config names a serve port)
-   11. Pi's models.json (when present) matches what the server serves
+    9. a reranker model is listed (report only, never loaded)
+   10. the endpoint names answer
+   11. the serve proxy answers (only when the config names a serve port)
+   12. Pi's models.json (when present) matches what the server serves
 
 checks 3-6 read the settings file and the process table only: doctor never
 starts, stops or reloads a server, and never prints a secret value.
@@ -232,6 +234,10 @@ fn diagnose() -> Vec<Check> {
         )),
     }
 
+    // The rerank capability line (omlx-proxy-rerank T2): report only, from
+    // the same pick the e2e rerank probe uses. Nothing here loads a model.
+    checks.push(rerank_check(&models));
+
     checks.push(endpoint_check(&config, &config.paths.models, "models"));
     checks.push(endpoint_check(&config, &config.paths.chat, "chat"));
 
@@ -243,6 +249,22 @@ fn diagnose() -> Vec<Check> {
 
     checks.push(pi_check(&served));
     checks
+}
+
+/// The rerank capability line (omlx-proxy-rerank T2): whether the server
+/// lists a reranker model, from the very pick the e2e rerank probe uses
+/// (`e2e::rerank_model_from_list`), so doctor and the harness never
+/// disagree. Report only: a missing reranker is a warning, never a failure,
+/// and nothing here loads or unloads a model to find out whether it works.
+fn rerank_check(models: &[Value]) -> Check {
+    match e2e::rerank_model_from_list(models) {
+        Some(model) => Check::ok("rerank", format!("{model} is listed")),
+        None => Check::warn(
+            "rerank",
+            "no reranker model listed".to_string(),
+            "load a reranker in OMLX if you need rerank; the e2e rerank probe skips without one",
+        ),
+    }
 }
 
 /// Probe the rate-limited proxy when the config file configures one. Only an
@@ -794,6 +816,30 @@ mod tests {
             "memory.memory_guard_tier: aggressive (documented: balanced)"
         );
         assert!(drift.next.is_some());
+    }
+
+    /// T2 (omlx-proxy-rerank): doctor reports whether the server lists a
+    /// reranker model, from the same pick the e2e rerank probe uses, without
+    /// loading or unloading anything.
+    #[test]
+    fn the_rerank_check_reports_the_listed_reranker_or_says_there_is_none() {
+        let listed = vec![
+            json!({"id": "qwen4"}),
+            json!({"id": "Qwen3-Reranker-0.6B", "model_type": "reranker"}),
+        ];
+        let check = rerank_check(&listed);
+        assert_eq!(check.status, "ok");
+        assert!(
+            check.detail.contains("Qwen3-Reranker-0.6B"),
+            "{}",
+            check.detail
+        );
+
+        let none = vec![json!({"id": "qwen4"})];
+        let check = rerank_check(&none);
+        assert_eq!(check.status, "warn");
+        assert!(check.detail.contains("no reranker"), "{}", check.detail);
+        assert!(check.next.is_some());
     }
 
     #[test]
