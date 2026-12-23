@@ -4,9 +4,11 @@ Required fields per the parent T2 decision: checkpoint sha, runtime sha,
 input provenance, schema, decision, exit status, measured latency and peak
 memory.
 """
+import os
 import unittest
+from unittest import mock
 
-from jev_audio import pins, receipt
+from jev_audio import pins, profiles, receipt
 
 REQUIRED_TOP = {
     "receipt_version", "wrapper_version", "timestamp_utc",
@@ -111,6 +113,60 @@ class ReceiptFields(unittest.TestCase):
                                            "version": "0.1.0",
                                            "tokenizers_version": "abc"})
         self.assertFalse(r["runtime"]["tokenizers_pin_ok"])
+
+
+class CheckpointPathFollowsProfile(unittest.TestCase):
+    """odd jev-audit-hardening T6: receipt checkpoint.path records the
+    ACTIVE profile's launch-contract model dir (profiles.launch_contract),
+    not pins.MODEL_DIR directly. Additive: no other receipt field changes
+    shape; model_identity stays engine-scoped as before."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(profiles.PROFILE_ENV_VAR, None)
+
+    def _fixture(self, **overrides):
+        base = dict(
+            name="fixture",
+            runtime_package="stub-runtime",
+            runtime_version="9.9.9",
+            runtime_sha="f" * 40,
+            tokenizers_pin=">=0.20.0,<1.0",
+            checkpoint_repo="example/fixture-model",
+            checkpoint_sha="e" * 40,
+            checkpoint_part1_bytes=42,
+            required_channels=1,
+            required_sample_rate=16000,
+            required_sample_width=2,
+            default_timeout_s=30.0,
+        )
+        base.update(overrides)
+        return profiles.RuntimeProfile(**base)
+
+    def test_custom_model_dir_recorded(self):
+        # RED (T6): a profile declaring a custom model_dir must have its
+        # launch-contract model dir recorded, not the pins path.
+        fixture = self._fixture(model_dir="/opt/custom-model")
+        r = make_receipt(profile=fixture)
+        self.assertEqual(r["checkpoint"]["path"], "/opt/custom-model")
+        # Additive: the rest of the checkpoint section keeps its shape.
+        self.assertEqual(r["checkpoint"]["repo"], "example/fixture-model")
+        self.assertEqual(r["checkpoint"]["revision_sha"], "e" * 40)
+
+    def test_default_profile_keeps_pins_path(self):
+        # PRESERVE: no profile (defensive None -> resolve_profile) keeps
+        # the pins-declared path exactly as before.
+        r = make_receipt()
+        self.assertEqual(r["checkpoint"]["path"], str(pins.MODEL_DIR))
+
+    def test_unset_model_dir_inherits_pins_path(self):
+        # PRESERVE: a profile that does not declare model_dir inherits the
+        # pins-declared launch contract (launch_contract semantics).
+        fixture = self._fixture()
+        r = make_receipt(profile=fixture)
+        self.assertEqual(r["checkpoint"]["path"], str(pins.MODEL_DIR))
 
 
 if __name__ == "__main__":

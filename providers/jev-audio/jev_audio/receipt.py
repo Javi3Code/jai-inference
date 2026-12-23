@@ -62,6 +62,13 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
     # the fallback keeps direct callers (and tests) working.
     if profile is None:
         profile = profiles.resolve_profile()
+    # odd jev-audit-hardening T6: checkpoint.path records the ACTIVE
+    # profile's launch-contract model dir (the same pair the wrapper
+    # executes), not pins.MODEL_DIR directly. A profile that declares no
+    # model_dir inherits the pins-declared value via launch_contract, and
+    # the None-profile fallback above resolves to DEFAULT_PROFILE, so the
+    # pins path is unchanged for the default/defensive case.
+    _, model_dir = profiles.launch_contract(profile)
     audio_path = Path(audio_info["path"])
     part1 = pins.MODEL_DIR / pins.CHECKPOINT_PART1
     part1_bytes = part1.stat().st_size if part1.is_file() else None
@@ -75,7 +82,7 @@ def build_receipt(*, schema_name: str, question: str, labels, score_values,
         "checkpoint": {
             "repo": profile.checkpoint_repo,
             "revision_sha": profile.checkpoint_sha,
-            "path": str(pins.MODEL_DIR),
+            "path": model_dir,
             "part1_bytes": part1_bytes,
             "part1_bytes_expected": profile.checkpoint_part1_bytes,
             "size_ok": part1_bytes == profile.checkpoint_part1_bytes,
