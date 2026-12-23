@@ -83,13 +83,24 @@ class AdmissionRefused(Exception):
             super().__init__(
                 f"admission state lock held elsewhere beyond "
                 f"{LOCK_WAIT_S:g}s")
-        elif cap is None or active is None:
+        elif cap is None and active is None:
             # R2-admission-refused-cap-optional-misleading: a refusal
             # constructed without cap/active (e.g. an unknown reason) must
             # never print "None"; the normal-path text below stays
             # byte-identical for callers that supply both.
             super().__init__(
                 "concurrency cap held (active lease count unknown)")
+        elif cap is None:
+            # R3-mixed-none-message-loses-value: keep the value that IS
+            # known (active) instead of collapsing to the guarded string.
+            super().__init__(
+                f"concurrency cap held ({active} active lease(s))")
+        elif active is None:
+            # R3-mixed-none-message-loses-value: keep the value that IS
+            # known (cap) instead of collapsing to the guarded string.
+            super().__init__(
+                f"concurrency cap {cap} held "
+                f"(active lease count unknown)")
         else:
             super().__init__(
                 f"concurrency cap {cap} held ({active} active lease(s))")

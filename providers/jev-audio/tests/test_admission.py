@@ -160,6 +160,35 @@ class AdmissionCapTest(unittest.TestCase):
         self.assertEqual(str(normal),
                          "concurrency cap 1 held (1 active lease(s))")
 
+    def test_admission_refused_mixed_none_message_keeps_known_value(self):
+        # R3-mixed-none-message-loses-value / R3-mixed-none-test-gap: when
+        # only ONE of cap/active is known, the message must keep the value
+        # that IS known instead of collapsing to the both-unknown guarded
+        # string; no branch may ever print "None".
+        cap_known = admission.AdmissionRefused(2, None)
+        self.assertEqual(str(cap_known),
+                         "concurrency cap 2 held "
+                         "(active lease count unknown)")
+        active_known = admission.AdmissionRefused(None, 3)
+        self.assertEqual(str(active_known),
+                         "concurrency cap held (3 active lease(s))")
+        both_none = admission.AdmissionRefused(None, None)
+        self.assertEqual(str(both_none),
+                         "concurrency cap held "
+                         "(active lease count unknown)")
+        for exc in (cap_known, active_known, both_none):
+            self.assertNotIn("None", str(exc))
+        # Attributes cap/active/reason are unchanged across all branches.
+        self.assertEqual(
+            (cap_known.cap, cap_known.active, cap_known.reason),
+            (2, None, "concurrency_cap"))
+        self.assertEqual(
+            (active_known.cap, active_known.active, active_known.reason),
+            (None, 3, "concurrency_cap"))
+        self.assertEqual(
+            (both_none.cap, both_none.active, both_none.reason),
+            (None, None, "concurrency_cap"))
+
     def test_refusal_message_single_source(self):
         # R2-duplicated-refusal-message: the operator-facing refusal text
         # is the AdmissionRefused message itself (str(e)), not a rebuilt
