@@ -83,6 +83,13 @@ class AdmissionRefused(Exception):
             super().__init__(
                 f"admission state lock held elsewhere beyond "
                 f"{LOCK_WAIT_S:g}s")
+        elif cap is None or active is None:
+            # R2-admission-refused-cap-optional-misleading: a refusal
+            # constructed without cap/active (e.g. an unknown reason) must
+            # never print "None"; the normal-path text below stays
+            # byte-identical for callers that supply both.
+            super().__init__(
+                "concurrency cap held (active lease count unknown)")
         else:
             super().__init__(
                 f"concurrency cap {cap} held ({active} active lease(s))")
@@ -263,14 +270,17 @@ def status() -> dict:
     cap (flag/env/default), the number of live (non-stale) leases, the
     durable refusal counter, and the live lease records with their
     effective ``ttl_s`` (per-lease TTL observability, additive: existing
-    keys unchanged). Never mutates the state file. Each lease record
-    carries its own effective ``ttl_s`` in the state file; a legacy lease
-    without one reports ``DEFAULT_LEASE_TTL_S`` — the same TTL the
-    staleness check below uses."""
+    keys unchanged). Never mutates the state file. Staleness is judged
+    with each lease's OWN effective ``ttl_s`` — the stored value, with a
+    legacy/malformed entry falling back to ``DEFAULT_LEASE_TTL_S`` — the
+    same per-lease rule ``acquire()``'s reclaim filter uses, so this block
+    can never disagree with the cap check. Each lease record carries its
+    own effective ``ttl_s`` in the state file; a legacy lease without one
+    reports ``DEFAULT_LEASE_TTL_S``."""
     leases, refused_total = _load(state_path())
     now = time.time()
     live = [l for l in leases
-            if not _is_stale(l, now, DEFAULT_LEASE_TTL_S)]
+            if not _is_stale(l, now, _effective_ttl(l))]
     active = len(live)
     cap = resolve_cap()
     if cap is None:

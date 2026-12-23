@@ -147,6 +147,19 @@ class AdmissionCapTest(unittest.TestCase):
         self.assertEqual(code, 5, err)
         popen.assert_not_called()
 
+    def test_admission_refused_message_guards_none_cap_active(self):
+        # R2-admission-refused-cap-optional-misleading: a refusal
+        # constructed without cap/active (e.g. an unknown reason) must
+        # never print "None"; the NORMAL-path text (cap/active present)
+        # stays byte-identical.
+        guarded = admission.AdmissionRefused(None, None)
+        self.assertNotIn("None", str(guarded))
+        self.assertEqual(guarded.cap, None)
+        self.assertEqual(guarded.active, None)
+        normal = admission.AdmissionRefused(1, 1)
+        self.assertEqual(str(normal),
+                         "concurrency cap 1 held (1 active lease(s))")
+
     def test_refusal_message_single_source(self):
         # R2-duplicated-refusal-message: the operator-facing refusal text
         # is the AdmissionRefused message itself (str(e)), not a rebuilt
@@ -293,6 +306,34 @@ class AdmissionCapTest(unittest.TestCase):
         self._seed([{"pid": os.getpid(), "started_at": aged,
                      "decision_id": "stale-aged"}])
         self.assertEqual(admission.status()["active"], 0)
+
+    def test_status_judges_each_lease_with_its_own_effective_ttl(self):
+        # R3-status-ttl-staleness-mismatch / R4-status-ignores-per-lease-
+        # ttl: status() must judge each stored lease's staleness with THAT
+        # lease's own effective ttl_s (the same _effective_ttl() rule
+        # acquire()'s reclaim filter uses), never the fixed
+        # DEFAULT_LEASE_TTL_S. A long-bound live lease (ttl_s=360, aged
+        # 200 s — older than the fixed default — live owner pid) is within
+        # its own bound and must count as live/active.
+        aged = time.time() - 200.0
+        self._seed([{"pid": os.getpid(), "started_at": aged,
+                     "decision_id": "long-bound", "ttl_s": 360.0}])
+        status = admission.status()
+        self.assertEqual(status["active"], 1)
+        self.assertEqual([l["decision_id"] for l in status["leases"]],
+                         ["long-bound"])
+        self.assertEqual(status["leases"][0]["ttl_s"], 360.0)
+
+    def test_status_marks_legacy_lease_past_default_ttl_stale(self):
+        # Fallback pin: a legacy lease with no stored ttl_s is judged with
+        # DEFAULT_LEASE_TTL_S — aged past it with a live pid, it is stale
+        # and excluded from the live records.
+        aged = time.time() - (admission.DEFAULT_LEASE_TTL_S + 10)
+        self._seed([{"pid": os.getpid(), "started_at": aged,
+                     "decision_id": "legacy"}])
+        status = admission.status()
+        self.assertEqual(status["active"], 0)
+        self.assertEqual(status["leases"], [])
 
 
 @unittest.skipUnless(
