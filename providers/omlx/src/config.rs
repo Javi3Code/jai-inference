@@ -11,6 +11,7 @@
 //! it, and it never needs to live inside a project. Secrets are not duplicated:
 //! `api_key_from` points at wherever the key already lives.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,6 +198,11 @@ pub struct Limits {
     /// the proxy behaves byte-identically to a build without it — no
     /// signal evaluation, no action, no `loop_guard` section in /stats.
     pub loop_guard: LoopGuardConfig,
+    /// The per-model limits map (S1, ODD omlx-per-model-limits T1): one
+    /// entry per configured model id, keyed by the model id. Empty by
+    /// default — today's behavior exactly: one default pool built from the
+    /// top-level limits for every model (S3).
+    pub models: BTreeMap<String, ModelLimits>,
 }
 
 impl Default for Limits {
@@ -211,8 +217,32 @@ impl Default for Limits {
             enforce_permille: 1000,
             adaptive: AdaptiveConfig::default(),
             loop_guard: LoopGuardConfig::default(),
+            models: BTreeMap::new(),
         }
     }
+}
+
+/// The per-model limits override (S1, ODD omlx-per-model-limits T1): one
+/// entry per configured model id inside `limits.models`. Each entry
+/// overrides only the keys it names; every unnamed key — and an explicit
+/// `null`, the conventional unset marker — inherits the top-level `limits`
+/// value (S3). The value types mirror [`Limits`]: `max_concurrent`,
+/// `max_requests_per_minute`, `max_tokens_per_minute` and `max_waiters`
+/// are wrapped in `Option` so an entry can tell "named" from "not named".
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ModelLimits {
+    /// Maximum concurrent requests for this model. Mirrors
+    /// [`Limits::max_concurrent`].
+    pub max_concurrent: Option<usize>,
+    /// Maximum requests per minute (sliding window) for this model.
+    /// Mirrors [`Limits::max_requests_per_minute`].
+    pub max_requests_per_minute: Option<usize>,
+    /// Maximum estimated tokens per minute for this model. Mirrors
+    /// [`Limits::max_tokens_per_minute`].
+    pub max_tokens_per_minute: Option<usize>,
+    /// Bound on the model's parked waiter queue. Mirrors
+    /// [`Limits::max_waiters`].
+    pub max_waiters: Option<usize>,
 }
 
 /// The adaptive overload controller's configuration (S4/T4), layered like
@@ -398,6 +428,46 @@ impl AdaptiveConfig {
 }
 
 impl Limits {
+    /// The configured model ids, in stable sorted order.
+    pub fn model_ids(&self) -> Vec<String> {
+        self.models.keys().cloned().collect()
+    }
+
+    /// The effective limits for a model id: the top-level limits with the
+    /// model's overrides applied over them — only the keys the entry names
+    /// move, every unnamed key inherits the top-level value (S3). A model
+    /// absent from the map returns these top-level limits unchanged.
+    pub fn limits_for_model(&self, model: &str) -> Limits {
+        let mut limits = self.clone();
+        if let Some(overrides) = self.models.get(model) {
+            if let Some(max_concurrent) = overrides.max_concurrent {
+                limits.max_concurrent = max_concurrent;
+            }
+            if let Some(rpm) = overrides.max_requests_per_minute {
+                limits.max_requests_per_minute = Some(rpm);
+            }
+            if let Some(tpm) = overrides.max_tokens_per_minute {
+                limits.max_tokens_per_minute = Some(tpm);
+            }
+            if let Some(max_waiters) = overrides.max_waiters {
+                limits.max_waiters = Some(max_waiters);
+            }
+        }
+        limits
+    }
+
+    /// Build the adapter config for a model id — the per-model overrides
+    /// applied over the top-level limits — validating it like
+    /// [`Self::try_adapter_config`]. A model absent from the map builds
+    /// the same config the default pool builds (S3); the default pool
+    /// itself stays [`Self::try_adapter_config`], unchanged.
+    pub fn try_adapter_config_for_model(
+        &self,
+        model: &str,
+    ) -> Result<jai_inference_rate_limiter_adapter::Config, String> {
+        self.limits_for_model(model).try_adapter_config()
+    }
+
     /// Build the adapter config from these limits, validating it.
     ///
     /// A degenerate limit — `max_concurrent` of 0, a zero `slot_ttl` — is
@@ -1120,7 +1190,99 @@ fn apply_limits(limits: &mut Limits, value: &Value) -> Result<(), String> {
     if let Some(guard) = value.get("loop_guard") {
         apply_loop_guard(&mut limits.loop_guard, guard)?;
     }
+    // The per-model limits map (S1, ODD omlx-per-model-limits T1),
+    // layered like the rest: the environment's `models` object applies
+    // per model and per key above the file's map.
+    if let Some(models) = value.get("models") {
+        apply_models(&mut limits.models, models)?;
+    }
     Ok(())
+}
+
+/// Apply the `models` object: one entry per configured model id, merged
+/// per model and per key over what the previous layer declared (the
+/// environment layers above the file like every other limit key). Every
+/// shape defect is refused naming the key — never silently defaulted
+/// (the `limits.adaptive`/`limits.loop_guard` new-key style).
+fn apply_models(models: &mut BTreeMap<String, ModelLimits>, value: &Value) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "invalid limits configuration: limits.models must be a JSON object of model ids (got {value})"
+        ));
+    };
+    for (model, entry) in object {
+        if model.trim().is_empty() {
+            return Err(format!(
+                "invalid limits configuration: limits.models must not carry an empty model id (got {entry})"
+            ));
+        }
+        let Some(entry_object) = entry.as_object() else {
+            return Err(format!(
+                "invalid limits configuration: limits.models.{model} must be a JSON object of limit keys (got {entry})"
+            ));
+        };
+        for key in entry_object.keys() {
+            if !matches!(
+                key.as_str(),
+                "max_concurrent"
+                    | "max_requests_per_minute"
+                    | "max_tokens_per_minute"
+                    | "max_waiters"
+            ) {
+                return Err(format!(
+                    "invalid limits configuration: unknown key {key:?} in limits.models.{model} (accepted: max_concurrent, max_requests_per_minute, max_tokens_per_minute, max_waiters)"
+                ));
+            }
+        }
+        let limits = models.entry(model.clone()).or_default();
+        apply_model_limits(limits, entry_object, model)?;
+    }
+    Ok(())
+}
+
+/// Apply one model entry over the entry the previous layer declared. A
+/// named key overrides; an unnamed key (or an explicit `null`, the
+/// conventional unset marker) keeps the inherited value. A set-but-invalid
+/// value is refused naming `limits.models.<model>.<key>`.
+fn apply_model_limits(
+    limits: &mut ModelLimits,
+    object: &serde_json::Map<String, Value>,
+    model: &str,
+) -> Result<(), String> {
+    if let Some(value) = object.get("max_concurrent") {
+        if !value.is_null() {
+            limits.max_concurrent = Some(model_nonnegative_u64(value, model, "max_concurrent")?);
+        }
+    }
+    if let Some(value) = object.get("max_requests_per_minute") {
+        if !value.is_null() {
+            limits.max_requests_per_minute =
+                Some(model_nonnegative_u64(value, model, "max_requests_per_minute")?);
+        }
+    }
+    if let Some(value) = object.get("max_tokens_per_minute") {
+        if !value.is_null() {
+            limits.max_tokens_per_minute =
+                Some(model_nonnegative_u64(value, model, "max_tokens_per_minute")?);
+        }
+    }
+    if let Some(value) = object.get("max_waiters") {
+        if !value.is_null() {
+            limits.max_waiters = Some(model_nonnegative_u64(value, model, "max_waiters")?);
+        }
+    }
+    Ok(())
+}
+
+/// Read one per-model limit value; a value that is set but not a
+/// non-negative integer is refused naming `limits.models.<model>.<key>`
+/// (the new-key style: never silently defaulted).
+fn model_nonnegative_u64(value: &Value, model: &str, key: &str) -> Result<usize, String> {
+    value.as_u64().map(|n| n as usize).ok_or_else(|| {
+        format!(
+            "invalid limits configuration: limits.models.{model}.{key} must be a non-negative integer (got {value})"
+        )
+    })
 }
 
 /// Apply one `adaptive` object over the defaults. Out-of-range values are
@@ -3234,5 +3396,196 @@ mod tests {
         let policy = guard.try_policy().expect("the defaults are valid");
         assert_eq!(policy.detector_count(), 3);
         assert_eq!(policy.provider(), "omlx");
+    }
+
+    /// S1/S3 (ODD omlx-per-model-limits T1): the per-model limits map
+    /// defaults to empty — today's behavior exactly: no models, the
+    /// default pool is the top-level limits, and a model absent from the
+    /// map uses the top-level limits.
+    #[test]
+    fn model_limits_default_to_no_models() {
+        let limits = Limits::default();
+        assert!(limits.models.is_empty());
+        assert!(limits.model_ids().is_empty());
+        let limits = decide_limits(None, None).unwrap();
+        assert!(limits.models.is_empty());
+        assert!(limits.model_ids().is_empty());
+        // A model absent from the map uses the top-level limits (S3).
+        assert_eq!(limits.limits_for_model("bge-reranker"), Limits::default());
+        let config = limits
+            .try_adapter_config_for_model("bge-reranker")
+            .expect("the default limits build a valid adapter config");
+        assert_eq!(
+            config.max_concurrent,
+            Limits::default().max_concurrent,
+            "the default pool builds the same adapter config"
+        );
+        assert_eq!(
+            config.max_requests_per_minute,
+            Limits::default().max_requests_per_minute
+        );
+    }
+
+    /// S1/S3: a per-model entry overrides only the keys it names; every
+    /// unnamed key inherits the top-level limit; a model absent from the
+    /// map uses the top-level limits; the configured model ids enumerate
+    /// in stable sorted order.
+    #[test]
+    fn model_limits_override_only_the_named_keys() {
+        let file = json!({"limits": {
+            "max_concurrent": 16,
+            "max_requests_per_minute": 120,
+            "max_waiters": 64,
+            "models": {
+                "bge-reranker": {"max_concurrent": 2, "max_requests_per_minute": 60},
+                "embed-xyz": {"max_concurrent": 4}
+            }
+        }});
+        let limits = decide_limits(None, Some(&file)).unwrap();
+        assert_eq!(
+            limits.model_ids(),
+            vec!["bge-reranker".to_string(), "embed-xyz".to_string()]
+        );
+
+        // The named keys override; the unnamed keys inherit the top-level.
+        let reranker = limits.limits_for_model("bge-reranker");
+        assert_eq!(reranker.max_concurrent, 2);
+        assert_eq!(reranker.max_requests_per_minute, Some(60));
+        assert_eq!(
+            reranker.max_waiters,
+            Some(64),
+            "an unnamed key inherits the top-level limit"
+        );
+        assert_eq!(reranker.max_tokens_per_minute, None);
+        assert_eq!(reranker.slot_ttl, Limits::default().slot_ttl);
+
+        let embed = limits.limits_for_model("embed-xyz");
+        assert_eq!(embed.max_concurrent, 4);
+        assert_eq!(
+            embed.max_requests_per_minute,
+            Some(120),
+            "an absent key inherits the top-level RPM"
+        );
+
+        // A model absent from the map uses the top-level limits (S3).
+        assert_eq!(limits.limits_for_model("llama-7b"), limits);
+
+        // The adapter config for a model carries the per-model overrides
+        // over the top-level limits.
+        let config = limits
+            .try_adapter_config_for_model("bge-reranker")
+            .expect("valid per-model limits");
+        assert_eq!(config.max_concurrent, 2);
+        assert_eq!(config.max_requests_per_minute, Some(60));
+        assert_eq!(config.max_waiters, Some(64));
+    }
+
+    /// S1/S3: an empty model key, a non-object `models` object or entry,
+    /// an unknown key inside an entry, or a set-but-invalid value on any
+    /// per-model key is refused at startup naming the offending key
+    /// (`limits.models.<model>.<key>`) — never silently defaulted.
+    #[test]
+    fn model_limits_refuse_a_set_but_invalid_value_with_a_named_error() {
+        // An empty model key.
+        let file = json!({"limits": {"models": {"": {"max_concurrent": 2}}}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("limits.models"), "{err}");
+        assert!(err.contains("empty"), "{err}");
+
+        // A non-object `models` object.
+        let file = json!({"limits": {"models": 5}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("limits.models"), "{err}");
+
+        // A non-object model entry.
+        let file = json!({"limits": {"models": {"bge-reranker": 2}}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("limits.models.bge-reranker"), "{err}");
+
+        // A set-but-invalid value on a per-model key: the message names
+        // `limits.models.<model>.<key>`.
+        for (key, bad) in [
+            ("max_concurrent", json!("two")),
+            ("max_concurrent", json!(-1)),
+            ("max_concurrent", json!(1.5)),
+            ("max_concurrent", json!(true)),
+            ("max_requests_per_minute", json!("soon")),
+            ("max_requests_per_minute", json!(0.5)),
+            ("max_tokens_per_minute", json!(-3)),
+            ("max_tokens_per_minute", json!([])),
+            ("max_waiters", json!("many")),
+            ("max_waiters", json!({})),
+        ] {
+            let file = json!({"limits": {"models": {"bge-reranker": {key: bad}}}});
+            let err = decide_limits(None, Some(&file)).unwrap_err();
+            assert!(
+                err.contains(&format!("limits.models.bge-reranker.{key}")),
+                "{key}={bad}: {err}"
+            );
+        }
+
+        // An unknown key inside an entry is refused, naming it — a typo'd
+        // limit key must not silently do nothing.
+        let file = json!({"limits": {"models": {"bge-reranker": {"max_concurent": 2}}}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("max_concurent"), "{err}");
+    }
+
+    /// S1/S3: the same `models` object rides `OMLX_LIMITS_JSON` like every
+    /// other limit key — the environment layers above the config file per
+    /// model and per key, the bare env object shape works too, and the
+    /// environment refuses invalid values the same way. An explicit `null`
+    /// is the conventional unset marker: the inherited value survives.
+    #[test]
+    fn model_limits_environment_layers_above_the_file() {
+        let file = json!({"limits": {
+            "max_waiters": 64,
+            "models": {
+                "bge-reranker": {"max_concurrent": 2, "max_requests_per_minute": 60},
+                "embed-xyz": {"max_concurrent": 4}
+            }
+        }});
+        let env = json!({"limits": {"models": {"bge-reranker": {"max_concurrent": 8}}}});
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
+        // The env wins per key; the file's unnamed keys survive.
+        let reranker = limits.limits_for_model("bge-reranker");
+        assert_eq!(reranker.max_concurrent, 8);
+        assert_eq!(
+            reranker.max_requests_per_minute,
+            Some(60),
+            "the file's key survives the env override"
+        );
+        // The env does not drop the models the file declared.
+        assert_eq!(
+            limits.limits_for_model("embed-xyz").max_concurrent,
+            4
+        );
+        // The bare env object shape works too.
+        let env = json!({"models": {"embed-xyz": {"max_tokens_per_minute": 1000}}});
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
+        assert_eq!(
+            limits.limits_for_model("embed-xyz").max_tokens_per_minute,
+            Some(1000)
+        );
+        // The environment refuses invalid values the same way.
+        let env = json!({"models": {"bge-reranker": {"max_concurrent": "eight"}}});
+        let err = decide_limits(Some(&env), None).unwrap_err();
+        assert!(
+            err.contains("limits.models.bge-reranker.max_concurrent"),
+            "{err}"
+        );
+        // An explicit null is the conventional unset marker: the inherited
+        // value survives.
+        let file = json!({"limits": {
+            "max_waiters": 64,
+            "models": {"bge-reranker": {"max_waiters": null}}
+        }});
+        assert_eq!(
+            decide_limits(None, Some(&file))
+                .unwrap()
+                .limits_for_model("bge-reranker")
+                .max_waiters,
+            Some(64)
+        );
     }
 }

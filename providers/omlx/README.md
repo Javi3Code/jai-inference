@@ -286,6 +286,35 @@ Limits layer, first match wins per field: `OMLX_LIMITS_JSON` > the config file's
 600s` = the read timeout, no waiter-queue bound, `mode: "enforce"`,
 `enforce_permille: 1000`, `adaptive` disabled).
 
+### Per-model limits
+
+`limits.models` maps a model id to the limit keys it overrides, so a dedicated
+system routed through the same provider — rerank, embeddings — carries its own
+pool instead of sharing the LLM's concurrency/rate/token limits. Each entry
+overrides **only the keys it names**: `max_concurrent`,
+`max_requests_per_minute`, `max_tokens_per_minute`, `max_waiters` — every
+unnamed key (and an explicit `null`, the conventional unset marker) inherits
+the top-level `limits` value. A model absent from the map uses the top-level
+`limits`, and every request whose model id is not listed uses the default pool.
+
+```json
+{
+  "limits": {
+    "models": {
+      "bge-reranker": { "max_concurrent": 2, "max_requests_per_minute": 60 },
+      "embed-xyz": { "max_concurrent": 4 }
+    }
+  }
+}
+```
+
+The same `models` object rides `OMLX_LIMITS_JSON` like every other limit key —
+the environment layers above the config file per model and per key. Default:
+no `models` map, today's behavior exactly. An empty model id, a non-object
+`models` object or entry, an unknown key inside an entry, or a set-but-invalid
+value is refused at startup naming `limits.models.<model>.<key>` — never
+silently defaulted.
+
 ### Adaptive overload control
 
 An opt-in bounded adaptive controller inside the proxy (no new service, no
@@ -536,7 +565,7 @@ fills `model` only if the server answers.
 | `api_key_from` / `api_key` | a `<path>#<json-pointer>` or plain file holding the key / a literal key (not recommended, it gets copied around) |
 | `model` | default for `chat` |
 | `paths` | endpoint names under the base URL: `models` (default `/models`), `chat` (default `/chat/completions`) |
-| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unconfigured: the proxy applies a bound of 128 parked waiters — `DEFAULT_MAX_WAITERS` — shedding a caller beyond a full queue; a configured bound, including `0`, passes through untouched), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)) |
+| `limits` | proxy limits: `max_concurrent` (default 16), `max_requests_per_minute` (default none), `max_tokens_per_minute` (default none), `slot_ttl_secs` (default 600), `max_waiters` (default none = unconfigured: the proxy applies a bound of 128 parked waiters — `DEFAULT_MAX_WAITERS` — shedding a caller beyond a full queue; a configured bound, including `0`, passes through untouched), `mode` (`"enforce"` default or `"shadow"`), `enforce_permille` (default 1000, `0..=1000`), `adaptive` (the opt-in adaptive overload controller, default off — see [Adaptive overload control](#adaptive-overload-control)), `models` (per-model limits: a map of model id to the limit keys it overrides — see [Per-model limits](#per-model-limits)) |
 | `serve` | proxy settings: `port` (default 8082), `max_connections` (default 256; the concurrent-connection bound — it covers active admissions (`max_concurrent`, default 16), parked waiters (`max_waiters`, default 128) and the admin surface (/healthz, /stats) with headroom; the admission queue bounds what reaches upstream, this bound bounds the thread cost of the connections themselves; `0` opts out to the historical unbounded behaviour; an explicit `null` means unset — the default is kept), `read_timeout_secs` (default 30; the per-read body-read deadline — a client that stalls mid-body is refused `408` within the bound, independently of the header deadline; `0` disables the bound and waits indefinitely), `header_timeout_secs` (default 60; how long a client may take to send its request head before the proxy answers `408` and closes — the head wait only, the body keeps `read_timeout_secs`), and the S4/T4 mechanics keys — `max_body_bytes` (default 67108864 = 64 MiB; a larger request is refused `413`), `log_tail_bytes` (default 32768; the response-stream tail kept for usage extraction), `stats_window` (default 64; the bounded recent `/stats` window), `default_completion_reserve` (default 1024; the completion tokens reserved when a request carries no `max_tokens`), `token_window_secs` (default 60; the sliding token-budget window), `token_poll_ms` (default 25; how often a blocked admission re-checks the window) — plus the S9/S10 admission keys `token_wait_secs` (default 30; how long a blocked token admission may wait for the budget before the deadline admits it unreserved) and `max_inflight_body_bytes` (default 268435456 = 256 MiB; the aggregate in-flight request-body budget across all connections). A set-but-invalid value on any of the eleven strict keys — every key listed above except `port` — is refused at startup with an error naming the key, never silently defaulted; the one exception is an explicit `null` for `max_connections`, the conventional unset marker, which keeps the default. The `retry` block (the 5XX retry/backoff policy) adds `enabled` (default false; retries are opt-in — see the retry section above), `max_retries` (default 2; `0` disables the retry path), `retry_after_cap_secs` (default 30; the cap on an honored upstream `Retry-After`), `backoff_base_ms` (default 250) and `backoff_max_ms` (default 2000) — the capped exponential backoff bounds with full jitter; a set-but-invalid value on any of them is refused the same way, naming the key |
 
 A minimal file for OMLX (which serves everything under `/v1`) needs a base URL,
