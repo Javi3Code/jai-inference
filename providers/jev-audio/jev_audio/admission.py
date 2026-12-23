@@ -10,9 +10,16 @@ happens BEFORE the engine is contacted. The state file
 ``{"leases": [...], "refused_total": N}``; a legacy bare-list file (pre-T3)
 loads with ``refused_total`` 0. Writes are atomic (temp file +
 ``os.replace``); stale leases are reclaimed lazily at acquire time (dead pid
-on POSIX, or age beyond the TTL).
+on POSIX, or age beyond the TTL). Atomicity is not a transaction: the whole
+read→check→write lease cycle is serialized by an inter-process ``flock`` on
+a lock file next to the state file (odd T1 / S2), and the lease TTL is
+derived from the configured run bound when the caller supplies one (odd T1 /
+S3): a lease is never stale while its owner pid is alive and within its
+bound.
 """
+import contextlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -21,11 +28,20 @@ from pathlib import Path
 
 from . import pins
 
+try:
+    import fcntl  # POSIX inter-process locking (odd T1 / S2)
+except ImportError:  # non-POSIX: the state lock degrades to a no-op
+    fcntl = None
+
 # Conservative default: one local one-shot run at a time (ADR 0002 axis 5).
 DEFAULT_MAX_CONCURRENT = 1
 
-# decide's wall-clock bound (cli.DEFAULT_TIMEOUT_S = 120 s) plus a 60 s
-# grace: a lease older than this is stale even if its pid is still alive.
+# Grace added to the configured run bound to derive the lease TTL (odd T1 /
+# S3): with a bound of ``timeout_s``, the lease TTL is ``timeout_s +
+# LEASE_GRACE_S``, so a run inside its bound is never reclaimed while its
+# pid is alive. The fixed DEFAULT_LEASE_TTL_S (cli.DEFAULT_TIMEOUT_S = 120 s
+# bound + 60 s grace) stays the default for callers that pass no bound.
+LEASE_GRACE_S = 60.0
 DEFAULT_LEASE_TTL_S = 180.0
 
 STATE_FILENAME = "admission.json"
@@ -132,6 +148,31 @@ def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _state_lock(path: Path):
+    """Inter-process lock guarding the read→check→write lease cycle
+    (odd T1 / S2).
+
+    ``os.replace`` keeps the state file from ever being read partially,
+    but it is not a transaction: without this lock two processes can both
+    read the same lease list, both pass the cap check, and both write a
+    lease. An exclusive ``flock`` on a lock file next to the state file
+    serializes the whole cycle. On platforms without ``fcntl`` the lock
+    degrades to a no-op (single-process semantics only).
+    """
+    if fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def resolve_cap(explicit: int | None = None) -> int | None:
     """The effective admission cap: an explicit flag value, else the
     JEV_AUDIO_MAX_CONCURRENT env var, else the conservative default.
@@ -171,6 +212,7 @@ def status() -> dict:
 
 def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
             state_file=None, ttl_s: float = DEFAULT_LEASE_TTL_S,
+            timeout_s: float | None = None,
             now: float | None = None,
             decision_id: str | None = None) -> dict:
     """Take a lease, refusing (AdmissionRefused) when the cap is held.
@@ -179,31 +221,49 @@ def acquire(max_concurrent: int = DEFAULT_MAX_CONCURRENT, *,
     exceeds ttl_s are dropped. The runtime must not be contacted until
     this returns. Every refusal increments the durable ``refused_total``
     counter, persisted atomically with the reclaimed lease list.
+
+    The whole read→check→write cycle runs under the inter-process state
+    lock (odd T1 / S2), so concurrent processes can never both pass the
+    cap check.
+
+    odd T1 / S3: when ``timeout_s`` (the configured run bound, e.g.
+    ``--timeout``) is given, the lease TTL is derived from it
+    (``timeout_s + LEASE_GRACE_S``) instead of the fixed default: a lease
+    is never considered stale while its owner pid is alive and within its
+    run bound. ``timeout_s`` must be a finite positive number.
     """
+    if timeout_s is not None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(
+                "timeout_s must be a finite positive number of seconds")
+        ttl_s = timeout_s + LEASE_GRACE_S
     path = Path(state_file) if state_file is not None else state_path()
     now = time.time() if now is None else now
     decision_id = decision_id or uuid.uuid4().hex[:12]
-    leases, refused_total = _load(path)
-    kept = [l for l in leases if not _is_stale(l, now, ttl_s)]
-    if len(kept) >= max_concurrent:
-        # Refusal is a durable resource decision: persist the counter with
-        # the (possibly reclaimed) lease list before raising.
-        _save_atomic(path, kept, refused_total + 1)
-        raise AdmissionRefused(max_concurrent, len(kept))
-    lease = {"pid": os.getpid(), "started_at": now,
-             "decision_id": decision_id}
-    kept.append(lease)
-    _save_atomic(path, kept, refused_total)
+    with _state_lock(path):
+        leases, refused_total = _load(path)
+        kept = [l for l in leases if not _is_stale(l, now, ttl_s)]
+        if len(kept) >= max_concurrent:
+            # Refusal is a durable resource decision: persist the counter
+            # with the (possibly reclaimed) lease list before raising.
+            _save_atomic(path, kept, refused_total + 1)
+            raise AdmissionRefused(max_concurrent, len(kept))
+        lease = {"pid": os.getpid(), "started_at": now,
+                 "decision_id": decision_id}
+        kept.append(lease)
+        _save_atomic(path, kept, refused_total)
     return lease
 
 
 def release(lease: dict, *, state_file=None) -> None:
     """Drop this run's lease (called in a finally path: a crash must not
-    leak a lease beyond the TTL)."""
+    leak a lease beyond the TTL). Runs under the inter-process state lock
+    (odd T1 / S2): the read→filter→write cycle is a transaction."""
     path = Path(state_file) if state_file is not None else state_path()
-    leases, refused_total = _load(path)
-    kept = [l for l in leases
-            if not (l.get("pid") == lease.get("pid")
-                    and l.get("decision_id") == lease.get("decision_id"))]
-    if len(kept) != len(leases):
-        _save_atomic(path, kept, refused_total)
+    with _state_lock(path):
+        leases, refused_total = _load(path)
+        kept = [l for l in leases
+                if not (l.get("pid") == lease.get("pid")
+                        and l.get("decision_id") == lease.get("decision_id"))]
+        if len(kept) != len(leases):
+            _save_atomic(path, kept, refused_total)

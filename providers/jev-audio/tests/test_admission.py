@@ -9,8 +9,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -18,6 +20,13 @@ from pathlib import Path
 from unittest import mock
 
 from jev_audio import admission, cli, pins
+
+ROOT = Path(__file__).resolve().parents[1]
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: no flock, concurrency tests skip
+    fcntl = None
 
 
 def _dead_pid():
@@ -271,6 +280,155 @@ class AdmissionCapTest(unittest.TestCase):
         self._seed([{"pid": os.getpid(), "started_at": aged,
                      "decision_id": "stale-aged"}])
         self.assertEqual(admission.status()["active"], 0)
+
+
+@unittest.skipUnless(
+    fcntl is not None and hasattr(fcntl, "flock") and admission._POSIX,
+    "inter-process flock and pid liveness probe are POSIX")
+class AdmissionConcurrencyTest(unittest.TestCase):
+    """odd T1 / S2+S3: the read->check->write lease cycle is protected by
+    an inter-process lock, and the lease TTL is derived from the configured
+    run bound (a live run within its bound is never reclaimed)."""
+
+    RACE_CHILDREN = 6
+    RACE_ROUNDS = 8
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.state = self.dir / "admission.json"
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR: str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    # --- S2: inter-process lock around the lease cycle ---------------------
+
+    def test_acquire_blocks_while_state_lock_is_held(self):
+        # The whole read->check->write cycle must be serialized by an
+        # inter-process lock: while another holder keeps the state lock,
+        # acquire() must block instead of racing through the check.
+        lock_path = self.state.with_name(self.state.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        done = []
+
+        def _worker():
+            admission.acquire(1)
+            done.append(True)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=0.5)
+        try:
+            self.assertTrue(
+                t.is_alive(),
+                "acquire() must block while the admission state lock is "
+                "held by another process")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        t.join(timeout=10)
+        self.assertEqual(done, [True])
+        self.assertFalse(t.is_alive())
+
+    def test_concurrent_processes_cap_one_exactly_one_winner(self):
+        # S2: real separate processes race acquire() against cap 1,
+        # synchronized on a start file. Exactly one may win per round; the
+        # others must take the refusal path. os.replace alone is not a
+        # transaction: without the inter-process lock two processes can
+        # both read the same lease list, both pass the cap check, and both
+        # write a lease.
+        script = (
+            "import os, sys, time\n"
+            "from pathlib import Path\n"
+            "from jev_audio import admission\n"
+            "state, go, ready = sys.argv[1], Path(sys.argv[2]), "
+            "Path(sys.argv[3])\n"
+            "os.environ[admission.STATE_ENV_VAR] = state\n"
+            "ready.write_text('x')\n"
+            "while not go.exists():\n"
+            "    time.sleep(0.002)\n"
+            "try:\n"
+            "    admission.acquire(1)\n"
+            "    print('WIN')\n"
+            "    # Stay alive while the losers check: a real run holds its\n"
+            "    # lease for the duration of the runtime child. Exiting\n"
+            "    # immediately would let the next process reclaim the\n"
+            "    # dead-pid lease (correct reclaim, wrong test).\n"
+            "    time.sleep(1.0)\n"
+            "except admission.AdmissionRefused:\n"
+            "    print('REFUSED')\n"
+        )
+        for rnd in range(self.RACE_ROUNDS):
+            state = self.dir / f"state-{rnd}.json"
+            go = self.dir / f"go-{rnd}"
+            ready = self.dir / f"ready-{rnd}"
+            children = [
+                subprocess.Popen(
+                    [sys.executable, "-c", script, str(state), str(go),
+                     str(ready)],
+                    cwd=str(ROOT), stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                for _ in range(self.RACE_CHILDREN)]
+            deadline = time.time() + 30
+            for _ in children:
+                while not ready.exists():
+                    if time.time() > deadline:
+                        self.fail("race child never signalled ready")
+                    time.sleep(0.01)
+            go.touch()
+            outs = []
+            for p in children:
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, err)
+                outs.append(out.strip())
+            wins = [o for o in outs if o == "WIN"]
+            refused = [o for o in outs if o == "REFUSED"]
+            self.assertEqual(
+                (len(wins), len(refused)),
+                (1, self.RACE_CHILDREN - 1),
+                f"round {rnd}: expected exactly one winner, got {outs}")
+            doc = json.loads(state.read_text())
+            self.assertEqual(len(doc["leases"]), 1)
+
+    # --- S3: TTL derived from the configured run bound ---------------------
+
+    def test_lease_within_run_bound_not_reclaimed_when_timeout_exceeds_default_ttl(self):
+        # S3: a lease must never be considered stale while its owner pid is
+        # alive and within its run bound. With timeout_s=300 the lease TTL
+        # is 300 + grace, so a 200 s old lease (older than the fixed
+        # DEFAULT_LEASE_TTL_S) with a live pid is still held -> refusal.
+        aged = time.time() - 200.0
+        self.state.write_text(json.dumps(
+            [{"pid": os.getpid(), "started_at": aged,
+              "decision_id": "long-bound"}]))
+        with self.assertRaises(admission.AdmissionRefused):
+            admission.acquire(1, timeout_s=300.0)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         ["long-bound"])
+
+    def test_lease_beyond_its_own_run_bound_is_reclaimed(self):
+        # Boundary: with timeout_s=10 the TTL is 10 + LEASE_GRACE_S (60) =
+        # 70 s. A 100 s old lease with a live pid is beyond its bound and
+        # must be reclaimed, so the new run acquires.
+        aged = time.time() - 100.0
+        self.state.write_text(json.dumps(
+            [{"pid": os.getpid(), "started_at": aged,
+              "decision_id": "over-bound"}]))
+        lease = admission.acquire(1, timeout_s=10.0)
+        doc = json.loads(self.state.read_text())
+        self.assertEqual([l["decision_id"] for l in doc["leases"]],
+                         [lease["decision_id"]])
+
+    def test_acquire_rejects_non_positive_or_non_finite_timeout(self):
+        # The run bound must be a finite positive number; anything else is
+        # a caller bug (ValueError), never a silently huge TTL.
+        for bad in (0, -1.0, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                admission.acquire(1, timeout_s=bad)
 
 
 if __name__ == "__main__":
