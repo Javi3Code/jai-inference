@@ -136,22 +136,28 @@ run_python() {
   # pytest, no new dependencies):
   #   - providers/jev-audio unittest suite (stdlib unittest)
   #   - bench load_bench self-tests (in-process stub, no network)
-  # The suites run in full mode only (the --full flag); full mode is gated
-  # globally by JAI_ALLOW_HEAVY_CHECKS=1 (require_heavy_opt_in above).
+  # Fast mode runs a cheap compile-only smoke of the same portable sources
+  # (python -m compileall -q over jev_audio, its tests, and bench): no test
+  # execution, no runtime, no MLX, no model — just proof the Python surface
+  # parses under the resolved interpreter. Full mode runs the actual suites;
+  # full mode is gated globally by JAI_ALLOW_HEAVY_CHECKS=1
+  # (require_heavy_opt_in above).
   # The jev-audio runtime-bound tests drive the pinned MLX runtime + model
   # under ~/.local/share/jev-audio-decision and self-skip via
   # skipUnless(runtime_installed()) when that install is absent, so they
   # are double-gated: full mode, plus a host that actually has the runtime
   # installed. CI (ubuntu) never has it, so they never run there.
+  local py
+  py="$(resolve_python)"
   if [ "$mode" = "full" ]; then
-    local py
-    py="$(resolve_python)"
     run_step "python -m unittest discover -s tests" "providers/jev-audio" \
       "$py" -m unittest discover -s tests
     run_step "python -m unittest discover -s bench -p test_*.py" "." \
       "$py" -m unittest discover -s bench -p 'test_*.py'
   else
-    skip_notice "python unittest suites (jev-audio + bench)"
+    run_step "python -m compileall -q (smoke)" "." \
+      "$py" -m compileall -q \
+      providers/jev-audio/jev_audio providers/jev-audio/tests bench
   fi
 }
 
