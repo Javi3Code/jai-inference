@@ -181,6 +181,21 @@ records the key under the neutral `caller` field (`cred:<fingerprint>`, or
 `ip:<address>` when no credential travelled), and a refused request refunds the
 caller's rate token.
 
+**Where the 60 RPM does and does not apply.** The upstream bound is 60 requests
+per minute and 7 simultaneous requests *per API key* (observed on this host);
+setting `maxConcurrent: 7` and `requestsPerMinute: 60` in the local
+`limits.json` lets the relay park the overflow in its bounded queue instead of
+the upstream answering 429. That 60 RPM is **not a global ceiling**: each
+distinct `Authorization` value gets its own bucket (`cred:<fingerprint>`), so
+different credentials do not share the budget, and a request without a header
+falls back to the `ip:<address>` bucket. It also does not run at all on an
+unstated dimension (an empty `limits` object means unmetered — the relay never
+substitutes a measured number), on paths the relay does not proxy (anything
+outside `Paths`, answered 404 before the gates), or on `/healthz` and `/metrics`
+which are not proxied inference requests. Concurrency and rate are checked
+together on the one admission queue, so a request waits only for the bounds it
+needs and never consumes a token while waiting.
+
 Retries are **gated on idempotency**: a retryable transient failure is
 retried only when the inbound request carries a syntactically valid
 `Idempotency-Key` header — present, non-empty, at most 255 bytes, every byte
