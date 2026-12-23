@@ -2139,7 +2139,9 @@ mod tests {
         );
         assert_eq!(unscored.status, "fail");
         assert!(
-            unscored.reason.contains("result 0 carries no relevance_score"),
+            unscored
+                .reason
+                .contains("result 0 carries no relevance_score"),
             "{}",
             unscored.reason
         );
