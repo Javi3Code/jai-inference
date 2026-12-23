@@ -582,7 +582,14 @@ then `OMLX_CONFIG` else the config file the installer creates, then
 
 The config file lives outside every repository. `init-config.sh` writes it with
 mode `0600` (`--dry-run`, `--force`; `OMLX_CONFIG_DIR` changes the directory) and
-fills `model` only if the server answers.
+fills `model` only if the server answers. When the server answers, it also
+templates the per-model limits block (ODD omlx-per-model-limits T3, S2): a
+top-level `limits.max_concurrent` mirroring the server's
+`scheduler.max_concurrent_requests`, and a `limits.models` entry
+(`max_concurrent: 2`, `max_requests_per_minute: 120`) per detected rerank or
+embeddings model, so dedicated systems get their own pool from the first
+install. With no such model listed the config stays byte-identical to a
+template without the key.
 
 | Key | Meaning |
 | --- | --- |

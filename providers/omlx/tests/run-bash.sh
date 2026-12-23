@@ -1025,6 +1025,69 @@ test_install_launchd_is_isolated() {
     fi
 }
 
+# ------------------------------------------------- init-config per-model (T3) ---
+
+# A stub `omlx-client` answering `models --json` with $1, so init-config.sh's
+# detection runs without a real server.
+init_config_models_stub() {
+    printf '#!/usr/bin/env bash\ncat <<%s\n%s\n%s\n' "'JSON'" "$1" "JSON" >"$TMP/stub-bin/omlx-models-stub"
+    chmod +x "$TMP/stub-bin/omlx-models-stub"
+}
+
+test_init_config_templates_per_model_limits() {
+    local dir="$TMP/init-permodel" mode code
+    rm -rf "$dir"
+    init_config_models_stub '[{"id": "qwen4"}, {"id": "Qwen3-Reranker-0.6B"}, {"id": "Qwen3-Embedding-0.6B-4bit-DWQ"}]'
+    printf '{"server": {"host": "127.0.0.1", "port": 8000}, "scheduler": {"max_concurrent_requests": 6}}' >"$TMP/settings-permodel.json"
+    env OMLX_CONFIG_DIR="$dir" OMLX_BIN="$TMP/stub-bin/omlx-models-stub" \
+        OMLX_SETTINGS_PATH="$TMP/settings-permodel.json" \
+        bash "$ROOT/bash/init-config.sh" >"$TMP/init-permodel.txt" 2>&1
+    code=$?
+    mode=$(stat -f '%Lp' "$dir/env.json" 2>/dev/null || stat -c '%a' "$dir/env.json" 2>/dev/null)
+    if [ "$code" -ne 0 ] || [ ! -f "$dir/env.json" ] || [ "$mode" != "600" ]; then
+        fail "init-config: templates the per-model limits block" "exit $code mode $mode: $(cat "$TMP/init-permodel.txt")"
+        return
+    fi
+    if python3 - "$dir/env.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+limits = data.get("limits") or {}
+models = limits.get("models") or {}
+assert limits.get("max_concurrent") == 6, limits
+assert set(models) == {"Qwen3-Reranker-0.6B", "Qwen3-Embedding-0.6B-4bit-DWQ"}, models
+for entry in models.values():
+    assert entry == {"max_concurrent": 2, "max_requests_per_minute": 120}, entry
+assert "qwen4" not in models, models
+PY
+    then
+        pass "init-config: templates the per-model limits block"
+    else
+        fail "init-config: templates the per-model limits block" "$(cat "$dir/env.json")"
+    fi
+}
+
+test_init_config_without_dedicated_models_keeps_shape() {
+    local dir="$TMP/init-nodedicated"
+    rm -rf "$dir"
+    init_config_models_stub '[{"id": "qwen4"}]'
+    printf '{"server": {"host": "127.0.0.1", "port": 8000}}' >"$TMP/settings-nodedicated.json"
+    env OMLX_CONFIG_DIR="$dir" OMLX_BIN="$TMP/stub-bin/omlx-models-stub" \
+        OMLX_SETTINGS_PATH="$TMP/settings-nodedicated.json" \
+        bash "$ROOT/bash/init-config.sh" >"$TMP/init-nodedicated.txt" 2>&1
+    if python3 - "$dir/env.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "limits" not in data, data
+assert data.get("model") == "qwen4", data
+PY
+    then
+        pass "init-config: no dedicated models means no limits block (today's shape)"
+    else
+        fail "init-config: no dedicated models means no limits block (today's shape)" \
+            "$(cat "$dir/env.json" 2>/dev/null) $(cat "$TMP/init-nodedicated.txt")"
+    fi
+}
+
 test_install_puts_binary_on_prefix
 test_install_adds_doc_subagent
 test_install_subagent_is_idempotent
@@ -1034,6 +1097,8 @@ test_install_is_idempotent
 test_install_dry_run_writes_nothing
 test_uninstall_removes_both
 test_install_launchd_is_isolated
+test_init_config_templates_per_model_limits
+test_init_config_without_dedicated_models_keeps_shape
 test_bash_functions_defined
 test_bash_wrapper_uses_binary
 test_bash_health_ok
