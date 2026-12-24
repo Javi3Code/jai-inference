@@ -75,7 +75,7 @@ func TestRateLimitIsKeyedOnTheCredentialFingerprint(t *testing.T) {
 
 	logger, path := logIn(t)
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}), func(cfg *Config) {
 		cfg.Usage = logger
 	})
 
@@ -134,7 +134,7 @@ func TestRateLimitFallsBackToTheCallerAddressWithoutACredential(t *testing.T) {
 
 	logger, path := logIn(t)
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}), func(cfg *Config) {
 		cfg.Usage = logger
 	})
 
@@ -171,7 +171,7 @@ func TestForwardingHeadersNeverChangeThePerCallerBudget(t *testing.T) {
 
 	logger, path := logIn(t)
 	one := 1
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one}), func(cfg *Config) {
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: &one, QueueWaitMs: ptr(0)}), func(cfg *Config) {
 		cfg.Usage = logger
 	})
 
@@ -544,7 +544,7 @@ func TestRelayGeneratedErrorsCarryTheTypeForTheirStatus(t *testing.T) {
 		return payload.Error.Type
 	}
 
-	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: ptr(1)}), nil)
+	server := serverWith(t, upstream, enforcing(gates.Limits{RequestsPerMinute: ptr(1), QueueWaitMs: ptr(0)}), nil)
 
 	// 404: an unknown path is a client-side error, not a rate limit.
 	unknown := httptest.NewRecorder()

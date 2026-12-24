@@ -7,16 +7,17 @@ components that sit in front of an inference provider and meter what reaches it.
 
 JAI is a unified control and protection layer for local AI inference,
 independent of the underlying model and runtime
-([ADR 0004](docs/adr/0004-unified-control-layer.md)). It sits between
+(ADR 0004). It sits between
 applications and inference engines and manages what reaches them: concurrency
 and admission, consumption limits, saturation, execution lifecycle, loop
 protection, observability and resource management. It never selects or
 substitutes models — that stays the caller's and the provider's job
-([ADR 0003](docs/adr/0003-proxy-not-router.md)). The provider-kind taxonomy
-([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)) is how new runtimes and
-modalities join without modifying the core. Today two proxies share one
-dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
-`nan` fronts the nan cluster.
+(ADR 0003). The provider-kind taxonomy
+(ADR 0002) is how new runtimes and
+modalities join without modifying the core. Today `omlx` fronts the local
+OMLX server and meters through the dependency-free Rust rate-limiter core,
+while `nan` fronts the nan cluster and enforces the same admission discipline
+with its own Go implementation (contractual, not code-level).
 
 | Path | What it is |
 | --- | --- |
@@ -35,18 +36,18 @@ dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
 [`providers/jev-audio/`](providers/jev-audio/) is a non-core sibling component:
 a one-shot execution wrapper, not a server or a proxy. The gateway core never
 depends on it and never assumes it exists; a local installation activates it
-through a configuration pointer only. Under the product identity ([ADR 0004](docs/adr/0004-unified-control-layer.md)) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime — the runtime-profile layer is that evolution's first step. It is the first `one-shot-cli` provider-kind instance ([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)); its admission, run-record and observability discipline is recorded in [docs/provider-contract.md §7](docs/provider-contract.md). Its model weights are CC BY-NC-SA 4.0 and
+through a configuration pointer only. Under the product identity (ADR 0004) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime — the runtime-profile layer is that evolution's first step. It is the first `one-shot-cli` provider-kind instance (ADR 0002); its admission, run-record and observability discipline is recorded in the provider contract (§7). Its model weights are CC BY-NC-SA 4.0 and
 its declared use is personal / non-commercial.
 
 Runtime profile layer: the wrapper core reads an active runtime profile
 (`jev_audio/profiles.py`) — runtime identity, checkpoint identity, audio
 format requirements and the timeout bound — instead of hardcoded pins, so a
 new runtime joins by declaring a profile without modifying the core
-([ADR 0002](docs/adr/0002-provider-kind-taxonomy.md)). Select it with
+(ADR 0002). Select it with
 `--profile NAME`; precedence is flag > `JEV_AUDIO_PROFILE` env > default
 profile, and an unknown name is a clean exit 2. Profile choice is operator
 configuration: the wrapper never auto-selects or substitutes a profile or
-model from input content ([ADR 0003](docs/adr/0003-proxy-not-router.md)).
+model from input content (ADR 0003).
 
 Resource management: `decide` takes a lease under a conservative local
 admission cap (default 1; `--max-concurrent` / `JEV_AUDIO_MAX_CONCURRENT`)
@@ -59,7 +60,7 @@ shared envelope — `provider_kind: "one-shot-cli"` and the engine-scoped
 `model_identity: "jev-audio+<checkpoint repo>@<sha>"` (never the bare model
 id) — plus an `admission` field. Admission and caps are resource decisions
 only: they never select, substitute or rewrite the model, checkpoint or
-parameters ([ADR 0003](docs/adr/0003-proxy-not-router.md)).
+parameters (ADR 0003).
 
 ## Defaults and opt-in features
 

@@ -16,6 +16,7 @@ use super::adaptive::AdaptiveController;
 use super::admission::{BodyBudget, TokenBudget};
 use super::loop_guard::LoopGuardState;
 use super::request_log::RequestLog;
+use super::server::{ModelPool, ModelPools};
 use super::streaming::Usage;
 
 /// One forwarded request's observability sample: TTFT in milliseconds (from
@@ -60,6 +61,11 @@ pub(super) struct ProxyStats {
     limiter: Arc<RateLimiter>,
     /// The token budget behind /stats' `tokens` section, when enabled.
     token_budget: Option<Arc<TokenBudget>>,
+    /// The config-declared per-model pools (ODD omlx-per-model-limits T2),
+    /// when the proxy carries them. An absent or empty map keeps /stats
+    /// byte-identical: no `models` section, and admission resolves every
+    /// request to the default pool and budget above.
+    model_pools: Option<Arc<ModelPools>>,
     /// Cumulative token totals (S3): what was actually served and settled,
     /// accumulated from the per-request usage block the proxy parses for the
     /// request log. They only move when the upstream usage block was
@@ -114,6 +120,7 @@ impl ProxyStats {
             in_use: AtomicUsize::new(0),
             limiter,
             token_budget,
+            model_pools: None,
             cumulative_prompt_tokens: AtomicU64::new(0),
             cumulative_completion_tokens: AtomicU64::new(0),
             cumulative_reasoning_tokens: AtomicU64::new(0),
@@ -158,6 +165,21 @@ impl ProxyStats {
     pub(super) fn with_body_budget(mut self, body_budget: Arc<BodyBudget>) -> Self {
         self.body_budget = Some(body_budget);
         self
+    }
+
+    /// Attach the per-model pools (ODD omlx-per-model-limits T2).
+    /// Additive: the snapshot gains a `models` section only when the map
+    /// holds configured pools; an empty map keeps /stats byte-identical.
+    pub(super) fn with_model_pools(mut self, model_pools: Arc<ModelPools>) -> Self {
+        self.model_pools = Some(model_pools);
+        self
+    }
+
+    /// The attached per-model pools (ODD omlx-per-model-limits T2), read
+    /// per request frame: admission resolves the request's model id to its
+    /// configured pool here, and the default pool serves every other id.
+    pub(super) fn model_pools(&self) -> Option<&ModelPools> {
+        self.model_pools.as_deref()
     }
 
     /// The attached body budget (S10/F10), read per request frame.
@@ -288,6 +310,45 @@ impl ProxyStats {
                 "cached_tokens_total": self.cumulative_cached_tokens.load(Ordering::Relaxed),
             },
         });
+        // The per-model pools section (ODD omlx-per-model-limits T2):
+        // additive, present only when a `models` map is configured — one
+        // entry per configured model id carrying the same limiter fields
+        // the top-level `limiter` section carries, read live from that
+        // pool's own `Stats`, plus a `tokens` block when the model carries
+        // its own budget. No map configured: byte-identical /stats.
+        if let Some(pools) = &self.model_pools {
+            if !pools.is_empty() {
+                let mut models = serde_json::Map::new();
+                for (model, pool) in pools.pools() {
+                    let pool_stats = pool.limiter.stats();
+                    let mut entry = json!({
+                        "in_use": pool.in_use.load(Ordering::Relaxed),
+                        "max_concurrent": pool_stats.max_concurrent,
+                        "admitted_total": pool_stats.admitted_total,
+                        "shed_total": pool_stats.shed_total,
+                        "timed_out_total": pool_stats.timed_out_total,
+                        "shadow_blocked_total": pool_stats.shadow_blocked_total,
+                        "wait_nanos_total": pool_stats.wait_nanos_total,
+                        "oldest_wait_ms": pool_stats
+                            .oldest_wait
+                            .map(|wait| wait.as_millis() as u64),
+                        "enforced": pool.limiter.is_enforced(),
+                        "rpm_limit": pool_stats.rpm_limit,
+                    });
+                    // The model's own budget, when its block named one; a
+                    // model without a budget keeps the default budget and
+                    // carries no `tokens` block here.
+                    if let Some(budget) = &pool.budget {
+                        entry["tokens"] = json!({
+                            "reserved": budget.reserved(),
+                            "max_tokens_per_minute": budget.max_tokens_per_minute,
+                        });
+                    }
+                    models.insert(model.clone(), entry);
+                }
+                value["models"] = serde_json::Value::Object(models);
+            }
+        }
         // The adaptive section (S4/T4): additive, present only when the
         // controller is opted in. Disabled means byte-identical /stats.
         if let Some(controller) = &self.adaptive {
@@ -321,20 +382,33 @@ impl ProxyStats {
     /// setter call — plus the adaptive section when the controller is
     /// enabled. No new state store: every value is read from the limiter
     /// snapshot and the proxy's own counters at response time.
-    pub(super) fn admin_effective_state(&self) -> serde_json::Value {
-        let limiter_stats = self.limiter.stats();
+    ///
+    /// ODD omlx-per-model-limits T2: `pool` is the affected pool — `None`
+    /// is the default pool (today's behavior), and a configured model pool
+    /// reports that pool's own live state (`in_use` from the pool's
+    /// counter, the limits and counters from the pool's `Stats`). The
+    /// adaptive section stays the controller's own state: it governs only
+    /// the default pool (S6).
+    pub(super) fn admin_effective_state(&self, pool: Option<&ModelPool>) -> serde_json::Value {
+        let (limiter, in_use) = match pool {
+            Some(pool) => (&*pool.limiter, pool.in_use.load(Ordering::Relaxed)),
+            None => (&*self.limiter, self.in_use.load(Ordering::Relaxed)),
+        };
+        let limiter_stats = limiter.stats();
         let mut value = json!({
             "ok": true,
             "limiter": {
-                "in_use": self.in_use.load(Ordering::Relaxed),
+                "in_use": in_use,
                 "max_concurrent": limiter_stats.max_concurrent,
                 "admitted_total": limiter_stats.admitted_total,
                 "shed_total": limiter_stats.shed_total,
                 "timed_out_total": limiter_stats.timed_out_total,
                 "shadow_blocked_total": limiter_stats.shadow_blocked_total,
                 "wait_nanos_total": limiter_stats.wait_nanos_total,
-                "oldest_wait_ms": limiter_stats.oldest_wait.map(|wait| wait.as_millis() as u64),
-                "enforced": self.limiter.is_enforced(),
+                "oldest_wait_ms": limiter_stats
+                    .oldest_wait
+                    .map(|wait| wait.as_millis() as u64),
+                "enforced": limiter.is_enforced(),
                 "rpm_limit": limiter_stats.rpm_limit,
             },
         });
@@ -446,19 +520,25 @@ pub(super) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub(super) fn backpressure_headers(
     wait_time_ms: u64,
     stats: &ProxyStats,
+    limiter: &RateLimiter,
+    model_pool: Option<&ModelPool>,
 ) -> Vec<(&'static str, String)> {
+    // S3 (audit #3): the LIVE effective max from the limiter snapshot —
+    // not a value captured at construction. ODD omlx-per-model-limits
+    // T2 (R2-001): `limiter` is the pool the request resolved to, and the
+    // in_use half is that pool's OWN live counter — the same value
+    // /stats `models.<model>.in_use` reports — never the default pool's
+    // global counter: the pair can never contradict /stats nor exceed the
+    // resolved pool's cap. `None` is the default pool (today's behavior).
+    let in_use = match model_pool {
+        Some(pool) => pool.in_use.load(Ordering::Relaxed),
+        None => stats.in_use.load(Ordering::Relaxed),
+    };
     vec![
         ("X-Omlx-Queue-Wait-Ms", wait_time_ms.to_string()),
         (
             "X-Omlx-Limiter-In-Use",
-            // S3 (audit #3): the LIVE effective max from the limiter
-            // snapshot — the same in_use/max pair /stats reports — not a
-            // value captured at construction.
-            format!(
-                "{}/{}",
-                stats.in_use.load(Ordering::Relaxed),
-                stats.limiter.stats().max_concurrent
-            ),
+            format!("{in_use}/{}", limiter.stats().max_concurrent),
         ),
     ]
 }

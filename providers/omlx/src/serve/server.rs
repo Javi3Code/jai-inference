@@ -2,6 +2,7 @@
 //! accept loop, per-connection dispatch and routing, the connection bound
 //! and the proxy's own JSON answers.
 
+use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -93,7 +94,11 @@ so the OMLX server's prefix cache stays intact. Concurrency, RPM and
  token limits come from `limits` in the config or OMLX_LIMITS_JSON
 (default: max_concurrent 16, no RPM cap, no token cap, slot_ttl
 600s); a request beyond the limit waits (backpressure) instead of
-failing. An opt-in `adaptive` block in the same limits object turns on
+failing. A `models` map under `limits` gives configured model ids their
+own pools — concurrency, RPM, token budget and waiter bound — resolved
+from the request's model id before admission; a model id absent from the
+map uses the default pool, and with no map configured the proxy is
+byte-identical. An opt-in `adaptive` block in the same limits object turns on
 the adaptive overload controller (default off — byte-identical
 behavior without it): EWMA-smoothed pressure signals (OS_monitor
 GPU/VRAM/memory, limiter occupancy and queue, token throughput) adapt
@@ -171,9 +176,11 @@ The client must use the same path prefix as the upstream base URL.
 
 Loopback-guarded admin control endpoints (POST, local: no lease, no
 upstream, no credentials, never counted in requests_total):
-/admin/limits sets max_concurrent and/or max_requests_per_minute;
-/admin/limits/reset restores the configured defaults and clears any
-adaptive override; /admin/admission/unblock raises the effective
+/admin/limits sets max_concurrent and/or max_requests_per_minute, on
+the default pool or — with an optional `model` field naming a
+configured model — on that model's pool; /admin/limits/reset restores
+the configured defaults (the model's, for a model pool) and clears any
+adaptive override (the default pool only); /admin/admission/unblock raises the effective
 concurrency (caller-supplied or the configured ceiling), which wakes
 parked waiters; /admin/adaptive/pause and /admin/adaptive/resume hold
 and release the adaptive controller's floor (enabled controllers only).
@@ -249,6 +256,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .with_wait_deadline(config.serve.token_wait),
         )
     });
+    // The per-model pools (ODD omlx-per-model-limits T2): one pool per
+    // configured model id, built at startup from `limits.models` — the
+    // config-declared set (L2), never minted from a request body. An empty
+    // map (no `models` configured) keeps the proxy byte-identical: every
+    // request resolves to the default pool and budget above.
+    let model_pools = Arc::new(
+        ModelPools::build(&config).map_err(|err| format!("cannot start the proxy: {err}"))?,
+    );
     // The request log is best effort: a path that cannot be opened warns and
     // disables the log, it never keeps the proxy from serving. Without
     // `--request-log` the durable default applies (S2b): the usage/v1 source
@@ -347,7 +362,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .with_request_log(request_log.clone())
             .with_body_budget(Arc::new(BodyBudget::new(
                 config.serve.max_inflight_body_bytes,
-            ))),
+            )))
+            .with_model_pools(model_pools),
     );
     // The connection bound: finite by default (S1, ODD
     // audit-consolidation-4 T1) — connections beyond the limit are refused
@@ -412,7 +428,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         "too many concurrent connections (limit {}); retry shortly",
                         gate.max
                     );
-                    let mut headers = backpressure_headers(0, &stats);
+                    let mut headers = backpressure_headers(0, &stats, &limiter, None);
                     headers.extend(rate_limit_headers(&limiter));
                     let _ = write_json_headers(
                         &mut stream,
@@ -661,6 +677,19 @@ pub(super) fn route(
     // jai-inference-audit-2026-12-20 S2): the body is forwarded byte for
     // byte and OMLX enforces its own context limit internally.
     let model = model_of_value(parsed.as_ref());
+    // Per-model pools (ODD omlx-per-model-limits T2): the model id is
+    // parsed before any admission decision, so the pool resolves here — a
+    // configured model runs on its own pool (its limiter and, when its
+    // block names a token budget, that budget), while every other model
+    // (absent, unknown or unlisted) keeps the default pool and budget
+    // (S3). The map is config-declared: a request can never mint a pool.
+    let model_pool = stats
+        .model_pools()
+        .and_then(|pools| model.as_deref().and_then(|model| pools.pool_for(model)));
+    let limiter = model_pool.map_or(limiter, |pool| &*pool.limiter);
+    let token_budget = model_pool
+        .and_then(|pool| pool.budget.as_deref())
+        .or(token_budget);
     // S6: the token reservation estimate reads the same one parse, so the
     // budget honours the request as sent.
     let reservation_estimate = parsed_estimate(
@@ -709,6 +738,13 @@ pub(super) fn route(
     let t_start = Instant::now();
     stats.in_use.fetch_add(1, Ordering::Relaxed);
     let _in_use = InUseGuard(&stats.in_use);
+    // The model pool carries its own live in-flight counter (S4): the
+    // /stats `models` section reports it beside the default pool's, and
+    // the admin responses read it for the affected pool.
+    let _pool_in_use = model_pool.map(|pool| {
+        pool.in_use.fetch_add(1, Ordering::Relaxed);
+        InUseGuard(&pool.in_use)
+    });
     // Token-aware admission first, then the concurrency lease: the token
     // budget is the scarce resource for agent turns that vary by three
     // orders of magnitude, and reserving before the lease keeps a heavy
@@ -784,7 +820,8 @@ pub(super) fn route(
                     // counter records the exhaustion.
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                     stats.error();
-                    let mut headers = backpressure_headers(wait_time_ms, stats);
+                    let mut headers =
+                        backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                     headers.extend(rate_limit_headers(limiter));
                     let message = "the retry could not be re-acquired under the gates".to_string();
                     let _ = write_json_headers(
@@ -797,7 +834,7 @@ pub(super) fn route(
                 }
                 let wait_time_ms = admission_start.elapsed().as_millis() as u64;
                 stats.error();
-                let mut headers = backpressure_headers(wait_time_ms, stats);
+                let mut headers = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 // A shed (Overloaded) carries the Retry-After hint so the
                 // client backs off instead of hammering a full queue (S9).
                 if let Some(secs) = refusal.retry_after {
@@ -901,7 +938,7 @@ pub(super) fn route(
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                 }
                 stats.error();
-                let mut extra = backpressure_headers(wait_time_ms, stats);
+                let mut extra = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 extra.extend(rate_limit_headers(limiter));
                 let _ =
                     write_json_headers(client, 502, &json!({"error": {"message": err}}), &extra);
@@ -930,7 +967,7 @@ pub(super) fn route(
                 "the upstream answered {} and the request carries no valid Idempotency-Key, so the retry path does not open",
                 upstream.head.status
             );
-            let mut extra = backpressure_headers(wait_time_ms, stats);
+            let mut extra = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
             extra.extend(rate_limit_headers(limiter));
             let _ =
                 write_json_headers(client, 502, &json!({"error": {"message": message}}), &extra);
@@ -944,7 +981,7 @@ pub(super) fn route(
         .header("content-type")
         .unwrap_or("application/json")
         .to_string();
-    let mut extra = backpressure_headers(wait_time_ms, stats);
+    let mut extra = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
     extra.extend(passthrough_headers(&upstream.head));
     // The draft-12 rate-limit report rides the proxied response too (S8): the
     // snapshot is taken here, after the grant this very request made.
@@ -1059,6 +1096,98 @@ pub(super) fn effective_adapter_config(
         built.max_waiters = Some(config::DEFAULT_MAX_WAITERS);
     }
     Ok(built)
+}
+
+/// One configured model's admission pool (ODD omlx-per-model-limits T2):
+/// its own [`RateLimiter`] built from the model's effective limits (the
+/// config-declared per-model overrides over the top-level limits), its own
+/// token budget when the model's block names `max_tokens_per_minute` (a
+/// block without one keeps the default budget — S3), and the pool's live
+/// in-flight counter (the same `in_use` contract the default pool's /stats
+/// section carries).
+pub(super) struct ModelPool {
+    pub limiter: Arc<RateLimiter>,
+    pub budget: Option<Arc<TokenBudget>>,
+    pub in_use: AtomicUsize,
+}
+
+/// The config-declared per-model pools (L2 design decision): one pool per
+/// configured model id, built at startup from `limits.models`. The set is
+/// finite — a request can never mint a pool, because the map comes from the
+/// config, not from the request's client-chosen `model` field. A model id
+/// absent from the map (or an absent model id) resolves to the default
+/// pool and budget (S3); with no `models` map the proxy is byte-identical
+/// to a build without the key.
+#[derive(Default)]
+pub(super) struct ModelPools {
+    pools: BTreeMap<String, ModelPool>,
+}
+
+impl ModelPools {
+    /// Build one pool per configured model id. Every pool validates like
+    /// the default pool's: a degenerate per-model limit is a startup
+    /// failure naming the model and the key, never a pool that admits
+    /// nothing forever. The waiter bound is applied exactly like the
+    /// default pool's ([`effective_adapter_config`]): the config layer's
+    /// `None` is the "unconfigured" marker.
+    pub(super) fn build(config: &Config) -> Result<Self, String> {
+        let mut pools = BTreeMap::new();
+        for model in config.limits.model_ids() {
+            let mut built = config
+                .limits
+                .try_adapter_config_for_model(&model)
+                .map_err(|err| format!("per-model limits for {model:?}: {err}"))?;
+            if built.max_waiters.is_none() {
+                built.max_waiters = Some(config::DEFAULT_MAX_WAITERS);
+            }
+            // A model budget exists only when the model's own block names
+            // `max_tokens_per_minute`; a block without one is served by
+            // the default budget (S3, L2).
+            let budget = config
+                .limits
+                .models
+                .get(&model)
+                .and_then(|limits| limits.max_tokens_per_minute)
+                .map(|max| {
+                    Arc::new(
+                        TokenBudget::new(max)
+                            .with_timings(config.serve.token_window, config.serve.token_poll)
+                            .with_wait_deadline(config.serve.token_wait),
+                    )
+                });
+            pools.insert(
+                model,
+                ModelPool {
+                    limiter: Arc::new(RateLimiter::new(built)),
+                    budget,
+                    in_use: AtomicUsize::new(0),
+                },
+            );
+        }
+        Ok(Self { pools })
+    }
+
+    /// The pool of a configured model id, or `None` for an id absent from
+    /// the map (the request then keeps the default pool — S3).
+    pub(super) fn pool_for(&self, model: &str) -> Option<&ModelPool> {
+        self.pools.get(model)
+    }
+
+    /// The configured pools, in stable sorted order (the /stats section).
+    pub(super) fn pools(&self) -> &BTreeMap<String, ModelPool> {
+        &self.pools
+    }
+
+    /// Whether no model is configured (byte-identical /stats).
+    pub(super) fn is_empty(&self) -> bool {
+        self.pools.is_empty()
+    }
+
+    /// The number of configured pools; the tests read it.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.pools.len()
+    }
 }
 
 /// Bounds the live connections the proxy serves at once. The bound is
