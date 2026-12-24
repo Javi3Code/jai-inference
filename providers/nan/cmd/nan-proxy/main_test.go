@@ -265,6 +265,29 @@ func TestMetricsSplitUpstreamFailureContract(t *testing.T) {
 	}
 }
 
+// TestMetricsExposeTelemetryFailureCounters pins the /metrics lines of the
+// telemetry-failure counters (ODD nan-failure-observability T3): a usage record
+// the log could not append and a rotation the logger could not complete are
+// exposed under their own names — never swallowed — at zero on a healthy
+// process.
+func TestMetricsExposeTelemetryFailureCounters(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	if got := metricValue(t, body, "nan_proxy_usage_write_failures_total"); got != "0" {
+		t.Fatalf("nan_proxy_usage_write_failures_total = %q, want 0 on a healthy process", got)
+	}
+	if got := metricValue(t, body, "nan_proxy_usage_rotation_failures_total"); got != "0" {
+		t.Fatalf("nan_proxy_usage_rotation_failures_total = %q, want 0 on a healthy process", got)
+	}
+}
+
 // metricValue reads one metric line from a Prometheus body and returns its
 // value as a string. The match is line-anchored on the name, so a common name
 // never matches a longer nan_proxy_* name that ends with it.

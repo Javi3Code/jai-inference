@@ -100,8 +100,10 @@ type Config struct {
 	Transport http.RoundTripper
 	// Usage is optional: when set, one line per proxied request is appended so
 	// a separate local tool can compute tokens per second and failure rates.
-	// Nil (the default) records nothing and changes no behaviour.
-	Usage *telemetry.Logger
+	// Nil (the default) records nothing and changes no behaviour — assign the
+	// interface only when a log is actually open, never a typed nil, or the
+	// relay would capture for a log that is off.
+	Usage UsageLog
 	// Budget is required: it is the only thing standing between a caller and an
 	// image bill nobody has measured. A relay built without one would have to
 	// forward image routes blind, so it is not built at all.
@@ -139,11 +141,24 @@ type Config struct {
 	StreamIdleTimeout time.Duration
 	// Warn receives one correlated line per failure the relay makes visible:
 	// a relay-authored upstream failure, a stream interrupted after headers
-	// were sent, and a client departure before the terminal completion signal.
+	// were sent, a client departure before the terminal completion signal, and
+	// a telemetry failure — a usage record the log could not append or a
+	// rotation the logger could not complete (T3).
 	// The lines are the structured key=value shape providers/nan/README.md
 	// documents. Nil (the default) logs through the standard logger. A line
 	// never carries headers, credentials or bodies.
 	Warn func(format string, args ...any)
+}
+
+// UsageLog is the surface the relay drives on the usage log: append one
+// record, and report how many rotations the logger could not complete.
+// *telemetry.Logger is the production implementation; the interface exists so
+// a failing writer can be pinned in tests, and so every write failure and
+// rotation failure is observable instead of swallowed (ODD
+// nan-failure-observability T3).
+type UsageLog interface {
+	Write(record telemetry.Record) error
+	RotationFailures() int64
 }
 
 // Retry is the bounded retry policy for one forwarded request. One retry
@@ -274,6 +289,16 @@ type Metrics struct {
 	// reads — never moves it. The bytes on the wire are never rewritten: the
 	// counter, the record mark and the warn line only make the fact visible.
 	ResponseInvalidUTF8 atomic.Int64
+	// UsageWriteFailures counts usage records the log could not append — one
+	// per failed record, the refusal record and the forwarded-request record
+	// alike. A write failure is never swallowed: it moves this counter and
+	// warns one correlated line per failed record (T3).
+	UsageWriteFailures atomic.Int64
+	// UsageRotationFailures counts the rotations the usage logger could not
+	// complete, by the delta the relay observed: a rotation failure is a
+	// process-level fact, counted and warned once when it changes, never once
+	// per request (T3).
+	UsageRotationFailures atomic.Int64
 }
 
 // Server proxies one upstream under one gate's limits.
@@ -321,11 +346,15 @@ type Server struct {
 	// perCaller is swapped atomically when a reload changes
 	// requestsPerMinute; an unchanged rate keeps the same limiter (and its
 	// caller buckets) in place.
-	perCaller      atomic.Pointer[ratelimit.Limiter]
-	usage          *telemetry.Logger
-	budget         *budget.Guard
-	retry          Retry
-	requestTimeout time.Duration
+	perCaller atomic.Pointer[ratelimit.Limiter]
+	usage     UsageLog
+	// lastRotationFailures is the rotation-failure count observed at the last
+	// usage write: the delta above it is what the relay counts and warns, so a
+	// rotation failure surfaces once, not once per request.
+	lastRotationFailures atomic.Int64
+	budget               *budget.Guard
+	retry                Retry
+	requestTimeout       time.Duration
 	// streamIdleTimeout bounds how long a negotiated SSE stream may produce no
 	// byte before the relay aborts it (0 = disabled). The command states the
 	// default; the relay's own zero value stays disabled, like Retry's.
@@ -667,7 +696,7 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 	if s.usage == nil {
 		return
 	}
-	_ = s.usage.Write(telemetry.Record{
+	s.writeUsage(telemetry.Record{
 		Timestamp: started.UTC(),
 		Path:      r.URL.Path,
 		RequestID: requestID,
@@ -678,7 +707,57 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 		Model:           model,
 		Rejected:        reason,
 		Caller:          caller,
-	})
+	},
+		failureField{"request_id", requestID},
+		failureField{"model", model},
+		failureField{"caller", caller},
+		failureField{"path", r.URL.Path},
+	)
+}
+
+// writeUsage appends one usage record and reports its failures instead of
+// swallowing them (ODD nan-failure-observability T3): a failed write moves
+// nan_proxy_usage_write_failures_total and warns exactly one correlated line
+// for the failed record, carrying the correlation fields the call site applies
+// and a cause that never carries a record body or a credential. After every
+// write the observed rotation-failure delta is surfaced too, once when it
+// changes — a rotation failure is a process-level fact, never a line per
+// request.
+func (s *Server) writeUsage(record telemetry.Record, corr ...failureField) {
+	err := s.usage.Write(record)
+	if err != nil {
+		s.Metrics.UsageWriteFailures.Add(1)
+		s.warnFailure("usage log write failed", append(corr, failureField{"cause", failureCause(err)})...)
+	}
+	s.noteRotationFailures()
+}
+
+// noteRotationFailures surfaces the rotations the usage logger could not
+// complete: the delta since the last observation is counted once and warned
+// once, never per request. The line carries no request fields — a rotation is
+// a fact about the process, not about a request.
+func (s *Server) noteRotationFailures() {
+	current := s.usage.RotationFailures()
+	for {
+		previous := s.lastRotationFailures.Load()
+		if current <= previous {
+			return
+		}
+		if s.lastRotationFailures.CompareAndSwap(previous, current) {
+			s.Metrics.UsageRotationFailures.Add(current - previous)
+			s.warnFailure("usage log rotation failed",
+				failureField{"rotation_failures_total", strconv.FormatInt(current, 10)})
+			return
+		}
+	}
+}
+
+// failureCause renders an error as the single-token cause value of a failure
+// line: whitespace collapses to underscores so the key=value shape keeps one
+// token per field. The error text carries only the file's own facts — a path
+// and an errno — never a record body or a credential.
+func failureCause(err error) string {
+	return strings.Join(strings.Fields(err.Error()), "_")
 }
 
 // slotBound is the limit a concurrency refusal hit, in the shape the refusal and
@@ -1229,7 +1308,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		if upstreamFailed && upstreamFailure != "" {
 			record.UpstreamFailure = upstreamFailure
 		}
-		_ = s.usage.Write(record)
+		s.writeUsage(record,
+			failureField{"request_id", requestID},
+			failureField{"model", recordModel},
+			failureField{"caller", caller},
+			failureField{"path", r.URL.Path},
+		)
 	}()
 
 	ctx := r.Context()

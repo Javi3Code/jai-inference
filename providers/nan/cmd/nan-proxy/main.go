@@ -260,16 +260,22 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	service, err := relay.New(relay.Config{
+	relayConfig := relay.Config{
 		Gate:                  gate,
 		Upstream:              target,
-		Usage:                 usageLog,
 		Budget:                imageBudget,
 		Retry:                 relay.Retry{MaxRetries: retries},
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		RequestTimeout:        requestTimeout,
 		StreamIdleTimeout:     streamIdle,
-	})
+	}
+	// Only a log that is actually open travels as Usage: a nil *telemetry.Logger
+	// assigned to the interface would read as set, and the relay would capture
+	// for a telemetry-off process.
+	if usageLog != nil {
+		relayConfig.Usage = usageLog
+	}
+	service, err := relay.New(relayConfig)
 	if err != nil {
 		return err
 	}
@@ -477,6 +483,13 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		// invalid sequences it held. A valid body — including a multi-byte
 		// character split across reads — never moves it.
 		fmt.Fprintf(w, "nan_proxy_response_invalid_utf8_total %d\n", service.Metrics.ResponseInvalidUTF8.Load())
+		// Telemetry failures (ODD nan-failure-observability T3): a usage record
+		// the log could not append, and a rotation the logger could not complete.
+		// Both are counted here and warned through the correlated failure lines —
+		// never swallowed. The rotation counter moves by the delta observed, never
+		// per request.
+		fmt.Fprintf(w, "nan_proxy_usage_write_failures_total %d\n", service.Metrics.UsageWriteFailures.Load())
+		fmt.Fprintf(w, "nan_proxy_usage_rotation_failures_total %d\n", service.Metrics.UsageRotationFailures.Load())
 		// The common metric names (unified telemetry, ODD T5/S7): the same
 		// data as the counters above, under the names both proxies share.
 		// Additive — every existing name keeps its own line. The mapping is

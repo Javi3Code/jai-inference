@@ -372,7 +372,12 @@ relay checks the body's UTF-8 well-formedness as it streams, carrying at most
 the partial rune tail across reads — a valid multi-byte character split across
 reads never counts, the body is never buffered, delayed or rewritten, and a
 valid response never carries the key. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
-(default 64 MiB): past the bound the file rotates to `<path>.1`. A value that is set but not a positive integer
+(default 64 MiB): past the bound the file rotates to `<path>.1`. A rotation
+that cannot complete never silences the log — the file stays open and keeps
+receiving records — and a record the log cannot append is never dropped
+silently: both facts are counted (`nan_proxy_usage_rotation_failures_total`,
+`nan_proxy_usage_write_failures_total`) and warned through the failure log
+lines below. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
 becomes the package default (audit #8). Unset records nothing, and
 `NAN_PROXY_USAGE_LOG=off` (also `0`, `false`, `no`; case-insensitive,
@@ -398,6 +403,8 @@ nan-proxy: upstream failure request_id=<id> model=<model> caller=<caller> path=<
 nan-proxy: upstream stream interrupted after headers were sent request_id=<id> model=<model> caller=<caller> path=<path> status=<status> cause=<cause> duration_ms=<ms>
 nan-proxy: client departure before the terminal completion signal request_id=<id> model=<model> caller=<caller> path=<path> status=<status> duration_ms=<ms>
 nan-proxy: response body carried invalid UTF-8 request_id=<id> model=<model> caller=<caller> path=<path> status=<status> invalid_bytes=<n> duration_ms=<ms>
+nan-proxy: usage log write failed request_id=<id> model=<model> caller=<caller> path=<path> cause=<cause>
+nan-proxy: usage log rotation failed rotation_failures_total=<n>
 ```
 
 - `upstream failure` — a relay-authored upstream failure: a transport failure
@@ -423,6 +430,17 @@ nan-proxy: response body carried invalid UTF-8 request_id=<id> model=<model> cal
   bytes in the body — never the bytes themselves. A valid response — including
   one whose multi-byte characters straddle read boundaries — never counts, never
   marks the record and never warns.
+- `usage log write failed` — a usage record the log could not append (the
+  refusal record and the forwarded-request record alike). Emitted once per
+  failed record, never swallowed, with the correlation fields that apply and a
+  `cause` carrying only the file's own error text (whitespace collapsed to
+  underscores) — never a record body or a credential. Moves
+  `nan_proxy_usage_write_failures_total`.
+- `usage log rotation failed` — a rotation the logger could not complete. A
+  process-level fact: the line carries no request fields, it is warned once
+  when the observed delta changes — never once per request — and the log stays
+  open and keeps receiving records. Moves
+  `nan_proxy_usage_rotation_failures_total`.
 
 Every line carries the correlation fields that apply: `request_id` (the value
 the response's `X-Request-Id` carries), `model` (omitted when the request named
@@ -491,7 +509,11 @@ the signal is a clean end and moves no counter) and
 `nan_proxy_response_invalid_utf8_total` (forwarded responses whose body carried
 invalid UTF-8 — one per response however many invalid sequences it held; a
 valid body, including a multi-byte character split across reads, never moves
-it).
+it), `nan_proxy_usage_write_failures_total` (usage records the log could not
+append — one per failed record, each warned) and
+`nan_proxy_usage_rotation_failures_total` (rotations the logger could not
+complete, counted by the delta observed — warned once when it changes, never
+per request).
 
 The common metric names (unified telemetry, ODD T5) are exposed next to them,
 mapped from the same counters: `requests_total` (= `nan_proxy_requests_total`),
