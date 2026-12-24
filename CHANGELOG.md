@@ -8,6 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The nan failure-observability wave: honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows in the request log, and the atomic nan-installer swap and rollback. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
@@ -17,6 +18,35 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
 
 ## [Unreleased]
+
+The nan failure-observability wave and the installer-robustness pass that followed it: every relay failure leaves one structured log line and an honest usage record, invalid UTF-8 and usage-log failures become observable counters, the omlx request log stops understating failure rates, and the installer swaps and rolls back binaries, plist and limits atomically.
+
+> **Highlight** — the nan relay became honest about its own failures: a caller departure no longer logs a phantom 200, every failure carries one correlated key=value log line with request id, model, caller and cause, and invalid-UTF-8 bodies, usage-log write failures and rotation failures each move their own counter.
+
+### Fixed
+
+- **nan: usage records omit what is unknown** — a client-departure record omits `status` instead of inventing a phantom 200 (the contract's null semantics: a required key genuinely unknown is omitted, never invented), and an upstream-failure record keeps the admission-time model instead of an empty one; `status` leaves the schema's required keys (`a033405`).
+- **nan: structured failure log lines** — every relay-authored failure logs one key=value line with request_id, model, caller, path, status, cause, attempts and duration_ms, and `nan_proxy_stream_client_left_total` moves only when the client leaves before the terminal completion signal (`8f36d15`).
+- **nan: escaped failure log values** — the failure-line serializer percent-encodes every field byte outside the token set, so a model or path carrying whitespace or control characters can neither split a record nor forge a token; benign pinned values stay byte-identical (`1abe425`).
+- **nan: invalid-UTF-8 responses flagged** — a streaming-safe validator forwards every byte unchanged and carries at most a partial rune tail; an invalid body counts once in `nan_proxy_response_invalid_utf8_total`, marks `response_invalid_utf8` on the usage record and emits one correlated warning (`8f98084`).
+- **nan: usage-log failures counted, not swallowed** — a failed usage write moves `nan_proxy_usage_write_failures_total` and logs one correlated warning per failed record; an absorbed rotation failure moves `nan_proxy_usage_rotation_failures_total` and warns once, not per request (`7863f6d`).
+- **nan-installer: atomic binary swap** — the candidate and the backup are staged beside the served binary with mktemp and swapped with a single rename, so a concurrent exec always sees the old or the new complete binary and an interrupted install leaves the old one in place (`008cf6f`).
+- **nan-installer: rollback restores via direct rename** — the `.prev` backup binary, plist and limits are restored with a same-directory rename instead of an install copy: atomic, no data copy, zero extra disk space, so rollback survives disk pressure (`f1a9835`, `f952990`).
+- **nan-installer: check-install hygiene** — the installer passes all 98 check-install checks: the help text no longer matches the source-line regex, every write statement targets a documented destination, and the served binary is never written in place (`46fe8d4`).
+- **omlx: failure rows in the request log** — dead-upstream transport failures (proxy-answered 502), admission refusals (503) and the retry re-acquire-failure 502 each append one usage/v1 row in the existing shape, and the log now keeps the last parseable usage block instead of the first, matching nan (`040f4da`).
+
+### Docs
+
+- **READMEs simplified and decorated** — the root README is rebuilt as a scannable front door (TOC, components table, port table, docs map), the component READMEs get consistent TOCs, the gitignored local-only citations are dropped and two LICENSE links now point at the tracked LICENSE.md (`8867766`).
+- **usage schema description** — the local-only `docs/provider-contract.md` citation is dropped from the schema's top-level `description`; the `status` null rule is unchanged (`1cc4ce8`).
+
+### Tests
+
+- **nan failure-path coverage** — six client-departure and model-fallback tests through the public relay path (`a033405`), the failure-log suite and its escaping cases (`8f36d15`, `1abe425`), and the invalid-UTF-8 and usage-failure suites (`8f98084`, `7863f6d`).
+- **omlx request-log coverage** — eight tests through the public route path, with the full suite green at 289 + 32 (`040f4da`).
+- **installer safety-property checks** — `check_no_live_copy` now proves the real property: in-place writes onto a served binary still fail, and a rename passes only when proven same-directory, with unproven and cross-device variants observed failing (`008cf6f`, `f1a9835`).
+
+---
 
 ## [0.4.0] - 2026-12-24
 
