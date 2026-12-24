@@ -16,8 +16,10 @@
 # candidate is built, then canary-verified BEFORE the live binary is replaced:
 # it boots against the artifacts this install will place on a spare loopback
 # port and must answer /healthz. The installed binary is then replaced
-# through a new vnode -- install(1) writes a fresh file at the path, never a
-# copy over the served file -- keeping the previous binary, plist and limits
+# atomically through a new vnode -- the candidate is staged to a temp file in
+# the served binary's own directory and moved over the path with a single
+# rename(2), so the served path is never missing or partial and never written
+# in place -- keeping the previous binary, plist and limits
 # copy as .prev beside themselves. A reinstall without --limits after an
 # install that used one also removes the limits copy the previous job named
 # and its .prev, so no
@@ -1144,7 +1146,7 @@ canary_check() {
 
 if [ "$DRY_RUN" -eq 1 ]; then
     would "run the fine canary: boot the candidate on a spare loopback port against the artifacts this install will place, and wait for its /healthz"
-    would "copy the binary to $BIN"
+    would "replace the binary at $BIN atomically (stage a temp beside it, then one same-directory rename)"
     would "keep the previous binary, plist and limits copy for rollback (as .prev beside each)"
     if same_file "$GATES" "$GATES_TARGET"; then
         say "install: the gates artifact at $GATES_TARGET is already in place"
@@ -1216,7 +1218,7 @@ mkdir -p "$PREFIX" || exit 1
 
 # Keep the previous version for the rollback (S8): the binary, the plist and
 # the limits copy go beside themselves as .prev, kept with install(1) -- a new
-# vnode, the same rule the replace below follows -- so a restarted job that
+# vnode beside themselves, never an in-place rewrite -- so a restarted job that
 # does not answer /healthz rolls back to exactly what answered before. The
 # next install overwrites them; --uninstall removes them with the job.
 if [ -f "$BIN" ]; then
@@ -1229,12 +1231,33 @@ if [ -f "$LIMITS_TARGET" ]; then
     install -m 644 "$LIMITS_TARGET" "$LIMITS_TARGET.prev" || exit 1
 fi
 
-# Replace the installed binary through a new vnode: install(1) writes a fresh
-# file at the path -- the served file's old vnode is unlinked, never rewritten
-# under the running job, which is what launchd's OS_REASON_CODESIGNING refusal
-# guards against -- and the previous bytes live on in $BIN.prev until the
-# rollback or the next install.
-install -m 755 "$BUILT" "$BIN" || exit 1
+# Replace the installed binary atomically (S8): stage the candidate to a temp
+# file in the served binary's own directory -- same directory, same
+# filesystem -- then move it over the path with a single rename(2). rename(2)
+# replaces the directory entry in one step: a concurrent exec never sees a
+# missing or partial binary and an interrupted install never leaves the live
+# path corrupt, while the served path still ends up with a fresh vnode, which
+# is what launchd's OS_REASON_CODESIGNING refusal needs. install(1) directly
+# on the live path is not that: it removes the destination before the copy
+# completes, so a concurrent exec can see a missing or partial binary. The
+# previous bytes live on in $BIN.prev until the rollback or the next install.
+swap_binary_atomically() {
+    local src="$1" staged=""
+    # Beside the served binary, never in TMPDIR: a cross-device mv would fall
+    # back to a copy and lose the single-rename atomicity.
+    staged="$(mktemp "$(dirname "$BIN")/.nan-proxy-stage.XXXXXX" 2>/dev/null)" || staged=""
+    if [ -z "$staged" ]; then
+        return 1
+    fi
+    if ! install -m 755 "$src" "$staged"; then
+        rm -f "$staged"
+        return 1
+    fi
+    mv -f "$staged" "$BIN" || { rm -f "$staged"; return 1; }
+    return 0
+}
+
+swap_binary_atomically "$BUILT" || exit 1
 did "installed $BIN"
 
 mkdir -p "$(dirname "$GATES_TARGET")" || exit 1
@@ -1301,14 +1324,16 @@ restart_job() {
 }
 
 # Roll the install back to the version that answered before it (S8): the
-# previous binary, plist and limits copy go back beside themselves, the job is
-# restarted bootout-then-bootstrap, and /healthz must answer again. Returns 0
-# only when the port answers again; a rollback that cannot restore service
-# prints the manual restart here.
+# previous binary, plist and limits copy go back beside themselves -- the
+# binary through the same atomic staged-temp rename the forward swap used, so
+# the restored live path is never missing or partial -- the job is restarted
+# bootout-then-bootstrap, and /healthz must answer again. Returns 0 only when
+# the port answers again; a rollback that cannot restore service prints the
+# manual restart here.
 rollback_job() {
     local restored=""
     if [ -f "$BIN.prev" ]; then
-        if install -m 755 "$BIN.prev" "$BIN"; then
+        if swap_binary_atomically "$BIN.prev"; then
             restored="${restored:+$restored, }binary"
         fi
     fi

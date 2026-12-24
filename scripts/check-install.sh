@@ -22,8 +22,12 @@
 #     --limits names a file that exists (the file is never read);
 #   - every write statement in either installer targets a documented
 #     destination (a variable, never a hardcoded absolute path), and no
-#     installer copies with cp/mv onto a served binary, which keeps the vnode
-#     and can be refused by launchd with OS_REASON_CODESIGNING;
+#     installer writes in-place onto a served binary: cp/rsync are forbidden,
+#     because an in-place write keeps the live vnode and launchd can refuse it
+#     with OS_REASON_CODESIGNING, while mv is allowed only as an atomic
+#     rename of a mktemp-staged file from the served binary's own directory,
+#     which replaces the directory entry in one step and hands the path a new
+#     vnode;
 #   - installed binaries exist and are executable, and each launchd agent
 #     declares a Label that matches its filename and runs an existing binary;
 #   - the daily model refresh the nan installer writes with --wire-pi is checked
@@ -92,7 +96,7 @@ WRITE_RE='^[[:space:]]*(install|rm|mkdir|cp|mv|rsync)[[:space:]]|^[[:space:]]*pl
 # The only variables either installer may expand in a write statement: the
 # paths both scripts derive from HOME, the checkout, or the artifacts they are
 # given. Anything else is an undocumented destination or source.
-ALLOWED_NAMES="PREFIX BIN PLIST PLIST_DIR LOG_DIR LOG GATES_TARGET RC_FILE CONFIG GENTLE_DIR BUILT ROOT TARGET temporary models GATES AGENT_NAME AGENT_SOURCE LIMITS LIMITS_TARGET LIMITS_REF SYNC_DIR SYNC_SCRIPT SYNC_HELPER PLIST_SYNC"
+ALLOWED_NAMES="PREFIX BIN PLIST PLIST_DIR LOG_DIR LOG GATES_TARGET RC_FILE CONFIG GENTLE_DIR BUILT ROOT TARGET temporary models GATES AGENT_NAME AGENT_SOURCE LIMITS LIMITS_TARGET LIMITS_REF SYNC_DIR SYNC_SCRIPT SYNC_HELPER PLIST_SYNC staged"
 
 KEEP=0
 ISO=""
@@ -346,13 +350,51 @@ check_write_targets() {
     fi
 }
 
+# The served binary must never be modified in place: launchd refuses a binary
+# whose vnode/code-signature state is stale with OS_REASON_CODESIGNING.
+#   - cp/rsync writing onto a path can write in-place and keep the live inode,
+#     so they are forbidden wherever they appear.
+#   - mv of a staged file is an atomic rename(2): the directory entry is
+#     replaced in one step -- a concurrent exec never sees a missing or partial
+#     binary -- and the served path ends up with a new vnode, which launchd
+#     re-validates. This is the codesigning-safe atomic-upgrade pattern, so it
+#     is allowed, but only when the source is a file mktemp staged in the
+#     served binary's own directory: a rename from anywhere else is not proven
+#     same-filesystem (a cross-device mv degrades to a copy) and fails.
 check_no_live_copy() {
-    local name="$1" path="$2" hits
-    hits="$(grep -nE '^[[:space:]]*(cp|mv|rsync)[[:space:]]' "$path" || true)"
-    if [ -z "$hits" ]; then
-        ok "$name: replaces files with install(1), never cp/mv (new vnode, no OS_REASON_CODESIGNING)"
+    local name="$1" path="$2" hits bad="" line lineno body src
+    # cp/rsync: forbidden outright, they can write in-place onto the served
+    # file and keep its live vnode.
+    hits="$(grep -nE '^[[:space:]]*(cp|rsync)[[:space:]]' "$path" || true)"
+    if [ -n "$hits" ]; then
+        fail "$name: cp/rsync can write in-place onto a served file and keep the live vnode (OS_REASON_CODESIGNING): $hits"
+        return 0
+    fi
+    # mv: allowed only as an atomic rename of a mktemp-staged file from the
+    # served binary's own directory.
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        lineno="${line%%:*}"
+        body="${line#*:}"
+        src="$(printf '%s' "$body" | sed -E 's/^[[:space:]]*mv[[:space:]]+//' \
+            | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^-/) { print $i; exit }}')"
+        src="${src%\"}"; src="${src#\"}"; src="${src#\$}"; src="${src#\{}"; src="${src%\}}"
+        if ! printf '%s' "$src" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$'; then
+            bad="${bad}${bad:+; }$path:$lineno: mv source is not a variable: $src"
+            continue
+        fi
+        if ! printf '%s' "$src" | grep -qiE '(staged|tmp|temp)'; then
+            bad="${bad}${bad:+; }$path:$lineno: mv source $src is not a staged temp"
+            continue
+        fi
+        if ! grep -qE "^[[:space:]]*${src}=\"\\\$\\(mktemp \"\\\$\\(dirname" "$path"; then
+            bad="${bad}${bad:+; }$path:$lineno: mv source $src is not mktemp-staged beside the destination"
+        fi
+    done < <(grep -nE '^[[:space:]]*mv[[:space:]]' "$path" || true)
+    if [ -z "$bad" ]; then
+        ok "$name: never writes in-place onto a served file; swaps via atomic same-directory rename of a staged temp (new vnode, no OS_REASON_CODESIGNING)"
     else
-        fail "$name: copies or moves a file, which can keep the live vnode: $hits"
+        fail "$name: $bad"
     fi
 }
 
