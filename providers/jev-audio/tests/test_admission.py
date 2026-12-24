@@ -572,21 +572,28 @@ class AdmissionConcurrencyTest(unittest.TestCase):
     fcntl is not None and hasattr(fcntl, "flock") and admission._POSIX,
     "inter-process flock and pid liveness probe are POSIX")
 class AdmissionConcurrentWaveTest(unittest.TestCase):
-    """Eval P1 / S2: the flock-serialized admission holds up under REAL
-    concurrent OS processes doing an acquire->hold->release wave against a
-    small durable cap. Six real processes race through the lease cycle;
-    the test proves (1) the cap is never exceeded at any observed instant,
-    (2) no read->check->write race admits past the cap (every held lease
-    stays visible in the durable state until its owner releases it — a
-    clobbered lease means a race admitted past the cap), (3) every lease
-    is released and the state returns to baseline, and (4) the flock
-    serialization actually engaged (contention observed, lock file used).
+    """The flock-serialized admission holds up under REAL concurrent OS
+    processes doing an acquire->hold->release wave against a small durable
+    cap: six real processes race through the lease cycle and the test
+    proves (1) the cap is never exceeded at any observed instant, (2) no
+    read->check->write race admits past the cap (every held lease stays
+    visible in the durable state until its owner releases it — a clobbered
+    lease means a race admitted past the cap), (3) every lease is released
+    and the state returns to baseline, and (4) the flock serialization
+    actually engaged (lock file used; the deterministic contention proof —
+    concurrent processes demonstrably engaging the admission path together
+    — lives in test_concurrent_processes_engage_the_admission_path_together
+    below, since a timing-dependent wave cannot guarantee refusals).
     """
 
     CAP = 2
     WORKERS = 6
     ROUNDS_PER_WORKER = 2
     HOLD_S = 0.2
+    # Challengers in the deterministic contention proof: with CAP=2 the
+    # holder plus the first successful challenger fill the cap, so the
+    # remaining CHALLENGERS-1 MUST be refused.
+    CHALLENGERS = 4
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -597,6 +604,21 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
                               {admission.STATE_ENV_VAR: str(self.state)})
         env.start()
         self.addCleanup(env.stop)
+
+    def _terminate_children(self, children):
+        """Never leak worker processes when the test fails: terminate any
+        child still running (e.g. one spinning in its go-file wait because
+        the ready deadline fired or an earlier assertion failed), then kill
+        anything that ignores SIGTERM."""
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
 
     def test_real_concurrent_processes_wave_respects_cap_and_releases(self):
         # Each worker: race acquire(cap) with a bounded retry budget, hold
@@ -651,7 +673,7 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
             "    res['wins'] += 1\n"
             "result.write_text(json.dumps(res))\n"
         )
-        children, results = [], []
+        children, results, ready_paths = [], [], []
         for i in range(self.WORKERS):
             go = self.dir / f"go-{i}"
             ready = self.dir / f"ready-{i}"
@@ -663,12 +685,13 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
                 cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True))
             results.append(result)
+            ready_paths.append(ready)
 
         # Independent observer: sample the live lease count through the
         # public status() view for the whole wave; the cap must never be
         # exceeded at any observed instant.
         stop = threading.Event()
-        observed = {"max_active": 0, "errors": []}
+        observed = {"max_active": 0, "samples": 0, "errors": []}
 
         def _observe():
             while not stop.is_set():
@@ -676,6 +699,7 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
                     observed["max_active"] = max(
                         observed["max_active"],
                         admission.status()["active"])
+                    observed["samples"] += 1
                 except Exception as exc:  # infrastructure fault, not a
                     observed["errors"].append(str(exc))  # cap violation
                 time.sleep(0.005)
@@ -685,8 +709,7 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
         try:
             deadline = time.time() + 30
             for i, child in enumerate(children):
-                while not results[i].parent.joinpath(
-                        f"ready-{i}").exists():
+                while not ready_paths[i].exists():
                     if time.time() > deadline:
                         self.fail(f"worker {i} never signalled ready")
                     time.sleep(0.01)
@@ -699,6 +722,7 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
         finally:
             stop.set()
             observer.join(timeout=10)
+            self._terminate_children(children)
 
         # Per-worker outcomes: every worker won every round with no
         # infrastructure errors, never observed past the cap, and never
@@ -725,7 +749,13 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
 
         # (1) The cap is never exceeded at any observed instant: neither
         # the independent observer nor any worker's post-acquire sample.
+        # The observer must have actually sampled during the wave — a
+        # thread that never sampled would satisfy the bound vacuously.
         self.assertEqual(observed["errors"], [])
+        self.assertGreater(
+            observed["samples"], 0,
+            "the observer never sampled the live lease count during the "
+            "wave — the cap bound would be vacuous")
         self.assertLessEqual(
             observed["max_active"], self.CAP,
             "the live lease count exceeded the cap during the wave")
@@ -749,22 +779,183 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
             f"{peak} workers held leases simultaneously — the cap "
             f"({self.CAP}) was exceeded under concurrency")
 
-        # (4) The flock serialization actually engaged: the lock file was
-        # used, and real contention was observed (refusals on the cap
-        # path) — the wave is not trivially sequential.
-        self.assertTrue(
-            self.state.with_name(self.state.name + ".lock").is_file(),
-            "the admission state lock file was never used")
-        total_refusals = sum(r["refusals"] for r in all_results)
-        self.assertGreater(
-            total_refusals, 0,
-            "no contention observed: the wave ran without any refusal")
-
         # (3) Every lease was released: the durable state returns to the
         # baseline (no leaked leases) after the wave.
         doc = json.loads(self.state.read_text())
         self.assertEqual(doc["leases"], [],
                          "leases leaked past the wave")
+
+        # (4) The flock serialization actually engaged: the acquire path
+        # created the state lock file. Contention itself is proven
+        # deterministically by the sibling test below — a load-dependent
+        # wave can legitimately complete with zero refusals, so refusal
+        # counts recorded by the workers are evidence, never an assertion.
+        self.assertTrue(
+            self.state.with_name(self.state.name + ".lock").is_file(),
+            "the admission state lock file was never used")
+
+    def test_concurrent_processes_engage_the_admission_path_together(self):
+        # Deterministic, load-independent contention proof. The wave above
+        # races processes whose overlap depends on machine load; here the
+        # overlap is FORCED by a handshake: the holder takes a lease and
+        # keeps it until every challenger has attempted an acquire through
+        # the same flock-serialized path, and the challengers only start
+        # once the holder's lease is durable. With CAP=2 the holder plus
+        # the first successful challenger fill the cap, so every remaining
+        # challenger MUST be refused with concurrency_cap — the refusals
+        # can only happen if the concurrent processes really engaged the
+        # admission path together, and no timing assumption is involved.
+        # The holder additionally observes the other live lease while it
+        # still holds its own.
+        held = self.dir / "held"
+        release = self.dir / "release"
+        holder_result = self.dir / "holder-result.json"
+        challenger_results = [self.dir / f"challenger-{j}.json"
+                              for j in range(self.CHALLENGERS)]
+        done_files = [self.dir / f"done-{j}"
+                      for j in range(self.CHALLENGERS)]
+
+        holder_script = (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "from jev_audio import admission\n"
+            "state, held, release, result = (\n"
+            "    Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]),\n"
+            "    Path(sys.argv[4]))\n"
+            "done = [Path(p) for p in sys.argv[5].split(',')]\n"
+            "cap = int(sys.argv[6])\n"
+            "os.environ[admission.STATE_ENV_VAR] = str(state)\n"
+            "lease = admission.acquire(cap)\n"
+            "held.write_text('x')\n"
+            "deadline = time.time() + 30\n"
+            "while not all(d.exists() for d in done):\n"
+            "    if time.time() > deadline:\n"
+            "        result.write_text(json.dumps({'error': 'challengers "
+            "never finished'}))\n"
+            "        sys.exit(1)\n"
+            "    time.sleep(0.005)\n"
+            "doc = json.loads(state.read_text())\n"
+            "leases = doc.get('leases', [])\n"
+            "result.write_text(json.dumps({\n"
+            "    'acquired': True,\n"
+            "    'own_lease_visible': any(\n"
+            "        l.get('decision_id') == lease['decision_id']\n"
+            "        for l in leases),\n"
+            "    'other_live_leases': sum(\n"
+            "        1 for l in leases\n"
+            "        if l.get('decision_id') != lease['decision_id'])}))\n"
+            "release.write_text('x')\n"
+            "admission.release(lease)\n"
+        )
+        challenger_script = (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "from jev_audio import admission\n"
+            "state, held, release, done, result = (\n"
+            "    Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]),\n"
+            "    Path(sys.argv[4]), Path(sys.argv[5]))\n"
+            "cap = int(sys.argv[6])\n"
+            "os.environ[admission.STATE_ENV_VAR] = str(state)\n"
+            "deadline = time.time() + 30\n"
+            "while not held.exists():\n"
+            "    if time.time() > deadline:\n"
+            "        result.write_text(json.dumps({'error': 'holder never "
+            "signalled'}))\n"
+            "        sys.exit(1)\n"
+            "    time.sleep(0.002)\n"
+            "res = {'acquired': False, 'refused_reason': None, 'errors': []}\n"
+            "lease = None\n"
+            "try:\n"
+            "    lease = admission.acquire(cap)\n"
+            "    res['acquired'] = True\n"
+            "except admission.AdmissionRefused as exc:\n"
+            "    res['refused_reason'] = exc.reason\n"
+            "    if exc.reason != 'concurrency_cap':\n"
+            "        res['errors'].append(str(exc))\n"
+            "done.write_text('x')\n"
+            "# Keep a won lease until the holder releases, so the cap stays\n"
+            "# filled for every challenger attempt (the deterministic part\n"
+            "# of the proof).\n"
+            "deadline = time.time() + 30\n"
+            "while not release.exists():\n"
+            "    if time.time() > deadline:\n"
+            "        res['errors'].append('holder never released')\n"
+            "        break\n"
+            "    time.sleep(0.005)\n"
+            "if lease is not None:\n"
+            "    admission.release(lease)\n"
+            "result.write_text(json.dumps(res))\n"
+        )
+        done_arg = ",".join(str(p) for p in done_files)
+        children = [subprocess.Popen(
+            [sys.executable, "-c", holder_script, str(self.state),
+             str(held), str(release), str(holder_result), done_arg,
+             str(self.CAP)],
+            cwd=str(ROOT), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)]
+        for j in range(self.CHALLENGERS):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", challenger_script, str(self.state),
+                 str(held), str(release), str(done_files[j]),
+                 str(challenger_results[j]), str(self.CAP)],
+                cwd=str(ROOT), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True))
+        try:
+            for i, child in enumerate(children):
+                out, err = child.communicate(timeout=60)
+                self.assertEqual(
+                    child.returncode, 0,
+                    f"contention worker {i} failed: {err}")
+                self.assertEqual(
+                    out, "", f"contention worker {i} stdout: {out}")
+        finally:
+            self._terminate_children(children)
+
+        holder = json.loads(holder_result.read_text())
+        self.assertTrue(
+            holder["acquired"], f"holder did not acquire: {holder}")
+        self.assertTrue(
+            holder["own_lease_visible"],
+            "the holder lost its own lease during the contention proof: "
+            f"{holder}")
+        self.assertGreaterEqual(
+            holder["other_live_leases"], 1,
+            "the holder never observed another live lease while holding "
+            f"its own — the concurrent processes did not engage together: "
+            f"{holder}")
+
+        acquired = refused = 0
+        for j, path in enumerate(challenger_results):
+            self.assertTrue(path.exists(),
+                            f"challenger {j} wrote no result")
+            res = json.loads(path.read_text())
+            self.assertEqual(res["errors"], [],
+                             f"challenger {j} errors: {res['errors']}")
+            if res["acquired"]:
+                acquired += 1
+            else:
+                self.assertEqual(
+                    res["refused_reason"], "concurrency_cap",
+                    f"challenger {j} refused for the wrong reason: {res}")
+                refused += 1
+        self.assertEqual(
+            acquired, 1,
+            "exactly one challenger may join the holder at CAP=2: "
+            f"{acquired} acquired")
+        self.assertEqual(
+            refused, self.CHALLENGERS - 1,
+            "with the cap filled by holder + one challenger, the other "
+            f"{self.CHALLENGERS - 1} challengers must be refused; got "
+            f"{refused}")
+
+        # The forced refusals are durable: the counter recorded them and
+        # no lease leaked past the proof.
+        doc = json.loads(self.state.read_text())
+        self.assertGreaterEqual(
+            doc["refused_total"], self.CHALLENGERS - 1,
+            "the durable refusal counter missed the forced refusals")
+        self.assertEqual(doc["leases"], [],
+                         "leases leaked past the contention proof")
 
 
 @unittest.skipUnless(
