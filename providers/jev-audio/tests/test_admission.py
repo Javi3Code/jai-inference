@@ -571,6 +571,205 @@ class AdmissionConcurrencyTest(unittest.TestCase):
 @unittest.skipUnless(
     fcntl is not None and hasattr(fcntl, "flock") and admission._POSIX,
     "inter-process flock and pid liveness probe are POSIX")
+class AdmissionConcurrentWaveTest(unittest.TestCase):
+    """Eval P1 / S2: the flock-serialized admission holds up under REAL
+    concurrent OS processes doing an acquire->hold->release wave against a
+    small durable cap. Six real processes race through the lease cycle;
+    the test proves (1) the cap is never exceeded at any observed instant,
+    (2) no read->check->write race admits past the cap (every held lease
+    stays visible in the durable state until its owner releases it — a
+    clobbered lease means a race admitted past the cap), (3) every lease
+    is released and the state returns to baseline, and (4) the flock
+    serialization actually engaged (contention observed, lock file used).
+    """
+
+    CAP = 2
+    WORKERS = 6
+    ROUNDS_PER_WORKER = 2
+    HOLD_S = 0.2
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.state = self.dir / "admission.json"
+        env = mock.patch.dict(os.environ,
+                              {admission.STATE_ENV_VAR: str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_real_concurrent_processes_wave_respects_cap_and_releases(self):
+        # Each worker: race acquire(cap) with a bounded retry budget, hold
+        # the lease for HOLD_S, then release. While holding, the worker
+        # re-reads the durable state and records whether ITS OWN lease is
+        # still there: under the flock serialization a held lease is only
+        # ever removed by its own release, so it must still be visible.
+        # A read->check->write race (no lock) clobbers concurrent leases
+        # via the atomic replace, so a holder would find its own lease
+        # gone — that is the cap violation this test pins.
+        script = (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "from jev_audio import admission\n"
+            "state, go = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "ready, result = Path(sys.argv[3]), Path(sys.argv[4])\n"
+            "cap, rounds = int(sys.argv[5]), int(sys.argv[6])\n"
+            "hold_s = float(sys.argv[7])\n"
+            "os.environ[admission.STATE_ENV_VAR] = str(state)\n"
+            "ready.write_text('x')\n"
+            "while not go.exists():\n"
+            "    time.sleep(0.002)\n"
+            "res = {'wins': 0, 'refusals': 0, 'errors': [],\n"
+            "       'observed_max': 0, 'lost_leases': 0, 'holds': []}\n"
+            "for _ in range(rounds):\n"
+            "    lease = None\n"
+            "    for _attempt in range(100):\n"
+            "        try:\n"
+            "            lease = admission.acquire(cap)\n"
+            "            break\n"
+            "        except admission.AdmissionRefused as exc:\n"
+            "            if exc.reason != 'concurrency_cap':\n"
+            "                res['errors'].append(str(exc))\n"
+            "                break\n"
+            "            res['refusals'] += 1\n"
+            "            time.sleep(0.05)\n"
+            "    if lease is None:\n"
+            "        res['errors'].append('attempt budget exhausted')\n"
+            "        continue\n"
+            "    doc = json.loads(state.read_text())\n"
+            "    res['observed_max'] = max(res['observed_max'],\n"
+            "                              len(doc['leases']))\n"
+            "    start = time.time()\n"
+            "    time.sleep(hold_s)\n"
+            "    end = time.time()\n"
+            "    doc = json.loads(state.read_text())\n"
+            "    if not any(l.get('decision_id') == lease['decision_id']\n"
+            "               for l in doc.get('leases', [])):\n"
+            "        res['lost_leases'] += 1\n"
+            "    res['holds'].append([start, end])\n"
+            "    admission.release(lease)\n"
+            "    res['wins'] += 1\n"
+            "result.write_text(json.dumps(res))\n"
+        )
+        children, results = [], []
+        for i in range(self.WORKERS):
+            go = self.dir / f"go-{i}"
+            ready = self.dir / f"ready-{i}"
+            result = self.dir / f"result-{i}.json"
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", script, str(self.state), str(go),
+                 str(ready), str(result), str(self.CAP),
+                 str(self.ROUNDS_PER_WORKER), str(self.HOLD_S)],
+                cwd=str(ROOT), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True))
+            results.append(result)
+
+        # Independent observer: sample the live lease count through the
+        # public status() view for the whole wave; the cap must never be
+        # exceeded at any observed instant.
+        stop = threading.Event()
+        observed = {"max_active": 0, "errors": []}
+
+        def _observe():
+            while not stop.is_set():
+                try:
+                    observed["max_active"] = max(
+                        observed["max_active"],
+                        admission.status()["active"])
+                except Exception as exc:  # infrastructure fault, not a
+                    observed["errors"].append(str(exc))  # cap violation
+                time.sleep(0.005)
+
+        observer = threading.Thread(target=_observe, daemon=True)
+        observer.start()
+        try:
+            deadline = time.time() + 30
+            for i, child in enumerate(children):
+                while not results[i].parent.joinpath(
+                        f"ready-{i}").exists():
+                    if time.time() > deadline:
+                        self.fail(f"worker {i} never signalled ready")
+                    time.sleep(0.01)
+                (self.dir / f"go-{i}").touch()
+            for i, child in enumerate(children):
+                out, err = child.communicate(timeout=60)
+                self.assertEqual(child.returncode, 0,
+                                 f"worker {i} failed: {err}")
+                self.assertEqual(out, "", f"worker {i} stdout: {out}")
+        finally:
+            stop.set()
+            observer.join(timeout=10)
+
+        # Per-worker outcomes: every worker won every round with no
+        # infrastructure errors, never observed past the cap, and never
+        # lost its own held lease from the durable state.
+        all_results = []
+        for i, path in enumerate(results):
+            self.assertTrue(path.exists(), f"worker {i} wrote no result")
+            res = json.loads(path.read_text())
+            all_results.append(res)
+            self.assertEqual(
+                res["errors"], [],
+                f"worker {i} errors: {res['errors']}")
+            self.assertEqual(
+                res["wins"], self.ROUNDS_PER_WORKER,
+                f"worker {i} did not win every round: {res}")
+            self.assertLessEqual(
+                res["observed_max"], self.CAP,
+                f"worker {i} observed past the cap: {res}")
+            self.assertEqual(
+                res["lost_leases"], 0,
+                f"worker {i} lost its own held lease from the durable "
+                f"state — a read->check->write race admitted past the "
+                f"cap: {res}")
+
+        # (1) The cap is never exceeded at any observed instant: neither
+        # the independent observer nor any worker's post-acquire sample.
+        self.assertEqual(observed["errors"], [])
+        self.assertLessEqual(
+            observed["max_active"], self.CAP,
+            "the live lease count exceeded the cap during the wave")
+
+        # (2) No read->check->write race admitted past the cap: at no
+        # instant were more than CAP workers simultaneously inside their
+        # hold windows (a hold window is a period where the worker
+        # provably holds its lease).
+        events = []
+        for res in all_results:
+            for start, end in res["holds"]:
+                events.append((start, 1))
+                events.append((end, -1))
+        events.sort()  # ties: releases (-1) sort before acquisitions (+1)
+        current = peak = 0
+        for _, delta in events:
+            current += delta
+            peak = max(peak, current)
+        self.assertLessEqual(
+            peak, self.CAP,
+            f"{peak} workers held leases simultaneously — the cap "
+            f"({self.CAP}) was exceeded under concurrency")
+
+        # (4) The flock serialization actually engaged: the lock file was
+        # used, and real contention was observed (refusals on the cap
+        # path) — the wave is not trivially sequential.
+        self.assertTrue(
+            self.state.with_name(self.state.name + ".lock").is_file(),
+            "the admission state lock file was never used")
+        total_refusals = sum(r["refusals"] for r in all_results)
+        self.assertGreater(
+            total_refusals, 0,
+            "no contention observed: the wave ran without any refusal")
+
+        # (3) Every lease was released: the durable state returns to the
+        # baseline (no leaked leases) after the wave.
+        doc = json.loads(self.state.read_text())
+        self.assertEqual(doc["leases"], [],
+                         "leases leaked past the wave")
+
+
+@unittest.skipUnless(
+    fcntl is not None and hasattr(fcntl, "flock") and admission._POSIX,
+    "inter-process flock and pid liveness probe are POSIX")
 class AdmissionLockWaitTest(unittest.TestCase):
     """R4-admission-lock-wait-unbounded: the state lock wait is BOUNDED.
     While another holder keeps the lock, acquire() refuses with the typed
