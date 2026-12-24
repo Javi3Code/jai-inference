@@ -16,9 +16,11 @@
 # candidate is built, then canary-verified BEFORE the live binary is replaced:
 # it boots against the artifacts this install will place on a spare loopback
 # port and must answer /healthz. The installed binary is then replaced
-# atomically, keeping the previous binary, plist and limits copy as .prev
-# beside themselves. A reinstall without --limits after an install that used
-# one also removes the limits copy the previous job named and its .prev, so no
+# through a new vnode -- install(1) writes a fresh file at the path, never a
+# copy over the served file -- keeping the previous binary, plist and limits
+# copy as .prev beside themselves. A reinstall without --limits after an
+# install that used one also removes the limits copy the previous job named
+# and its .prev, so no
 # orphaned copy is left behind (planned in --dry-run too). The job restarts
 # bootout-then-bootstrap — bootout is a
 # no-op when the job is not loaded, and a bootstrap that fails (a still-loaded
@@ -126,7 +128,7 @@
 #                          unset takes the default
 #                          ~/Library/Logs/nan-proxy-usage.jsonl, so the installed
 #                          job records per-request status codes; the off switch
-#                          NAN_PROXY_USAGE_LOG=off (also 0, false, no,
+#                          (NAN_PROXY_USAGE_LOG=off, also 0, false, no,
 #                          case-insensitive) is forwarded too and the job records
 #                          nothing; the other knobs' proxy defaults apply when
 #                          unset
@@ -709,9 +711,9 @@ fi
 # and never the source artifact the operator rendered. Only the copy the
 # previous job named goes: a copy no job names is left where it is, the same
 # ownership rule --uninstall follows.
-ORPHAN_LIMITS=""
+LIMITS_REF=""
 if [ -z "$LIMITS" ] && [ "$PLIST_OURS" -eq 1 ]; then
-    ORPHAN_LIMITS="$(plist_limits)"
+    LIMITS_REF="$(plist_limits)"
 fi
 
 # --------------------------------------------------------------- uninstall ---
@@ -1117,7 +1119,7 @@ canary_check() {
         args=(--gates "$GATES" --limits "$LIMITS" --listen "127.0.0.1:$CANARY_PORT")
     fi
     say "install: canary: booting the candidate on 127.0.0.1:$CANARY_PORT against the artifacts this install will place"
-    "$BUILT" "${args[@]}" >"$CANARY_LOG" 2>&1 &
+    "$BUILT" "${args[@]}" >"$temporary" 2>&1 &
     pid=$!
     while [ "$attempts" -lt "$CANARY_ATTEMPTS" ]; do
         if curl -fsS -o /dev/null "http://127.0.0.1:$CANARY_PORT/healthz"; then
@@ -1134,7 +1136,7 @@ canary_check() {
     printf 'install: the canary failed: the candidate binary did not answer /healthz on 127.0.0.1:%s within %s attempts; the live installation was left untouched\n' \
         "$CANARY_PORT" "$CANARY_ATTEMPTS" >&2
     printf 'install: the candidate said:\n' >&2
-    tail -n 20 "$CANARY_LOG" >&2 || true
+    tail -n 20 "$temporary" >&2 || true
     return 1
 }
 
@@ -1157,9 +1159,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN, limits $LIMITS_TARGET)"
     else
-        if [ -n "$ORPHAN_LIMITS" ]; then
-            would "remove the orphaned limits copy at $ORPHAN_LIMITS (the previous job named it; this install runs without --limits)"
-            would "remove the orphaned limits backup at $ORPHAN_LIMITS.prev"
+        if [ -n "$LIMITS_REF" ]; then
+            would "remove the orphaned limits copy at $LIMITS_REF (the previous job named it; this install runs without --limits)"
+            would "remove the orphaned limits backup at $LIMITS_REF.prev"
         fi
         would "write the launchd job $PLIST (label $LABEL, listen $LISTEN)"
     fi
@@ -1186,12 +1188,12 @@ CANARY_PORT="$(free_loopback_port)" || {
     printf 'install: the canary needs python3 to choose a free loopback port; nothing was installed\n' >&2
     exit 1
 }
-CANARY_LOG="$(mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null; mktemp "${TMPDIR:-/tmp}/nan-proxy-canary.XXXXXX")" || exit 1
+temporary="$(mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null; mktemp "${TMPDIR:-/tmp}/nan-proxy-canary.XXXXXX")" || exit 1
 if ! canary_check; then
-    rm -f "$CANARY_LOG"
+    rm -f "$temporary"
     exit 1
 fi
-rm -f "$CANARY_LOG"
+rm -f "$temporary"
 
 # The orphaned limits copy (S11 ii): a reinstall without --limits after an
 # install that used one leaves the copy the previous job named unread by any
@@ -1200,37 +1202,39 @@ rm -f "$CANARY_LOG"
 # here is never backed up again, and it is reported like every other write.
 # The operator's source artifact is never touched: nothing is copied from it
 # in this run.
-if [ -n "$ORPHAN_LIMITS" ]; then
-    if [ -f "$ORPHAN_LIMITS" ]; then
-        rm -f "$ORPHAN_LIMITS" &&
-            did "removed the orphaned limits copy at $ORPHAN_LIMITS (the previous job named it; this install runs without --limits)"
+if [ -n "$LIMITS_REF" ]; then
+    if [ -f "$LIMITS_REF" ]; then
+        rm -f "$LIMITS_REF" &&
+            did "removed the orphaned limits copy at $LIMITS_REF (the previous job named it; this install runs without --limits)"
     fi
-    if [ -f "$ORPHAN_LIMITS.prev" ]; then
-        rm -f "$ORPHAN_LIMITS.prev" && did "removed the orphaned limits backup at $ORPHAN_LIMITS.prev"
+    if [ -f "$LIMITS_REF.prev" ]; then
+        rm -f "$LIMITS_REF.prev" && did "removed the orphaned limits backup at $LIMITS_REF.prev"
     fi
 fi
 
 mkdir -p "$PREFIX" || exit 1
 
 # Keep the previous version for the rollback (S8): the binary, the plist and
-# the limits copy go beside themselves as .prev, so a restarted job that does
-# not answer /healthz rolls back to exactly what answered before. The next
-# install overwrites them; --uninstall removes them with the job.
+# the limits copy go beside themselves as .prev, kept with install(1) -- a new
+# vnode, the same rule the replace below follows -- so a restarted job that
+# does not answer /healthz rolls back to exactly what answered before. The
+# next install overwrites them; --uninstall removes them with the job.
 if [ -f "$BIN" ]; then
-    cp -p "$BIN" "$BIN.prev" || exit 1
+    install -m 755 "$BIN" "$BIN.prev" || exit 1
 fi
 if [ -f "$PLIST" ]; then
-    cp -p "$PLIST" "$PLIST.prev" || exit 1
+    install -m 644 "$PLIST" "$PLIST.prev" || exit 1
 fi
 if [ -f "$LIMITS_TARGET" ]; then
-    cp -p "$LIMITS_TARGET" "$LIMITS_TARGET.prev" || exit 1
+    install -m 644 "$LIMITS_TARGET" "$LIMITS_TARGET.prev" || exit 1
 fi
 
-# Replace the installed binary atomically: the candidate lands beside it and
-# is renamed into place, so no reader ever sees a half-written binary and the
-# previous bytes live on in $BIN.prev until the rollback or the next install.
-install -m 755 "$BUILT" "$BIN.new" || exit 1
-mv -f "$BIN.new" "$BIN" || exit 1
+# Replace the installed binary through a new vnode: install(1) writes a fresh
+# file at the path -- the served file's old vnode is unlinked, never rewritten
+# under the running job, which is what launchd's OS_REASON_CODESIGNING refusal
+# guards against -- and the previous bytes live on in $BIN.prev until the
+# rollback or the next install.
+install -m 755 "$BUILT" "$BIN" || exit 1
 did "installed $BIN"
 
 mkdir -p "$(dirname "$GATES_TARGET")" || exit 1
@@ -1304,13 +1308,19 @@ restart_job() {
 rollback_job() {
     local restored=""
     if [ -f "$BIN.prev" ]; then
-        mv -f "$BIN.prev" "$BIN" && restored="${restored:+$restored, }binary"
+        if install -m 755 "$BIN.prev" "$BIN"; then
+            restored="${restored:+$restored, }binary"
+        fi
     fi
     if [ -f "$PLIST.prev" ]; then
-        mv -f "$PLIST.prev" "$PLIST" && restored="${restored:+$restored, }plist"
+        if install -m 644 "$PLIST.prev" "$PLIST"; then
+            restored="${restored:+$restored, }plist"
+        fi
     fi
     if [ -f "$LIMITS_TARGET.prev" ]; then
-        mv -f "$LIMITS_TARGET.prev" "$LIMITS_TARGET" && restored="${restored:+$restored, }limits copy"
+        if install -m 644 "$LIMITS_TARGET.prev" "$LIMITS_TARGET"; then
+            restored="${restored:+$restored, }limits copy"
+        fi
     fi
     printf 'install: rolled back the previous version (%s) and restarting the job...\n' "$restored" >&2
     if ! restart_job; then
