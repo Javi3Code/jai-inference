@@ -154,6 +154,26 @@ func TestOpenRejectsAnUnusablePath(t *testing.T) {
 	}
 }
 
+// TestOpenRejectsANonRegularTarget: a path that already is a directory (or any
+// other non-regular shape) can never hold a snapshot — Open must refuse it at
+// startup, leaving the target untouched, so the caller degrades with one warning.
+func TestOpenRejectsANonRegularTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("make the target a directory: %v", err)
+	}
+	store, err := Open(path)
+	if err == nil {
+		t.Fatalf("Open must refuse a path that is an existing directory, got store %v", store)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Fatalf("the error must name the path %q, got %q", path, err)
+	}
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+		t.Fatalf("the rejected directory must be left untouched, got %v (err %v)", entries, err)
+	}
+}
+
 // TestOpenAcceptsAWritablePath: a usable path gets a store that reports its own
 // path, with the state directory created when needed.
 func TestOpenAcceptsAWritablePath(t *testing.T) {

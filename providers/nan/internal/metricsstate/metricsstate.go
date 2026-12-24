@@ -105,6 +105,15 @@ func Open(path string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("metrics state needs a file path")
 	}
+	// The target must be able to be a snapshot file: an existing directory (or
+	// other non-regular shape) fails every save on the rename — refuse it here.
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("metrics state %q: must be a regular file, not %s", path, info.Mode().String())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("metrics state %q: %w", path, err)
+	}
 	dir := filepath.Dir(path)
 	if dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

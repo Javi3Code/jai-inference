@@ -537,6 +537,36 @@ func TestMetricsStateStartupDegradesAndTolerates(t *testing.T) {
 		}
 	})
 
+	t.Run("a path that is an existing directory degrades to per-process counters", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "metrics.json")
+		if err := os.Mkdir(statePath, 0o700); err != nil {
+			t.Fatalf("make the state path a directory: %v", err)
+		}
+		t.Setenv("NAN_PROXY_METRICS_STATE", statePath)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer upstream.Close()
+		service, _ := meteringService(t, artifact(t, true), "", upstream)
+		var lines []string
+		warn := func(format string, args ...any) {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}
+		store, _, err := metricsStateStartup(service, warn)
+		if err != nil {
+			t.Fatalf("a directory state path must degrade, not fail startup: %v", err)
+		}
+		if store != nil {
+			t.Fatal("a directory state path must keep per-process counters")
+		}
+		if len(lines) != 1 {
+			t.Fatalf("exactly one warning must be reported, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], statePath) || !strings.Contains(lines[0], "not usable") {
+			t.Fatalf("the warning must name the path and say it is not usable, got %q", lines[0])
+		}
+	})
+
 	t.Run("a damaged snapshot starts at zero without blocking", func(t *testing.T) {
 		statePath := filepath.Join(t.TempDir(), "metrics.json")
 		// Truncated mid-object: the counters inside can never be parsed, so a
