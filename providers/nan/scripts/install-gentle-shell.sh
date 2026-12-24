@@ -129,13 +129,17 @@
 #                          one per second)
 #     NAN_PROXY_RETRIES, NAN_PROXY_RESPONSE_HEADER_TIMEOUT,
 #     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_BUDGET_STATE,
-#     NAN_PROXY_USAGE_LOG  forwarded to the job when set here; NAN_PROXY_USAGE_LOG
+#     NAN_PROXY_USAGE_LOG, NAN_PROXY_METRICS_STATE
+#                          forwarded to the job when set here; NAN_PROXY_USAGE_LOG
 #                          unset takes the default
 #                          ~/Library/Logs/nan-proxy-usage.jsonl, so the installed
 #                          job records per-request status codes; the off switch
 #                          (NAN_PROXY_USAGE_LOG=off, also 0, false, no,
 #                          case-insensitive) is forwarded too and the job records
-#                          nothing; the other knobs' proxy defaults apply when
+#                          nothing; NAN_PROXY_METRICS_STATE unset takes the
+#                          default ~/.local/state/nan-proxy/metrics.json, so the
+#                          installed job's /metrics counters persist across
+#                          restarts; the other knobs' proxy defaults apply when
 #                          unset
 #
 # Pi wiring: the relay is only used once Pi talks to it, and a plain install
@@ -210,7 +214,7 @@ UNWIRE_PI=0
 PI_ONLY=0
 
 # Resilience knobs forwarded to the job when set in the environment.
-PASS_THROUGH="NAN_PROXY_RETRIES NAN_PROXY_RESPONSE_HEADER_TIMEOUT NAN_PROXY_REQUEST_TIMEOUT NAN_PROXY_BUDGET_STATE NAN_PROXY_USAGE_LOG"
+PASS_THROUGH="NAN_PROXY_RETRIES NAN_PROXY_RESPONSE_HEADER_TIMEOUT NAN_PROXY_REQUEST_TIMEOUT NAN_PROXY_BUDGET_STATE NAN_PROXY_USAGE_LOG NAN_PROXY_METRICS_STATE"
 
 # Prints the header comment only: stop at the first non-comment line, so the
 # help can never leak source code the way a fixed line range did.
@@ -907,6 +911,17 @@ case "$USAGE_LOG_JUDGED" in
     off | 0 | false | no) USAGE_LOG_OFF=1 ;;
 esac
 
+# The metrics state persists the relay's /metrics counters across restarts
+# (T3): the installed job records them in the budget's state directory, so a
+# restart continues the window instead of resetting to zero. An operator-set
+# NAN_PROXY_METRICS_STATE wins; unset takes the default below. The relay opens
+# the file 0600 and creates the directory 0700 on the first save, and writes it
+# only when a counter changed; an unusable path degrades to per-process counters
+# with one warning, never a crash loop.
+if [ -z "${NAN_PROXY_METRICS_STATE:-}" ]; then
+    NAN_PROXY_METRICS_STATE="$HOME/.local/state/nan-proxy/metrics.json"
+fi
+
 ENV_XML=""
 FORWARDED=""
 for name in $PASS_THROUGH; do
@@ -1488,6 +1503,7 @@ if [ "$USAGE_LOG_OFF" -eq 1 ]; then
 else
     say "  usage log:         $NAN_PROXY_USAGE_LOG (per-request status codes; the relay opens it 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES, default 64 MiB)"
 fi
+say "  metrics state:     $NAN_PROXY_METRICS_STATE (the /metrics counters persist across restarts; the relay opens it 0600 and writes it only when a counter changed)"
 say ""
 say "install: to rotate the limits, re-render the artifact in jai_full_agent"
 say "  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>"

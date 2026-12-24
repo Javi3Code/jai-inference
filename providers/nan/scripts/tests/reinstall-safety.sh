@@ -545,7 +545,7 @@ test_dry_run_plans_the_canary_and_the_rollback_and_writes_nothing() {
         return
     fi
     for needle in "would run the fine canary" \
-        "would copy the binary to $bin" \
+        "would replace the binary at $bin" \
         "keep the previous binary, plist and limits copy for rollback" \
         "would restart the job with launchctl" \
         "would wait for http://$RELAY_LISTEN/healthz" \

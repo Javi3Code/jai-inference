@@ -328,6 +328,12 @@ type Metrics struct {
 	// process-level fact, counted and warned once when it changes, never once
 	// per request (T3).
 	UsageRotationFailures atomic.Int64
+	// MetricsStateWriteFailures counts the metrics-state snapshots the store
+	// could not write (T3): one per save the persistence pump attempted and
+	// failed. A failed save is never swallowed — it moves this counter and
+	// warns one line naming the path and the cause — and never blocks a
+	// request: the pump runs on its own goroutine.
+	MetricsStateWriteFailures atomic.Int64
 }
 
 // Server proxies one upstream under one gate's limits.

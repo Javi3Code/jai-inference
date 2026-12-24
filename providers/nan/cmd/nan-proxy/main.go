@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -29,11 +30,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Javi3Code/nan-proxy/internal/budget"
 	"github.com/Javi3Code/nan-proxy/internal/gates"
+	"github.com/Javi3Code/nan-proxy/internal/metricsstate"
 	"github.com/Javi3Code/nan-proxy/internal/relay"
 	"github.com/Javi3Code/nan-proxy/internal/telemetry"
 )
@@ -94,6 +97,15 @@ const (
 	loopGuardNoProgTurnEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"
 	loopGuardNoProgToolEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN"
 	loopGuardNoProgStopEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
+	// metricsStateEnv is the explicit file path the relay's counters are
+	// persisted to (T3): unset keeps today's per-process counters, and a value
+	// that is set but empty or whitespace stops the process naming the variable
+	// — persistence needs a path, and an empty one is a typo, never "off".
+	metricsStateEnv = "NAN_PROXY_METRICS_STATE"
+	// metricsStateInterval is how often the persistence pump attempts a save:
+	// every 5 seconds, but only when a counter changed since the last
+	// successful save, so a quiet process writes nothing.
+	metricsStateInterval = 5 * time.Second
 )
 
 func main() {
@@ -284,7 +296,18 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	mux := serveMux(service, operatorContext{gate: gate, budget: limits, loopGuard: loopGuard})
+	// Metrics-state persistence (T3): opt-in via NAN_PROXY_METRICS_STATE. Unset
+	// keeps today's per-process counters; a set-but-empty value stops the process
+	// naming the variable; an unusable path degrades to per-process counters with
+	// one warning, never a crash loop. A valid snapshot seeds the counters so
+	// every nan_proxy_*_total line is cumulative across restarts, and its
+	// counters_since keeps that instant as the window start.
+	metricsStore, metricsSince, err := metricsStateStartup(service, log.Printf)
+	if err != nil {
+		return err
+	}
+
+	mux := serveMux(service, operatorContext{gate: gate, budget: limits, loopGuard: loopGuard, countersSince: metricsSince})
 	reloader := &limitsReloader{
 		gatesPath:  *gatesPath,
 		limitsPath: *limitsPath,
@@ -329,6 +352,15 @@ func run(args []string, stdout io.Writer) error {
 	defer signal.Stop(hup)
 	go watchReloads(ctx, hup, reloader.reload)
 	go sweep(service, sweepInterval, sweepMaxIdle)
+	if metricsStore != nil {
+		// The counters are persisted every metricsStateInterval, but only when a
+		// counter changed since the last successful save: a quiet process writes
+		// nothing. A failed save warns one line and moves its counter, never
+		// blocking a request — the pump runs on its own goroutine.
+		go metricsStatePump(ctx, metricsStateInterval, func() {
+			metricsStateSaveOnce(metricsCounterMap(service), metricsSince, metricsStore, log.Printf, &service.Metrics.MetricsStateWriteFailures)
+		})
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -373,6 +405,10 @@ type operatorContext struct {
 	// disables it entirely — no evaluation, no header, no metrics, and the
 	// relay routes stay the relay itself.
 	loopGuard *loopGuardState
+	// countersSince is the window the /metrics counters cover (T3): the
+	// snapshot's counters_since when one was loaded at startup, the process
+	// start otherwise. nan_proxy_counters_since_seconds reports it.
+	countersSince time.Time
 }
 
 // adminRoute is one operator endpoint: the path serveMux registers and the
@@ -494,6 +530,20 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		// per request.
 		fmt.Fprintf(w, "nan_proxy_usage_write_failures_total %d\n", service.Metrics.UsageWriteFailures.Load())
 		fmt.Fprintf(w, "nan_proxy_usage_rotation_failures_total %d\n", service.Metrics.UsageRotationFailures.Load())
+		// Metrics-state persistence (T3): the state file's own write failures —
+		// one per save the pump could not complete, each warned with the path and
+		// the cause — and the window the counters cover: whole seconds since the
+		// window start (the snapshot's counters_since when one was loaded, the
+		// process start otherwise). Additive — every existing name keeps its own
+		// line.
+		fmt.Fprintf(w, "nan_proxy_metrics_state_write_failures_total %d\n", service.Metrics.MetricsStateWriteFailures.Load())
+		// A context that recorded no window start reads zero rather than the
+		// seconds since the zero time.
+		seconds := int64(0)
+		if !op.countersSince.IsZero() {
+			seconds = int64(time.Since(op.countersSince).Seconds())
+		}
+		fmt.Fprintf(w, "nan_proxy_counters_since_seconds %d\n", seconds)
 		// The common metric names (unified telemetry, ODD T5/S7): the same
 		// data as the counters above, under the names both proxies share.
 		// Additive — every existing name keeps its own line. The mapping is
@@ -517,6 +567,137 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"observe\"} %d\n", observe)
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"inject\"} %d\n", inject)
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"stop\"} %d\n", stop)
+		}
+	}
+}
+
+// metricsStatePath resolves NAN_PROXY_METRICS_STATE: unset (the default) keeps
+// persistence disabled — "" — and a value that is set but empty or whitespace
+// stops the process naming the variable, like every other stated tunable:
+// persistence needs an explicit file path, and an empty one is a typo, never
+// "off". Surrounding whitespace is not part of the path an operator meant to
+// name, so it is trimmed before the check and before the path is used.
+func metricsStatePath() (string, error) {
+	value, ok := os.LookupEnv(metricsStateEnv)
+	if !ok {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s is set but empty: persistence needs an explicit file path, or unset it to keep per-process counters", metricsStateEnv)
+	}
+	return trimmed, nil
+}
+
+// metricsStateStartup resolves the metrics-state persistence for a built relay
+// (T3): it opens the store when NAN_PROXY_METRICS_STATE names a usable path —
+// an unusable path degrades to per-process counters with one warning, never a
+// crash loop — loads the snapshot tolerantly (a damaged file warns and starts
+// at zero), seeds the relay's counters from it, and reports the window start
+// the counters cover. The returned error is only the set-but-empty env rule;
+// every other failure degrades and never stops the process.
+func metricsStateStartup(service *relay.Server, warn func(format string, args ...any)) (*metricsstate.Store, time.Time, error) {
+	path, err := metricsStatePath()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	started := time.Now()
+	if path == "" {
+		return nil, started, nil
+	}
+	store, err := metricsstate.Open(path)
+	if err != nil {
+		warn("nan-proxy: metrics state %s is not usable: %v; keeping per-process counters", path, err)
+		return nil, started, nil
+	}
+	snapshot := metricsstate.Load(path, warn)
+	if snapshot.CountersSince != nil {
+		started = *snapshot.CountersSince
+	}
+	seedMetricsCounters(service, snapshot.Counters)
+	return store, started, nil
+}
+
+// metricsCounter is one /metrics counter: the name its line carries and the
+// relay's atomic it reads. It is the single source of truth for both directions
+// of the snapshot — seeding at startup and the periodic save — so the two can
+// never drift.
+type metricsCounter struct {
+	name  string
+	value *atomic.Int64
+}
+
+// metricsCounters lists the relay's counters in the order /metrics exposes
+// them, each with the exact name its line carries. The loop-guard family is not
+// here: it is opt-in detector state, not one of the relay's counters, and the
+// snapshot persists the relay's counters only.
+func metricsCounters(service *relay.Server) []metricsCounter {
+	return []metricsCounter{
+		{"nan_proxy_requests_total", &service.Metrics.Requests},
+		{"nan_proxy_rejected_concurrency_total", &service.Metrics.RejectedBusy},
+		{"nan_proxy_queued_total", &service.Metrics.Queued},
+		{"nan_proxy_rejected_rate_total", &service.Metrics.RejectedRate},
+		{"nan_proxy_rejected_budget_total", &service.Metrics.RejectedBudget},
+		{"nan_proxy_upstream_transport_failures_total", &service.Metrics.UpstreamTransportFailures},
+		{"nan_proxy_upstream_error_responses_total", &service.Metrics.UpstreamErrorResponses},
+		{"nan_proxy_upstream_retries_total", &service.Metrics.UpstreamRetries},
+		{"nan_proxy_retry_exhausted_total", &service.Metrics.RetryExhausted},
+		{"nan_proxy_stream_interrupted_total", &service.Metrics.StreamInterrupted},
+		{"nan_proxy_stream_client_left_total", &service.Metrics.StreamClientLeft},
+		{"nan_proxy_response_invalid_utf8_total", &service.Metrics.ResponseInvalidUTF8},
+		{"nan_proxy_usage_write_failures_total", &service.Metrics.UsageWriteFailures},
+		{"nan_proxy_usage_rotation_failures_total", &service.Metrics.UsageRotationFailures},
+		{"nan_proxy_metrics_state_write_failures_total", &service.Metrics.MetricsStateWriteFailures},
+	}
+}
+
+// seedMetricsCounters adds the snapshot's values to the relay's counters, so
+// every nan_proxy_*_total line is cumulative across restarts. A counter the
+// snapshot does not name stays at its built value; the relay starts fresh, so
+// the add is the seed.
+func seedMetricsCounters(service *relay.Server, counters map[string]int64) {
+	for _, counter := range metricsCounters(service) {
+		if value, ok := counters[counter.name]; ok {
+			counter.value.Add(value)
+		}
+	}
+}
+
+// metricsCounterMap builds the name→value map the snapshot persists, read live
+// from the relay's counters.
+func metricsCounterMap(service *relay.Server) map[string]int64 {
+	counters := metricsCounters(service)
+	snapshot := make(map[string]int64, len(counters))
+	for _, counter := range counters {
+		snapshot[counter.name] = counter.value.Load()
+	}
+	return snapshot
+}
+
+// metricsStateSaveOnce performs one metrics-state save attempt (T3): it
+// persists the counters when one changed since the last successful save, and on
+// failure warns exactly one line naming the path and the cause and moves
+// nan_proxy_metrics_state_write_failures_total. It never blocks: the pump calls
+// it on its own goroutine, and a failure only moves a counter.
+func metricsStateSaveOnce(counters map[string]int64, since time.Time, store *metricsstate.Store, warn func(format string, args ...any), failures *atomic.Int64) {
+	if _, err := store.SaveIfChanged(counters, since); err != nil {
+		failures.Add(1)
+		warn("nan-proxy: metrics state %s could not be saved: %v", store.Path(), err)
+	}
+}
+
+// metricsStatePump runs the periodic save on its own goroutine: every interval
+// it calls save, which persists the counters only when one changed. It stops
+// when ctx is done.
+func metricsStatePump(ctx context.Context, interval time.Duration, save func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			save()
 		}
 	}
 }

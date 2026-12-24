@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/Javi3Code/nan-proxy/internal/budget"
 	"github.com/Javi3Code/nan-proxy/internal/gates"
+	"github.com/Javi3Code/nan-proxy/internal/metricsstate"
 	"github.com/Javi3Code/nan-proxy/internal/relay"
 )
 
@@ -80,10 +83,11 @@ func meteringMux(t *testing.T, artifactPath, limitsPath string, upstream *httpte
 	return meteringMuxWith(t, artifactPath, limitsPath, upstream, nil)
 }
 
-// meteringMuxWith is meteringMux with the loop-guard state run() would resolve
-// from the environment handed in: the same registration under test, with the
-// guard the production config loader built (nil = disabled, the default).
-func meteringMuxWith(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server, loopGuard *loopGuardState) *http.ServeMux {
+// meteringService builds the relay run() would serve for the fixture — the
+// same limit-resolution path run() uses — and returns it with the resolved
+// gate, so a test can seed its counters or drive the metrics-state startup
+// before serving. meteringMuxWith wraps it into the mux under test.
+func meteringService(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server) (*relay.Server, gates.Gate) {
 	t.Helper()
 	isolateState(t)
 	doc, err := gates.Load(artifactPath)
@@ -110,6 +114,15 @@ func meteringMuxWith(t *testing.T, artifactPath, limitsPath string, upstream *ht
 	if err != nil {
 		t.Fatalf("build relay: %v", err)
 	}
+	return service, gate
+}
+
+// meteringMuxWith is meteringMux with the loop-guard state run() would resolve
+// from the environment handed in: the same registration under test, with the
+// guard the production config loader built (nil = disabled, the default).
+func meteringMuxWith(t *testing.T, artifactPath, limitsPath string, upstream *httptest.Server, loopGuard *loopGuardState) *http.ServeMux {
+	t.Helper()
+	service, gate := meteringService(t, artifactPath, limitsPath, upstream)
 	// The same budget numbers the guard was opened with: the operator context
 	// reports what run() would report for this fixture.
 	return serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}, loopGuard: loopGuard})
@@ -300,6 +313,264 @@ func metricValue(t *testing.T, body, name string) string {
 	}
 	t.Fatalf("/metrics must expose %q, got:\n%s", name, body)
 	return ""
+}
+
+// TestMetricsCountersSeedAndAccumulateAcrossRestarts is the cumulative rule
+// (T3): a snapshot from a previous run seeds the relay's counters, so a new
+// request continues from the seeded value instead of restarting at zero, and
+// the snapshot's counters_since keeps the window it started.
+func TestMetricsCountersSeedAndAccumulateAcrossRestarts(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	service, gate := meteringService(t, artifact(t, true), "", upstream)
+
+	// A snapshot from a previous run: ten requests, window started an hour ago.
+	since := time.Now().Add(-time.Hour)
+	statePath := filepath.Join(t.TempDir(), "metrics.json")
+	store, err := metricsstate.Open(statePath)
+	if err != nil {
+		t.Fatalf("open the snapshot writer: %v", err)
+	}
+	if _, err := store.SaveIfChanged(map[string]int64{"nan_proxy_requests_total": 10}, since); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+	t.Setenv("NAN_PROXY_METRICS_STATE", statePath)
+
+	opened, windowStart, err := metricsStateStartup(service, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("metrics-state startup must not fail on a valid snapshot: %v", err)
+	}
+	if opened == nil {
+		t.Fatal("a valid state path must enable persistence")
+	}
+	if !windowStart.Equal(since) {
+		t.Fatalf("the window start must be the snapshot's counters_since %v, got %v", since, windowStart)
+	}
+
+	mux := serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}, countersSince: windowStart})
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the request must pass through, got %d", recorder.Code)
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	if got := metricValue(t, body, "nan_proxy_requests_total"); got != "11" {
+		t.Fatalf("the seeded counter must keep accumulating: want 10 seeded + 1 request = 11, got %q", got)
+	}
+	gauge := metricValue(t, body, "nan_proxy_counters_since_seconds")
+	seconds, err := strconv.ParseInt(gauge, 10, 64)
+	if err != nil || seconds < 3600 {
+		t.Fatalf("nan_proxy_counters_since_seconds = %q, want the snapshot's hour-old window in whole seconds", gauge)
+	}
+}
+
+// TestMetricsExposeTheCountersWindowAndStateWriteFailures pins the two new
+// /metrics lines (T3): the state file's own write-failure counter and the
+// window gauge. Both are additive — every existing name keeps its own line —
+// and on a process that never failed a save the counter reads zero.
+func TestMetricsExposeTheCountersWindowAndStateWriteFailures(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	mux := wiringMux(t, upstream)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	if got := metricValue(t, body, "nan_proxy_metrics_state_write_failures_total"); got != "0" {
+		t.Fatalf("nan_proxy_metrics_state_write_failures_total = %q, want 0 on a process that never failed a save", got)
+	}
+	gauge := metricValue(t, body, "nan_proxy_counters_since_seconds")
+	seconds, err := strconv.ParseInt(gauge, 10, 64)
+	if err != nil || seconds < 0 {
+		t.Fatalf("nan_proxy_counters_since_seconds = %q, want a non-negative whole number of seconds", gauge)
+	}
+}
+
+// TestMetricsPersistenceDisabledKeepsTheCountersPerProcess is the off rule
+// (T3): with persistence disabled — NAN_PROXY_METRICS_STATE unset, the default
+// — the counters stay per-process and /metrics is unchanged except the two
+// additive lines. The variable is forced unset so an ambient value never
+// decides this test's outcome.
+func TestMetricsPersistenceDisabledKeepsTheCountersPerProcess(t *testing.T) {
+	if prior, ok := os.LookupEnv("NAN_PROXY_METRICS_STATE"); ok {
+		t.Cleanup(func() { _ = os.Setenv("NAN_PROXY_METRICS_STATE", prior) })
+	}
+	if err := os.Unsetenv("NAN_PROXY_METRICS_STATE"); err != nil {
+		t.Fatalf("unset NAN_PROXY_METRICS_STATE: %v", err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	service, gate := meteringService(t, artifact(t, true), "", upstream)
+	store, windowStart, err := metricsStateStartup(service, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("metrics-state startup must not fail when the env is unset: %v", err)
+	}
+	if store != nil {
+		t.Fatal("an unset NAN_PROXY_METRICS_STATE must keep persistence disabled")
+	}
+
+	mux := serveMux(service, operatorContext{gate: gate, budget: budget.Limits{ImagesPerMonth: 1000, CreditsPerDay: 1000}, countersSince: windowStart})
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm5.3"}`)))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the request must pass through, got %d", recorder.Code)
+	}
+
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	if got := metricValue(t, body, "nan_proxy_requests_total"); got != "1" {
+		t.Fatalf("nan_proxy_requests_total = %q, want the per-process 1 (persistence disabled seeds nothing)", got)
+	}
+	if got := metricValue(t, body, "requests_total"); got != "1" {
+		t.Fatalf("requests_total = %q, want the common name still mapped", got)
+	}
+	if got := metricValue(t, body, "nan_proxy_metrics_state_write_failures_total"); got != "0" {
+		t.Fatalf("nan_proxy_metrics_state_write_failures_total = %q, want 0", got)
+	}
+	metricValue(t, body, "nan_proxy_counters_since_seconds")
+}
+
+// TestMetricsStateSaveFailureWarnsOnceAndMovesTheCounter is the save-failure
+// rule (T3): a save the store cannot complete warns exactly one line naming
+// the path and the cause and moves nan_proxy_metrics_state_write_failures_total
+// — never silently, and never blocking a request (the pump calls it on its own
+// goroutine).
+func TestMetricsStateSaveFailureWarnsOnceAndMovesTheCounter(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "metrics.json")
+	store, err := metricsstate.Open(statePath)
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	// Replace the destination with a non-empty directory after the store
+	// opened: the atomic rename can never land on a directory, so the save must
+	// fail and report the cause.
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatalf("make the destination a directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(statePath, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("block the destination: %v", err)
+	}
+
+	var failures atomic.Int64
+	var lines []string
+	warn := func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	metricsStateSaveOnce(map[string]int64{"nan_proxy_requests_total": 1}, time.Now(), store, warn, &failures)
+
+	if got := failures.Load(); got != 1 {
+		t.Fatalf("one failed save must move the counter exactly once, got %d", got)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("one failed save must warn exactly one line, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], statePath) {
+		t.Fatalf("the warning must name the path %q, got %q", statePath, lines[0])
+	}
+}
+
+// TestMetricsStateSetButEmptyStopsTheProcess is the env rule (T3): a value
+// that is set but empty or whitespace stops the process naming the variable —
+// persistence needs an explicit file path, and a blank one is a typo, never
+// "off".
+func TestMetricsStateSetButEmptyStopsTheProcess(t *testing.T) {
+	for _, value := range []string{"", "   ", "\t\n"} {
+		t.Run(fmt.Sprintf("value=%q", value), func(t *testing.T) {
+			isolateState(t)
+			t.Setenv("NAN_PROXY_USAGE_LOG", "off")
+			t.Setenv("NAN_PROXY_METRICS_STATE", value)
+			var out bytes.Buffer
+			err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil || !strings.Contains(err.Error(), "NAN_PROXY_METRICS_STATE") {
+				t.Fatalf("NAN_PROXY_METRICS_STATE=%q must stop the process naming the variable, got %v", value, err)
+			}
+		})
+	}
+}
+
+// TestMetricsStateStartupDegradesAndTolerates covers the two startup rules the
+// relay's own counters cannot show: a state path that cannot be opened degrades
+// to per-process counters with one warning, and a damaged snapshot starts the
+// counters at zero with one warning — neither ever stops the process.
+func TestMetricsStateStartupDegradesAndTolerates(t *testing.T) {
+	t.Run("an unusable path degrades to per-process counters", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write the blocker: %v", err)
+		}
+		statePath := filepath.Join(blocker, "metrics.json")
+		t.Setenv("NAN_PROXY_METRICS_STATE", statePath)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer upstream.Close()
+		service, _ := meteringService(t, artifact(t, true), "", upstream)
+		var lines []string
+		warn := func(format string, args ...any) {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}
+		store, _, err := metricsStateStartup(service, warn)
+		if err != nil {
+			t.Fatalf("an unusable path must degrade, not fail startup: %v", err)
+		}
+		if store != nil {
+			t.Fatal("an unusable path must keep per-process counters")
+		}
+		if len(lines) != 1 {
+			t.Fatalf("exactly one warning must be reported, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], statePath) || !strings.Contains(lines[0], "not usable") {
+			t.Fatalf("the warning must name the path and say it is not usable, got %q", lines[0])
+		}
+	})
+
+	t.Run("a damaged snapshot starts at zero without blocking", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "metrics.json")
+		// Truncated mid-object: the counters inside can never be parsed, so a
+		// relay that trusted them would seed from a file it cannot read.
+		if err := os.WriteFile(statePath, []byte(`{"schema":"nan-proxy.metrics/v1","counters":{"nan_proxy_requests_total":99}`), 0o600); err != nil {
+			t.Fatalf("write the damaged snapshot: %v", err)
+		}
+		t.Setenv("NAN_PROXY_METRICS_STATE", statePath)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer upstream.Close()
+		service, _ := meteringService(t, artifact(t, true), "", upstream)
+		var lines []string
+		warn := func(format string, args ...any) {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}
+		store, _, err := metricsStateStartup(service, warn)
+		if err != nil {
+			t.Fatalf("a damaged snapshot must not stop startup: %v", err)
+		}
+		if store == nil {
+			t.Fatal("a writable path must still enable persistence even when the snapshot is damaged")
+		}
+		if got := service.Metrics.Requests.Load(); got != 0 {
+			t.Fatalf("a damaged snapshot must not seed the counters, got requests=%d", got)
+		}
+		if len(lines) != 1 {
+			t.Fatalf("exactly one warning must be reported, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], statePath) {
+			t.Fatalf("the warning must name the path %q, got %q", statePath, lines[0])
+		}
+	})
 }
 
 // TestMetricsExposeTheCommonMetricNames pins the unified-telemetry contract

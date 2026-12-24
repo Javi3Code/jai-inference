@@ -518,9 +518,11 @@ NAN_PROXY_USAGE_LOG_MAX_BYTES=16777216 \
 
 ## Metrics
 
-`/metrics` exposes one line per fact; every counter is a total since the process
-started: `nan_proxy_requests_total` (requests that reached a served route,
-refusals included), `nan_proxy_rejected_concurrency_total` (every slot held —
+`/metrics` exposes one line per fact. By default every counter is a total
+since the process started; with `NAN_PROXY_METRICS_STATE` naming a snapshot
+file, a loaded snapshot seeds the counters and every `nan_proxy_*_total` line
+becomes cumulative across restarts (below): `nan_proxy_requests_total`
+(requests that reached a served route, refusals included), `nan_proxy_rejected_concurrency_total` (every slot held —
 instant, queue-full and expired waits alike), `nan_proxy_queued_total` (requests
 that had to wait for a slot at least once, whether the wait ended in admission,
 a timeout refusal or a client departure), `nan_proxy_rejected_rate_total`
@@ -544,10 +546,44 @@ the signal is a clean end and moves no counter) and
 invalid UTF-8 — one per response however many invalid sequences it held; a
 valid body, including a multi-byte character split across reads, never moves
 it), `nan_proxy_usage_write_failures_total` (usage records the log could not
-append — one per failed record, each warned) and
+append — one per failed record, each warned),
 `nan_proxy_usage_rotation_failures_total` (rotations the logger could not
 complete, counted by the delta observed — warned once when it changes, never
-per request).
+per request), `nan_proxy_metrics_state_write_failures_total` (metrics-state
+saves the persistence pump could not complete — one per failed save, each
+warned with the path and the cause; the pump is never blocked by one) and
+`nan_proxy_counters_since_seconds` (whole seconds the counters cover: the
+loaded snapshot's `counters_since` window start when one was loaded, the
+process start otherwise, and zero when no window start was recorded).
+
+**Persisting the counters across restarts.** `NAN_PROXY_METRICS_STATE` names
+the snapshot file that makes the counters survive a restart. The rules:
+
+- **Unset (the default)** keeps the per-process counters exactly as before.
+- **Set but empty or whitespace** stops the process naming the variable —
+  persistence needs an explicit file path, and an empty one is a typo, never
+  "off" (surrounding whitespace is trimmed before the check and before the
+  path is used).
+- **An unusable path** (a directory that cannot be created, a file that cannot
+  be written) degrades to per-process counters with one warning naming the
+  path and the cause — never a crash loop.
+
+When the file loads, its snapshot — the `nan-proxy.metrics/v1` schema tag,
+`saved_at`, `counters_since` and the counter map under the exact `/metrics`
+names — seeds the relay's counters, so every `nan_proxy_*_total` line is
+cumulative across restarts and `counters_since` keeps that instant as the
+window start `nan_proxy_counters_since_seconds` reports. A missing file is a
+clean first start; an unreadable, unparseable or wrong-schema file warns once
+and starts at zero — a damaged metrics file never blocks startup, unlike the
+image budget's state file, which is a startup error because losing a spent
+count would hand a budget back. The file is private (0600), the state
+directory is created when needed, and every write is a temp file in the same
+directory plus sync plus rename, so a reader sees either the previous
+snapshot or the current one, never a half-written record. The persistence
+pump attempts a save every 5 seconds, but only when a counter changed since
+the last successful save — a quiet process writes nothing; a failed save
+warns and leaves the baseline untouched, so the next attempt retries the same
+counters instead of losing them.
 
 The common metric names (unified telemetry, ODD T5) are exposed next to them,
 mapped from the same counters: `requests_total` (= `nan_proxy_requests_total`),
@@ -704,8 +740,9 @@ service: after a machine restart the relay is down until an operator starts it
 again. Limits live in the artifact, not here: changing a number means editing
 the platform manifest, re-rendering, and restarting the relay — or
 `kill -HUP <pid>` for a change in the `--limits` file (or the artifact when no
-override is passed). The counters the budget writes are the only state this
-process keeps between restarts.
+override is passed). The counters the budget writes — and, when
+`NAN_PROXY_METRICS_STATE` names a snapshot (Metrics, above), the persisted
+metrics counters — are the only state this process keeps between restarts.
 
 ## Install into Gentle Shell
 
@@ -768,6 +805,12 @@ Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
 `NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
 prints the plan without writing; `--listen` changes the address; `--no-build`
 reuses `bin/nan-proxy`; `--pi-only` does only the Pi step.
+
+The installed job persists the metrics counters by default too:
+`NAN_PROXY_METRICS_STATE` takes `~/.local/state/nan-proxy/metrics.json` when
+the environment does not set it, so the job's `/metrics` counters survive a
+restart — the relay opens the file 0600 and writes it only when a counter
+changed (setting the variable at install time points the job elsewhere).
 
 The installed job records the usage log by default: `NAN_PROXY_USAGE_LOG`
 takes `~/Library/Logs/nan-proxy-usage.jsonl` when the environment does not set
