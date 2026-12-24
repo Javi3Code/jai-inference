@@ -3806,10 +3806,7 @@ fn serve_runs_a_configured_model_on_its_own_pool() {
     assert_eq!(pool["shed_total"], 1, "the refusal counted on the pool");
     assert_eq!(pool["enforced"], true);
     // The default pool's own section is untouched by the model's pool.
-    assert_eq!(
-        stats_counter(proxy_port, "limiter")["max_concurrent"],
-        4
-    );
+    assert_eq!(stats_counter(proxy_port, "limiter")["max_concurrent"], 4);
 
     // /admin/limits with the model tunes THAT pool only, and the response
     // reports the affected pool's live state.

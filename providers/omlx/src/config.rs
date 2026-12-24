@@ -1266,14 +1266,22 @@ fn apply_model_limits(
         limits.max_requests_per_minute = if value.is_null() {
             None
         } else {
-            Some(model_nonnegative_u64(value, model, "max_requests_per_minute")?)
+            Some(model_nonnegative_u64(
+                value,
+                model,
+                "max_requests_per_minute",
+            )?)
         };
     }
     if let Some(value) = object.get("max_tokens_per_minute") {
         limits.max_tokens_per_minute = if value.is_null() {
             None
         } else {
-            Some(model_nonnegative_u64(value, model, "max_tokens_per_minute")?)
+            Some(model_nonnegative_u64(
+                value,
+                model,
+                "max_tokens_per_minute",
+            )?)
         };
     }
     if let Some(value) = object.get("max_waiters") {
@@ -3568,10 +3576,7 @@ mod tests {
             "the file's key survives the env override"
         );
         // The env does not drop the models the file declared.
-        assert_eq!(
-            limits.limits_for_model("embed-xyz").max_concurrent,
-            4
-        );
+        assert_eq!(limits.limits_for_model("embed-xyz").max_concurrent, 4);
         // The bare env object shape works too.
         let env = json!({"models": {"embed-xyz": {"max_tokens_per_minute": 1000}}});
         let limits = decide_limits(Some(&env), Some(&file)).unwrap();

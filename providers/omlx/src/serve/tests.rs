@@ -1177,7 +1177,8 @@ fn the_in_use_header_reports_the_resolved_pool() {
         },
     );
     let pools = Arc::new(ModelPools::build(&config).expect("the configured models build"));
-    let stats = ProxyStats::new(None, Arc::new(default.clone())).with_model_pools(Arc::clone(&pools));
+    let stats =
+        ProxyStats::new(None, Arc::new(default.clone())).with_model_pools(Arc::clone(&pools));
     // The default pool's global counter is busy — a decoy a model-pool
     // request must never report.
     stats.in_use.fetch_add(3, Ordering::Relaxed);
@@ -3703,7 +3704,10 @@ fn stats_reports_the_configured_model_pools_live() {
     assert_eq!(rrf["max_concurrent"], 1);
     assert_eq!(rrf["in_use"], 0);
     assert_eq!(rrf["enforced"], true);
-    assert!(rrf.get("rpm_limit").is_some(), "the section carries every limiter field");
+    assert!(
+        rrf.get("rpm_limit").is_some(),
+        "the section carries every limiter field"
+    );
     assert_eq!(rrf["tokens"]["max_tokens_per_minute"], 5000);
     assert_eq!(rrf["tokens"]["reserved"], 0);
     let embed = &models["embed-xyz"];
@@ -3778,7 +3782,8 @@ fn admin_limits_with_model_tunes_only_that_pool() {
         3
     );
     assert_eq!(
-        default_limiter.stats().max_concurrent, 2,
+        default_limiter.stats().max_concurrent,
+        2,
         "the default pool is untouched"
     );
     let response: serde_json::Value = serde_json::from_str(&body).expect("a JSON response");
@@ -3831,7 +3836,8 @@ fn admin_limits_with_model_tunes_only_that_pool() {
         "the configured model default"
     );
     assert_eq!(
-        default_limiter.stats().max_concurrent, 2,
+        default_limiter.stats().max_concurrent,
+        2,
         "the default pool is untouched by the model reset"
     );
 }
