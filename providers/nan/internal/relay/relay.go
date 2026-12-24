@@ -137,9 +137,12 @@ type Config struct {
 	// upstream call, every non-streaming body and the caller's own cancellation
 	// are untouched by it.
 	StreamIdleTimeout time.Duration
-	// Warn receives one low-level line per mid-stream failure. Nil (the
-	// default) logs through the standard logger. The line never carries
-	// headers, credentials or bodies.
+	// Warn receives one correlated line per failure the relay makes visible:
+	// a relay-authored upstream failure, a stream interrupted after headers
+	// were sent, and a client departure before the terminal completion signal.
+	// The lines are the structured key=value shape providers/nan/README.md
+	// documents. Nil (the default) logs through the standard logger. A line
+	// never carries headers, credentials or bodies.
 	Warn func(format string, args ...any)
 }
 
@@ -256,11 +259,14 @@ type Metrics struct {
 	RetryExhausted    atomic.Int64
 	StreamInterrupted atomic.Int64
 	// StreamClientLeft counts responses whose stream ended because the
-	// caller left before the body did: a failed write to the caller, or an
+	// caller left before the body did AND before the stream carried its
+	// terminal completion signal: a failed write to the caller, or an
 	// upstream read that failed after the caller's request context was
-	// already cancelled. It never overlaps StreamInterrupted — a departure
-	// is not upstream distress — so a dashboard watching for interrupted
-	// streams stays clean when clients come and go.
+	// already cancelled. A client that closes after the terminal completion
+	// signal is a clean end, not a departure, and moves no counter. It never
+	// overlaps StreamInterrupted — a departure is not upstream distress — so
+	// a dashboard watching for interrupted streams stays clean when clients
+	// come and go.
 	StreamClientLeft atomic.Int64
 }
 
@@ -1225,6 +1231,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	// the abort, and the watchdog cancels it when the stream goes idle. Zero
 	// (the relay's own default) disables it and derives nothing.
 	var cancelStreamIdle context.CancelFunc
+	// idleAborted reports the idle bound fired on this request's stream: an
+	// abort it causes classifies as timeout, not as a wire fault.
+	var idleAborted atomic.Bool
 	if s.streamIdleTimeout > 0 {
 		ctx, cancelStreamIdle = context.WithCancel(ctx)
 		defer cancelStreamIdle()
@@ -1261,6 +1270,27 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		} else {
 			makeBody = func() io.Reader { return bufferedBody(buffered, r.Body) }
 		}
+	}
+
+	// warnUpstreamFailure emits the one warn line for a relay-authored
+	// upstream failure — the transport failure that ended the request and the
+	// retry-exhausted upstream status alike: the status the relay answered
+	// with, the classified cause (timeout/connect/reset/eof/other, or the
+	// exhausted upstream status), the attempt count that ended the request and
+	// the correlation fields the usage record already carries. The model is
+	// the same fallback the record carries: the capture's read model, else the
+	// admission-time peek, and a request that named none stays unnamed.
+	warnUpstreamFailure := func(answeredStatus int, cause string, attempts int) {
+		s.warnFailure("upstream failure",
+			failureField{"request_id", requestID},
+			failureField{"model", failureModelFor(capture, model)},
+			failureField{"caller", caller},
+			failureField{"path", r.URL.Path},
+			failureField{"status", strconv.Itoa(answeredStatus)},
+			failureField{"cause", cause},
+			failureField{"attempts", strconv.Itoa(attempts)},
+			failureField{"duration_ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10)},
+		)
 	}
 
 	var response *http.Response
@@ -1315,6 +1345,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 						upstreamFailed = true
 						s.Metrics.RetryExhausted.Add(1)
 						writeTransportFailureError(recorder, attempt, "the retry could not be re-acquired under the gates")
+						warnUpstreamFailure(http.StatusBadGateway, upstreamFailure, attempt)
 						return
 					}
 					return // the caller left; the slot is already released by defer
@@ -1333,6 +1364,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 				s.Metrics.RetryExhausted.Add(1)
 			}
 			writeTransportFailureError(recorder, attempt, "")
+			warnUpstreamFailure(http.StatusBadGateway, upstreamFailure, attempt)
 			return
 		}
 
@@ -1367,6 +1399,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 					upstreamFailed = true
 					s.Metrics.RetryExhausted.Add(1)
 					writeUpstreamFailureError(recorder, response.StatusCode, attempt, "the retry could not be re-acquired under the gates")
+					warnUpstreamFailure(relayAnsweredStatus(response.StatusCode), strconv.Itoa(response.StatusCode), attempt)
 					return
 				}
 				return // the caller left during the wait or the re-acquire
@@ -1390,6 +1423,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			upstreamFailed = true
 			s.Metrics.RetryExhausted.Add(1)
 			writeUpstreamFailureError(recorder, response.StatusCode, attempt, reason)
+			warnUpstreamFailure(relayAnsweredStatus(response.StatusCode), strconv.Itoa(response.StatusCode), attempt)
 			return
 		}
 		break
@@ -1431,24 +1465,55 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	if isNegotiatedSSE(r.URL.Path, response) {
 		watch = &sseTerminalWatch{source: responseBody}
 		if s.streamIdleTimeout > 0 {
-			watch.armIdleWatchdog(ctx, cancelStreamIdle, s.streamIdleTimeout)
+			watch.armIdleWatchdog(ctx, func() {
+				idleAborted.Store(true)
+				cancelStreamIdle()
+			}, s.streamIdleTimeout)
 		}
 		responseBody = watch
 	}
 
-	clientLeft, interrupted := stream(recorder, responseBody, r.Context(), watch)
+	clientLeft, interrupted, streamCause := stream(recorder, responseBody, r.Context(), watch)
 	if interrupted {
 		// The caller already has the truncated stream; the failure is made
 		// visible here instead of being invented as an SSE error frame.
 		streamInterrupted = true
 		upstreamFailed = true
 		s.Metrics.StreamInterrupted.Add(1)
-		s.warn("nan-proxy: upstream stream interrupted after headers were sent (path %s, status %d)", r.URL.Path, recorder.Status)
+		cause := streamCause
+		if idleAborted.Load() {
+			// The idle bound fired: the abort is the bound's own, not a wire
+			// fault, and it classifies as timeout.
+			cause = "timeout"
+		}
+		s.warnFailure("upstream stream interrupted after headers were sent",
+			failureField{"request_id", requestID},
+			failureField{"model", failureModelFor(capture, model)},
+			failureField{"caller", caller},
+			failureField{"path", r.URL.Path},
+			failureField{"status", strconv.Itoa(recorder.Status)},
+			failureField{"cause", cause},
+			failureField{"duration_ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10)},
+		)
 	}
 	if clientLeft {
 		// A departure is its own fact: the caller stopped wanting the answer.
-		// It is never upstream distress, so it moves its own counter only.
-		s.Metrics.StreamClientLeft.Add(1)
+		// It is never upstream distress, so it moves its own counter only —
+		// and only when the stream had not yet carried its terminal
+		// completion signal: a client that closes after the terminal signal
+		// is a clean end, not a departure, and moves no counter and logs
+		// nothing.
+		if watch == nil || !watch.terminal() {
+			s.Metrics.StreamClientLeft.Add(1)
+			s.warnFailure("client departure before the terminal completion signal",
+				failureField{"request_id", requestID},
+				failureField{"model", failureModelFor(capture, model)},
+				failureField{"caller", caller},
+				failureField{"path", r.URL.Path},
+				failureField{"status", strconv.Itoa(recorder.Status)},
+				failureField{"duration_ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10)},
+			)
+		}
 		// Drain a small bounded amount so the connection can return to the
 		// keep-alive pool instead of being discarded mid-answer.
 		drainBounded(response.Body, maxDrainBytes)
@@ -1464,19 +1529,21 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 // reason other than a clean end of stream, with a live request context, after
 // the headers were already sent, or a negotiated SSE stream (watch set) that
 // reached a clean EOF without ever carrying its terminal completion signal.
+// The cause names the interruption for the warn line: eof for the missing
+// terminal signal, else the classified wire error of the failed read.
 //
 // The context consulted on the read-failure path is the caller's own request
 // context, never the relay's derived timeout context: a request timeout is
 // the relay's own deadline, and a read failure under it is still an upstream
 // that did not finish, not a departure.
-func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *sseTerminalWatch) (clientLeft, interrupted bool) {
+func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *sseTerminalWatch) (clientLeft, interrupted bool, cause string) {
 	flusher, _ := w.(http.Flusher)
 	buffer := make([]byte, 8*1024)
 	for {
 		read, readErr := body.Read(buffer)
 		if read > 0 {
 			if _, writeErr := w.Write(buffer[:read]); writeErr != nil {
-				return true, false
+				return true, false, ""
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -1489,18 +1556,75 @@ func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *s
 				// clean end: the same observable effects as a read failure. Every
 				// other body ends clean, exactly as before.
 				if watch != nil && !watch.terminal() {
-					return false, true
+					return false, true, "eof"
 				}
-				return false, false
+				return false, false, ""
 			}
 			if ctx.Err() != nil {
 				// The caller left: the read failure is the cancellation
 				// becoming visible on the wire, not an upstream fault.
-				return true, false
+				return true, false, ""
 			}
-			return false, true
+			return false, true, classifyTransportFailure(readErr)
 		}
 	}
+}
+
+// failureField is one correlation field of a failure warn line, rendered as
+// key=value: a field whose value is empty does not apply to this failure and
+// is omitted rather than rendered as a phantom.
+type failureField struct {
+	key   string
+	value string
+}
+
+// warnFailure emits one relay failure line in the structured key=value shape
+// providers/nan/README.md documents: the event names the failure, and every
+// field after it is a correlation field that applies to this failure
+// (request_id, model, caller, path, status, cause, attempts, duration_ms).
+// The line never carries bodies, headers or credentials: caller is the
+// fingerprint/ip form the usage record already carries, and the rest are the
+// relay's own facts about the request.
+func (s *Server) warnFailure(event string, fields ...failureField) {
+	var line strings.Builder
+	line.WriteString("nan-proxy: ")
+	line.WriteString(event)
+	for _, field := range fields {
+		if field.value == "" {
+			continue
+		}
+		line.WriteString(" ")
+		line.WriteString(field.key)
+		line.WriteString("=")
+		line.WriteString(field.value)
+	}
+	s.warn("%s", line.String())
+}
+
+// failureModelFor names the model a failure warn line carries: what the
+// outbound capture read from the request body when it read one, else the
+// admission-time peek that chose the model's slot — the same fallback the
+// usage record carries. A request that named none stays unnamed and the line
+// omits the field.
+func failureModelFor(capture *telemetry.Capture, model string) string {
+	if capture != nil {
+		if captured := capture.Model(); captured != "" {
+			return captured
+		}
+	}
+	return model
+}
+
+// relayAnsweredStatus is the status the relay's own classified error answers
+// with for an exhausted retryable upstream status: a 429 cause keeps the
+// rate-limit shape, any other retryable cause is a 502 — the choice
+// writeUpstreamFailureError already makes, named here so the warn line and
+// the error answer can never drift.
+func relayAnsweredStatus(upstreamStatus int) int {
+	if upstreamStatus == http.StatusTooManyRequests {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
 }
 
 // Sweep evicts idle caller buckets, bounding the relay's own memory.

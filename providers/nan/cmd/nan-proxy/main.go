@@ -468,7 +468,9 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		fmt.Fprintf(w, "nan_proxy_retry_exhausted_total %d\n", service.Metrics.RetryExhausted.Load())
 		fmt.Fprintf(w, "nan_proxy_stream_interrupted_total %d\n", service.Metrics.StreamInterrupted.Load())
 		// A client departure is not upstream distress: it moves its own
-		// counter and never nan_proxy_stream_interrupted_total.
+		// counter and never nan_proxy_stream_interrupted_total. Only a
+		// departure before the terminal completion signal counts — a client
+		// that closes after the signal is a clean end and moves nothing.
 		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
 		// The common metric names (unified telemetry, ODD T5/S7): the same
 		// data as the counters above, under the names both proxies share.

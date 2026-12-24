@@ -383,6 +383,44 @@ addition to it, and absent — never zero — when the answer did not report it.
 it; nan's upstream may not emit it, so its absence is the normal case.
 Nothing is cached by this proxy.
 
+## Failure log lines
+
+The relay warns on the failures it makes visible — never on a clean end — one
+structured `key=value` line per failure, correlated with the request:
+
+```
+nan-proxy: upstream failure request_id=<id> model=<model> caller=<caller> path=<path> status=<status> cause=<cause> attempts=<n> duration_ms=<ms>
+nan-proxy: upstream stream interrupted after headers were sent request_id=<id> model=<model> caller=<caller> path=<path> status=<status> cause=<cause> duration_ms=<ms>
+nan-proxy: client departure before the terminal completion signal request_id=<id> model=<model> caller=<caller> path=<path> status=<status> duration_ms=<ms>
+```
+
+- `upstream failure` — a relay-authored upstream failure: a transport failure
+  (including the relay's own response-header deadline, which stays
+  single-attempt) or a retry-exhausted upstream status. Emitted once per
+  request. `cause` is the classified transport cause (`timeout`, `connect`,
+  `reset`, `eof`, `other`) or, on a retry-exhausted status, the exhausted
+  upstream status; `attempts` is the attempt count that ended the request and
+  `status` the status the relay answered with (`502`, or `429` on a 429 cause).
+- `upstream stream interrupted after headers were sent` — the stream died after
+  the status headers were committed. `cause` is `eof` for a clean end without
+  the terminal completion signal, `timeout` for the idle bound, else the
+  classified wire error of the failed read. No attempt count: a stream is never
+  retried.
+- `client departure before the terminal completion signal` — the caller left
+  while the stream had not yet carried its terminal completion signal: the one
+  departure `nan_proxy_stream_client_left_total` counts and the one that logs.
+  A client that closes after the terminal signal is a clean end — no counter,
+  no line.
+
+Every line carries the correlation fields that apply: `request_id` (the value
+the response's `X-Request-Id` carries), `model` (omitted when the request named
+none), `caller`, `path`, `status` (the status the wire already carried),
+`cause`, `attempts` and `duration_ms` where they exist — a field that does not
+apply is absent, never a phantom. `caller` is the metering identity the usage
+record already carries: `cred:<fingerprint>` for a request with an
+`Authorization` header, `ip:<address>` without one. A line never carries a
+request or response body, a header or a credential.
+
 ## Sweep and capture limits
 
 The relay bounds its own memory in two ways, both configurable through the
@@ -435,7 +473,9 @@ single-attempt),
 `nan_proxy_stream_interrupted_total` (stream died after the status headers were
 sent with a live request context, ended without its terminal completion signal,
 or was aborted by the idle bound) and `nan_proxy_stream_client_left_total`
-(stream ended because the caller left before the body did).
+(stream ended because the caller left before the body did **and before the
+stream carried its terminal completion signal** — a client that closes after
+the signal is a clean end and moves no counter).
 
 The common metric names (unified telemetry, ODD T5) are exposed next to them,
 mapped from the same counters: `requests_total` (= `nan_proxy_requests_total`),

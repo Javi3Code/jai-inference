@@ -1086,13 +1086,15 @@ func TestUpstreamAbortMidStreamIsCountedOnceThroughARealSocket(t *testing.T) {
 // body read then fails for a reason other than EOF — but the failure is the
 // cancellation becoming visible, not an upstream fault. Only a read failure
 // with a live request context counts as nan_proxy_stream_interrupted_total;
-// a departure at either boundary is a client left. This test is a pin, not
-// an endorsement: it fails if the read-failure classifier regresses and a
-// departing client is counted as an interruption again.
+// a departure at either boundary is a client left. The departure happened
+// before any terminal completion signal, so it moves
+// nan_proxy_stream_client_left_total and logs its own departure line — never
+// an interruption line. This test is a pin, not an endorsement: it fails if
+// the read-failure classifier regresses and a departing client is counted as
+// an interruption again.
 func TestClientDisconnectWhileUpstreamIdleIsClassifiedAsAClientLeftNotAnInterruption(t *testing.T) {
 	logger, path := logIn(t)
-	var warnLines []string
-	var warnMu sync.Mutex
+	warns := &warnCollector{}
 
 	released := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1114,11 +1116,7 @@ func TestClientDisconnectWhileUpstreamIdleIsClassifiedAsAClientLeftNotAnInterrup
 
 	server := serverWith(t, upstream, enforcing(gates.Limits{}), func(cfg *Config) {
 		cfg.Usage = logger
-		cfg.Warn = func(format string, args ...any) {
-			warnMu.Lock()
-			defer warnMu.Unlock()
-			warnLines = append(warnLines, format)
-		}
+		cfg.Warn = warns.warn
 	})
 
 	// A real listener, because a disconnect only exists on a real connection.
@@ -1166,11 +1164,12 @@ func TestClientDisconnectWhileUpstreamIdleIsClassifiedAsAClientLeftNotAnInterrup
 	if got := server.Metrics.UpstreamErrorResponses.Load(); got != 0 {
 		t.Fatalf("error responses = %d, want 0: the answered status was 200", got)
 	}
-	warnMu.Lock()
-	lines := len(warnLines)
-	warnMu.Unlock()
-	if lines != 0 {
-		t.Fatalf("a client departure is not an upstream fault and must not be logged as an interruption, got %d lines", lines)
+	lines := warns.collected()
+	if len(lines) != 1 {
+		t.Fatalf("a departure before the terminal completion signal must log exactly one line, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "client departure") || strings.Contains(lines[0], "interrupted") {
+		t.Fatalf("the logged line must be the departure, never an interruption: %q", lines[0])
 	}
 	records := readLog(t, path)
 	if len(records) != 1 || records[0].StreamInterrupted || records[0].UpstreamError {

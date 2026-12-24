@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -408,7 +409,8 @@ func TestRetryReAcquireWaitExpiryRecordsTheWholeQueueWait(t *testing.T) {
 }
 
 // warnCollector gathers the relay's warn lines so a test can pin that the
-// truncation warning fired exactly once.
+// truncation warning fired exactly once. The formatted line is stored, not the
+// bare format string, so a test can pin the line's content and keys.
 type warnCollector struct {
 	mu    sync.Mutex
 	lines []string
@@ -417,11 +419,18 @@ type warnCollector struct {
 func (c *warnCollector) warn(format string, args ...any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lines = append(c.lines, format)
+	c.lines = append(c.lines, fmt.Sprintf(format, args...))
 }
 
 func (c *warnCollector) count() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.lines)
+}
+
+// collected returns a copy of the gathered lines.
+func (c *warnCollector) collected() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.lines...)
 }
