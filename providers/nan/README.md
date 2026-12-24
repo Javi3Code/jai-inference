@@ -407,6 +407,12 @@ nan-proxy: usage log write failed request_id=<id> model=<model> caller=<caller> 
 nan-proxy: usage log rotation failed rotation_failures_total=<n>
 ```
 
+Field values always travel escaped: a byte outside the token set (letters,
+digits and `-_.:/`) is percent-encoded as `%XX`, so a client-controlled value
+(the model the request named, the request path) can never emit a raw
+whitespace or control byte — one failure stays exactly one structured line,
+and a benign value travels byte-identical.
+
 - `upstream failure` — a relay-authored upstream failure: a transport failure
   (including the relay's own response-header deadline, which stays
   single-attempt) or a retry-exhausted upstream status. Emitted once per

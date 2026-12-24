@@ -1827,7 +1827,11 @@ type failureField struct {
 // (request_id, model, caller, path, status, cause, attempts, duration_ms).
 // The line never carries bodies, headers or credentials: caller is the
 // fingerprint/ip form the usage record already carries, and the rest are the
-// relay's own facts about the request.
+// relay's own facts about the request. Every field value travels escaped:
+// a byte outside the failure token set is percent-encoded, so a
+// client-controlled value — the model read from the request body, the request
+// path — can never emit a raw whitespace or control byte, split the line or
+// forge a token. One failure stays exactly one line.
 func (s *Server) warnFailure(event string, fields ...failureField) {
 	var line strings.Builder
 	line.WriteString("nan-proxy: ")
@@ -1839,9 +1843,40 @@ func (s *Server) warnFailure(event string, fields ...failureField) {
 		line.WriteString(" ")
 		line.WriteString(field.key)
 		line.WriteString("=")
-		line.WriteString(field.value)
+		writeFailureToken(&line, field.value)
 	}
 	s.warn("%s", line.String())
+}
+
+// failureTokenSafeByte reports whether b travels a failure-line value
+// byte-identical: the token set the documented line shapes use — letters,
+// digits and -_.:/, which covers a model name, a served path and the
+// fingerprint/ip caller form. Every other byte — whitespace, C0/C1 control
+// characters, DEL, '=', a quote — is percent-encoded, so no client-controlled
+// value can split the line, forge a token or color a terminal.
+func failureTokenSafeByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9',
+		b == '-', b == '_', b == '.', b == ':', b == '/':
+		return true
+	}
+	return false
+}
+
+// writeFailureToken appends value to the failure line, percent-encoding every
+// byte outside the failure token set as %XX.
+func writeFailureToken(line *strings.Builder, value string) {
+	const hexDigits = "0123456789ABCDEF"
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if failureTokenSafeByte(b) {
+			line.WriteByte(b)
+			continue
+		}
+		line.WriteByte('%')
+		line.WriteByte(hexDigits[b>>4])
+		line.WriteByte(hexDigits[b&0x0F])
+	}
 }
 
 // failureModelFor names the model a failure warn line carries: what the

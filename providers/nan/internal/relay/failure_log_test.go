@@ -684,3 +684,121 @@ func TestClientCloseAfterTheTerminalSignalIsNotADeparture(t *testing.T) {
 		t.Fatalf("the record keeps the answered 200, got %d", got)
 	}
 }
+
+// failureInjectionModel is the client-controlled model a forged request names:
+// a raw space, a newline that tries to forge a second model field, a carriage
+// return, a tab, an ESC and a C1 control byte. The relay is byte-transparent,
+// so the body carries these bytes raw and the model the relay reads from it
+// carries them raw too — the failure line must render them without letting any
+// byte split the line, forge a token or color a terminal.
+const failureInjectionModel = "evil model\nmodel=spoofed\r\t\x1b\x85"
+
+// failureInjectionModelEscaped is the only form the injected bytes may travel:
+// every byte outside the failure token set, percent-encoded.
+const failureInjectionModelEscaped = "evil%20model%0Amodel%3Dspoofed%0D%09%1B%85"
+
+// requireSingleTokenLine asserts the line is exactly one line — every byte a
+// printable ASCII character, so no newline, carriage return, tab, ESC, DEL or
+// C1 byte ever splits or colors it — and parses it into its event and fields
+// with no repeated field.
+func requireSingleTokenLine(t *testing.T, line string) map[string]string {
+	t.Helper()
+	for i := 0; i < len(line); i++ {
+		if b := line[i]; b < 0x20 || b > 0x7E {
+			t.Fatalf("the warn line carries the raw control byte %#02x at offset %d: %q", b, i, line)
+		}
+	}
+	_, fields := warnLineFields(t, line)
+	return fields
+}
+
+// TestFailureWarnLineEscapesAClientControlledModel: a forged request names a
+// model whose raw bytes try to split the failure line and forge a second model
+// field. The failure stays exactly one line: the injected bytes travel only in
+// percent-encoded form, no token is forged, the benign fields keep their shape,
+// and no body or credential byte appears.
+func TestFailureWarnLineEscapesAClientControlledModel(t *testing.T) {
+	logger, _ := logIn(t)
+	warns := &warnCollector{}
+	server := serverWith(t, nil, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Transport = deadDialTransport{}
+		cfg.Usage = logger
+		cfg.Warn = warns.warn
+	})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"`+failureInjectionModel+`","messages":[{"role":"user","content":"`+failureLogBodyMarker+`"}]}`))
+	request.Header.Set("Authorization", failureLogCredential)
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("a dead upstream must be answered with the relay's own 502, got %d", recorder.Code)
+	}
+	lines := warns.collected()
+	if len(lines) != 1 {
+		t.Fatalf("one failure must log exactly one line, got %d: %q", len(lines), lines)
+	}
+	line := lines[0]
+	requireNoPlantedSecrets(t, line)
+	fields := requireSingleTokenLine(t, line)
+	if fields["model"] != failureInjectionModelEscaped {
+		t.Fatalf("model = %q, want the injected bytes in percent-encoded form only", fields["model"])
+	}
+	if strings.Contains(line, "model=spoofed") {
+		t.Fatalf("the injected newline forged a model token: %q", line)
+	}
+	if fields["path"] != "/v1/chat/completions" || fields["cause"] != "connect" || fields["status"] != "502" {
+		t.Fatalf("the benign fields must keep their shape, got %v", fields)
+	}
+}
+
+// TestFailureWarnLineKeepsBenignValuesAndEscapesUnsafeOnes: the serializer
+// contract itself — a benign value travels byte-identical to the shape
+// providers/nan/README.md documents, while every unsafe byte of any field,
+// including the request path, travels only percent-encoded, so one failure
+// stays exactly one structured key=value line.
+func TestFailureWarnLineKeepsBenignValuesAndEscapesUnsafeOnes(t *testing.T) {
+	warns := &warnCollector{}
+	server := serverWith(t, nil, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Transport = deadDialTransport{}
+		cfg.Warn = warns.warn
+	})
+
+	server.warnFailure("upstream failure",
+		failureField{"request_id", "a1b2c3d4"},
+		failureField{"model", "deepseek-v4-flash"},
+		failureField{"caller", "cred:0123abcd4567ef89/ip:192.168.1.10:5555"},
+		failureField{"path", "/v1/chat/completions"},
+		failureField{"status", "502"},
+		failureField{"cause", "connect"},
+		failureField{"attempts", "1"},
+		failureField{"duration_ms", "12"},
+	)
+	server.warnFailure("upstream failure",
+		failureField{"request_id", "a1b2c3d4"},
+		failureField{"model", failureInjectionModel},
+		failureField{"caller", "cred:0123abcd4567ef89/ip:192.168.1.10:5555"},
+		failureField{"path", "/v1/chat/ evil\nmodel=spoofed\x1b\x9b"},
+		failureField{"status", "502"},
+		failureField{"cause", "connect"},
+	)
+	lines := warns.collected()
+	if len(lines) != 2 {
+		t.Fatalf("want the two lines the serializer emitted, got %d: %q", len(lines), lines)
+	}
+	wantBenign := "nan-proxy: upstream failure request_id=a1b2c3d4 model=deepseek-v4-flash caller=cred:0123abcd4567ef89/ip:192.168.1.10:5555 path=/v1/chat/completions status=502 cause=connect attempts=1 duration_ms=12"
+	if lines[0] != wantBenign {
+		t.Fatalf("a benign value must travel byte-identical to the documented shape:\n got %q\nwant %q", lines[0], wantBenign)
+	}
+	fields := requireSingleTokenLine(t, lines[1])
+	if fields["model"] != failureInjectionModelEscaped {
+		t.Fatalf("model = %q, want the injected bytes in percent-encoded form only", fields["model"])
+	}
+	if wantPath := "/v1/chat/%20evil%0Amodel%3Dspoofed%1B%9B"; fields["path"] != wantPath {
+		t.Fatalf("path = %q, want the injected path bytes encoded only", fields["path"])
+	}
+	if strings.Contains(lines[1], "model=spoofed") {
+		t.Fatalf("the injected newline forged a model token: %q", lines[1])
+	}
+}
