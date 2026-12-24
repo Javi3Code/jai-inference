@@ -14,9 +14,10 @@ protection, observability and resource management. It never selects or
 substitutes models — that stays the caller's and the provider's job
 (ADR 0003). The provider-kind taxonomy
 (ADR 0002) is how new runtimes and
-modalities join without modifying the core. Today two proxies share one
-dependency-free Rust rate-limiter core: `omlx` fronts the local OMLX server,
-`nan` fronts the nan cluster.
+modalities join without modifying the core. Today `omlx` fronts the local
+OMLX server and meters through the dependency-free Rust rate-limiter core,
+while `nan` fronts the nan cluster and enforces the same admission discipline
+with its own Go implementation (contractual, not code-level).
 
 | Path | What it is |
 | --- | --- |
