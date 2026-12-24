@@ -308,9 +308,9 @@ func TestPerMinuteLimitAnswers429WithHonestRetryAfter(t *testing.T) {
 	if wait == "" {
 		t.Fatal("a rate refusal must say when to come back")
 	}
-	if wait != "60" && wait != "59" && wait != "1" {
-		// The bucket refills continuously, so any sane sub-minute value is fine;
-		// a value larger than the window would be a lie.
+	if wait != "60" && wait != "59" {
+		// The window frees a slot when the oldest admission leaves it, so the
+		// honest wait is the remaining window time — never more than a minute.
 		t.Fatalf("Retry-After must stay inside the window, got %q", wait)
 	}
 }

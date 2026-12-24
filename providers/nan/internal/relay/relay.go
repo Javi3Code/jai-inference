@@ -240,7 +240,7 @@ const (
 
 const (
 	// DefaultQueueWaitMs is how long a request may wait in the bounded admission
-	// queue — for a concurrency slot or a rate token — when the limits state no
+	// queue — for a concurrency slot or a rate admission — when the limits state no
 	// queueWaitMs: the slot-queue feature's stated default, a behaviour choice
 	// rather than a measured limit. A stated 0 keeps instant refusal.
 	DefaultQueueWaitMs = 30000
@@ -274,7 +274,7 @@ type Metrics struct {
 	RejectedRate   atomic.Int64
 	RejectedBudget atomic.Int64
 	// Queued counts requests that had to wait in the bounded admission queue at
-	// least once — for a concurrency slot or a rate token — whether they were
+	// least once — for a concurrency slot or a rate admission — whether they were
 	// later admitted, timed out or left. It never overlaps RejectedBusy or
 	// RejectedRate: a wait that ends in admission is not a refusal, and a
 	// refusal that never waited moves only the matching rejection counter.
@@ -593,8 +593,8 @@ func (s *Server) Limits() gates.Limits {
 // the global queue alone; a reload that states a cap starts enforcing
 // immediately, counting requests already in flight for each model against its
 // bucket (the bucket count is tracked even while no cap is in force). A changed
-// requestsPerMinute installs a fresh limiter (so each caller starts with a full
-// bucket under the new budget); an unchanged rate keeps the existing limiter and
+// requestsPerMinute installs a fresh limiter (so each caller's rolling window
+// starts fresh under the new budget); an unchanged rate keeps the existing limiter and
 // its buckets. A new slot TTL applies to requests admitted after the reload;
 // tokens already held keep the TTL they were admitted with.
 func (s *Server) ApplyLimits(limits gates.Limits) error {
@@ -664,8 +664,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := s.admitSlot(model, caller, limiter, r.Context())
-	// Only an admitted request spent a rate token; refunding on a refusal that
-	// never consumed one would hand the caller a free token.
+	// Only an admitted request spent a rate admission; refunding on a refusal that
+	// never consumed one would hand the caller a free admission.
 	refundRate := func() {
 		if result.rateConsumed {
 			limiter.Refund(caller)
@@ -674,15 +674,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case result.cancelled:
 		// The caller left while queued: it holds no slot, is never forwarded,
-		// and leaks no count. A rate token spent on admission is returned — a
-		// departure spends nothing upstream, exactly like a refusal.
+		// and leaks no count. The rate admission spent on admission is returned —
+		// a departure spends nothing upstream, exactly like a refusal.
 		refundRate()
 		return
 	case result.refusal:
 		if result.rateRefusal {
 			s.Metrics.RejectedRate.Add(1)
-			// A rate refusal keeps its honest remaining refill wait, whether it
-			// refused at once, on a full queue or when its wait expired.
+			// A rate refusal keeps its honest remaining wait for a window slot,
+			// whether it refused at once, on a full queue or when its wait expired.
 			if header := retryAfterHeader(limiter.RetryAfter(caller)); header != "" {
 				w.Header().Set("Retry-After", header)
 			}
@@ -931,19 +931,19 @@ func (s *Server) countAdmissionLocked(model string) func() {
 }
 
 // admissionBlock is the reason one request cannot be admitted right now:
-// either the concurrency bound is full, or its caller's rate bucket has no
-// token yet. Both are checked together so a request spends neither token until
+// either the concurrency bound is full, or its caller's rolling 60 s window is
+// full. Both are checked together so a request spends neither admission until
 // both bounds are satisfiable.
 type admissionBlock struct {
 	bound       *slotBound    // non-nil when a concurrency bound is full
-	rateBlocked bool          // true when the caller's rate bucket is empty
-	rateWait    time.Duration // honest wait for a rate token (0 when not rate-blocked)
+	rateBlocked bool          // true when the caller's rolling window is full
+	rateWait    time.Duration // honest wait for a window slot (0 when not rate-blocked)
 }
 
 // admissionBlockLocked checks both bounds without consuming anything. It runs
 // under slotsMu; the concurrency bounds are checked first so a request whose
 // model or the global queue is full is reported as a concurrency wait even if
-// its rate bucket is also empty.
+// its rate window is also full.
 func (s *Server) admissionBlockLocked(model, caller string, limiter *ratelimit.Limiter) admissionBlock {
 	if bound := s.fullBoundLocked(model); bound != nil {
 		return admissionBlock{bound: bound}
@@ -957,16 +957,16 @@ func (s *Server) admissionBlockLocked(model, caller string, limiter *ratelimit.L
 }
 
 // admitted is one successful admission: the idempotent release and whether a
-// rate token was spent (and is therefore refundable on a later refusal).
+// rate admission was spent (and is therefore refundable on a later refusal).
 type admitted struct {
 	release      func()
 	rateConsumed bool
 }
 
 // tryAdmitLocked is the non-blocking admission attempt: both bounds must be
-// satisfiable before either token is consumed, so a concurrency refusal never
-// spends a rate token and a rate refusal never spends a slot. It runs under
-// slotsMu so the rate token and the concurrency count are taken atomically.
+// satisfiable before either admission is consumed, so a concurrency refusal never
+// spends a rate admission and a rate refusal never spends a slot. It runs under
+// slotsMu so the rate admission and the concurrency count are taken atomically.
 func (s *Server) tryAdmitLocked(model, caller string, limiter *ratelimit.Limiter) (admitted, admissionBlock) {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
@@ -990,13 +990,13 @@ type slotResult struct {
 	// and wakes the queue, so the deferred release and any TTL expiry return the
 	// same tokens exactly once.
 	release func()
-	// rateConsumed reports whether a rate token was spent on admission and must
+	// rateConsumed reports whether a rate admission was spent on admission and must
 	// be refunded if the request is later cancelled or refused.
 	rateConsumed bool
 	// refusal reports a bound refusal: instant, queue-full or expired wait.
 	refusal bool
-	// rateRefusal distinguishes a rate-bucket refusal (429 rate_limit_exceeded
-	// with an honest refill wait) from a concurrency refusal.
+	// rateRefusal distinguishes a rate-window refusal (429 rate_limit_exceeded
+	// with an honest wait for a window slot) from a concurrency refusal.
 	rateRefusal bool
 	// bound is the concurrency bound that refused, set on concurrency refusals.
 	bound *slotBound
@@ -1015,13 +1015,13 @@ type slotResult struct {
 }
 
 // admitSlot is the bounded admission path ServeHTTP uses: the non-blocking
-// attempt first, and when either a concurrency bound or the caller's rate
-// bucket is full, a wait bounded by queueWaitMs and capped by maxQueued instead
+// attempt first, and when either a concurrency bound or the caller's rolling
+// window is full, a wait bounded by queueWaitMs and capped by maxQueued instead
 // of a refusal at once. A request waits only for the bounds it needs — its
-// model's cap when the model is listed, the global cap, and its caller's rate
-// token — and nothing is consumed while it waits. Among satisfiable waiters
+// model's cap when the model is listed, the global cap, and its caller's window
+// slot — and nothing is consumed while it waits. Among satisfiable waiters
 // admission is in arrival order, and a waiter blocked only by its own model's
-// cap or its own caller's bucket never blocks another waiter whose bounds are
+// cap or its own caller's window never blocks another waiter whose bounds are
 // satisfiable.
 //
 // A request arriving when maxQueued requests are already waiting is refused at
@@ -1039,7 +1039,7 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 	if queueWaitMs <= 0 || maxQueued <= 0 || len(s.waiters) >= maxQueued {
 		// No queueing (the stated zeros), or the queue is full: refuse at once.
 		// The block is the current one, so a rate refusal still carries its
-		// honest remaining refill wait.
+		// honest remaining wait for a window slot.
 		s.slotsMu.Unlock()
 		return slotResult{
 			refusal:      true,
@@ -1057,7 +1057,7 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		skipRate: limiter == nil,
 		ready:    make(chan struct{}),
 	}
-	// A rate wait is woken when the bucket refills, not only on a slot release.
+	// A rate wait is woken when the window frees a slot, not only on a slot release.
 	s.scheduleRateWakeLocked(waiter, block.rateWait)
 	s.waiterSeq++
 	s.waiters = append(s.waiters, waiter)
@@ -1130,7 +1130,7 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 }
 
 // wakeWaiters admits every waiter whose bounds are now satisfiable, from the
-// rate-refill timer that needs no slotsMu held by the caller.
+// rate-window timer that needs no slotsMu held by the caller.
 func (s *Server) wakeWaiters() {
 	s.slotsMu.Lock()
 	defer s.slotsMu.Unlock()
@@ -1138,7 +1138,7 @@ func (s *Server) wakeWaiters() {
 }
 
 // scheduleRateWakeLocked sets the timer that wakes a rate-blocked waiter when
-// its bucket can refill a token. It runs under slotsMu.
+// its caller's window can free a slot. It runs under slotsMu.
 func (s *Server) scheduleRateWakeLocked(waiter *slotWaiter, wait time.Duration) {
 	if wait <= 0 {
 		return
@@ -1149,7 +1149,7 @@ func (s *Server) scheduleRateWakeLocked(waiter *slotWaiter, wait time.Duration) 
 	waiter.rateTimer = time.AfterFunc(wait, s.wakeWaiters)
 }
 
-// stopRateTimerLocked stops a waiter's refill wake once it leaves the queue.
+// stopRateTimerLocked stops a waiter's rate-window wake once it leaves the queue.
 // It runs under slotsMu.
 func (s *Server) stopRateTimerLocked(waiter *slotWaiter) {
 	if waiter.rateTimer != nil {
@@ -1160,9 +1160,9 @@ func (s *Server) stopRateTimerLocked(waiter *slotWaiter) {
 
 // wakeWaitersLocked admits every waiter whose bounds are now satisfiable, in
 // arrival order, and leaves the rest waiting: a waiter blocked only by its own
-// model's cap or its caller's bucket never blocks a waiter for another model or
+// model's cap or its caller's window never blocks a waiter for another model or
 // caller whose bounds are free. It runs under slotsMu — from a release, from
-// ApplyLimits and from the rate-refill timer — so every event scans the whole
+// ApplyLimits and from the rate-window timer — so every event scans the whole
 // queue and no wake is lost.
 func (s *Server) wakeWaitersLocked() {
 	if len(s.waiters) == 0 {
@@ -1174,7 +1174,7 @@ func (s *Server) wakeWaitersLocked() {
 		if waiter.state != slotWaiting {
 			continue
 		}
-		// A retry re-acquires only the concurrency slot; its rate token was
+		// A retry re-acquires only the concurrency slot; its rate admission was
 		// spent on the initial admission. Never meter it on wake against the
 		// synthetic empty caller key.
 		waiterLimiter := limiter
@@ -1227,14 +1227,14 @@ type slotWaitState int
 
 const (
 	slotWaiting   slotWaitState = iota // in the queue, waiting for a bound to free
-	slotAdmitted                       // a release, reload or refill handed it the slot
+	slotAdmitted                       // a release, reload or freed window slot handed it the slot
 	slotRefused                        // its wait expired
 	slotCancelled                      // its client left while queued
 )
 
 // slotWaiter is one request waiting for the concurrency bound(s) or its
-// caller's rate token. Nothing is consumed while it waits: it holds no slot and
-// no rate token, and only an admitted waiter is counted. Every transition of
+// caller's window slot. Nothing is consumed while it waits: it holds no slot
+// and no rate admission, and only an admitted waiter is counted. Every transition of
 // state happens under slotsMu, so the queue order and the counts stay exact.
 type slotWaiter struct {
 	model        string
@@ -1243,9 +1243,9 @@ type slotWaiter struct {
 	state        slotWaitState
 	block        admissionBlock // the bound that made it wait, refreshed on each wake
 	release      func()         // set on admission: the release a held request would hold
-	rateConsumed bool           // set on admission when a rate token was spent
-	skipRate     bool           // true for retry re-admissions: the rate token was already spent
-	rateTimer    *time.Timer    // refill wake for a rate-blocked waiter
+	rateConsumed bool           // set on admission when a rate admission was spent
+	skipRate     bool           // true for retry re-admissions: the rate admission was already spent
+	rateTimer    *time.Timer    // rate-window wake for a rate-blocked waiter
 	ready        chan struct{}
 }
 
@@ -2341,7 +2341,7 @@ func (s *Server) retryAttempt(ctx context.Context, model string, wait time.Durat
 			return retryDecision{}
 		}
 	}
-	// A retry re-acquires only the concurrency slot: the rate token was spent
+	// A retry re-acquires only the concurrency slot: the rate admission was spent
 	// once on the request's initial admission and covers its retries too.
 	// Passing an empty caller and a nil limiter keeps the shared bounded queue
 	// without charging the caller's per-minute budget again.
@@ -2402,7 +2402,7 @@ func classifyTransportFailure(err error) string {
 
 // retryAfterHeader renders a Retry-After value: whole seconds, rounded up,
 // and only when the wait truly exceeds zero. A rate refusal whose bucket has
-// already refilled to a usable token says nothing rather than promising a
+// already freed a window slot says nothing rather than promising a
 // wait of milliseconds rounded up to a second.
 func retryAfterHeader(wait time.Duration) string {
 	if wait <= 0 {

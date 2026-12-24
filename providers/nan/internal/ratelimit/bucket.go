@@ -1,12 +1,15 @@
 // Package ratelimit holds the one mechanism this relay uses to meter traffic:
-// a per-key token bucket kept entirely in memory.
+// a per-key exact rolling-window admission counter kept entirely in memory.
 //
-// It is adapted from the telemetry collector's limiter (jai-full-agent-ai,
-// internal/telemetrycollector/limiter.go): the same tokens-per-second refill
-// with a burst equal to the per-minute budget, the same per-key isolation and
-// the same Sweep lifecycle that bounds memory when many distinct callers come
-// and go. Nothing is persisted, and a key is never logged here: callers choose
-// what identifies a caller.
+// A key may be admitted at most perMinute times in any rolling 60-second
+// window: N admissions are allowed at once and the (N+1)th waits until the
+// oldest admission leaves the window (or one is refunded). There is no
+// continuous refill, so a burst cannot outrun the per-key budget the local
+// gate mirrors — the relay parks overflow instead of letting the upstream
+// answer 429. The window holds at most perMinute timestamps per key, so a
+// key's memory is bounded by its budget no matter how long the relay runs.
+// Nothing is persisted, and a key is never logged here: callers choose what
+// identifies a caller.
 package ratelimit
 
 import (
@@ -14,9 +17,16 @@ import (
 	"time"
 )
 
+// rateWindow is the sliding window the per-key budget covers: at most one
+// limit's worth of admissions in any rolling rateWindow span.
+const rateWindow = 60 * time.Second
+
 type bucket struct {
-	tokens     float64
-	lastRefill time.Time
+	// admissions are the key's unexpired admissions, oldest first. The slice
+	// never grows past the limiter's limit: expired entries are dropped on
+	// every touch and a refund removes the most recent entry, so memory is
+	// bounded by the budget rather than by time.
+	admissions []time.Time
 	lastSeen   time.Time
 }
 
@@ -25,35 +35,34 @@ type bucket struct {
 // Allow always reports true and RetryAfter is zero.
 type Limiter struct {
 	mu    sync.Mutex
-	rate  float64 // tokens added per second
-	burst float64 // bucket capacity, equal to the configured per-minute budget
+	limit int // admissions allowed in any rolling 60 s window, per key
 	clock func() time.Time
 
 	buckets map[string]*bucket
 }
 
-// New builds a limiter allowing perMinute requests per key, refilled
-// continuously and capped at perMinute.
+// New builds a limiter allowing perMinute admissions per key in any rolling
+// 60-second window.
 func New(perMinute int) *Limiter {
 	return NewWithClock(perMinute, time.Now)
 }
 
-// NewWithClock is New with an injectable clock, so tests can refill without
-// sleeping.
+// NewWithClock is New with an injectable clock, so tests can advance the
+// window without sleeping.
 func NewWithClock(perMinute int, clock func() time.Time) *Limiter {
 	return &Limiter{
-		rate:    float64(perMinute) / 60.0,
-		burst:   float64(perMinute),
+		limit:   perMinute,
 		clock:   clock,
 		buckets: make(map[string]*bucket),
 	}
 }
 
 // Enabled reports whether this limiter meters anything at all.
-func (l *Limiter) Enabled() bool { return l.burst > 0 }
+func (l *Limiter) Enabled() bool { return l.limit > 0 }
 
-// Allow reports whether a request for key may proceed, consuming one token
-// when it may.
+// Allow reports whether a request for key may proceed, recording the
+// admission in the key's window when it may. The (limit+1)th admission inside
+// one rolling 60-second window is refused until the oldest one leaves it.
 func (l *Limiter) Allow(key string) bool {
 	if !l.Enabled() {
 		return true
@@ -65,24 +74,27 @@ func (l *Limiter) Allow(key string) bool {
 	now := l.clock()
 	b, ok := l.buckets[key]
 	if !ok {
-		b = &bucket{tokens: l.burst, lastRefill: now}
+		b = &bucket{}
 		l.buckets[key] = b
 	}
 	b.lastSeen = now
-	l.refill(b, now)
+	b.prune(now)
 
-	if b.tokens < 1 {
+	if len(b.admissions) >= l.limit {
 		return false
 	}
-	b.tokens--
+	b.admissions = append(b.admissions, now)
 	return true
 }
 
-// Refund returns one token to the bucket for key, capped at the burst. It
-// exists for the refusal paths: a request the relay turns away after
-// consuming a token must not have spent the caller's rate budget on a request
-// that never reached the upstream. An unknown key is a no-op: there is
-// nothing to refund, and inventing a bucket would resurrect a swept caller.
+// Refund removes one admission from the key's window, the most recent one:
+// it exists for the refusal paths, where a request the relay turns away after
+// consuming an admission must not have spent the caller's rate budget on a
+// request that never reached the upstream. The refund undoes the admission
+// just spent, so the freed slot admits the next request at once. An unknown
+// key is a no-op: there is nothing to refund, and inventing a bucket would
+// resurrect a swept caller. Refunding an empty window is a no-op too: it
+// never stacks above the budget.
 func (l *Limiter) Refund(key string) {
 	if !l.Enabled() {
 		return
@@ -95,15 +107,15 @@ func (l *Limiter) Refund(key string) {
 	if !ok {
 		return
 	}
-	l.refill(b, l.clock())
-	if b.tokens < l.burst {
-		b.tokens++
+	if n := len(b.admissions); n > 0 {
+		b.admissions = b.admissions[:n-1]
 	}
 }
 
-// RetryAfter reports how long the caller must wait for key to have a token.
-// It is zero when the caller could proceed now, so a 429 can carry an honest
-// Retry-After instead of a guess.
+// RetryAfter reports how long the caller must wait for key to have a window
+// slot: the time until the oldest admission leaves the rolling 60-second
+// window. It is zero when the caller could proceed now, so a 429 can carry an
+// honest Retry-After instead of a guess.
 func (l *Limiter) RetryAfter(key string) time.Duration {
 	if !l.Enabled() {
 		return 0
@@ -116,12 +128,16 @@ func (l *Limiter) RetryAfter(key string) time.Duration {
 	if !ok {
 		return 0
 	}
-	l.refill(b, l.clock())
-	if b.tokens >= 1 {
+	now := l.clock()
+	b.prune(now)
+	if len(b.admissions) < l.limit {
 		return 0
 	}
-	seconds := (1 - b.tokens) / l.rate
-	return time.Duration(seconds * float64(time.Second))
+	wait := rateWindow - now.Sub(b.admissions[0])
+	if wait <= 0 {
+		return 0
+	}
+	return wait
 }
 
 // Sweep evicts buckets idle for longer than maxIdle, bounding memory when many
@@ -146,14 +162,14 @@ func (l *Limiter) Keys() int {
 	return len(l.buckets)
 }
 
-func (l *Limiter) refill(b *bucket, now time.Time) {
-	elapsed := now.Sub(b.lastRefill).Seconds()
-	if elapsed <= 0 {
-		return
+// prune drops the admissions that have left the rolling window, keeping the
+// slice oldest-first. It runs under the limiter's mutex on every touch.
+func (b *bucket) prune(now time.Time) {
+	i := 0
+	for i < len(b.admissions) && now.Sub(b.admissions[i]) >= rateWindow {
+		i++
 	}
-	b.tokens += elapsed * l.rate
-	if b.tokens > l.burst {
-		b.tokens = l.burst
+	if i > 0 {
+		b.admissions = append(b.admissions[:0], b.admissions[i:]...)
 	}
-	b.lastRefill = now
 }
