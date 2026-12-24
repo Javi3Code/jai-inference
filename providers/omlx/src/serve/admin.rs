@@ -179,6 +179,11 @@ pub(super) fn admin_u64_member(
     }
 }
 
+/// The resolved target of a limits admin call: the optional named pool
+/// (`None` = the default pool), the limiter to operate on, and the model
+/// name as sent.
+type PoolResolution<'a> = (Option<&'a ModelPool>, &'a RateLimiter, Option<String>);
+
 /// Resolve the target of a limits admin call (ODD omlx-per-model-limits
 /// T2): the `model` member plus the pool it names (`None` = the default
 /// pool) and the limiter to operate on, or the refusal for a malformed or
@@ -187,7 +192,7 @@ fn admin_limits_target<'a>(
     stats: &'a ProxyStats,
     default: &'a RateLimiter,
     value: &serde_json::Value,
-) -> Result<(Option<&'a ModelPool>, &'a RateLimiter, Option<String>), (u16, String)> {
+) -> Result<PoolResolution<'a>, (u16, String)> {
     let model = admin_model_member(value)?;
     let pool = admin_model_pool(stats, model.as_deref())?;
     let limiter = pool.map_or(default, |pool| &*pool.limiter);
