@@ -16,6 +16,28 @@ curl -s 127.0.0.1:8083/healthz
 curl -s 127.0.0.1:8083/metrics
 ```
 
+## Contents
+
+- [Limits in force: the artifact, and one optional override](#limits-in-force-the-artifact-and-one-optional-override)
+- [Routes](#routes)
+- [Per-model concurrency](#per-model-concurrency)
+- [Rate limiting, retries, timeouts](#rate-limiting-retries-timeouts)
+- [Errors answer in the OpenAI shape, typed by status](#errors-answer-in-the-openai-shape-typed-by-status)
+- [Images have a budget, and it is the only number this process owns](#images-have-a-budget-and-it-is-the-only-number-this-process-owns)
+- [The usage log](#the-usage-log)
+- [Failure log lines](#failure-log-lines)
+- [Sweep and capture limits](#sweep-and-capture-limits)
+- [Metrics](#metrics)
+- [Loop guard](#loop-guard)
+- [Capabilities](#capabilities)
+- [Running it in a sandbox](#running-it-in-a-sandbox)
+- [The listen guard: loopback unless the operator opts in](#the-listen-guard-loopback-unless-the-operator-opts-in)
+- [Operations](#operations)
+- [Install into Gentle Shell](#install-into-gentle-shell)
+- [Refresh the Pi model list](#refresh-the-pi-model-list)
+- [Tests](#tests)
+- [License](#license)
+
 ## Limits in force: the artifact, and one optional override
 
 The artifact's `limits` object is the only source of numbers: `maxConcurrent`
@@ -206,11 +228,10 @@ the header's presence and format only, never the upstream's idempotency
 semantics — the caller supplies the guarantee. A missing or invalid key means
 a single attempt even on a normally retryable failure, answered with the
 relay's own classified error (the message names the gate), never the raw
-upstream body. The budget is **disabled by default**
-(audit-consolidation-4 D2): an unconfigured relay makes a single attempt —
-enabling retries is an explicit operational decision, because a blind retry of
-a request the provider may have partially executed can duplicate its
-generation on a metered provider. Enabling requires both `NAN_PROXY_RETRIES=<n>`
+upstream body. The budget is **disabled by default**: an unconfigured relay makes
+a single attempt — enabling retries is an explicit operational decision, because
+a blind retry of a request the provider may have partially executed can duplicate
+its generation on a metered provider. Enabling requires both `NAN_PROXY_RETRIES=<n>`
 with `n>0` and the idempotency gate above — the gate is unchanged and remains
 the only path to retries when enabled. `0` (the default) disables the retry
 path and restores the one-attempt behaviour.
@@ -379,7 +400,7 @@ silently: both facts are counted (`nan_proxy_usage_rotation_failures_total`,
 `nan_proxy_usage_write_failures_total`) and warned through the failure log
 lines below. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
-becomes the package default (audit #8). Unset records nothing, and
+becomes the package default. Unset records nothing, and
 `NAN_PROXY_USAGE_LOG=off` (also `0`, `false`, `no`; case-insensitive,
 surrounding whitespace ignored) is the documented off switch: the value records
 nothing and creates no file, so an operator can turn the log off explicitly —
@@ -875,4 +896,4 @@ directory, point `HOME` into it, and reach no real `models.json`, no
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE).
+MIT — see [LICENSE.md](../../LICENSE.md).

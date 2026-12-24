@@ -15,8 +15,18 @@ gateway core never depends on it and never assumes it; a local installation
 activates it through a configuration pointer only. It is a one-shot execution
 wrapper, not a server or a proxy.
 
-Licence gate (S4): weights CC BY-NC-SA 4.0, code MIT — **personal /
+License gate (S4): weights CC BY-NC-SA 4.0, code MIT — **personal /
 non-commercial use only**. Commercial use stops this provider.
+
+## Contents
+
+- [Usage](#usage)
+- [Runtime profile layer](#runtime-profile-layer)
+- [Admission (local concurrency cap)](#admission-local-concurrency-cap)
+- [Receipt](#receipt)
+- [Caveats (from the T1 spike)](#caveats-from-the-t1-spike)
+- [Tests](#tests)
+- [Layout](#layout)
 
 ## Usage
 
@@ -146,7 +156,7 @@ is always the decision JSON on success, and a receipt-write error never loses
 it. Stats do NOT feed OS_monitor in this unit — the receipt is the contract a
 future consumer may read.
 
-## Caveats (from the T1 spike, `odd/jev-spike/SPIKE-REPORT.md`)
+## Caveats (from the T1 spike)
 
 - `noul` is the speech gate; `choice`/`score` presume speech and are
   **advisory** (choice misclassified 1 of 3 speech samples in the spike).

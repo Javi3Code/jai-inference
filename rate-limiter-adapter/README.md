@@ -14,6 +14,18 @@ needs both free capacity and rate budget. The RPM budget is **weighted** (R2):
 `(Instant, weight)`, and a grant of cost `c` is admitted only while the summed
 live weights plus `c` fit the limit.
 
+## Contents
+
+- [Use it](#use-it)
+- [Priority classes (R8)](#priority-classes-r8)
+- [Adaptive concurrency limit (R9)](#adaptive-concurrency-limit-r9)
+- [Keyed rate limiting (R1)](#keyed-rate-limiting-r1)
+- [Errors a caller must handle](#errors-a-caller-must-handle)
+- [Behaviors worth knowing](#behaviors-worth-knowing)
+- [Thread budget and benchmarks](#thread-budget-and-benchmarks)
+- [Validation gate](#validation-gate)
+- [License](#license)
+
 ## Use it
 
 ```rust
@@ -410,4 +422,4 @@ cargo test --all
 
 ## License
 
-MIT — see [LICENSE](../LICENSE).
+MIT — see [LICENSE.md](../LICENSE.md).

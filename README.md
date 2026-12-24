@@ -1,66 +1,82 @@
 # jai-inference
 
-The inference monorepo: one dependency-free Rust rate limiter, and the two
-components that sit in front of an inference provider and meter what reaches it.
+The inference monorepo: a dependency-free Rust rate limiter, the components
+that sit in front of an inference provider and meter what reaches it, and a
+non-core one-shot audio wrapper.
 
-## What JAI does
+> **JAI** is a unified control and protection layer for local AI inference,
+> independent of the underlying model and runtime (ADR 0004). It sits between
+> applications and inference engines and manages what reaches them:
+> concurrency and admission, consumption limits, saturation, execution
+> lifecycle, loop protection, observability and resource management. It never
+> selects or substitutes models — that stays the caller's and the provider's
+> job (ADR 0003). The provider-kind taxonomy (ADR 0002) is how new runtimes
+> and modalities join without modifying the core.
 
-JAI is a unified control and protection layer for local AI inference,
-independent of the underlying model and runtime
-(ADR 0004). It sits between
-applications and inference engines and manages what reaches them: concurrency
-and admission, consumption limits, saturation, execution lifecycle, loop
-protection, observability and resource management. It never selects or
-substitutes models — that stays the caller's and the provider's job
-(ADR 0003). The provider-kind taxonomy
-(ADR 0002) is how new runtimes and
-modalities join without modifying the core. Today `omlx` fronts the local
-OMLX server and meters through the dependency-free Rust rate-limiter core,
-while `nan` fronts the nan cluster and enforces the same admission discipline
-with its own Go implementation (contractual, not code-level).
+## Contents
+
+- [Components](#components)
+- [How the pieces fit](#how-the-pieces-fit)
+- [Jev audio: a non-core sibling](#jev-audio-a-non-core-sibling)
+- [Defaults and opt-in features](#defaults-and-opt-in-features)
+- [Quick start](#quick-start)
+- [Install](#install)
+- [Validation](#validation)
+- [Dependencies](#dependencies)
+- [Docs map](#docs-map)
+- [License](#license)
+
+## Components
 
 | Path | What it is |
 | --- | --- |
-| [`rate-limiter-adapter/`](rate-limiter-adapter/) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
-| [`providers/omlx/`](providers/omlx/) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
-| [`providers/nan/`](providers/nan/) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider |
-| [`providers/jev-audio/`](providers/jev-audio/) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`). Runtime-profile layer: a declared profile carries runtime/checkpoint identity, format requirements and timeout bounds, so new runtimes join without core changes (`--profile` / `JEV_AUDIO_PROFILE`; operator configuration only, ADR 0003). Local admission cap (default 1, refusal before the runtime is contacted, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
-| [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
+| [`rate-limiter-adapter/`](rate-limiter-adapter/README.md) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
+| [`providers/omlx/`](providers/omlx/README.md) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
+| [`providers/nan/`](providers/nan/README.md) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider |
+| [`providers/jev-audio/`](providers/jev-audio/README.md) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`); runtime-profile layer (`--profile` / `JEV_AUDIO_PROFILE`, operator configuration only, ADR 0003); local admission cap (default 1, refusal before the runtime, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
+| [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/README.md) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
-| [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
-| [`bench/`](bench/) | Reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. `bench/README.md` documents reproduction; [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
+| [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
+| [`bench/`](bench/README.md) | reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
 
-### Jev Audio: non-core sibling backend
+## How the pieces fit
 
-[`providers/jev-audio/`](providers/jev-audio/) is a non-core sibling component:
-a one-shot execution wrapper, not a server or a proxy. The gateway core never
-depends on it and never assumes it exists; a local installation activates it
-through a configuration pointer only. Under the product identity (ADR 0004) Jev is an adapter of a specialized execution engine; its evolution is toward a runtime-agnostic wrapper, never toward the core depending on a concrete runtime — the runtime-profile layer is that evolution's first step. It is the first `one-shot-cli` provider-kind instance (ADR 0002); its admission, run-record and observability discipline is recorded in the provider contract (§7). Its model weights are CC BY-NC-SA 4.0 and
-its declared use is personal / non-commercial.
+Today `omlx` fronts the local OMLX server and meters through the
+dependency-free Rust rate-limiter core, while `nan` fronts the nan cluster and
+enforces the same admission discipline with its own Go implementation
+(contractual, not code-level).
 
-Runtime profile layer: the wrapper core reads an active runtime profile
-(`jev_audio/profiles.py`) — runtime identity, checkpoint identity, audio
-format requirements and the timeout bound — instead of hardcoded pins, so a
-new runtime joins by declaring a profile without modifying the core
-(ADR 0002). Select it with
-`--profile NAME`; precedence is flag > `JEV_AUDIO_PROFILE` env > default
-profile, and an unknown name is a clean exit 2. Profile choice is operator
-configuration: the wrapper never auto-selects or substitutes a profile or
-model from input content (ADR 0003).
+Applications point at a metering surface, never at a second model server —
+one model server per host:
 
-Resource management: `decide` takes a lease under a conservative local
-admission cap (default 1; `--max-concurrent` / `JEV_AUDIO_MAX_CONCURRENT`)
-with durable state outside the repo (`admission.json` under the data dir).
-When the cap is held, the run is refused BEFORE the runtime is contacted —
-exit 5 with a refusal receipt — and stale leases are reclaimed lazily (dead
-pid / TTL). `doctor` and `capabilities` report an additive
-`admission: {cap, active, refused_total}` block. Every receipt carries the
-shared envelope — `provider_kind: "one-shot-cli"` and the engine-scoped
-`model_identity: "jev-audio+<checkpoint repo>@<sha>"` (never the bare model
-id) — plus an `admission` field. Admission and caps are resource decisions
-only: they never select, substitute or rewrite the model, checkpoint or
-parameters (ADR 0003).
+| Surface | Address | What serves it |
+| --- | --- | --- |
+| OMLX model server | `:8000` | the local OMLX install; no component in this repository starts one |
+| omlx proxy | `127.0.0.1:8082` | `omlx-client serve`: loopback forwarding plus limits from the Rust rate-limiter core; loads no models |
+| nan relay | `127.0.0.1:8083` | `nan-proxy`: the same admission discipline in Go, driven by a gates artifact |
+
+The Pi / Gentle integration keeps model catalogs in sync with what is served;
+[`bench/`](bench/README.md) drives the real endpoints under hard caps and
+never starts a server. `providers/jev-audio/` sits outside the core entirely
+(below).
+
+## Jev audio: a non-core sibling
+
+> [`providers/jev-audio/`](providers/jev-audio/README.md) is a non-core
+> sibling component: a one-shot execution wrapper, not a server or a proxy.
+> The gateway core never depends on it and never assumes it exists; a local
+> installation activates it through a configuration pointer only.
+
+It is the first `one-shot-cli` provider-kind instance (ADR 0002). Under the
+product identity (ADR 0004) Jev is an adapter of a specialized execution
+engine; its evolution is toward a runtime-agnostic wrapper, never toward the
+core depending on a concrete runtime — the runtime-profile layer is that
+evolution's first step. Its admission, run-record and observability
+discipline is recorded in the provider contract (§7). Its model weights are
+CC BY-NC-SA 4.0 and its declared use is personal / non-commercial. Usage,
+profiles, admission and receipts are documented in
+[providers/jev-audio/README.md](providers/jev-audio/README.md).
 
 ## Defaults and opt-in features
 
@@ -71,8 +87,8 @@ parameters (ADR 0003).
   requires an explicit budget and a caller `Idempotency-Key`.
 - Loop guard is opt-in and default off in both proxies.
 - The Pi / Gentle integration under
-  [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/) is
-  optional, not part of the inference core.
+  [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/README.md)
+  is optional, not part of the inference core.
 - The omlx request log is metadata-only (no bodies, credentials, or headers),
   durable at `~/.omlx/omlx-requests.jsonl`, rotating at 64 MiB.
 
@@ -90,13 +106,13 @@ parameters (ADR 0003).
 ## Install
 
 `omlx-client` is a Rust binary with two install channels: `cargo install`
-(binary only) or `providers/omlx/bash/install.sh` (the full local install). The
-`nan` relay is a Go program with its own installer. `rate-limiter-adapter` and
-`loop-guard` are workspace libraries consumed as path dependencies, not
-installed standalone.
+(binary only) or `providers/omlx/bash/install.sh` (the full local install).
+The `nan` relay is a Go program with its own installer.
+`rate-limiter-adapter` and `loop-guard` are workspace libraries consumed as
+path dependencies, not installed standalone.
 
-Both installers are idempotent, preview their work with `--dry-run`, and reverse
-it with `--uninstall`. Neither writes anything into this repository.
+Both installers are idempotent, preview their work with `--dry-run`, and
+reverse it with `--uninstall`. Neither writes anything into this repository.
 
 | Component | Installer | What it writes |
 | --- | --- | --- |
@@ -139,14 +155,14 @@ failed check.
 ## Validation
 
 CI runs the same gate: `.github/workflows/ci.yml` executes `scripts/check.sh`
-(fast mode) on every push and pull request, runs `scripts/check.sh --full` with
-`JAI_ALLOW_HEAVY_CHECKS=1` under the same two-thread cap, and a separate job
-runs dependency and vulnerability analysis (`cargo audit`, `go vet ./...`,
+(fast mode) on every push and pull request, runs `scripts/check.sh --full`
+with `JAI_ALLOW_HEAVY_CHECKS=1` under the same two-thread cap, and a separate
+job runs dependency and vulnerability analysis (`cargo audit`, `go vet ./...`,
 `govulncheck`). The install verification `scripts/check-install.sh` stays
 local-only; full mode on this host is covered below.
 
-The gate is reproducible locally: `scripts/check.sh` stops at the first failure
-and prints every step with its exit status.
+The gate is reproducible locally: `scripts/check.sh` stops at the first
+failure and prints every step with its exit status.
 
 ```bash
 scripts/check.sh          # fast mode (default): fmt, lint, build — no tests
@@ -177,12 +193,29 @@ The Rust components keep their dependency surface minimal:
 - Beyond those path dependencies, the omlx proxy's only external crate is
   `serde_json`.
 
+## Docs map
+
+| Path | What it covers |
+| --- | --- |
+| [CHANGELOG.md](CHANGELOG.md) | release history |
+| [LICENSE.md](LICENSE.md) | the MITNC-1.0 license text |
+| [contracts/loop-guard.json](contracts/loop-guard.json) | the loop-guard wire contract shared by both proxies: thresholds, header names, actions, break prompt |
+| [contracts/usage-v1.schema.json](contracts/usage-v1.schema.json) | the shared per-request usage record (usage/v1), emitted by both proxies |
+| [providers/omlx/README.md](providers/omlx/README.md) | omlx-client: commands, the serve proxy, limits, adaptive control, loop guard, admin endpoints, configuration |
+| [providers/nan/README.md](providers/nan/README.md) | nan-proxy: the gates artifact, limits, routes, usage log, metrics, loop guard, install |
+| [providers/nan/docs/gates-settings.md](providers/nan/docs/gates-settings.md) | the gates settings reference |
+| [providers/jev-audio/README.md](providers/jev-audio/README.md) | the Jev wrapper: usage, runtime profiles, admission, receipts |
+| [providers/omlx/integrations/pi/README.md](providers/omlx/integrations/pi/README.md) | the Pi / Gentle catalog sync and the `omlx-docs` subagent |
+| [rate-limiter-adapter/README.md](rate-limiter-adapter/README.md) | the crate's public surface and behaviors |
+| [bench/README.md](bench/README.md) | reproducing load benchmarks |
+
 ## License
 
-MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE.md](LICENSE.md). The Jey Code and j.Ai names and logos are brand
-assets and are not covered by the MIT grant.
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE.md](LICENSE.md). The Jey
+Code and j.Ai names and logos are brand assets and are not covered by the MIT
+grant.
 
 Every component in this monorepo is covered by the root MITNC-1.0 declaration;
 the Rust crates reference it via `license-file` because MITNC-1.0 is not an
-SPDX identifier. `providers/jev-audio` additionally carries CC BY-NC-SA 4.0 on
-its model weights and is declared for personal / non-commercial use only.
+SPDX identifier. `providers/jev-audio` additionally carries CC BY-NC-SA 4.0
+on its model weights and is declared for personal / non-commercial use only.

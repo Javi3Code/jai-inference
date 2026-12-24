@@ -6,9 +6,17 @@ provider endpoints with named concurrency profiles and records latency
 percentiles, throughput and error counts by status as a JSON results
 document with host facts.
 
-It is the closing follow-up of the 20 Dec 2026 audit absorption
-(`odd/tasks/audit-consolidation-4.md`, L7): reproducible load benchmarks
-against the real providers.
+It is the closing follow-up of the 20 Dec 2026 audit absorption:
+reproducible load benchmarks against the real providers.
+
+## Contents
+
+- [Hard constraints (non-negotiable)](#hard-constraints-non-negotiable)
+- [Exit statuses](#exit-statuses)
+- [Profiles](#profiles)
+- [Reproduce a run](#reproduce-a-run)
+- [Harness self-test (no provider, no credits)](#harness-self-test-no-provider-no-credits)
+- [Results document](#results-document)
 
 ## Hard constraints (non-negotiable)
 
@@ -32,7 +40,7 @@ against the real providers.
    per-request timeout is a socket timeout that restarts per socket
    operation, so an in-flight request can still cross the deadline; the
    document must not blame the target for the harness's own budget). See
-   Results document. `--requests-per-level` is
+   [Results document](#results-document). `--requests-per-level` is
    bounded to 1..`MAX_REQUESTS_PER_LEVEL` (1000): the executor queue is
    bounded, because `ThreadPoolExecutor.map` submits every task up front and
    an unbounded value would queue that many callables and futures before the

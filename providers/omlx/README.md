@@ -14,6 +14,20 @@ bash bash/install.sh      # PATH + shell block + machine config
 omlx-client doctor        # is everything wired?
 ```
 
+## Contents
+
+- [Install](#install)
+- [One model server per host](#one-model-server-per-host)
+- [Commands](#commands)
+- [Context limits](#context-limits)
+- [Priority field (reserved)](#priority-field-reserved)
+- [Configuration](#configuration)
+- [Shell extension](#shell-extension)
+- [Integrations](#integrations)
+- [Verification](#verification)
+- [Limits](#limits)
+- [Credits and license](#credits-and-license)
+
 ## Install
 
 | Flag (`bash bash/install.sh`) | Effect |
@@ -512,8 +526,8 @@ and every response reports the resulting effective state:
 only when the controller is enabled). The `limiter` object carries the same
 field names `/stats` uses, with the limiter's own **effective** limits
 (`max_concurrent`, `rpm_limit` — the source of truth after any setter call;
-since the audit #3 fix `/stats` reports the same live effective values, so
-the two surfaces never diverge),
+`/stats` reports the same live effective values, so the two surfaces
+never diverge),
 plus `in_use`, the admission counters (`admitted_total`, `shed_total`,
 `timed_out_total`, `shadow_blocked_total`, `wait_nanos_total`,
 `oldest_wait_ms`) and `enforced`. With an optional `model` field on the two
