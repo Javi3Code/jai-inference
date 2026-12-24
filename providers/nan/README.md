@@ -42,10 +42,11 @@ curl -s 127.0.0.1:8083/metrics
 
 The artifact's `limits` object is the only source of numbers: `maxConcurrent`
 (how many requests may be in flight at once), `requestsPerMinute` (the per-caller
-budget, a token bucket refilled continuously), `slotTtlSecs` (the hard ceiling on
-a held slot), `queueWaitMs` and `maxQueued` (the bounded slot wait — how long a
-request may wait for a full bound and how many requests may wait at once; the
-only dimensions with relay-side stated defaults, below),
+budget: at most that many admissions in any rolling 60-second window),
+`slotTtlSecs` (the hard ceiling on a held slot), `queueWaitMs` and `maxQueued`
+(the bounded slot wait — how long a request may wait for a full bound and how
+many requests may wait at once; the only dimensions with relay-side stated
+defaults, below),
 `maxConcurrentPerModel` (an optional uniform per-model subdivision of
 `maxConcurrent`: one whole number >= 1 applying to every model name a request
 names, each with its own dynamically created bucket — never extra capacity on top
@@ -170,25 +171,26 @@ bucket, also capped at 2 — never the whole 7.
 A refusal names the bound that refused; a spent bound is waited on first, not
 answered at once by default. The one bounded admission queue serves both
 concurrency and rate: a request that finds its model's bucket, the global queue,
-or its caller's `requestsPerMinute` bucket full waits up to `queueWaitMs`
+or its caller's `requestsPerMinute` window full waits up to `queueWaitMs`
 (default `30000`, `0` keeps instant refusal) and at most `maxQueued` requests may
 wait at once (default `32`, `0` means no queueing — a request arriving when the
 queue is full is refused at once). Nothing is consumed while a request waits;
-a rate token and a concurrency slot are taken together only when both are
-satisfiable, and a rate-blocked waiter is woken when its bucket refills. A
+a rate admission and a concurrency slot are taken together only when both are
+satisfiable, and a rate-blocked waiter is woken when its window frees a slot. A
 negative value in either field is an invalid config, refused at startup and at
 reload like every other stated number.
 
 A refusal keeps the same `429` shape (`rate_limit_exceeded` on the rate bound,
 `concurrency_limit` on a concurrency bound) and a `Retry-After` header: whole
-seconds, at least 1, carrying the rate bucket's honest refill time on a rate
-refusal (omitted if the bucket has already refilled by the time a wait expires)
-and the slot-wait window on a concurrency refusal. Only a request that actually
-spent a rate token on admission refunds it when cancelled or refused; a waiter
-that never consumed one refunds nothing. `nan_proxy_queued_total` counts rate
-waiters too, `nan_proxy_rejected_rate_total` moves only on real rate refusals,
-and `queue_wait_ms` records the wait on admission or wait-expiry refusal. The
-usage log records `rate_limit` on a rate refusal and
+seconds, at least 1, carrying the honest wait until the oldest admission leaves
+the rolling window on a rate refusal (omitted if the window has already freed a
+slot by the time a wait expires) and the slot-wait window on a concurrency
+refusal. Only a request that actually spent a rate admission refunds it when
+cancelled or refused; a waiter that never consumed one refunds nothing.
+`nan_proxy_queued_total` counts rate waiters too, `nan_proxy_rejected_rate_total`
+moves only on real rate refusals, and `queue_wait_ms` records the wait on
+admission or wait-expiry refusal. The usage log records `rate_limit` on a rate
+refusal and
 `concurrency:<normalized-model>` or `concurrency` on a concurrency refusal. The relay refuses to
 start when a stated `maxConcurrentPerModel` is below 1, when it is stated without
 `maxConcurrent`, when it exceeds `maxConcurrent`, or when the removed shapes
@@ -197,26 +199,33 @@ start when a stated `maxConcurrentPerModel` is below 1, when it is stated withou
 ## Rate limiting, retries, timeouts
 
 The provider meters requests per minute per API key, so the relay's per-minute
-bucket is keyed on the caller's `Authorization` header: a short SHA-256
-fingerprint (16 hex chars), not reversible to the credential. The usage log
-records the key under the neutral `caller` field (`cred:<fingerprint>`, or
+window is keyed on the caller's `Authorization` header: a short SHA-256
+fingerprint (16 hex chars), not reversible to the credential. The gate is exact:
+at most `requestsPerMinute` admissions in any rolling 60-second window per
+caller, and a refund removes the most recent admission. The usage log records
+the key under the neutral `caller` field (`cred:<fingerprint>`, or
 `ip:<address>` when no credential travelled), and a refused request refunds the
-caller's rate token.
+caller's rate admission.
 
 **Where the 60 RPM does and does not apply.** The upstream bound is 60 requests
 per minute and 7 simultaneous requests *per API key* (observed on this host);
-setting `maxConcurrent: 7` and `requestsPerMinute: 60` in the local
-`limits.json` lets the relay park the overflow in its bounded queue instead of
-the upstream answering 429. That 60 RPM is **not a global ceiling**: each
-distinct `Authorization` value gets its own bucket (`cred:<fingerprint>`), so
-different credentials do not share the budget, and a request without a header
-falls back to the `ip:<address>` bucket. It also does not run at all on an
-unstated dimension (an empty `limits` object means unmetered — the relay never
-substitutes a measured number), on paths the relay does not proxy (anything
-outside `Paths`, answered 404 before the gates), or on `/healthz` and `/metrics`
-which are not proxied inference requests. Concurrency and rate are checked
-together on the one admission queue, so a request waits only for the bounds it
-needs and never consumes a token while waiting.
+setting `requestsPerMinute: 60` in the local `limits.json` lets the relay park
+the overflow in its bounded queue instead of the upstream answering 429. For the
+concurrency bound, set `maxConcurrent: 6` rather than 7: a local bound equal to
+the upstream's 7 leaves zero headroom, and upstream concurrency 429s dominate the
+observed traffic (93 on 2026-12-23, 149 on 2026-12-24, against a median of only
+31–35 requests in the preceding 60 s). `limits.json` lives outside this repo, so
+this is a documented recommendation, not a setting the repo carries. That 60 RPM
+is **not a global ceiling**: each distinct `Authorization` value gets its own
+window (`cred:<fingerprint>`), so different credentials do not share the budget,
+and a request without a header falls back to the `ip:<address>` window. It also
+does not run at all on an unstated dimension (an empty `limits` object means
+unmetered — the relay never substitutes a measured number), on paths the relay
+does not proxy (anything outside `Paths`, answered 404 before the gates), or on
+`/healthz` and `/metrics` which are not proxied inference requests. Concurrency
+and rate are checked together on the one admission queue, so a request waits
+only for the bounds it needs and never consumes a slot or a rate admission while
+waiting.
 
 Retries are **gated on idempotency**: a retryable transient failure is
 retried only when the inbound request carries a syntactically valid
@@ -309,10 +318,11 @@ Relay-generated errors keep the `code` that names the exact limit or failure
 `upstream_error`, `upstream_rate_limit`), and the
 `type` follows the status: `429` is `rate_limit_error`, any other `4xx` is
 `invalid_request_error`, and `5xx` is `server_error`. Rate and concurrency
-refusals carry a `Retry-After` header: the rate bucket's honest refill time
-(omitted when a wait expired just as the bucket refilled), or the slot-wait
-window still ahead of the caller (whole seconds, at least 1) for a concurrency
-refusal — instant, queue-full or expired wait alike. An exhausted
+refusals carry a `Retry-After` header: the honest wait until the oldest admission
+leaves the rolling window (omitted if the window has already freed a slot by the
+time a wait expires), or the slot-wait window still ahead of the caller (whole
+seconds, at least 1) for a concurrency refusal — instant, queue-full or expired
+wait alike. An exhausted
 retry budget — or a request the idempotency gate kept single-attempt — is
 answered with the relay's own classified error (`upstream_error`
 on `502`, `upstream_rate_limit` on `429`) naming the upstream status and the
@@ -494,7 +504,7 @@ historical literals, so an unconfigured relay behaves identically):
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `NAN_PROXY_SWEEP_INTERVAL` | `10m` | how often the idle-caller sweep runs (Go duration, e.g. `30s`, `1h`) |
-| `NAN_PROXY_SWEEP_MAX_IDLE` | `1h` | how quiet a caller must be before the sweep evicts its bucket |
+| `NAN_PROXY_SWEEP_MAX_IDLE` | `1h` | how quiet a caller must be before the sweep evicts its window |
 | `NAN_PROXY_CAPTURE_LIMIT` | `16384` (16 KiB) | the telemetry capture bound: the request prefix and response tail kept per request for the usage record |
 
 A value that is set but unreadable or non-positive stops the process with a
