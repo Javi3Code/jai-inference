@@ -29,8 +29,11 @@
 # job is the 2026-12-19 "Bootstrap failed: 5: Input/output error") stops the
 # job again and retries, bounded. The install waits for /healthz on the job; a
 # job that does not answer rolls back to the previous binary + plist + limits
-# copy and restarts them, so the port answers again, and the install still
-# exits failing, naming the cause.
+# copy and restarts them: the binary goes back by renaming its .prev backup,
+# which already sits beside the served path, over the path with one
+# same-directory rename(2) -- no copy and no extra disk space, so a failed
+# rollout under disk pressure still restores the previous binary -- the port
+# answers again, and the install still exits failing, naming the cause.
 #
 # The launchd job it writes is only written while that job runs the binary this
 # installer installs: the label is fixed, so a plist at that path running another
@@ -1257,6 +1260,17 @@ swap_binary_atomically() {
     return 0
 }
 
+# Restore the previous binary from its .prev backup (the rollback side of the
+# swap, R4-001): the backup already sits beside the served binary, so
+# restoring it is one direct same-directory rename(2) -- atomic like the
+# forward swap, but with no mktemp stage and no install copy, hence no free
+# disk space needed. A staged copy would fail exactly when the disk is too
+# full to hold one, leaving the failed candidate live; rename(2) moves only
+# the directory entry, so a disk-pressure rollback still restores.
+restore_previous_binary() {
+    mv -f "$BIN.prev" "$BIN"
+}
+
 swap_binary_atomically "$BUILT" || exit 1
 did "installed $BIN"
 
@@ -1325,15 +1339,16 @@ restart_job() {
 
 # Roll the install back to the version that answered before it (S8): the
 # previous binary, plist and limits copy go back beside themselves -- the
-# binary through the same atomic staged-temp rename the forward swap used, so
-# the restored live path is never missing or partial -- the job is restarted
-# bootout-then-bootstrap, and /healthz must answer again. Returns 0 only when
-# the port answers again; a rollback that cannot restore service prints the
-# manual restart here.
+# binary by renaming its .prev backup straight over the served path, one
+# same-directory rename(2) with no copy and no extra disk space, so the
+# restore still succeeds when the rollout failed under disk pressure (R4-001)
+# -- the job is restarted bootout-then-bootstrap, and /healthz must answer
+# again. Returns 0 only when the port answers again; a rollback that cannot
+# restore service prints the manual restart here.
 rollback_job() {
     local restored=""
     if [ -f "$BIN.prev" ]; then
-        if swap_binary_atomically "$BIN.prev"; then
+        if restore_previous_binary; then
             restored="${restored:+$restored, }binary"
         fi
     fi

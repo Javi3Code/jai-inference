@@ -25,9 +25,12 @@
 #     installer writes in-place onto a served binary: cp/rsync are forbidden,
 #     because an in-place write keeps the live vnode and launchd can refuse it
 #     with OS_REASON_CODESIGNING, while mv is allowed only as an atomic
-#     rename of a mktemp-staged file from the served binary's own directory,
-#     which replaces the directory entry in one step and hands the path a new
-#     vnode;
+#     same-directory rename(2): either of a mktemp-staged file from the served
+#     binary's own directory (the forward swap), or of the .prev backup the
+#     installer itself places beside the served path (the rollback restore,
+#     which copies nothing and needs no extra disk space, so a disk-pressure
+#     rollback still restores). Both replace the directory entry in one step
+#     and hand the path a new vnode;
 #   - installed binaries exist and are executable, and each launchd agent
 #     declares a Label that matches its filename and runs an existing binary;
 #   - the daily model refresh the nan installer writes with --wire-pi is checked
@@ -354,15 +357,24 @@ check_write_targets() {
 # whose vnode/code-signature state is stale with OS_REASON_CODESIGNING.
 #   - cp/rsync writing onto a path can write in-place and keep the live inode,
 #     so they are forbidden wherever they appear.
-#   - mv of a staged file is an atomic rename(2): the directory entry is
-#     replaced in one step -- a concurrent exec never sees a missing or partial
-#     binary -- and the served path ends up with a new vnode, which launchd
-#     re-validates. This is the codesigning-safe atomic-upgrade pattern, so it
-#     is allowed, but only when the source is a file mktemp staged in the
-#     served binary's own directory: a rename from anywhere else is not proven
-#     same-filesystem (a cross-device mv degrades to a copy) and fails.
+#   - mv is allowed only as an atomic same-directory rename(2): the directory
+#     entry is replaced in one step -- a concurrent exec never sees a missing
+#     or partial binary -- and the served path ends up with a new vnode,
+#     which launchd re-validates. Two proven same-directory renames are
+#     allowed:
+#       * a file mktemp staged in the served binary's own directory (the
+#         forward swap): a rename from anywhere else is not proven
+#         same-filesystem (a cross-device mv degrades to a copy) and fails;
+#       * the .prev backup beside the served path (the rollback restore): the
+#         installer must itself create that backup beside the destination with
+#         an install statement, and the rename must move the backup onto its
+#         own base name -- both together prove the rename is same-directory
+#         by construction, so it moves only the directory entry and needs no
+#         free disk space; a disk-pressure rollback still restores the
+#         previous binary. Anything else -- an unproven source that could be
+#         cross-device, or an in-place write -- fails.
 check_no_live_copy() {
-    local name="$1" path="$2" hits bad="" line lineno body src
+    local name="$1" path="$2" hits bad="" line lineno body src dst base
     # cp/rsync: forbidden outright, they can write in-place onto the served
     # file and keep its live vnode.
     hits="$(grep -nE '^[[:space:]]*(cp|rsync)[[:space:]]' "$path" || true)"
@@ -370,15 +382,34 @@ check_no_live_copy() {
         fail "$name: cp/rsync can write in-place onto a served file and keep the live vnode (OS_REASON_CODESIGNING): $hits"
         return 0
     fi
-    # mv: allowed only as an atomic rename of a mktemp-staged file from the
-    # served binary's own directory.
+    # mv: allowed only as an atomic same-directory rename (see above): a
+    # mktemp-staged file beside the destination, or the .prev backup the
+    # installer itself placed beside the destination.
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         lineno="${line%%:*}"
         body="${line#*:}"
         src="$(printf '%s' "$body" | sed -E 's/^[[:space:]]*mv[[:space:]]+//' \
             | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^-/) { print $i; exit }}')"
+        dst="$(printf '%s' "$body" | sed -E 's/^[[:space:]]*mv[[:space:]]+//' \
+            | awk '{n = 0; for (i = 1; i <= NF; i++) if ($i !~ /^-/) { n++; if (n == 2) { print $i; exit } }}')"
         src="${src%\"}"; src="${src#\"}"; src="${src#\$}"; src="${src#\{}"; src="${src%\}}"
+        dst="${dst%\"}"; dst="${dst#\"}"; dst="${dst#\$}"; dst="${dst#\{}"; dst="${dst%\}}"
+        # The rollback restore: a direct same-directory rename of the .prev
+        # backup beside the served path. Allowed only when the destination is
+        # the backup's own base name and the installer itself creates that
+        # backup beside the destination with an install statement, which
+        # proves same directory (hence same filesystem, hence no copy).
+        if printf '%s' "$src" | grep -qE '\.prev$'; then
+            base="${src%.prev}"
+            if [ -n "$dst" ] && [ "$dst" = "$base" ] \
+                && grep -nE '^[[:space:]]*install[[:space:]]' "$path" \
+                    | grep -qF "\"\$$base\" \"\$$src\""; then
+                continue
+            fi
+            bad="${bad}${bad:+; }$path:$lineno: mv source $src is not a .prev backup the installer places beside $dst"
+            continue
+        fi
         if ! printf '%s' "$src" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$'; then
             bad="${bad}${bad:+; }$path:$lineno: mv source is not a variable: $src"
             continue
@@ -392,7 +423,7 @@ check_no_live_copy() {
         fi
     done < <(grep -nE '^[[:space:]]*mv[[:space:]]' "$path" || true)
     if [ -z "$bad" ]; then
-        ok "$name: never writes in-place onto a served file; swaps via atomic same-directory rename of a staged temp (new vnode, no OS_REASON_CODESIGNING)"
+        ok "$name: never writes in-place onto a served file; swaps and rollbacks only via atomic same-directory rename -- a staged temp or the .prev backup beside the destination (new vnode, no OS_REASON_CODESIGNING)"
     else
         fail "$name: $bad"
     fi
