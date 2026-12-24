@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "usage/v1",
-  "description": "One durable, append-only JSONL record per request, emitted by both proxies: omlx's request log and nan's telemetry log. The schema is the union of the two existing row shapes documented in docs/provider-contract.md section 5: the required keys are always part of the record's vocabulary, and the optional token breakdowns are present only when the upstream reported them. Absent means absent, never zero. `model` is NOT required: omlx emits it only when the request body parsed and named a model (providers/omlx/src/serve.rs:2531-2532, model_of at serve.rs:2556) and nan drops it when empty (providers/nan/internal/telemetry/telemetry.go, json:\"model,omitempty\") — a no-model row omits the key entirely, never carries null. `request_id`, `queue_wait_ms` and `upstream_failure` are declared below as nan-specific additions: nan emits `request_id` on every record, `queue_wait_ms` only when the request waited in the admission queue, and `upstream_failure` only on the records whose upstream call failed at the transport level; omlx emits none of them (its own wait time is `wait_time_ms`, which stays outside the standard). Consumers MUST ignore keys this schema does not declare: each proxy's log MAY carry proxy-specific keys (omlx's wait_time_ms, nan's path, duration_ms, images, rejected, upstream_error, caller, stream_interrupted) that stay outside the standard.",
+  "description": "One durable, append-only JSONL record per request, emitted by both proxies: omlx's request log and nan's telemetry log. The schema is the union of the two existing row shapes documented in docs/provider-contract.md section 5: the required keys are always part of the record's vocabulary, and the optional token breakdowns are present only when the upstream reported them. Absent means absent, never zero. `model` is NOT required: omlx emits it only when the request body parsed and named a model (providers/omlx/src/serve.rs:2531-2532, model_of at serve.rs:2556) and nan drops it when empty (providers/nan/internal/telemetry/telemetry.go, json:\"model,omitempty\") — a no-model row omits the key entirely, never carries null. `request_id`, `queue_wait_ms`, `upstream_failure` and `response_invalid_utf8` are declared below as nan-specific additions: nan emits `request_id` on every record, `queue_wait_ms` only when the request waited in the admission queue, `upstream_failure` only on the records whose upstream call failed at the transport level, and `response_invalid_utf8` only as true on the records whose forwarded response body carried invalid UTF-8; omlx emits none of them (its own wait time is `wait_time_ms`, which stays outside the standard). Consumers MUST ignore keys this schema does not declare: each proxy's log MAY carry proxy-specific keys (omlx's wait_time_ms, nan's path, duration_ms, images, rejected, upstream_error, caller, stream_interrupted) that stay outside the standard.",
   "type": "object",
   "required": ["ts", "usage_seen"],
   "properties": {
@@ -48,6 +48,10 @@
     "reasoning_tokens": {
       "type": "integer",
       "description": "Optional breakdown: how many completion tokens the upstream reported as spent on reasoning — a subset of completion_tokens, never an extra count on top. Present only when the upstream reported it; nan's upstream may not expose it at all."
+    },
+    "response_invalid_utf8": {
+      "type": "boolean",
+      "description": "Marks a forwarded response whose body carried invalid UTF-8 — a nan-specific addition. Present as true only when the relay observed an invalid sequence in the response body it forwarded, under a streaming well-formedness check that never buffers the body, never delays it and never rewrites a byte: a valid multi-byte character split across reads never counts. Absent on every other record — never invented, never false. omlx emits no such key."
     }
   }
 }

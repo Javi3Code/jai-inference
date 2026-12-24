@@ -1235,3 +1235,83 @@ func validateUsageV1Row(t *testing.T, row map[string]any, schema map[string]any)
 		}
 	}
 }
+
+// TestResponseInvalidUTF8MarkIsAnOptionalAdditiveSchemaProperty pins the
+// response encoding validity contract (ODD nan-failure-observability T2, spec
+// S1) at the telemetry boundary: the shared usage/v1 schema stays valid JSON,
+// declares response_invalid_utf8 as an optional boolean property (never in the
+// required list — the additive rule is unchanged), the logger emits the mark
+// only when a record carries it (a clean record omits the key entirely, never
+// carries false), and both shapes validate against the schema.
+func TestResponseInvalidUTF8MarkIsAnOptionalAdditiveSchemaProperty(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "..", "..", "contracts", "usage-v1.schema.json")
+	rawSchema, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("reading the shared usage/v1 schema failed: %v", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatalf("the shared usage/v1 schema is not valid JSON: %v", err)
+	}
+
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("the schema declares no properties")
+	}
+	decl, ok := properties["response_invalid_utf8"].(map[string]any)
+	if !ok {
+		t.Fatal("the schema must declare response_invalid_utf8 as an optional property")
+	}
+	if declared, _ := decl["type"].(string); declared != "boolean" {
+		t.Fatalf("response_invalid_utf8 must declare type boolean, got %v", decl["type"])
+	}
+	required, _ := schema["required"].([]any)
+	for _, key := range required {
+		if name, _ := key.(string); name == "response_invalid_utf8" {
+			t.Fatal("response_invalid_utf8 must stay optional: never in the required list")
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	marked := Record{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: 9, Model: "glm5.3", UsageSeen: false, ResponseInvalidUTF8: true}
+	clean := Record{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: 4, Model: "glm5.3", UsageSeen: false}
+	if err := logger.Write(marked); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := logger.Write(clean); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want two emitted lines, got %d", len(lines))
+	}
+
+	var markedRow, cleanRow map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &markedRow); err != nil {
+		t.Fatalf("marked line is not JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &cleanRow); err != nil {
+		t.Fatalf("clean line is not JSON: %v", err)
+	}
+	value, present := markedRow["response_invalid_utf8"]
+	if !present || value != true {
+		t.Fatalf("the marked record must emit response_invalid_utf8: true, got %v (present %v)", value, present)
+	}
+	if _, present := cleanRow["response_invalid_utf8"]; present {
+		t.Fatal("a clean record must omit response_invalid_utf8 entirely, never carry false")
+	}
+	validateUsageV1Row(t, markedRow, schema)
+	validateUsageV1Row(t, cleanRow, schema)
+}

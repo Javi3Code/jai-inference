@@ -268,6 +268,12 @@ type Metrics struct {
 	// a dashboard watching for interrupted streams stays clean when clients
 	// come and go.
 	StreamClientLeft atomic.Int64
+	// ResponseInvalidUTF8 counts forwarded responses whose body carried
+	// invalid UTF-8: one per response, however many invalid sequences the
+	// body held. A valid body — including a multi-byte character split across
+	// reads — never moves it. The bytes on the wire are never rewritten: the
+	// counter, the record mark and the warn line only make the fact visible.
+	ResponseInvalidUTF8 atomic.Int64
 }
 
 // Server proxies one upstream under one gate's limits.
@@ -662,9 +668,9 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 		return
 	}
 	_ = s.usage.Write(telemetry.Record{
-		Timestamp:       started.UTC(),
-		Path:            r.URL.Path,
-		RequestID:       requestID,
+		Timestamp: started.UTC(),
+		Path:      r.URL.Path,
+		RequestID: requestID,
 		// A refusal is always answered: the refusal status always travels.
 		Status:          &status,
 		QueueWaitMillis: queueWaitMillis,
@@ -1158,6 +1164,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	// retried-and-succeeded request stays unmarked, exactly like upstream_error.
 	upstreamFailure := ""
 	streamInterrupted := false
+	// responseInvalidUTF8 marks the record when the forwarded response body
+	// carried invalid UTF-8 (T2): set once the stream ends, read by the
+	// record's defer. A valid body — including a multi-byte character split
+	// across reads — never sets it.
+	responseInvalidUTF8 := false
 	retriesFired := 0
 	// The retry path takes the slot over: each attempt releases it before its
 	// wait and re-acquires it under the gates before the next attempt, and this
@@ -1194,22 +1205,23 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			answered = &status
 		}
 		record := telemetry.Record{
-			Timestamp:         started.UTC(),
-			Path:              r.URL.Path,
-			RequestID:         requestID,
-			Status:            answered,
-			QueueWaitMillis:   queuedMillis,
-			DurationMillis:    time.Since(started).Milliseconds(),
-			Model:             recordModel,
-			PromptTokens:      prompt,
-			CompletionTokens:  completion,
-			CachedTokens:      capture.CachedTokens(),
-			ReasoningTokens:   capture.ReasoningTokens(),
-			UsageSeen:         seen,
-			UpstreamError:     upstreamFailed,
-			Retries:           retriesFired,
-			Caller:            caller,
-			StreamInterrupted: streamInterrupted,
+			Timestamp:           started.UTC(),
+			Path:                r.URL.Path,
+			RequestID:           requestID,
+			Status:              answered,
+			QueueWaitMillis:     queuedMillis,
+			DurationMillis:      time.Since(started).Milliseconds(),
+			Model:               recordModel,
+			PromptTokens:        prompt,
+			CompletionTokens:    completion,
+			CachedTokens:        capture.CachedTokens(),
+			ReasoningTokens:     capture.ReasoningTokens(),
+			UsageSeen:           seen,
+			UpstreamError:       upstreamFailed,
+			Retries:             retriesFired,
+			Caller:              caller,
+			StreamInterrupted:   streamInterrupted,
+			ResponseInvalidUTF8: responseInvalidUTF8,
 		}
 		if images != nil {
 			record.Images = images.Count()
@@ -1473,7 +1485,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		responseBody = watch
 	}
 
-	clientLeft, interrupted, streamCause := stream(recorder, responseBody, r.Context(), watch)
+	// The UTF-8 validity validator (T2) wraps the last reader of the
+	// forwarding chain: it sees exactly the bytes the caller receives — after
+	// the capture, the image counter and the SSE terminal watch — and passes
+	// them through unchanged. The bytes on the wire are never rewritten,
+	// buffered or delayed; a multi-byte character split across reads never
+	// counts: only the partial rune tail carries across reads.
+	validator := newUTF8Validator(responseBody)
+
+	clientLeft, interrupted, streamCause := stream(recorder, validator, r.Context(), watch)
 	if interrupted {
 		// The caller already has the truncated stream; the failure is made
 		// visible here instead of being invented as an SSE error frame.
@@ -1517,6 +1537,26 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		// Drain a small bounded amount so the connection can return to the
 		// keep-alive pool instead of being discarded mid-answer.
 		drainBounded(response.Body, maxDrainBytes)
+	}
+
+	// The response encoding validity (T2): one counter move, one record mark
+	// and one warn line per response whose forwarded body carried invalid
+	// UTF-8 — however many invalid sequences the body held. The line carries
+	// the invalid byte count, never the bytes themselves: a valid body —
+	// including one whose multi-byte characters straddle chunk boundaries —
+	// moves nothing and logs nothing.
+	if invalidBytes := validator.InvalidBytes(); invalidBytes > 0 {
+		responseInvalidUTF8 = true
+		s.Metrics.ResponseInvalidUTF8.Add(1)
+		s.warnFailure("response body carried invalid UTF-8",
+			failureField{"request_id", requestID},
+			failureField{"model", failureModelFor(capture, model)},
+			failureField{"caller", caller},
+			failureField{"path", r.URL.Path},
+			failureField{"status", strconv.Itoa(recorder.Status)},
+			failureField{"invalid_bytes", strconv.Itoa(invalidBytes)},
+			failureField{"duration_ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10)},
+		)
 	}
 }
 
@@ -1567,6 +1607,125 @@ func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *s
 			}
 			return false, true, classifyTransportFailure(readErr)
 		}
+	}
+}
+
+// utf8Validator checks the UTF-8 well-formedness of the response body it
+// forwards (ODD nan-failure-observability T2): it wraps the last reader of the
+// forwarding chain and sees exactly the bytes the caller receives. It never
+// buffers, never delays and never rewrites a byte — Read forwards every byte
+// unchanged and only counts the invalid sequences it observes. A multi-byte
+// character split across two reads never counts: at most the partial rune tail
+// (at most three bytes) carries across reads, and a tail still incomplete at a
+// clean EOF is a truncated rune — its bytes count as invalid. A read failure
+// that is not a clean end is the stream's own fact (the interruption line
+// already carries it) and never an encoding count.
+type utf8Validator struct {
+	src io.Reader
+	// carry holds the partial rune tail across reads: the bytes of the
+	// incomplete sequence seen so far, at most the four bytes of the longest
+	// UTF-8 sequence. carryLen is how many of them are present and carryNeed
+	// how many the sequence needs in total.
+	carry     [4]byte
+	carryLen  int
+	carryNeed int
+	// firstMin/firstMax are the byte range the next continuation byte must
+	// fall in: the first continuation byte carries the overlong, surrogate and
+	// above-U+10FFFF checks; every later continuation is 0x80..0xBF.
+	firstMin, firstMax byte
+	// invalidBytes counts the invalid bytes observed: every byte of a failed
+	// sequence (a bad continuation counts the lead and the continuations the
+	// sequence had already carried), every invalid lead or stray continuation
+	// byte, and the tail of a truncated rune at EOF.
+	invalidBytes int
+}
+
+func newUTF8Validator(src io.Reader) *utf8Validator {
+	return &utf8Validator{src: src, firstMin: 0x80, firstMax: 0xBF}
+}
+
+// InvalidBytes reports how many invalid bytes the forwarded body carried. One
+// response counts once however many invalid sequences it holds: the caller
+// reads this after the stream ends and moves its own counters.
+func (v *utf8Validator) InvalidBytes() int { return v.invalidBytes }
+
+// Read forwards every byte unchanged and scans them for well-formedness.
+func (v *utf8Validator) Read(p []byte) (int, error) {
+	n, err := v.src.Read(p)
+	if n > 0 {
+		v.scan(p[:n])
+	}
+	if err == io.EOF && v.carryLen > 0 {
+		// A clean end with a partial rune carried: the tail never completed,
+		// so the forwarded body ends with a truncated rune — its bytes are
+		// invalid, counted once as the tail they form.
+		v.invalidBytes += v.carryLen
+		v.carryLen = 0
+	}
+	return n, err
+}
+
+// scan walks the bytes of one read: a carried partial sequence first expects
+// its continuation bytes, then every byte starts (or completes) a sequence of
+// its own. The bytes are never altered — only counted.
+func (v *utf8Validator) scan(chunk []byte) {
+	for _, b := range chunk {
+		if v.carryLen > 0 {
+			if b&0xC0 == 0x80 && b >= v.firstMin && b <= v.firstMax {
+				v.carry[v.carryLen] = b
+				v.carryLen++
+				v.firstMin, v.firstMax = 0x80, 0xBF
+				if v.carryLen == v.carryNeed {
+					v.carryLen = 0 // the sequence completed: nothing carries on
+				}
+				continue
+			}
+			// The continuation is not one: the whole partial sequence is
+			// invalid, counted as the bytes it had carried, and this byte
+			// starts over as a fresh lead.
+			v.invalidBytes += v.carryLen
+			v.carryLen = 0
+		}
+		if b < 0x80 {
+			continue // ASCII is always well formed: no sequence to carry
+		}
+		need, min, max := utf8LeadShape(b)
+		if need == 0 {
+			v.invalidBytes++ // an invalid lead or a stray continuation byte
+			continue
+		}
+		v.carry[0] = b
+		v.carryLen = 1
+		v.carryNeed = need
+		v.firstMin, v.firstMax = min, max
+	}
+}
+
+// utf8LeadShape describes the sequence a lead byte starts under RFC 3629:
+// need is the sequence length in bytes (0 = the byte is not a valid lead — a
+// stray continuation, an overlong C0/C1 lead or a lead above U+10FFFF), and
+// min/max the byte range the sequence's first continuation byte must fall in —
+// the overlong, surrogate and above-U+10FFFF checks live there.
+func utf8LeadShape(b byte) (need int, min, max byte) {
+	switch {
+	case b >= 0xC2 && b <= 0xDF:
+		return 2, 0x80, 0xBF
+	case b == 0xE0:
+		return 3, 0xA0, 0xBF // E0 A0..BF is overlong
+	case b >= 0xE1 && b <= 0xEC:
+		return 3, 0x80, 0xBF
+	case b == 0xED:
+		return 3, 0x80, 0x9F // ED A0..BF is a surrogate, not a code point
+	case b >= 0xEE && b <= 0xEF:
+		return 3, 0x80, 0xBF
+	case b == 0xF0:
+		return 4, 0x90, 0xBF // F0 80..8F is overlong
+	case b >= 0xF1 && b <= 0xF3:
+		return 4, 0x80, 0xBF
+	case b == 0xF4:
+		return 4, 0x80, 0x8F // F4 90.. is above U+10FFFF
+	default:
+		return 0, 0, 0
 	}
 }
 

@@ -346,7 +346,7 @@ a temp file + sync + rename. A state file that exists but cannot be parsed is a
 (`ts`, `path`, `request_id`, `status`, `duration_ms`, `queue_wait_ms`, `model`,
 `prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`,
 `images`, `caller`, `rejected`, `usage_seen`, `upstream_error`, `retries`,
-`stream_interrupted`, `upstream_failure`). `request_id` is on every record: an inbound
+`stream_interrupted`, `upstream_failure`, `response_invalid_utf8`). `request_id` is on every record: an inbound
 `X-Request-Id` of 1..128 `[A-Za-z0-9._-]` characters is reused as received,
 otherwise 16 lowercase hex characters are generated from `crypto/rand` — and a
 generated id never travels upstream. Every response the relay answers also
@@ -366,7 +366,12 @@ record's transport cause — `timeout` (the relay's own response-header deadline
 reads as timeout), `connect`, `reset`, `eof`, `other` — and appears only on the
 records the relay answers with its own `502` because the upstream never
 answered; a forwarded error status is already classifiable through
-`upstream_error` and carries no cause key. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
+`upstream_error` and carries no cause key. `response_invalid_utf8` is present
+as `true` only when the forwarded response body carried invalid UTF-8: the
+relay checks the body's UTF-8 well-formedness as it streams, carrying at most
+the partial rune tail across reads — a valid multi-byte character split across
+reads never counts, the body is never buffered, delayed or rewritten, and a
+valid response never carries the key. `NAN_PROXY_USAGE_LOG_MAX_BYTES` bounds it
 (default 64 MiB): past the bound the file rotates to `<path>.1`. A value that is set but not a positive integer
 stops the process with a message naming the variable — a typo never quietly
 becomes the package default (audit #8). Unset records nothing, and
@@ -392,6 +397,7 @@ structured `key=value` line per failure, correlated with the request:
 nan-proxy: upstream failure request_id=<id> model=<model> caller=<caller> path=<path> status=<status> cause=<cause> attempts=<n> duration_ms=<ms>
 nan-proxy: upstream stream interrupted after headers were sent request_id=<id> model=<model> caller=<caller> path=<path> status=<status> cause=<cause> duration_ms=<ms>
 nan-proxy: client departure before the terminal completion signal request_id=<id> model=<model> caller=<caller> path=<path> status=<status> duration_ms=<ms>
+nan-proxy: response body carried invalid UTF-8 request_id=<id> model=<model> caller=<caller> path=<path> status=<status> invalid_bytes=<n> duration_ms=<ms>
 ```
 
 - `upstream failure` — a relay-authored upstream failure: a transport failure
@@ -411,6 +417,12 @@ nan-proxy: client departure before the terminal completion signal request_id=<id
   departure `nan_proxy_stream_client_left_total` counts and the one that logs.
   A client that closes after the terminal signal is a clean end — no counter,
   no line.
+- `response body carried invalid UTF-8` — the forwarded response body carried
+  one or more invalid UTF-8 sequences. Emitted once per response however many
+  invalid sequences the body held; `invalid_bytes` is the count of invalid
+  bytes in the body — never the bytes themselves. A valid response — including
+  one whose multi-byte characters straddle read boundaries — never counts, never
+  marks the record and never warns.
 
 Every line carries the correlation fields that apply: `request_id` (the value
 the response's `X-Request-Id` carries), `model` (omitted when the request named
@@ -472,10 +484,14 @@ re-acquired under the gates, or the idempotency gate kept the request
 single-attempt),
 `nan_proxy_stream_interrupted_total` (stream died after the status headers were
 sent with a live request context, ended without its terminal completion signal,
-or was aborted by the idle bound) and `nan_proxy_stream_client_left_total`
+or was aborted by the idle bound), `nan_proxy_stream_client_left_total`
 (stream ended because the caller left before the body did **and before the
 stream carried its terminal completion signal** — a client that closes after
-the signal is a clean end and moves no counter).
+the signal is a clean end and moves no counter) and
+`nan_proxy_response_invalid_utf8_total` (forwarded responses whose body carried
+invalid UTF-8 — one per response however many invalid sequences it held; a
+valid body, including a multi-byte character split across reads, never moves
+it).
 
 The common metric names (unified telemetry, ODD T5) are exposed next to them,
 mapped from the same counters: `requests_total` (= `nan_proxy_requests_total`),

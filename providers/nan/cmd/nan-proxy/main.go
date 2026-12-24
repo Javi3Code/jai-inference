@@ -472,6 +472,11 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 		// departure before the terminal completion signal counts — a client
 		// that closes after the signal is a clean end and moves nothing.
 		fmt.Fprintf(w, "nan_proxy_stream_client_left_total %d\n", service.Metrics.StreamClientLeft.Load())
+		// Response encoding validity (ODD nan-failure-observability T2): one
+		// per forwarded response whose body carried invalid UTF-8, however many
+		// invalid sequences it held. A valid body — including a multi-byte
+		// character split across reads — never moves it.
+		fmt.Fprintf(w, "nan_proxy_response_invalid_utf8_total %d\n", service.Metrics.ResponseInvalidUTF8.Load())
 		// The common metric names (unified telemetry, ODD T5/S7): the same
 		// data as the counters above, under the names both proxies share.
 		// Additive — every existing name keeps its own line. The mapping is

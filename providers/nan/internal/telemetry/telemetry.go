@@ -88,6 +88,14 @@ type Record struct {
 	// completion signal carries it too — the same fact, observed at the end of
 	// the stream instead of at a read failure.
 	StreamInterrupted bool `json:"stream_interrupted,omitempty"`
+	// ResponseInvalidUTF8 marks a forwarded response whose body carried
+	// invalid UTF-8: present as true only when the relay's streaming
+	// well-formedness check observed an invalid sequence in the response body
+	// it forwarded, absent on every other record — never invented, the same
+	// rule as every other mark. A valid multi-byte character split across
+	// reads never counts: the check carries the partial rune tail across
+	// reads, never buffers the body and never rewrites a byte.
+	ResponseInvalidUTF8 bool `json:"response_invalid_utf8,omitempty"`
 	// UpstreamFailure classifies the transport-level cause of a failed
 	// upstream call, on the records the relay answers with its own 502
 	// upstream_unavailable because the upstream never answered: one of
