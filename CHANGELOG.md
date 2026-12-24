@@ -8,7 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The jev-audit-hardening wave plus per-model omlx limits and rate-queueing in nan: dedicated rerank/embeddings pools, template/install coherence, and overflow parked in the relay's bounded queue. |
+| [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
 | [0.2.2](#022---2026-12-22) | 2026-12-22 | The post-0.2.1 documentation pass: the product identity is stated as a unified control-and-protection layer for local inference (ADR 0004), and the omlx serve config table is corrected to the shipped retry default. |
@@ -17,6 +17,8 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-24
 
 The jev-audit-hardening wave and the per-model limits wave: admission leases become a real transaction with a bounded wait, the wrapper executes the active runtime profile end to end, the portable Python suites join the CI gate, the omlx proxy now observes the local reranker end to end, and local installs declare their own per-model pools and queue rate overflow instead of refusing it.
 
