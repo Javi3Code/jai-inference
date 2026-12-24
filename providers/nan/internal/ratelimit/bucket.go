@@ -21,12 +21,17 @@ import (
 // limit's worth of admissions in any rolling rateWindow span.
 const rateWindow = 60 * time.Second
 
+type admission struct {
+	id uint64
+	at time.Time
+}
+
 type bucket struct {
 	// admissions are the key's unexpired admissions, oldest first. The slice
 	// never grows past the limiter's limit: expired entries are dropped on
-	// every touch and a refund removes the most recent entry, so memory is
-	// bounded by the budget rather than by time.
-	admissions []time.Time
+	// every touch and a refund removes one entry, so memory is bounded by the
+	// budget rather than by time.
+	admissions []admission
 	lastSeen   time.Time
 }
 
@@ -37,6 +42,7 @@ type Limiter struct {
 	mu    sync.Mutex
 	limit int // admissions allowed in any rolling 60 s window, per key
 	clock func() time.Time
+	nextID uint64 // fresh identity per admission; 0 means "no admission"
 
 	buckets map[string]*bucket
 }
@@ -64,8 +70,15 @@ func (l *Limiter) Enabled() bool { return l.limit > 0 }
 // admission in the key's window when it may. The (limit+1)th admission inside
 // one rolling 60-second window is refused until the oldest one leaves it.
 func (l *Limiter) Allow(key string) bool {
+	ok, _ := l.AllowID(key)
+	return ok
+}
+
+// AllowID is Allow with the admission's identity: the id is 0 when the request
+// was refused or the limiter is disabled, so there is nothing to refund.
+func (l *Limiter) AllowID(key string) (bool, uint64) {
 	if !l.Enabled() {
-		return true
+		return true, 0
 	}
 
 	l.mu.Lock()
@@ -81,20 +94,17 @@ func (l *Limiter) Allow(key string) bool {
 	b.prune(now)
 
 	if len(b.admissions) >= l.limit {
-		return false
+		return false, 0
 	}
-	b.admissions = append(b.admissions, now)
-	return true
+	l.nextID++
+	b.admissions = append(b.admissions, admission{id: l.nextID, at: now})
+	return true, l.nextID
 }
 
-// Refund removes one admission from the key's window, the most recent one:
-// it exists for the refusal paths, where a request the relay turns away after
-// consuming an admission must not have spent the caller's rate budget on a
-// request that never reached the upstream. The refund undoes the admission
-// just spent, so the freed slot admits the next request at once. An unknown
-// key is a no-op: there is nothing to refund, and inventing a bucket would
-// resurrect a swept caller. Refunding an empty window is a no-op too: it
-// never stacks above the budget.
+// Refund removes the most recent admission; it is the legacy form for callers
+// that do not track an identity (the relay refunds with RefundID). An unknown
+// key or an empty window is a no-op: it never invents a bucket nor stacks above
+// the budget.
 func (l *Limiter) Refund(key string) {
 	if !l.Enabled() {
 		return
@@ -109,6 +119,30 @@ func (l *Limiter) Refund(key string) {
 	}
 	if n := len(b.admissions); n > 0 {
 		b.admissions = b.admissions[:n-1]
+	}
+}
+
+// RefundID returns the admission carrying the given identity, so an out-of-order
+// refund never deletes another live one. Expired admissions are pruned first; an
+// unknown or expired id is a no-op that never stacks above the budget.
+func (l *Limiter) RefundID(key string, id uint64) {
+	if !l.Enabled() {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[key]
+	if !ok {
+		return
+	}
+	b.prune(l.clock())
+	for i, a := range b.admissions {
+		if a.id == id {
+			b.admissions = append(b.admissions[:i], b.admissions[i+1:]...)
+			return
+		}
 	}
 }
 
@@ -133,7 +167,7 @@ func (l *Limiter) RetryAfter(key string) time.Duration {
 	if len(b.admissions) < l.limit {
 		return 0
 	}
-	wait := rateWindow - now.Sub(b.admissions[0])
+	wait := rateWindow - now.Sub(b.admissions[0].at)
 	if wait <= 0 {
 		return 0
 	}
@@ -166,7 +200,7 @@ func (l *Limiter) Keys() int {
 // slice oldest-first. It runs under the limiter's mutex on every touch.
 func (b *bucket) prune(now time.Time) {
 	i := 0
-	for i < len(b.admissions) && now.Sub(b.admissions[i]) >= rateWindow {
+	for i < len(b.admissions) && now.Sub(b.admissions[i].at) >= rateWindow {
 		i++
 	}
 	if i > 0 {

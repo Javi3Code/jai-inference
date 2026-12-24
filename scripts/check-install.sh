@@ -162,6 +162,7 @@ OUT_NAN_UNINSTALL="$ISO/nan-uninstall.log"
 OUT_NAN_WIRE="$ISO/nan-wire.log"
 OUT_NAN_LIMITS="$ISO/nan-limits.log"
 OUT_NAN_LIMITS_ABSENT="$ISO/nan-limits-absent.log"
+OUT_NAN_METRICS="$ISO/nan-metrics.log"
 OUT_OMLX_HELP="$ISO/omlx-help.log"
 OUT_NAN_HELP="$ISO/nan-help.log"
 OUT_SYNC_HELP="$ISO/sync-help.log"
@@ -828,6 +829,20 @@ if [ "$(uname -s)" = "Darwin" ]; then
         else
             ok "nan install: the plain plan runs no model refresh"
         fi
+    fi
+
+    # NAN_PROXY_METRICS_STATE set-but-empty must forward the empty value, never the default state path.
+    capture "$OUT_NAN_METRICS" env HOME="$ISO_HOME" NAN_INSTALL_PREFIX="$ISO_HOME/.local/bin" \
+        NAN_GATES_PATH="$ISO_HOME/configs/nan/gates.json" NAN_PROXY_METRICS_STATE="" \
+        bash "$NAN_INSTALLER" --dry-run --gates "$ISO/gates.json"
+    if check_isolated_run "nan install (empty metrics state)" "$OUT_NAN_METRICS" "$CAPTURE_STATUS"; then
+        check_reports "nan install (empty metrics state)" "$OUT_NAN_METRICS" "forwarding into the job: NAN_PROXY_USAGE_LOG NAN_PROXY_METRICS_STATE"
+        if grep -qF "$ISO_HOME/.local/state/nan-proxy/metrics.json" "$OUT_NAN_METRICS"; then
+            fail "nan install (empty metrics state): substituted the default metrics state path"
+        else
+            ok "nan install (empty metrics state): forwarded the empty value, not the default path"
+        fi
+        check_nothing_written "nan install (empty metrics state)"
     fi
 
     nan_run "$OUT_NAN_UNINSTALL" --uninstall

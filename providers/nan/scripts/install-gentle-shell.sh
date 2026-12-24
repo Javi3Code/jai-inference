@@ -918,7 +918,9 @@ esac
 # the file 0600 and creates the directory 0700 on the first save, and writes it
 # only when a counter changed; an unusable path degrades to per-process counters
 # with one warning, never a crash loop.
-if [ -z "${NAN_PROXY_METRICS_STATE:-}" ]; then
+# ${VAR+x} expands empty only when VAR is unset, so a set-but-empty value keeps
+# its empty value here instead of being replaced by the default below.
+if [ -z "${NAN_PROXY_METRICS_STATE+x}" ]; then
     NAN_PROXY_METRICS_STATE="$HOME/.local/state/nan-proxy/metrics.json"
 fi
 
@@ -930,6 +932,13 @@ for name in $PASS_THROUGH; do
         escaped="$(printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
         ENV_XML="$ENV_XML    <key>$name</key>
     <string>$escaped</string>
+"
+        FORWARDED="$FORWARDED $name"
+    elif [ "$name" = "NAN_PROXY_METRICS_STATE" ]; then
+        # Set-but-empty: forward the empty value verbatim so the relay sees the
+        # operator's explicit empty setting, not a substituted default path.
+        ENV_XML="$ENV_XML    <key>$name</key>
+    <string></string>
 "
         FORWARDED="$FORWARDED $name"
     fi

@@ -668,7 +668,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// never consumed one would hand the caller a free admission.
 	refundRate := func() {
 		if result.rateConsumed {
-			limiter.Refund(caller)
+			limiter.RefundID(caller, result.rateID)
 		}
 	}
 	switch {
@@ -956,11 +956,13 @@ func (s *Server) admissionBlockLocked(model, caller string, limiter *ratelimit.L
 	return admissionBlock{}
 }
 
-// admitted is one successful admission: the idempotent release and whether a
-// rate admission was spent (and is therefore refundable on a later refusal).
+// admitted is one successful admission: the idempotent release, whether a
+// rate admission was spent (and is therefore refundable on a later refusal),
+// and the identity of that admission so the refund returns exactly it.
 type admitted struct {
 	release      func()
 	rateConsumed bool
+	rateID       uint64
 }
 
 // tryAdmitLocked is the non-blocking admission attempt: both bounds must be
@@ -975,13 +977,16 @@ func (s *Server) tryAdmitLocked(model, caller string, limiter *ratelimit.Limiter
 		return admitted{}, block
 	}
 	rateConsumed := false
+	rateID := uint64(0)
 	if limiter != nil && limiter.Enabled() {
-		if !limiter.Allow(caller) {
+		ok, id := limiter.AllowID(caller)
+		if !ok {
 			return admitted{}, admissionBlock{rateBlocked: true, rateWait: limiter.RetryAfter(caller)}
 		}
 		rateConsumed = true
+		rateID = id
 	}
-	return admitted{release: s.countAdmissionLocked(model), rateConsumed: rateConsumed}, admissionBlock{}
+	return admitted{release: s.countAdmissionLocked(model), rateConsumed: rateConsumed, rateID: rateID}, admissionBlock{}
 }
 
 // slotResult is what one bounded admission attempt produced.
@@ -993,6 +998,9 @@ type slotResult struct {
 	// rateConsumed reports whether a rate admission was spent on admission and must
 	// be refunded if the request is later cancelled or refused.
 	rateConsumed bool
+	// rateID is the identity of the spent admission, so the refund returns exactly
+	// the admission this request took and not another request's newest one.
+	rateID uint64
 	// refusal reports a bound refusal: instant, queue-full or expired wait.
 	refusal bool
 	// rateRefusal distinguishes a rate-window refusal (429 rate_limit_exceeded
@@ -1031,7 +1039,7 @@ type slotResult struct {
 func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx context.Context) slotResult {
 	admission, block := s.tryAdmitLocked(model, caller, limiter)
 	if admission.release != nil {
-		return slotResult{release: admission.release, rateConsumed: admission.rateConsumed}
+		return slotResult{release: admission.release, rateConsumed: admission.rateConsumed, rateID: admission.rateID}
 	}
 
 	s.slotsMu.Lock()
@@ -1077,6 +1085,7 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		return slotResult{
 			release:         waiter.release,
 			rateConsumed:    waiter.rateConsumed,
+			rateID:          waiter.rateID,
 			queueWaitMillis: waitedMillis(queuedAt),
 		}
 	case <-timer.C:
@@ -1095,11 +1104,12 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		case slotAdmitted:
 			// Admitted a moment before the window closed: the wait served its
 			// purpose, and the request is forwarded.
-			release, rateConsumed := waiter.release, waiter.rateConsumed
+			release, rateConsumed, rateID := waiter.release, waiter.rateConsumed, waiter.rateID
 			s.slotsMu.Unlock()
 			return slotResult{
 				release:         release,
 				rateConsumed:    rateConsumed,
+				rateID:          rateID,
 				queueWaitMillis: waitedMillis(queuedAt),
 			}
 		default:
@@ -1116,12 +1126,12 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 			s.slotsMu.Unlock()
 			return slotResult{cancelled: true}
 		case slotAdmitted:
-			release, rateConsumed := waiter.release, waiter.rateConsumed
+			release, rateConsumed, rateID := waiter.release, waiter.rateConsumed, waiter.rateID
 			s.slotsMu.Unlock()
 			// Admitted a moment before the client left: hand the slot straight
 			// back so nothing is held for a caller that is gone.
 			release()
-			return slotResult{cancelled: true, rateConsumed: rateConsumed}
+			return slotResult{cancelled: true, rateConsumed: rateConsumed, rateID: rateID}
 		default:
 			s.slotsMu.Unlock()
 			return slotResult{cancelled: true}
@@ -1191,19 +1201,23 @@ func (s *Server) wakeWaitersLocked() {
 			continue
 		}
 		rateConsumed := false
+		rateID := uint64(0)
 		if waiterLimiter != nil && waiterLimiter.Enabled() {
-			if !waiterLimiter.Allow(waiter.caller) {
+			ok, id := waiterLimiter.AllowID(waiter.caller)
+			if !ok {
 				waiter.block = admissionBlock{rateBlocked: true, rateWait: waiterLimiter.RetryAfter(waiter.caller)}
 				s.scheduleRateWakeLocked(waiter, waiter.block.rateWait)
 				stillWaiting = append(stillWaiting, waiter)
 				continue
 			}
 			rateConsumed = true
+			rateID = id
 		}
 		s.stopRateTimerLocked(waiter)
 		waiter.state = slotAdmitted
 		waiter.release = s.countAdmissionLocked(waiter.model)
 		waiter.rateConsumed = rateConsumed
+		waiter.rateID = rateID
 		close(waiter.ready)
 	}
 	s.waiters = stillWaiting
@@ -1244,6 +1258,7 @@ type slotWaiter struct {
 	block        admissionBlock // the bound that made it wait, refreshed on each wake
 	release      func()         // set on admission: the release a held request would hold
 	rateConsumed bool           // set on admission when a rate admission was spent
+	rateID       uint64         // the identity of the spent admission, refunded by RefundID
 	skipRate     bool           // true for retry re-admissions: the rate admission was already spent
 	rateTimer    *time.Timer    // rate-window wake for a rate-blocked waiter
 	ready        chan struct{}

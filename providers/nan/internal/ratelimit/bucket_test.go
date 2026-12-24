@@ -343,3 +343,55 @@ func TestConcurrentCallersNeverOverspend(t *testing.T) {
 		t.Fatalf("exactly the budget may pass, got %d", allowed)
 	}
 }
+
+// TestRefundIDRemovesTheExactAdmission: an exact refund frees only its own slot; an unknown id or key is a no-op.
+func TestRefundIDRemovesTheExactAdmission(t *testing.T) {
+	clock := newClock()
+	limiter := NewWithClock(3, clock.Now)
+	_, idOld := limiter.AllowID("k") // t0: the oldest of three
+	clock.Advance(10 * time.Second)
+	limiter.AllowID("k") // t0+10s
+	clock.Advance(10 * time.Second)
+	limiter.AllowID("k") // t0+20s, window full
+	if ok, _ := limiter.AllowID("k"); ok {
+		t.Fatal("the window of three is full")
+	}
+	limiter.RefundID("k", idOld) // refund the oldest, out of order
+	if ok, _ := limiter.AllowID("k"); !ok {
+		t.Fatal("the exact refund must free its slot at once")
+	}
+	// Oldest live admission t0+10s: the wait runs 50s, not the 40s a most-recent refund leaves.
+	if wait := limiter.RetryAfter("k"); wait < 49*time.Second || wait > 51*time.Second {
+		t.Fatalf("the wait must run to the oldest remaining admission, got %v", wait)
+	}
+	limiter.RefundID("k", 0) // unknown id: a no-op
+	limiter.RefundID("ghost", 1)
+	if limiter.Keys() != 1 {
+		t.Fatal("an unknown-key refund must not invent a bucket")
+	}
+	if ok, _ := limiter.AllowID("k"); ok {
+		t.Fatal("a no-op refund must not free a slot past the budget")
+	}
+}
+
+// TestConcurrentOutOfOrderRefundCannotExceedTheBudget: an out-of-order refund keeps the newer admission live, so the window never over-admits.
+func TestConcurrentOutOfOrderRefundCannotExceedTheBudget(t *testing.T) {
+	clock := newClock()
+	limiter := NewWithClock(2, clock.Now)
+	_, idOld := limiter.AllowID("key") // t0: the older admission
+	clock.Advance(30 * time.Second)
+	if ok, _ := limiter.AllowID("key"); !ok { // t0+30s: the newer admission
+		t.Fatal("the newer admission must be granted inside the budget")
+	}
+	done := make(chan struct{})
+	go func() { limiter.RefundID("key", idOld); close(done) }() // out of order
+	<-done
+	clock.Advance(2 * time.Second) // t0+32s: the freed slot admits at once
+	if ok, _ := limiter.AllowID("key"); !ok {
+		t.Fatal("the refunded slot must admit the next request")
+	}
+	clock.Advance(29 * time.Second) // t0+61s: the newer admission is still live
+	if ok, _ := limiter.AllowID("key"); ok {
+		t.Fatal("the window is full and must refuse")
+	}
+}
