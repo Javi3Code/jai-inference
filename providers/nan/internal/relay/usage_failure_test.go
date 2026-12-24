@@ -245,6 +245,63 @@ func TestRotationFailureCountedAndWarnedOnceNotPerRequest(t *testing.T) {
 	requireNoPlantedSecrets(t, lines[0])
 }
 
+// TestUnsetUsageLogRecordsNothingCountsNothing: a relay built without a
+// usage log — the telemetry-off construction — serves normally and moves
+// neither usage counter nor a warn line: no record is built and nothing is
+// captured for a log that does not exist.
+func TestUnsetUsageLogRecordsNothingCountsNothing(t *testing.T) {
+	upstream := okUpstream()
+	defer upstream.Close()
+
+	server, warns := usageFailureServer(t, upstream, nil, gates.Limits{})
+	response := usageFailureRequest(server)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "ok") {
+		t.Fatalf("the forwarded answer did not reach the caller: %q", response.Body.String())
+	}
+	if got := server.Metrics.UsageWriteFailures.Load(); got != 0 {
+		t.Fatalf("nan_proxy_usage_write_failures_total = %d, want 0 (no log, no writes)", got)
+	}
+	if got := server.Metrics.UsageRotationFailures.Load(); got != 0 {
+		t.Fatalf("nan_proxy_usage_rotation_failures_total = %d, want 0 (no log, no rotation)", got)
+	}
+	if count := warns.count(); count != 0 {
+		t.Fatalf("a telemetry-off relay logged %d warn lines, want none: %v", count, warns.collected())
+	}
+}
+
+// TestTypedNilUsageLogIsNormalizedToTheNoOp: a nil *telemetry.Logger assigned
+// to the Usage interface reads as "set" to a plain nil check — the typed-nil
+// trap (advisory R2-usage-interface-typed-nil). The relay normalizes it to
+// its no-op at construction: the request is served normally, capture stays
+// off, and neither counter moves — a construction site that forgets a guard
+// can neither enable capture nor panic.
+func TestTypedNilUsageLogIsNormalizedToTheNoOp(t *testing.T) {
+	upstream := okUpstream()
+	defer upstream.Close()
+
+	var logger *telemetry.Logger // typed nil: the maintenance trap
+	server, warns := usageFailureServer(t, upstream, logger, gates.Limits{})
+	response := usageFailureRequest(server)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "ok") {
+		t.Fatalf("the forwarded answer did not reach the caller: %q", response.Body.String())
+	}
+	if got := server.Metrics.UsageWriteFailures.Load(); got != 0 {
+		t.Fatalf("nan_proxy_usage_write_failures_total = %d, want 0 (the typed nil records nothing)", got)
+	}
+	if got := server.Metrics.UsageRotationFailures.Load(); got != 0 {
+		t.Fatalf("nan_proxy_usage_rotation_failures_total = %d, want 0 (the typed nil observes no rotation)", got)
+	}
+	if count := warns.count(); count != 0 {
+		t.Fatalf("a typed-nil log logged %d warn lines, want none: %v", count, warns.collected())
+	}
+}
+
 // TestHealthyUsageLogMovesNoCounterAndLogsNothing: a healthy writer — the real
 // telemetry.Logger on a real file — keeps both counters at zero, logs nothing
 // and records the request once. It also pins that *telemetry.Logger satisfies

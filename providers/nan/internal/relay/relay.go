@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -100,9 +101,12 @@ type Config struct {
 	Transport http.RoundTripper
 	// Usage is optional: when set, one line per proxied request is appended so
 	// a separate local tool can compute tokens per second and failure rates.
-	// Nil (the default) records nothing and changes no behaviour — assign the
-	// interface only when a log is actually open, never a typed nil, or the
-	// relay would capture for a log that is off.
+	// Nil (the default) records nothing and changes no behaviour: New reads it
+	// as no log — isNilUsage catches an unset interface and a typed nil alike —
+	// and the relay drives noopUsageLog in its place, so no capture is enabled
+	// and no counter moves. A construction site never repeats a nil guard and a
+	// caller that forgets one can neither enable capture nor panic; assign the
+	// interface only from a log that is actually open.
 	Usage UsageLog
 	// Budget is required: it is the only thing standing between a caller and an
 	// image bill nobody has measured. A relay built without one would have to
@@ -159,6 +163,30 @@ type Config struct {
 type UsageLog interface {
 	Write(record telemetry.Record) error
 	RotationFailures() int64
+}
+
+// noopUsageLog is the UsageLog the relay drives whenever Config.Usage names
+// no log: every write is discarded, no rotation failure is ever observed, and
+// no record is ever built for a caller to count. New reads an unset (or
+// typed-nil) Usage as no log, so every write site drives this stand-in instead
+// of a nil or typed-nil writer: a construction site never repeats a nil guard,
+// and a caller that forgets one can neither enable capture nor panic (advisory
+// R2-usage-interface-typed-nil).
+type noopUsageLog struct{}
+
+func (noopUsageLog) Write(telemetry.Record) error { return nil }
+
+func (noopUsageLog) RotationFailures() int64 { return 0 }
+
+// isNilUsage reports whether usage names no log: an unset interface, or a
+// typed nil — a nil *telemetry.Logger assigned to the interface reads as "set"
+// to a plain nil check, which is the maintenance trap New reads away.
+func isNilUsage(usage UsageLog) bool {
+	if usage == nil {
+		return true
+	}
+	value := reflect.ValueOf(usage)
+	return value.Kind() == reflect.Pointer && value.IsNil()
 }
 
 // Retry is the bounded retry policy for one forwarded request. One retry
@@ -348,7 +376,15 @@ type Server struct {
 	// requestsPerMinute; an unchanged rate keeps the same limiter (and its
 	// caller buckets) in place.
 	perCaller atomic.Pointer[ratelimit.Limiter]
-	usage     UsageLog
+	// usage is the usage log as configured: nil when Config.Usage named none,
+	// and never driven directly — every write site goes through usageLog(),
+	// which substitutes the no-op for an unset (or typed-nil) value.
+	usage UsageLog
+	// usageEnabled reports whether a real usage log is configured (New's
+	// isNilUsage read of Config.Usage). Capture exists only for a real log, so
+	// the no-op that stands in for telemetry off enables no capture: a process
+	// with telemetry off captures nothing and counts nothing exactly as before.
+	usageEnabled bool
 	// lastRotationFailures is the rotation-failure count observed at the last
 	// usage write: the delta above it is what the relay counts and warns, so a
 	// rotation failure surfaces once, not once per request.
@@ -452,6 +488,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	server.perCaller.Store(ratelimit.New(limitOrZero(limits.RequestsPerMinute)))
 	server.usage = cfg.Usage
+	// One read of the configured log decides everything downstream: an unset
+	// interface or a typed nil both name no log, so the relay drives the no-op
+	// in its place and enables no capture (advisory
+	// R2-usage-interface-typed-nil).
+	server.usageEnabled = !isNilUsage(server.usage)
 	server.budget = cfg.Budget
 	return server, nil
 }
@@ -692,11 +733,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // carries the request's correlation id, the milliseconds it spent in the
 // admission queue when it waited (0 when it never did, which omits the field),
 // and the model the admission path read from the body when it read one (""
-// omits the field).
+// omits the field). With no usage log configured the record flows to the no-op
+// UsageLog, which discards it: nothing is counted and nothing is logged, exactly
+// as before.
 func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string, status int, caller string, requestID string, model string, queueWaitMillis int) {
-	if s.usage == nil {
-		return
-	}
 	s.writeUsage(telemetry.Record{
 		Timestamp: started.UTC(),
 		Path:      r.URL.Path,
@@ -725,7 +765,7 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 // changes — a rotation failure is a process-level fact, never a line per
 // request.
 func (s *Server) writeUsage(record telemetry.Record, corr ...failureField) {
-	err := s.usage.Write(record)
+	err := s.usageLog().Write(record)
 	if err != nil {
 		s.Metrics.UsageWriteFailures.Add(1)
 		s.warnFailure("usage log write failed", append(corr, failureField{"cause", failureCause(err)})...)
@@ -738,7 +778,7 @@ func (s *Server) writeUsage(record telemetry.Record, corr ...failureField) {
 // once, never per request. The line carries no request fields — a rotation is
 // a fact about the process, not about a request.
 func (s *Server) noteRotationFailures() {
-	current := s.usage.RotationFailures()
+	current := s.usageLog().RotationFailures()
 	for {
 		previous := s.lastRotationFailures.Load()
 		if current <= previous {
@@ -751,6 +791,17 @@ func (s *Server) noteRotationFailures() {
 			return
 		}
 	}
+}
+
+// usageLog is the log in force: the configured log when a real one is,
+// noopUsageLog otherwise — an unset (or typed-nil) Config.Usage never reaches
+// a writer, so no site drives a nil writer and a caller that forgets a guard
+// can neither enable capture nor panic.
+func (s *Server) usageLog() UsageLog {
+	if s.usageEnabled {
+		return s.usage
+	}
+	return noopUsageLog{}
 }
 
 // failureCause renders an error as the single-token cause value of a failure
@@ -1227,7 +1278,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	recorder := &telemetry.StatusRecorder{ResponseWriter: w}
 
 	var capture *telemetry.Capture
-	if s.usage != nil {
+	// Capture exists only for a real usage log: the no-op that stands in for an
+	// unset Config.Usage enables no capture, so telemetry off captures nothing
+	// exactly as before.
+	if s.usageEnabled {
 		capture = telemetry.NewCapture(0)
 	}
 	// An images answer carries its images inline, so the count comes from a
@@ -1929,11 +1983,13 @@ func failureModelFor(capture *telemetry.Capture, model string) string {
 	return model
 }
 
-// relayAnsweredStatus is the status the relay's own classified error answers
-// with for an exhausted retryable upstream status: a 429 cause keeps the
-// rate-limit shape, any other retryable cause is a 502 — the choice
-// writeUpstreamFailureError already makes, named here so the warn line and
-// the error answer can never drift.
+// relayAnsweredStatus is the ONE place the status the relay's own classified
+// error answers with is decided for an exhausted retryable upstream status: a
+// 429 cause keeps the rate-limit shape, any other retryable cause is a 502.
+// writeUpstreamFailureError derives the status and the error code it writes
+// from this helper, and the warn line reads it from the same helper, so a
+// future policy change cannot mislabel one without the other (advisory
+// R2-duplicated-answered-status-policy).
 func relayAnsweredStatus(upstreamStatus int) int {
 	if upstreamStatus == http.StatusTooManyRequests {
 		return http.StatusTooManyRequests
@@ -2471,13 +2527,15 @@ func slotTTL(seconds *int) time.Duration {
 // writeUpstreamFailureError answers the relay's own classified error when the
 // retry path ended without a successful attempt: the OpenAI-shaped error names
 // the upstream status that caused it and the attempt count, never the raw
-// upstream body. A 429 cause keeps the rate-limit shape; any other retryable
-// cause is a 502 server error.
+// upstream body. The status it answers with and the code it names derive from
+// relayAnsweredStatus — the one classification the warn line reads too, so the
+// two can never drift: a 429 cause keeps the rate-limit shape (429,
+// upstream_rate_limit); any other retryable cause is the 502 server error
+// (upstream_error).
 func writeUpstreamFailureError(w http.ResponseWriter, upstreamStatus int, attempts int, reason string) {
-	status := http.StatusBadGateway
+	status := relayAnsweredStatus(upstreamStatus)
 	code := "upstream_error"
-	if upstreamStatus == http.StatusTooManyRequests {
-		status = http.StatusTooManyRequests
+	if status == http.StatusTooManyRequests {
 		code = "upstream_rate_limit"
 	}
 	message := fmt.Sprintf("the upstream answered %d after %s; %s", upstreamStatus, attemptsPhrase(attempts), reason)

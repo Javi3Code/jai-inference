@@ -471,12 +471,19 @@ and a benign value travels byte-identical.
 
 Every line carries the correlation fields that apply: `request_id` (the value
 the response's `X-Request-Id` carries), `model` (omitted when the request named
-none), `caller`, `path`, `status` (the status the wire already carried),
-`cause`, `attempts` and `duration_ms` where they exist — a field that does not
-apply is absent, never a phantom. `caller` is the metering identity the usage
-record already carries: `cred:<fingerprint>` for a request with an
-`Authorization` header, `ip:<address>` without one. A line never carries a
-request or response body, a header or a credential.
+none), `caller`, `path`, `status`, `cause`, `attempts` and `duration_ms` where
+they exist — a field that does not apply is absent, never a phantom. `status`
+carries one meaning everywhere — the status the relay answered with on the
+wire: on a relay-authored `upstream failure` line that is the relay's own
+classified answer (`502`, or `429` on a 429 cause — never the exhausted
+upstream status), decided once in `relayAnsweredStatus` in
+`internal/relay/relay.go`, which both the warn line and the written error
+derive from; on the forwarded-stream lines (interrupted, departure, invalid
+UTF-8) the relay answers nothing of its own, so it is the status the
+upstream's answer already carried (e.g. `200`). `caller` is the metering
+identity the usage record already carries: `cred:<fingerprint>` for a request
+with an `Authorization` header, `ip:<address>` without one. A line never
+carries a request or response body, a header or a credential.
 
 ## Sweep and capture limits
 

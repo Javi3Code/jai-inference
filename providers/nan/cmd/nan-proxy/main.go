@@ -194,17 +194,23 @@ func run(args []string, stdout io.Writer) error {
 	// (off, 0, false, no — case-insensitive) says "off" explicitly: nothing is
 	// recorded and no file is created, while the installer default stays on
 	// for everyone who does not set it.
-	var usageLog *telemetry.Logger
+	// The log travels as the relay.UsageLog interface: telemetry off leaves it
+	// nil, and relay.New normalizes nil to its no-op UsageLog — capture stays
+	// off, nothing is recorded and nothing is counted. The interface is only
+	// ever assigned from an opened logger below, so a nil *telemetry.Logger can
+	// never reach the config: there is no typed-nil guard to forget here.
+	var usageLog relay.UsageLog
 	if path := os.Getenv("NAN_PROXY_USAGE_LOG"); path != "" && !usageLogOff(path) {
 		maxBytes, err := usageLogMaxBytes()
 		if err != nil {
 			return err
 		}
-		usageLog, err = telemetry.Open(path, maxBytes)
+		logger, err := telemetry.Open(path, maxBytes)
 		if err != nil {
 			return fmt.Errorf("usage log %q is not writable: %w", path, err)
 		}
-		defer usageLog.Close()
+		defer logger.Close()
+		usageLog = logger
 	}
 
 	// The sweep and the capture bound are configurable (S4/T4 config drift):
@@ -269,12 +275,10 @@ func run(args []string, stdout io.Writer) error {
 		RequestTimeout:        requestTimeout,
 		StreamIdleTimeout:     streamIdle,
 	}
-	// Only a log that is actually open travels as Usage: a nil *telemetry.Logger
-	// assigned to the interface would read as set, and the relay would capture
-	// for a telemetry-off process.
-	if usageLog != nil {
-		relayConfig.Usage = usageLog
-	}
+	// The usage log travels as-is: telemetry off leaves the interface nil and
+	// relay.New substitutes its no-op, so this assignment carries no typed-nil
+	// guard — only an opened logger can ever have landed in usageLog above.
+	relayConfig.Usage = usageLog
 	service, err := relay.New(relayConfig)
 	if err != nil {
 		return err
