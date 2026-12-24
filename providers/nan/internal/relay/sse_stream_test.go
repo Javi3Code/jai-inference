@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -201,5 +203,101 @@ func TestNonSSEAndNonChatPathsAreUntouched(t *testing.T) {
 				t.Fatalf("%s must leave the record unmarked, got %+v", tc.name, records)
 			}
 		})
+	}
+}
+
+// markerFailingWriter is a ResponseWriter that fails the write of any buffer
+// carrying the marker: every other chunk reaches the caller unchanged, and the
+// chunk carrying it fails. It pins a caller departure at a chosen point of
+// the stream — the terminal-signal chunk for the terminal watch, an invalid
+// byte chunk for the encoding validator — through the relay's own public path.
+type markerFailingWriter struct {
+	inner  *httptest.ResponseRecorder
+	marker []byte
+}
+
+func (w *markerFailingWriter) Header() http.Header    { return w.inner.Header() }
+func (w *markerFailingWriter) WriteHeader(status int) { w.inner.WriteHeader(status) }
+func (w *markerFailingWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, w.marker) {
+		return 0, errors.New("client went away")
+	}
+	return w.inner.Write(p)
+}
+func (w *markerFailingWriter) Flush() { w.inner.Flush() }
+
+// TestWriteFailureBeforeTheTerminalSignalIsDeliveredCountsADeparture pins
+// R3-001: the terminal-signal guard suppresses a departure only when the
+// terminal signal was actually delivered to the caller. Here the stream's
+// second chunk carries the terminal completion signal — it is marked while
+// reading, before the relay writes it — and the write of that chunk fails: the
+// signal never reached the caller, so the failed write is a real departure.
+// nan_proxy_stream_client_left_total moves and exactly one departure line
+// logs, even though the read side had already seen the terminal signal.
+func TestWriteFailureBeforeTheTerminalSignalIsDeliveredCountsADeparture(t *testing.T) {
+	logger, path := logIn(t)
+	warns := &warnCollector{}
+
+	// The stream's chunks, one per read: a plain data chunk first, then the
+	// terminal completion signal — the chunk whose write fails.
+	body := &chunkedReader{chunks: [][]byte{
+		[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\n"),
+		[]byte("data: [DONE]\n\n"),
+	}}
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(body),
+			Request:    req,
+		}, nil
+	})
+
+	server := serverWith(t, nil, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Transport = transport
+		cfg.Usage = logger
+		cfg.Warn = warns.warn
+	})
+
+	writer := &markerFailingWriter{inner: httptest.NewRecorder(), marker: []byte("[DONE]")}
+	server.ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm5.3","stream":true}`)))
+
+	if got := server.Metrics.StreamClientLeft.Load(); got != 1 {
+		t.Fatalf("a terminal signal marked while reading but never delivered must not suppress the departure: client-left counted = %d, want 1", got)
+	}
+	if got := server.Metrics.StreamInterrupted.Load(); got != 0 {
+		t.Fatalf("a departure is not an interruption, got %d", got)
+	}
+	lines := warns.collected()
+	if len(lines) != 1 {
+		t.Fatalf("the departure must log exactly one line, got %d: %v", len(lines), lines)
+	}
+	event, fields := warnLineFields(t, lines[0])
+	if event != "client departure before the terminal completion signal" {
+		t.Fatalf("event = %q, want the departure event", event)
+	}
+	if fields["request_id"] != writer.Header().Get("X-Request-Id") {
+		t.Fatalf("request_id = %q, want the request's correlation id", fields["request_id"])
+	}
+	if fields["model"] != "glm5.3" {
+		t.Fatalf("model = %q, want glm5.3", fields["model"])
+	}
+	if fields["path"] != "/v1/chat/completions" {
+		t.Fatalf("path = %q, want the served path", fields["path"])
+	}
+	if fields["status"] != "200" {
+		t.Fatalf("status = %q, want the status the wire already carried", fields["status"])
+	}
+	requireMillis(t, fields)
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("want exactly one record, got %d", len(records))
+	}
+	if records[0].StreamInterrupted || records[0].UpstreamError {
+		t.Fatalf("a departure is not upstream distress and must not mark the record: %+v", records[0])
+	}
+	if got := answeredStatus(t, records[0]); got != http.StatusOK {
+		t.Fatalf("the record keeps the answered 200, got %d", got)
 	}
 }

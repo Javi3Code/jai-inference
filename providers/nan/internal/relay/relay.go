@@ -274,10 +274,11 @@ type Metrics struct {
 	RetryExhausted    atomic.Int64
 	StreamInterrupted atomic.Int64
 	// StreamClientLeft counts responses whose stream ended because the
-	// caller left before the body did AND before the stream carried its
-	// terminal completion signal: a failed write to the caller, or an
+	// caller left before the body did AND before the stream delivered its
+	// terminal completion signal to the caller — written successfully, never
+	// merely seen on the read side: a failed write to the caller, or an
 	// upstream read that failed after the caller's request context was
-	// already cancelled. A client that closes after the terminal completion
+	// already cancelled. A client that closes after the delivered terminal
 	// signal is a clean end, not a departure, and moves no counter. It never
 	// overlaps StreamInterrupted — a departure is not upstream distress — so
 	// a dashboard watching for interrupted streams stays clean when clients
@@ -1243,10 +1244,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	// retried-and-succeeded request stays unmarked, exactly like upstream_error.
 	upstreamFailure := ""
 	streamInterrupted := false
-	// responseInvalidUTF8 marks the record when the forwarded response body
-	// carried invalid UTF-8 (T2): set once the stream ends, read by the
-	// record's defer. A valid body — including a multi-byte character split
-	// across reads — never sets it.
+	// responseInvalidUTF8 marks the record when the bytes the caller received
+	// carried invalid UTF-8 (T2, advisory R3-002): set once the stream ends,
+	// read by the record's defer. A valid body — including a multi-byte
+	// character split across reads — never sets it, and bytes a failed write
+	// never delivered never set it either.
 	responseInvalidUTF8 := false
 	retriesFired := 0
 	// The retry path takes the slot over: each attempt releases it before its
@@ -1569,12 +1571,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		responseBody = watch
 	}
 
-	// The UTF-8 validity validator (T2) wraps the last reader of the
-	// forwarding chain: it sees exactly the bytes the caller receives — after
-	// the capture, the image counter and the SSE terminal watch — and passes
-	// them through unchanged. The bytes on the wire are never rewritten,
-	// buffered or delayed; a multi-byte character split across reads never
-	// counts: only the partial rune tail carries across reads.
+	// The UTF-8 validity validator (T2, advisory R3-002) wraps the last reader
+	// of the forwarding chain: it sees exactly the bytes the caller receives —
+	// after the capture, the image counter and the SSE terminal watch — and
+	// passes them through unchanged. It accounts a chunk only once the
+	// caller's write has landed it — stream confirms the written bytes — so a
+	// failed or partial write never counts bytes the caller never saw. The
+	// bytes on the wire are never rewritten, buffered or delayed; a multi-byte
+	// character split across reads never counts: only the partial rune tail
+	// carries across reads.
 	validator := newUTF8Validator(responseBody)
 
 	clientLeft, interrupted, streamCause := stream(recorder, validator, r.Context(), watch)
@@ -1603,11 +1608,13 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	if clientLeft {
 		// A departure is its own fact: the caller stopped wanting the answer.
 		// It is never upstream distress, so it moves its own counter only —
-		// and only when the stream had not yet carried its terminal
-		// completion signal: a client that closes after the terminal signal
-		// is a clean end, not a departure, and moves no counter and logs
-		// nothing.
-		if watch == nil || !watch.terminal() {
+		// and only when the terminal completion signal had not yet been
+		// delivered to the caller (advisory R3-001): a signal the read side
+		// marked but whose write failed never reached the caller, so the
+		// failed write is a real departure. A client that closes after the
+		// delivered terminal signal is a clean end, not a departure, and
+		// moves no counter and logs nothing.
+		if watch == nil || !watch.terminalDelivered() {
 			s.Metrics.StreamClientLeft.Add(1)
 			s.warnFailure("client departure before the terminal completion signal",
 				failureField{"request_id", requestID},
@@ -1623,12 +1630,13 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		drainBounded(response.Body, maxDrainBytes)
 	}
 
-	// The response encoding validity (T2): one counter move, one record mark
-	// and one warn line per response whose forwarded body carried invalid
-	// UTF-8 — however many invalid sequences the body held. The line carries
-	// the invalid byte count, never the bytes themselves: a valid body —
-	// including one whose multi-byte characters straddle chunk boundaries —
-	// moves nothing and logs nothing.
+	// The response encoding validity (T2, advisory R3-002): one counter move,
+	// one record mark and one warn line per response whose delivered body
+	// carried invalid UTF-8 — however many invalid sequences the body held.
+	// The line carries the invalid byte count, never the bytes themselves: a
+	// valid body — including one whose multi-byte characters straddle chunk
+	// boundaries — moves nothing and logs nothing, and bytes a failed write
+	// never delivered never move it either.
 	if invalidBytes := validator.InvalidBytes(); invalidBytes > 0 {
 		responseInvalidUTF8 = true
 		s.Metrics.ResponseInvalidUTF8.Add(1)
@@ -1656,18 +1664,30 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 // The cause names the interruption for the warn line: eof for the missing
 // terminal signal, else the classified wire error of the failed read.
 //
+// Every chunk the caller's write accepts is confirmed to the encoding
+// validator — only delivered bytes are ever counted (advisory R3-002) — and a
+// negotiated stream's terminal watch marks its signal delivered (advisory
+// R3-001): a write that fails confirms neither.
+//
 // The context consulted on the read-failure path is the caller's own request
 // context, never the relay's derived timeout context: a request timeout is
 // the relay's own deadline, and a read failure under it is still an upstream
 // that did not finish, not a departure.
-func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *sseTerminalWatch) (clientLeft, interrupted bool, cause string) {
+func stream(w http.ResponseWriter, validator *utf8Validator, ctx context.Context, watch *sseTerminalWatch) (clientLeft, interrupted bool, cause string) {
 	flusher, _ := w.(http.Flusher)
 	buffer := make([]byte, 8*1024)
 	for {
-		read, readErr := body.Read(buffer)
+		read, readErr := validator.Read(buffer)
 		if read > 0 {
 			if _, writeErr := w.Write(buffer[:read]); writeErr != nil {
 				return true, false, ""
+			}
+			// The write landed: the validator accounts exactly these bytes —
+			// bytes a failed write never carried — and the terminal watch
+			// confirms delivery of a terminal signal marked on the read side.
+			validator.confirm(buffer[:read])
+			if watch != nil {
+				watch.markWritten()
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -1675,6 +1695,11 @@ func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *s
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
+				// A clean end: a partial rune the delivered bytes left carried is
+				// a truncated rune — counted once as the tail it forms. Only a
+				// clean end finishes the validator: a failed read or a departure
+				// never counts the tail, exactly as before.
+				validator.finish()
 				// A negotiated SSE stream that reaches a clean EOF without any
 				// terminal completion signal is an interrupted stream, not a
 				// clean end: the same observable effects as a read failure. Every
@@ -1694,14 +1719,16 @@ func stream(w http.ResponseWriter, body io.Reader, ctx context.Context, watch *s
 	}
 }
 
-// utf8Validator checks the UTF-8 well-formedness of the response body it
-// forwards (ODD nan-failure-observability T2): it wraps the last reader of the
-// forwarding chain and sees exactly the bytes the caller receives. It never
-// buffers, never delays and never rewrites a byte — Read forwards every byte
-// unchanged and only counts the invalid sequences it observes. A multi-byte
-// character split across two reads never counts: at most the partial rune tail
-// (at most three bytes) carries across reads, and a tail still incomplete at a
-// clean EOF is a truncated rune — its bytes count as invalid. A read failure
+// utf8Validator checks the UTF-8 well-formedness of the response body the
+// relay forwards (ODD nan-failure-observability T2, advisory R3-002): it wraps
+// the last reader of the forwarding chain, but it accounts only bytes the
+// caller's write actually delivered — confirm scans a chunk once the write
+// landed — so a failed or partial write never counts bytes the caller never
+// saw. It never buffers, never delays and never rewrites a byte — Read
+// forwards every byte unchanged. A multi-byte character split across two
+// delivered chunks never counts: at most the partial rune tail (at most three
+// bytes) carries across confirms, and a tail still incomplete at a clean EOF
+// is a truncated rune — finish counts its bytes as invalid. A read failure
 // that is not a clean end is the stream's own fact (the interruption line
 // already carries it) and never an encoding count.
 type utf8Validator struct {
@@ -1717,10 +1744,11 @@ type utf8Validator struct {
 	// fall in: the first continuation byte carries the overlong, surrogate and
 	// above-U+10FFFF checks; every later continuation is 0x80..0xBF.
 	firstMin, firstMax byte
-	// invalidBytes counts the invalid bytes observed: every byte of a failed
-	// sequence (a bad continuation counts the lead and the continuations the
-	// sequence had already carried), every invalid lead or stray continuation
-	// byte, and the tail of a truncated rune at EOF.
+	// invalidBytes counts the invalid bytes that reached the caller: every
+	// byte of a failed sequence (a bad continuation counts the lead and the
+	// continuations the sequence had already carried), every invalid lead or
+	// stray continuation byte, and the tail of a truncated rune at EOF. Only
+	// confirmed-delivered bytes ever enter the count.
 	invalidBytes int
 }
 
@@ -1728,25 +1756,33 @@ func newUTF8Validator(src io.Reader) *utf8Validator {
 	return &utf8Validator{src: src, firstMin: 0x80, firstMax: 0xBF}
 }
 
-// InvalidBytes reports how many invalid bytes the forwarded body carried. One
+// InvalidBytes reports how many invalid bytes the delivered body carried. One
 // response counts once however many invalid sequences it holds: the caller
 // reads this after the stream ends and moves its own counters.
 func (v *utf8Validator) InvalidBytes() int { return v.invalidBytes }
 
-// Read forwards every byte unchanged and scans them for well-formedness.
+// Read forwards every byte unchanged. The scan happens in confirm, once the
+// caller's write has landed the bytes: a byte the write failed never enters
+// the count.
 func (v *utf8Validator) Read(p []byte) (int, error) {
-	n, err := v.src.Read(p)
-	if n > 0 {
-		v.scan(p[:n])
-	}
-	if err == io.EOF && v.carryLen > 0 {
-		// A clean end with a partial rune carried: the tail never completed,
-		// so the forwarded body ends with a truncated rune — its bytes are
-		// invalid, counted once as the tail they form.
+	return v.src.Read(p)
+}
+
+// confirm scans the bytes the caller's write just delivered and counts the
+// invalid sequences they carry. The partial-rune tail carries across confirms
+// exactly as it carried across reads: a character split between two delivered
+// chunks never counts.
+func (v *utf8Validator) confirm(chunk []byte) { v.scan(chunk) }
+
+// finish ends the body at a clean EOF: a partial rune still carried is a
+// truncated rune — its bytes count as invalid, once as the tail they form.
+// Only a clean end finishes the validator: a failed read or a departure never
+// counts the tail, exactly as before.
+func (v *utf8Validator) finish() {
+	if v.carryLen > 0 {
 		v.invalidBytes += v.carryLen
 		v.carryLen = 0
 	}
-	return n, err
 }
 
 // scan walks the bytes of one read: a carried partial sequence first expects

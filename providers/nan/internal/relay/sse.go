@@ -62,9 +62,16 @@ type sseTerminalWatch struct {
 	// line is the bounded buffer of the line being scanned: the bytes since
 	// the last newline, never longer than sseLineBoundBytes.
 	line []byte
-	// done reports the terminal signal was seen: a `data: [DONE]` payload or a
-	// JSON chunk whose finish_reason is non-null.
+	// done reports the terminal signal was seen on the read side: a `data: [DONE]`
+	// payload or a JSON chunk whose finish_reason is non-null.
 	done bool
+	// delivered reports the terminal signal reached the caller: seen on the
+	// read side and written successfully (advisory R3-001). The departure
+	// decision reads this, never terminal(): a signal marked while reading but
+	// whose write failed never reached the caller, so the caller that failed
+	// that write left before the terminal signal was delivered — a real
+	// departure.
+	delivered bool
 	// progress, when set, receives a signal after every read that produced a
 	// byte: the idle watchdog resets its bound on each signal, so the bound is
 	// a per-idle-gap bound and never a per-stream one. Buffered 1 and never
@@ -131,9 +138,25 @@ func (w *sseTerminalWatch) inspectLine(line []byte) {
 	}
 }
 
-// terminal reports whether the stream has carried its terminal completion
-// signal.
+// terminal reports whether the read side has seen the terminal completion
+// signal. It says nothing about delivery: the departure decision reads
+// terminalDelivered, never this.
 func (w *sseTerminalWatch) terminal() bool { return w.done }
+
+// terminalDelivered reports the terminal completion signal was actually
+// delivered to the caller: marked on the read side and written successfully.
+func (w *sseTerminalWatch) terminalDelivered() bool { return w.delivered }
+
+// markWritten confirms the bytes just read — the chunk the read side scanned —
+// reached the caller: the write of them landed. A terminal signal seen on the
+// read side is delivered from here on; a failed write never calls this, so a
+// signal whose write failed stays undelivered and the caller that failed it is
+// a real departure.
+func (w *sseTerminalWatch) markWritten() {
+	if w.done {
+		w.delivered = true
+	}
+}
 
 // armIdleWatchdog runs the idle bound against the stream: a timer that resets
 // on every byte the read path signals and cancels the derived per-request

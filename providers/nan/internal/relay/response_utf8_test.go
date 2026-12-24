@@ -19,6 +19,7 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,29 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// forwardAll drives a validator the way the stream drives it: every chunk the
+// validator forwards is confirmed once it reaches the caller, and a clean end
+// finishes the validator — the tail of a truncated rune counted there. It
+// returns the bytes the validator forwarded, for the byte-identity check.
+func forwardAll(validator *utf8Validator) ([]byte, error) {
+	var got []byte
+	buffer := make([]byte, 64)
+	for {
+		n, err := validator.Read(buffer)
+		if n > 0 {
+			validator.confirm(buffer[:n])
+			got = append(got, buffer[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				validator.finish()
+				return got, nil
+			}
+			return got, err
+		}
+	}
+}
+
 // TestUTF8ValidatorCarriesASplitRuneWithoutCounting: a valid multi-byte
 // character split across chunk boundaries never counts. Every split position of
 // the valid source — and every single-byte read — passes the bytes through
@@ -66,7 +90,7 @@ func TestUTF8ValidatorCarriesASplitRuneWithoutCounting(t *testing.T) {
 		validator := newUTF8Validator(&chunkedReader{chunks: [][]byte{
 			utf8SplitSource[:split], utf8SplitSource[split:],
 		}})
-		got, err := io.ReadAll(validator)
+		got, err := forwardAll(validator)
 		if err != nil {
 			t.Fatalf("split %d: the validator must forward every byte: %v", split, err)
 		}
@@ -79,7 +103,7 @@ func TestUTF8ValidatorCarriesASplitRuneWithoutCounting(t *testing.T) {
 	}
 	// Every single-byte read: the tail carries across every boundary.
 	validator := newUTF8Validator(&chunkedReader{chunks: bytesSplit(utf8SplitSource, 1)})
-	got, err := io.ReadAll(validator)
+	got, err := forwardAll(validator)
 	if err != nil {
 		t.Fatalf("single-byte reads: %v", err)
 	}
@@ -120,7 +144,7 @@ func TestUTF8ValidatorCountsInvalidSequences(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			validator := newUTF8Validator(bytes.NewReader(tc.input))
-			got, err := io.ReadAll(validator)
+			got, err := forwardAll(validator)
 			if err != nil {
 				t.Fatalf("the validator must forward every byte: %v", err)
 			}
@@ -268,6 +292,70 @@ func TestSplitMultiByteAcrossChunksEndToEndStaysClean(t *testing.T) {
 	records := readLog(t, path)
 	if len(records) != 1 || records[0].ResponseInvalidUTF8 {
 		t.Fatalf("a split valid rune must never mark the record, got %+v", records)
+	}
+}
+
+// TestInvalidUTF8BytesThatNeverReachTheCallerNeverCount pins R3-002: the
+// invalid-UTF-8 signal reflects only bytes actually forwarded. Here the body's
+// invalid sequence lands in the chunk whose write fails — those bytes never
+// reach the caller — so the counter does not move, the record stays unmarked
+// and no encoding line logs. The failed write is a departure like any other:
+// it counts and warns on its own, never as an encoding fact.
+func TestInvalidUTF8BytesThatNeverReachTheCallerNeverCount(t *testing.T) {
+	logger, path := logIn(t)
+	warns := &warnCollector{}
+
+	// The body's chunks, one per read: the invalid sequence lands in the
+	// chunk whose write fails.
+	body := &chunkedReader{chunks: [][]byte{
+		[]byte(`{"text":"`),
+		[]byte("\xFF\xC0\x80"),
+		[]byte(`"}`),
+	}}
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(body),
+			Request:    req,
+		}, nil
+	})
+
+	server := serverWith(t, nil, enforcing(gates.Limits{}), func(cfg *Config) {
+		cfg.Transport = transport
+		cfg.Usage = logger
+		cfg.Warn = warns.warn
+	})
+
+	writer := &markerFailingWriter{inner: httptest.NewRecorder(), marker: []byte{0xFF}}
+	server.ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm5.3"}`)))
+
+	if got := server.Metrics.ResponseInvalidUTF8.Load(); got != 0 {
+		t.Fatalf("invalid bytes that never reached the caller must never count: invalid UTF-8 responses counted = %d, want 0", got)
+	}
+	// The failed write is a departure: it moves the client-left counter and
+	// logs exactly the departure line — no encoding line beside it.
+	if got := server.Metrics.StreamClientLeft.Load(); got != 1 {
+		t.Fatalf("the failed write is a departure: client-left counted = %d, want 1", got)
+	}
+	lines := warns.collected()
+	if len(lines) != 1 {
+		t.Fatalf("only the departure may log, got %d lines: %v", len(lines), lines)
+	}
+	event, _ := warnLineFields(t, lines[0])
+	if event != "client departure before the terminal completion signal" {
+		t.Fatalf("event = %q, want the departure event and no encoding line", event)
+	}
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("want exactly one record, got %d", len(records))
+	}
+	if records[0].ResponseInvalidUTF8 {
+		t.Fatalf("the record must stay unmarked for bytes the caller never saw: %+v", records[0])
+	}
+	if records[0].StreamInterrupted || records[0].UpstreamError {
+		t.Fatalf("a departure is not upstream distress: %+v", records[0])
 	}
 }
 
