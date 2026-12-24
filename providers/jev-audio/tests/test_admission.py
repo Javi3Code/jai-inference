@@ -609,16 +609,64 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
         """Never leak worker processes when the test fails: terminate any
         child still running (e.g. one spinning in its go-file wait because
         the ready deadline fired or an earlier assertion failed), then kill
-        anything that ignores SIGTERM."""
+        anything that ignores SIGTERM.
+
+        Best-effort (R3-terminate-cleanup-can-raise): this runs from a
+        finally path and must NEVER raise — a cleanup failure would replace
+        the real test failure (and in the wave test skip every post-wave
+        assertion). Every wait is guarded: a child that exits between
+        poll() and terminate() is not re-signalled, and a child that will
+        not die even after SIGKILL is left for the OS to reap instead of
+        letting TimeoutExpired escape and mask the underlying outcome."""
         for child in children:
             if child.poll() is None:
-                child.terminate()
+                try:
+                    child.terminate()
+                except ProcessLookupError:
+                    pass  # exited between poll() and terminate()
         for child in children:
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 child.kill()
-                child.wait(timeout=5)
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass  # unkillable: best-effort cleanup must not raise
+
+    def _communicate_all(self, children, timeout):
+        """Drain every child's pipes CONCURRENTLY and return the (out, err)
+        pairs in spawn order.
+
+        A serial communicate() loop spends the full per-child timeout on
+        the first stuck child before even looking at the others (the holder
+        is children[0] in the contention proof), so one hung child delays
+        the failure report by the timeout of every child after it
+        (R3-contention-failure-path-latency). Here every child is drained
+        in its own thread with the same per-child budget, so the diagnostic
+        path is bounded by the SLOWEST child, not the sum. Failure detection
+        is unchanged: every child still gets the full timeout and any
+        TimeoutExpired still propagates. Does not kill — cleanup stays in
+        the caller's finally."""
+        results = [None] * len(children)
+        errors = [None] * len(children)
+
+        def _drain(index):
+            try:
+                results[index] = children[index].communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                errors[index] = exc
+
+        threads = [threading.Thread(target=_drain, args=(i,))
+                   for i in range(len(children))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for error in errors:
+            if error is not None:
+                raise error
+        return results
 
     def test_real_concurrent_processes_wave_respects_cap_and_releases(self):
         # Each worker: race acquire(cap) with a bounded retry budget, hold
@@ -714,85 +762,100 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
                         self.fail(f"worker {i} never signalled ready")
                     time.sleep(0.01)
                 (self.dir / f"go-{i}").touch()
-            for i, child in enumerate(children):
-                out, err = child.communicate(timeout=60)
-                self.assertEqual(child.returncode, 0,
+            for i, (out, err) in enumerate(
+                    self._communicate_all(children, timeout=60)):
+                self.assertEqual(children[i].returncode, 0,
                                  f"worker {i} failed: {err}")
                 self.assertEqual(out, "", f"worker {i} stdout: {out}")
+
+            # The wave is over: every worker exited. Stop the observer and
+            # run ALL durable-state assertions HERE — inside the try and
+            # BEFORE the finally cleanup (R3-wave-cleanup-before-lease-
+            # assertions). A worker still inside its release path must
+            # never be SIGTERM-killed by cleanup before the lease
+            # assertions observe the state, or cleanup could manufacture
+            # the exact "leases leaked past the wave" failure this test
+            # exists to detect (a killed releaser leaves its lease in the
+            # durable state, which the baseline check would then misread
+            # as a product leak). The finally below still guarantees no
+            # orphaned children on ANY failure path.
+            stop.set()
+            observer.join(timeout=10)
+
+            # Per-worker outcomes: every worker won every round with no
+            # infrastructure errors, never observed past the cap, and never
+            # lost its own held lease from the durable state.
+            all_results = []
+            for i, path in enumerate(results):
+                self.assertTrue(path.exists(),
+                                f"worker {i} wrote no result")
+                res = json.loads(path.read_text())
+                all_results.append(res)
+                self.assertEqual(
+                    res["errors"], [],
+                    f"worker {i} errors: {res['errors']}")
+                self.assertEqual(
+                    res["wins"], self.ROUNDS_PER_WORKER,
+                    f"worker {i} did not win every round: {res}")
+                self.assertLessEqual(
+                    res["observed_max"], self.CAP,
+                    f"worker {i} observed past the cap: {res}")
+                self.assertEqual(
+                    res["lost_leases"], 0,
+                    f"worker {i} lost its own held lease from the durable "
+                    f"state — a read->check->write race admitted past the "
+                    f"cap: {res}")
+
+            # (1) The cap is never exceeded at any observed instant: neither
+            # the independent observer nor any worker's post-acquire sample.
+            # The observer must have actually sampled during the wave — a
+            # thread that never sampled would satisfy the bound vacuously.
+            self.assertEqual(observed["errors"], [])
+            self.assertGreater(
+                observed["samples"], 0,
+                "the observer never sampled the live lease count during the "
+                "wave — the cap bound would be vacuous")
+            self.assertLessEqual(
+                observed["max_active"], self.CAP,
+                "the live lease count exceeded the cap during the wave")
+
+            # (2) No read->check->write race admitted past the cap: at no
+            # instant were more than CAP workers simultaneously inside their
+            # hold windows (a hold window is a period where the worker
+            # provably holds its lease).
+            events = []
+            for res in all_results:
+                for start, end in res["holds"]:
+                    events.append((start, 1))
+                    events.append((end, -1))
+            events.sort()  # ties: releases (-1) sort before acquisitions (+1)
+            current = peak = 0
+            for _, delta in events:
+                current += delta
+                peak = max(peak, current)
+            self.assertLessEqual(
+                peak, self.CAP,
+                f"{peak} workers held leases simultaneously — the cap "
+                f"({self.CAP}) was exceeded under concurrency")
+
+            # (3) Every lease was released: the durable state returns to the
+            # baseline (no leaked leases) after the wave.
+            doc = json.loads(self.state.read_text())
+            self.assertEqual(doc["leases"], [],
+                             "leases leaked past the wave")
+
+            # (4) The flock serialization actually engaged: the acquire path
+            # created the state lock file. Contention itself is proven
+            # deterministically by the sibling test below — a load-dependent
+            # wave can legitimately complete with zero refusals, so refusal
+            # counts recorded by the workers are evidence, never an assertion.
+            self.assertTrue(
+                self.state.with_name(self.state.name + ".lock").is_file(),
+                "the admission state lock file was never used")
         finally:
             stop.set()
             observer.join(timeout=10)
             self._terminate_children(children)
-
-        # Per-worker outcomes: every worker won every round with no
-        # infrastructure errors, never observed past the cap, and never
-        # lost its own held lease from the durable state.
-        all_results = []
-        for i, path in enumerate(results):
-            self.assertTrue(path.exists(), f"worker {i} wrote no result")
-            res = json.loads(path.read_text())
-            all_results.append(res)
-            self.assertEqual(
-                res["errors"], [],
-                f"worker {i} errors: {res['errors']}")
-            self.assertEqual(
-                res["wins"], self.ROUNDS_PER_WORKER,
-                f"worker {i} did not win every round: {res}")
-            self.assertLessEqual(
-                res["observed_max"], self.CAP,
-                f"worker {i} observed past the cap: {res}")
-            self.assertEqual(
-                res["lost_leases"], 0,
-                f"worker {i} lost its own held lease from the durable "
-                f"state — a read->check->write race admitted past the "
-                f"cap: {res}")
-
-        # (1) The cap is never exceeded at any observed instant: neither
-        # the independent observer nor any worker's post-acquire sample.
-        # The observer must have actually sampled during the wave — a
-        # thread that never sampled would satisfy the bound vacuously.
-        self.assertEqual(observed["errors"], [])
-        self.assertGreater(
-            observed["samples"], 0,
-            "the observer never sampled the live lease count during the "
-            "wave — the cap bound would be vacuous")
-        self.assertLessEqual(
-            observed["max_active"], self.CAP,
-            "the live lease count exceeded the cap during the wave")
-
-        # (2) No read->check->write race admitted past the cap: at no
-        # instant were more than CAP workers simultaneously inside their
-        # hold windows (a hold window is a period where the worker
-        # provably holds its lease).
-        events = []
-        for res in all_results:
-            for start, end in res["holds"]:
-                events.append((start, 1))
-                events.append((end, -1))
-        events.sort()  # ties: releases (-1) sort before acquisitions (+1)
-        current = peak = 0
-        for _, delta in events:
-            current += delta
-            peak = max(peak, current)
-        self.assertLessEqual(
-            peak, self.CAP,
-            f"{peak} workers held leases simultaneously — the cap "
-            f"({self.CAP}) was exceeded under concurrency")
-
-        # (3) Every lease was released: the durable state returns to the
-        # baseline (no leaked leases) after the wave.
-        doc = json.loads(self.state.read_text())
-        self.assertEqual(doc["leases"], [],
-                         "leases leaked past the wave")
-
-        # (4) The flock serialization actually engaged: the acquire path
-        # created the state lock file. Contention itself is proven
-        # deterministically by the sibling test below — a load-dependent
-        # wave can legitimately complete with zero refusals, so refusal
-        # counts recorded by the workers are evidence, never an assertion.
-        self.assertTrue(
-            self.state.with_name(self.state.name + ".lock").is_file(),
-            "the admission state lock file was never used")
 
     def test_concurrent_processes_engage_the_admission_path_together(self):
         # Deterministic, load-independent contention proof. The wave above
@@ -830,6 +893,13 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
             "deadline = time.time() + 30\n"
             "while not all(d.exists() for d in done):\n"
             "    if time.time() > deadline:\n"
+            "        # Release before bailing out: a holder that exits (or"
+            "        # is killed) while still holding its lease would leave"
+            "        # a dangling lease in the durable state that the final"
+            "        # leases == [] check could misread as a product leak"
+            "        # (R3-contention-cleanup-order). release() is"
+            "        # best-effort and never raises.\n"
+            "        admission.release(lease)\n"
             "        result.write_text(json.dumps({'error': 'challengers "
             "never finished'}))\n"
             "        sys.exit(1)\n"
@@ -901,61 +971,77 @@ class AdmissionConcurrentWaveTest(unittest.TestCase):
                 cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True))
         try:
-            for i, child in enumerate(children):
-                out, err = child.communicate(timeout=60)
+            for i, (out, err) in enumerate(
+                    self._communicate_all(children, timeout=60)):
                 self.assertEqual(
-                    child.returncode, 0,
+                    children[i].returncode, 0,
                     f"contention worker {i} failed: {err}")
                 self.assertEqual(
                     out, "", f"contention worker {i} stdout: {out}")
+
+            # All assertions run HERE — inside the try and BEFORE the
+            # finally cleanup (R3-contention-cleanup-order): the final
+            # leases == [] check must observe the state before any forced
+            # cleanup can kill a releasing holder or challenger, or cleanup
+            # could leave a dangling lease the check misreads as a product
+            # leak. The finally still guarantees no orphaned children on
+            # any failure path.
+            holder = json.loads(holder_result.read_text())
+            self.assertTrue(
+                holder["acquired"], f"holder did not acquire: {holder}")
+            self.assertTrue(
+                holder["own_lease_visible"],
+                "the holder lost its own lease during the contention "
+                f"proof: {holder}")
+            self.assertGreaterEqual(
+                holder["other_live_leases"], 1,
+                "the holder never observed another live lease while "
+                "holding its own — the concurrent processes did not "
+                f"engage together: {holder}")
+
+            acquired = refused = 0
+            for j, path in enumerate(challenger_results):
+                self.assertTrue(path.exists(),
+                                f"challenger {j} wrote no result")
+                res = json.loads(path.read_text())
+                self.assertEqual(res["errors"], [],
+                                 f"challenger {j} errors: {res['errors']}")
+                # R3-refusal-reason-contract-unasserted: the refusal
+                # reason is a FIRST-CLASS observable, asserted here per
+                # challenger and INDEPENDENT of the aggregate counts below.
+                # The challengers capture exc.reason into refused_reason;
+                # every challenger that did not acquire was refused, and
+                # EVERY refusal must carry concurrency_cap directly (not
+                # merely via the errors list / refused count).
+                if not res["acquired"]:
+                    self.assertEqual(
+                        res["refused_reason"], "concurrency_cap",
+                        f"challenger {j} refused for the wrong reason: "
+                        f"{res}")
+                if res["acquired"]:
+                    acquired += 1
+                else:
+                    refused += 1
+            self.assertEqual(
+                acquired, 1,
+                "exactly one challenger may join the holder at CAP=2: "
+                f"{acquired} acquired")
+            self.assertEqual(
+                refused, self.CHALLENGERS - 1,
+                "with the cap filled by holder + one challenger, the "
+                f"other {self.CHALLENGERS - 1} challengers must be "
+                f"refused; got {refused}")
+
+            # The forced refusals are durable: the counter recorded them
+            # and no lease leaked past the proof.
+            doc = json.loads(self.state.read_text())
+            self.assertGreaterEqual(
+                doc["refused_total"], self.CHALLENGERS - 1,
+                "the durable refusal counter missed the forced refusals")
+            self.assertEqual(doc["leases"], [],
+                             "leases leaked past the contention proof")
         finally:
             self._terminate_children(children)
-
-        holder = json.loads(holder_result.read_text())
-        self.assertTrue(
-            holder["acquired"], f"holder did not acquire: {holder}")
-        self.assertTrue(
-            holder["own_lease_visible"],
-            "the holder lost its own lease during the contention proof: "
-            f"{holder}")
-        self.assertGreaterEqual(
-            holder["other_live_leases"], 1,
-            "the holder never observed another live lease while holding "
-            f"its own — the concurrent processes did not engage together: "
-            f"{holder}")
-
-        acquired = refused = 0
-        for j, path in enumerate(challenger_results):
-            self.assertTrue(path.exists(),
-                            f"challenger {j} wrote no result")
-            res = json.loads(path.read_text())
-            self.assertEqual(res["errors"], [],
-                             f"challenger {j} errors: {res['errors']}")
-            if res["acquired"]:
-                acquired += 1
-            else:
-                self.assertEqual(
-                    res["refused_reason"], "concurrency_cap",
-                    f"challenger {j} refused for the wrong reason: {res}")
-                refused += 1
-        self.assertEqual(
-            acquired, 1,
-            "exactly one challenger may join the holder at CAP=2: "
-            f"{acquired} acquired")
-        self.assertEqual(
-            refused, self.CHALLENGERS - 1,
-            "with the cap filled by holder + one challenger, the other "
-            f"{self.CHALLENGERS - 1} challengers must be refused; got "
-            f"{refused}")
-
-        # The forced refusals are durable: the counter recorded them and
-        # no lease leaked past the proof.
-        doc = json.loads(self.state.read_text())
-        self.assertGreaterEqual(
-            doc["refused_total"], self.CHALLENGERS - 1,
-            "the durable refusal counter missed the forced refusals")
-        self.assertEqual(doc["leases"], [],
-                         "leases leaked past the contention proof")
 
 
 @unittest.skipUnless(
