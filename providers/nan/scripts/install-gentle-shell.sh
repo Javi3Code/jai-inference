@@ -29,11 +29,11 @@
 # job is the 2026-12-19 "Bootstrap failed: 5: Input/output error") stops the
 # job again and retries, bounded. The install waits for /healthz on the job; a
 # job that does not answer rolls back to the previous binary + plist + limits
-# copy and restarts them: the binary goes back by renaming its .prev backup,
-# which already sits beside the served path, over the path with one
-# same-directory rename(2) -- no copy and no extra disk space, so a failed
-# rollout under disk pressure still restores the previous binary -- the port
-# answers again, and the install still exits failing, naming the cause.
+# copy and restarts them: each goes back by renaming its .prev backup, which
+# already sits beside its destination, over the path with one same-directory
+# rename(2) -- no copy and no extra disk space, so a failed rollout under disk
+# pressure still restores the previous version -- the port answers again, and
+# the install still exits failing, naming the cause.
 #
 # The launchd job it writes is only written while that job runs the binary this
 # installer installs: the label is fixed, so a plist at that path running another
@@ -1271,6 +1271,24 @@ restore_previous_binary() {
     mv -f "$BIN.prev" "$BIN"
 }
 
+# Restore the previous plist (the rollback side of the plist write, R3-002):
+# the backup already sits beside the live plist, so restoring it is one direct
+# same-directory rename(2) -- not an install copy onto the live destination,
+# which removes the destination before the copy completes and can leave a
+# missing or partial plist when there is no space for the copy. rename(2)
+# moves only the directory entry, so a disk-pressure rollback still restores.
+restore_previous_plist() {
+    mv -f "$PLIST.prev" "$PLIST"
+}
+
+# Restore the previous limits copy (the rollback side of its write, R3-002):
+# same as the plist restore -- the backup sits beside its destination, so the
+# restore is one same-directory rename(2), never a copy that needs free disk
+# space.
+restore_previous_limits() {
+    mv -f "$LIMITS_TARGET.prev" "$LIMITS_TARGET"
+}
+
 swap_binary_atomically "$BUILT" || exit 1
 did "installed $BIN"
 
@@ -1338,10 +1356,10 @@ restart_job() {
 }
 
 # Roll the install back to the version that answered before it (S8): the
-# previous binary, plist and limits copy go back beside themselves -- the
-# binary by renaming its .prev backup straight over the served path, one
-# same-directory rename(2) with no copy and no extra disk space, so the
-# restore still succeeds when the rollout failed under disk pressure (R4-001)
+# previous binary, plist and limits copy go back beside themselves -- each by
+# renaming its .prev backup straight over the served path, one same-directory
+# rename(2) with no copy and no extra disk space, so the restore still
+# succeeds when the rollout failed under disk pressure (R4-001, R3-002)
 # -- the job is restarted bootout-then-bootstrap, and /healthz must answer
 # again. Returns 0 only when the port answers again; a rollback that cannot
 # restore service prints the manual restart here.
@@ -1353,12 +1371,12 @@ rollback_job() {
         fi
     fi
     if [ -f "$PLIST.prev" ]; then
-        if install -m 644 "$PLIST.prev" "$PLIST"; then
+        if restore_previous_plist; then
             restored="${restored:+$restored, }plist"
         fi
     fi
     if [ -f "$LIMITS_TARGET.prev" ]; then
-        if install -m 644 "$LIMITS_TARGET.prev" "$LIMITS_TARGET"; then
+        if restore_previous_limits; then
             restored="${restored:+$restored, }limits copy"
         fi
     fi
