@@ -406,8 +406,8 @@ func TestLoggerAppendsOneJSONLinePerRecord(t *testing.T) {
 	}
 	tokens := 12
 	records := []Record{
-		{Path: "/v1/chat/completions", Status: 200, DurationMillis: 40, Model: "glm5.3", PromptTokens: &tokens, CompletionTokens: &tokens, UsageSeen: true},
-		{Path: "/v1/embeddings", Status: 429, DurationMillis: 1},
+		{Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: 40, Model: "glm5.3", PromptTokens: &tokens, CompletionTokens: &tokens, UsageSeen: true},
+		{Path: "/v1/embeddings", Status: intPtr(429), DurationMillis: 1},
 	}
 	for _, record := range records {
 		if err := logger.Write(record); err != nil {
@@ -431,7 +431,7 @@ func TestLoggerAppendsOneJSONLinePerRecord(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
 		t.Fatalf("first line is not JSON: %v", err)
 	}
-	if first.Model != "glm5.3" || first.Status != 200 || !first.UsageSeen {
+	if first.Model != "glm5.3" || first.Status == nil || *first.Status != 200 || !first.UsageSeen {
 		t.Fatalf("round-trip lost a field: %+v", first)
 	}
 
@@ -441,6 +441,44 @@ func TestLoggerAppendsOneJSONLinePerRecord(t *testing.T) {
 	}
 	if second.PromptTokens != nil || second.CompletionTokens != nil {
 		t.Fatalf("absent counts became a number: %+v", second)
+	}
+}
+
+// TestRecordWithoutAnAnsweredStatusOmitsTheStatusKey pins the departure shape
+// at the record boundary: a record whose proxy never answered a status — the
+// caller left before any status was written — carries no status key at all.
+// Absent means absent, never an invented 200 (the usage/v1 null rule, the same
+// rule that keeps token counts absent rather than zero). The answered shape is
+// the sibling this test keeps apart: an answered record still carries its status.
+func TestRecordWithoutAnAnsweredStatusOmitsTheStatusKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := Open(path, DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	if err := logger.Write(Record{Path: "/v1/chat/completions", DurationMillis: 3, UsageSeen: false}); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &row); err != nil {
+		t.Fatalf("line is not JSON: %v", err)
+	}
+	if _, present := row["status"]; present {
+		t.Fatalf("a record with no answered status must not carry a status key, got %v", row["status"])
+	}
+	if _, present := row["ts"]; !present {
+		t.Fatal("the record lost its timestamp")
+	}
+	if row["usage_seen"] != false {
+		t.Fatalf("usage_seen must stay present and false, got %v", row["usage_seen"])
 	}
 }
 
@@ -454,8 +492,8 @@ func TestCacheReadIsLoggedUnderItsOwnName(t *testing.T) {
 	}
 	prompt, cached := 120, 64
 	records := []Record{
-		{Path: "/v1/chat/completions", Status: 200, PromptTokens: &prompt, CachedTokens: &cached, UsageSeen: true},
-		{Path: "/v1/chat/completions", Status: 200, PromptTokens: &prompt, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: intPtr(200), PromptTokens: &prompt, CachedTokens: &cached, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: intPtr(200), PromptTokens: &prompt, UsageSeen: true},
 	}
 	for _, record := range records {
 		if err := logger.Write(record); err != nil {
@@ -623,8 +661,8 @@ func TestReasoningTokensIsLoggedUnderItsOwnName(t *testing.T) {
 	}
 	completion, reasoning := 64, 48
 	records := []Record{
-		{Path: "/v1/chat/completions", Status: 200, CompletionTokens: &completion, ReasoningTokens: &reasoning, UsageSeen: true},
-		{Path: "/v1/chat/completions", Status: 200, CompletionTokens: &completion, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: intPtr(200), CompletionTokens: &completion, ReasoningTokens: &reasoning, UsageSeen: true},
+		{Path: "/v1/chat/completions", Status: intPtr(200), CompletionTokens: &completion, UsageSeen: true},
 	}
 	for _, record := range records {
 		if err := logger.Write(record); err != nil {
@@ -676,9 +714,9 @@ func TestRequestIdIsAlwaysEmittedAndQueueWaitOnlyWhenPositive(t *testing.T) {
 		t.Fatalf("open failed: %v", err)
 	}
 	records := []Record{
-		{Path: "/v1/chat/completions", Status: 200},
-		{Path: "/v1/embeddings", Status: 429, Rejected: "concurrency"},
-		{Path: "/v1/chat/completions", Status: 200, RequestID: "req-abc_123", QueueWaitMillis: 12},
+		{Path: "/v1/chat/completions", Status: intPtr(200)},
+		{Path: "/v1/embeddings", Status: intPtr(429), Rejected: "concurrency"},
+		{Path: "/v1/chat/completions", Status: intPtr(200), RequestID: "req-abc_123", QueueWaitMillis: 12},
 	}
 	for _, record := range records {
 		if err := logger.Write(record); err != nil {
@@ -727,7 +765,7 @@ func TestRequestIdIsAlwaysEmittedAndQueueWaitOnlyWhenPositive(t *testing.T) {
 // TestNilLoggerRecordsNothing keeps telemetry off by default.
 func TestNilLoggerRecordsNothing(t *testing.T) {
 	var logger *Logger
-	if err := logger.Write(Record{Status: 200}); err != nil {
+	if err := logger.Write(Record{Status: intPtr(200)}); err != nil {
 		t.Fatalf("a nil logger must be a no-op, got %v", err)
 	}
 	if err := logger.Close(); err != nil {
@@ -821,7 +859,7 @@ func TestFailedRotationKeepsTheLogWritable(t *testing.T) {
 	}
 	t.Cleanup(func() { logger.Close() })
 
-	probe := Record{Path: "/v1/chat/completions", Status: 200}
+	probe := Record{Path: "/v1/chat/completions", Status: intPtr(200)}
 	line, err := json.Marshal(probe)
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)
@@ -944,7 +982,7 @@ func TestLogRotatesInsteadOfGrowingForever(t *testing.T) {
 		t.Fatalf("open failed: %v", err)
 	}
 	for index := 0; index < 40; index++ {
-		if err := logger.Write(Record{Path: "/v1/chat/completions", Status: 200, DurationMillis: int64(index)}); err != nil {
+		if err := logger.Write(Record{Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: int64(index)}); err != nil {
 			t.Fatalf("write %d failed: %v", index, err)
 		}
 	}
@@ -1004,7 +1042,7 @@ func TestCompletedRotationIsNotCountedAsAFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { logger.Close() })
 
-	probe := Record{Path: "/v1/chat/completions", Status: 200}
+	probe := Record{Path: "/v1/chat/completions", Status: intPtr(200)}
 	line, err := json.Marshal(probe)
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)
@@ -1115,10 +1153,10 @@ func TestEmittedRecordsValidateAgainstTheSharedUsageSchema(t *testing.T) {
 		t.Fatalf("open failed: %v", err)
 	}
 	records := []Record{
-		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: 200, DurationMillis: 40, Model: "glm5.3", PromptTokens: &prompt, CompletionTokens: &completion, CachedTokens: &cached, ReasoningTokens: &reasoning, UsageSeen: true},
-		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: 429, DurationMillis: 1, Model: "glm5.3"},
-		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: 200, DurationMillis: 33, PromptTokens: &promptOnly, CompletionTokens: &completionOnly, UsageSeen: true},
-		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: 502, DurationMillis: 2},
+		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: 40, Model: "glm5.3", PromptTokens: &prompt, CompletionTokens: &completion, CachedTokens: &cached, ReasoningTokens: &reasoning, UsageSeen: true},
+		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: intPtr(429), DurationMillis: 1, Model: "glm5.3"},
+		{Timestamp: time.Now().UTC(), Path: "/v1/chat/completions", Status: intPtr(200), DurationMillis: 33, PromptTokens: &promptOnly, CompletionTokens: &completionOnly, UsageSeen: true},
+		{Timestamp: time.Now().UTC(), Path: "/v1/embeddings", Status: intPtr(502), DurationMillis: 2},
 	}
 	for _, record := range records {
 		if err := logger.Write(record); err != nil {

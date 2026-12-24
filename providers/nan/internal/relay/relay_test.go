@@ -25,6 +25,17 @@ import (
 
 func ptr(value int) *int { return &value }
 
+// answeredStatus returns the status the record carries, failing the test when
+// the record carries none: every record these tests pin answered a status, so
+// an absent status must never read as a match.
+func answeredStatus(t *testing.T, record telemetry.Record) int {
+	t.Helper()
+	if record.Status == nil {
+		t.Fatalf("the record carries no status, want an answered one: %+v", record)
+	}
+	return *record.Status
+}
+
 // testGuard builds a budget guard inside the test's own temp dir with limits
 // wide enough that a test about something else never meets them.
 //
@@ -534,7 +545,7 @@ func TestImageEditMultipartIsForwardedUnreencoded(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("got %d records, want exactly 1", len(records))
 	}
-	if records[0].Path != "/v1/images/edits" || records[0].Status != http.StatusOK {
+	if records[0].Path != "/v1/images/edits" || answeredStatus(t, records[0]) != http.StatusOK {
 		t.Fatalf("record lost its path or status: %+v", records[0])
 	}
 	if records[0].Model != "flux-1" {
@@ -627,7 +638,7 @@ func TestImageBudgetRefusalNeverReachesTheUpstreamAndSpendsNothing(t *testing.T)
 		t.Fatalf("got %d records, want the served request and the refusal: %+v", len(records), records)
 	}
 	refusal := records[1]
-	if refusal.Rejected != "image_budget" || refusal.Status != http.StatusTooManyRequests {
+	if refusal.Rejected != "image_budget" || answeredStatus(t, refusal) != http.StatusTooManyRequests {
 		t.Fatalf("the refusal was not recorded as a budget refusal: %+v", refusal)
 	}
 	if refusal.Path != "/v1/images/generations" {

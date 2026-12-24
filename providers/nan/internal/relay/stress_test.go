@@ -443,8 +443,8 @@ func TestStressAdmissionUnderConcurrentWaves(t *testing.T) {
 		if record == nil {
 			t.Fatalf("the refusal %s must be recorded", refusal.id)
 		}
-		if record.Status != http.StatusTooManyRequests {
-			t.Fatalf("the refusal record carries status %d, want 429", record.Status)
+		if got := answeredStatus(t, *record); got != http.StatusTooManyRequests {
+			t.Fatalf("the refusal record carries status %d, want 429", got)
 		}
 		if record.QueueWaitMillis > 0 {
 			expired++

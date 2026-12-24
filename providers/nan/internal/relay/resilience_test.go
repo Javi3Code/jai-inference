@@ -379,8 +379,8 @@ func TestRetryExhaustionRecordsTheAttemptCount(t *testing.T) {
 		t.Fatalf("got %d records, want exactly 1", len(records))
 	}
 	record := records[0]
-	if record.Status != http.StatusBadGateway {
-		t.Fatalf("record status = %d, want 502", record.Status)
+	if got := answeredStatus(t, record); got != http.StatusBadGateway {
+		t.Fatalf("record status = %d, want 502", got)
 	}
 	if !record.UpstreamError {
 		t.Fatal("an exhausted request must mark the upstream failure")

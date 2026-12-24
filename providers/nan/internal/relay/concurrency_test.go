@@ -442,8 +442,8 @@ func TestPerModelCapRefusesWhileGlobalTokensRemain(t *testing.T) {
 	for _, record := range readLog(t, path) {
 		if record.Rejected == "concurrency:glm5.3-flash" {
 			named = true
-			if record.Status != http.StatusTooManyRequests {
-				t.Fatalf("the named-model refusal carries status %d, want 429", record.Status)
+			if got := answeredStatus(t, record); got != http.StatusTooManyRequests {
+				t.Fatalf("the named-model refusal carries status %d, want 429", got)
 			}
 		}
 		if record.Rejected == "concurrency" {
@@ -498,8 +498,8 @@ func TestNamedModelRefusedByGlobalBoundSaysTheGlobalBound(t *testing.T) {
 		}
 		if record.Rejected == "concurrency" {
 			globalLogged = true
-			if record.Status != http.StatusTooManyRequests {
-				t.Fatalf("the global refusal carries status %d, want 429", record.Status)
+			if got := answeredStatus(t, record); got != http.StatusTooManyRequests {
+				t.Fatalf("the global refusal carries status %d, want 429", got)
 			}
 		}
 	}
@@ -835,8 +835,8 @@ func TestPerModelRefusalReasonNamesTheNormalizedModel(t *testing.T) {
 	for _, record := range readLog(t, path) {
 		if record.Rejected == "concurrency:deepseek-v4-flash" {
 			found = true
-			if record.Status != http.StatusTooManyRequests {
-				t.Fatalf("the per-model refusal carries status %d, want 429", record.Status)
+			if got := answeredStatus(t, record); got != http.StatusTooManyRequests {
+				t.Fatalf("the per-model refusal carries status %d, want 429", got)
 			}
 		}
 	}

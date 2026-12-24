@@ -135,8 +135,8 @@ func TestSSECleanEOFWithoutTerminalIsAnInterruptedStream(t *testing.T) {
 	if len(records) != 1 || !records[0].StreamInterrupted || !records[0].UpstreamError {
 		t.Fatalf("the record must mark the interruption exactly once, got %+v", records)
 	}
-	if records[0].Status != http.StatusOK {
-		t.Fatalf("the record keeps the status the wire already carried, got %d", records[0].Status)
+	if got := answeredStatus(t, records[0]); got != http.StatusOK {
+		t.Fatalf("the record keeps the status the wire already carried, got %d", got)
 	}
 }
 

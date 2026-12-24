@@ -84,7 +84,7 @@ func TestForwardedRequestIsRecordedOnceWithItsModelAndUsage(t *testing.T) {
 		t.Fatalf("got %d records, want exactly 1", len(records))
 	}
 	record := records[0]
-	if record.Path != "/v1/chat/completions" || record.Status != http.StatusOK {
+	if record.Path != "/v1/chat/completions" || answeredStatus(t, record) != http.StatusOK {
 		t.Fatalf("record lost its path or status: %+v", record)
 	}
 	if record.Model != "glm5.3" {
@@ -302,7 +302,7 @@ func TestUpstreamFailureIsRecordedAsAFailure(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("got %d records, want exactly 1", len(records))
 	}
-	if !records[0].UpstreamError || records[0].Status != http.StatusBadGateway {
+	if !records[0].UpstreamError || answeredStatus(t, records[0]) != http.StatusBadGateway {
 		t.Fatalf("a dead upstream was not recorded as a failure: %+v", records[0])
 	}
 	if records[0].PromptTokens != nil || records[0].CompletionTokens != nil {
@@ -374,7 +374,7 @@ func TestRateLimitRefusalIsRecorded(t *testing.T) {
 		t.Fatalf("got %d records, want the served request and the refusal", len(records))
 	}
 	refusal := records[1]
-	if refusal.Rejected != "rate_limit" || refusal.Status != http.StatusTooManyRequests {
+	if refusal.Rejected != "rate_limit" || answeredStatus(t, refusal) != http.StatusTooManyRequests {
 		t.Fatalf("the refusal was not recorded as a rate-limit refusal: %+v", refusal)
 	}
 	if refusal.PromptTokens != nil || refusal.CompletionTokens != nil {
@@ -431,8 +431,8 @@ func TestConcurrencyRefusalIsRecorded(t *testing.T) {
 	if len(busy) != 1 {
 		t.Fatalf("got %d concurrency refusals recorded, want exactly 1 (all: %+v)", len(busy), records)
 	}
-	if busy[0].Status != http.StatusTooManyRequests {
-		t.Fatalf("the busy refusal carries status %d, want 429", busy[0].Status)
+	if got := answeredStatus(t, busy[0]); got != http.StatusTooManyRequests {
+		t.Fatalf("the busy refusal carries status %d, want 429", got)
 	}
 }
 
@@ -464,8 +464,8 @@ func TestForwardedUpstreamErrorStatusesMarkTheRecord(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("got %d records, want exactly 1", len(records))
 	}
-	if records[0].Status != 520 {
-		t.Fatalf("the record carries status %d, want the upstream's 520", records[0].Status)
+	if got := answeredStatus(t, records[0]); got != 520 {
+		t.Fatalf("the record carries status %d, want the upstream's 520", got)
 	}
 	if !records[0].UpstreamError {
 		t.Fatalf("a forwarded 520 must mark the record upstream_error, got %+v", records[0])
@@ -492,8 +492,8 @@ func TestForwardedUpstreamErrorStatusesMarkTheRecord(t *testing.T) {
 		if len(records) != 1 {
 			t.Fatalf("status %d: got %d records, want exactly 1", status, len(records))
 		}
-		if records[0].Status != status {
-			t.Fatalf("status %d: the record carries %d, want the upstream's", status, records[0].Status)
+		if got := answeredStatus(t, records[0]); got != status {
+			t.Fatalf("status %d: the record carries %d, want the upstream's", status, got)
 		}
 		if !records[0].UpstreamError {
 			t.Fatalf("status %d: a forwarded error must mark the record upstream_error, got %+v", status, records[0])
@@ -531,7 +531,7 @@ func TestLocalGateRefusalNeverGainsUpstreamError(t *testing.T) {
 		t.Fatalf("a served 200 record must stay unmarked upstream_error: %+v", records[0])
 	}
 	refusal := records[1]
-	if refusal.Rejected != "rate_limit" || refusal.Status != http.StatusTooManyRequests {
+	if refusal.Rejected != "rate_limit" || answeredStatus(t, refusal) != http.StatusTooManyRequests {
 		t.Fatalf("the refusal was not recorded as a rate-limit refusal: %+v", refusal)
 	}
 	if refusal.UpstreamError {

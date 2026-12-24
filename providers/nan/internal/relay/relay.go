@@ -659,7 +659,8 @@ func (s *Server) recordRefusal(r *http.Request, started time.Time, reason string
 		Timestamp:       started.UTC(),
 		Path:            r.URL.Path,
 		RequestID:       requestID,
-		Status:          status,
+		// A refusal is always answered: the refusal status always travels.
+		Status:          &status,
 		QueueWaitMillis: queueWaitMillis,
 		DurationMillis:  time.Since(started).Milliseconds(),
 		Model:           model,
@@ -1127,7 +1128,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	// first admission before the forward, and any re-admission a retry fired
 	// under the gates. The record states the whole wait, never one slice of it.
 	queuedMillis := queueWaitMillis
-	recorder := &telemetry.StatusRecorder{ResponseWriter: w, Status: http.StatusOK}
+	// The recorder starts at 0 — nothing written yet. Every answered path
+	// writes a status through WriteHeader before this defer runs; the
+	// client-exit paths return unwritten, and the record reads an unwritten
+	// recorder as "answered no status" rather than inventing an answered 200.
+	recorder := &telemetry.StatusRecorder{ResponseWriter: w}
 
 	var capture *telemetry.Capture
 	if s.usage != nil {
@@ -1164,14 +1169,32 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 			return
 		}
 		prompt, completion, seen := capture.Usage()
+		// The model the relay knows: what the outbound capture read from the
+		// request body when the body was read, else the admission-time peek
+		// that chose the model's slot. A dial or transport failure can leave
+		// the body unread, and the record must not lose a model the relay
+		// already knew — while a request that named none stays unnamed.
+		recordModel := capture.Model()
+		if recordModel == "" {
+			recordModel = model
+		}
+		// The status the relay answered with. The client-exit paths answer
+		// nothing — the recorder never saw a WriteHeader — so the record
+		// carries no status at all rather than a phantom 200: absent means
+		// absent, never invented (usage/v1 null semantics, provider-contract §5).
+		var answered *int
+		if recorder.Status != 0 {
+			status := recorder.Status
+			answered = &status
+		}
 		record := telemetry.Record{
 			Timestamp:         started.UTC(),
 			Path:              r.URL.Path,
 			RequestID:         requestID,
-			Status:            recorder.Status,
+			Status:            answered,
 			QueueWaitMillis:   queuedMillis,
 			DurationMillis:    time.Since(started).Milliseconds(),
-			Model:             capture.Model(),
+			Model:             recordModel,
 			PromptTokens:      prompt,
 			CompletionTokens:  completion,
 			CachedTokens:      capture.CachedTokens(),

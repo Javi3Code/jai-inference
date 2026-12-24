@@ -733,8 +733,8 @@ func TestPerModelConcurrencyIsolatesModels(t *testing.T) {
 	if modelRefusal == nil {
 		t.Fatalf("per-model saturation must be reported in telemetry, records: %+v", records)
 	}
-	if modelRefusal.Status != http.StatusTooManyRequests {
-		t.Fatalf("the per-model refusal carries status %d, want 429", modelRefusal.Status)
+	if got := answeredStatus(t, *modelRefusal); got != http.StatusTooManyRequests {
+		t.Fatalf("the per-model refusal carries status %d, want 429", got)
 	}
 
 	closeHold()
@@ -996,8 +996,8 @@ func TestMidStreamFailureIsVisibleWithoutInventingAnErrorFrame(t *testing.T) {
 	if !records[0].StreamInterrupted || !records[0].UpstreamError {
 		t.Fatalf("the record must mark the interruption, got %+v", records[0])
 	}
-	if records[0].Status != http.StatusOK {
-		t.Fatalf("the headers were already sent as 200, got %d", records[0].Status)
+	if got := answeredStatus(t, records[0]); got != http.StatusOK {
+		t.Fatalf("the headers were already sent as 200, got %d", got)
 	}
 }
 
@@ -1075,8 +1075,8 @@ func TestUpstreamAbortMidStreamIsCountedOnceThroughARealSocket(t *testing.T) {
 	if len(records) != 1 || !records[0].StreamInterrupted || !records[0].UpstreamError {
 		t.Fatalf("the record must mark the interruption exactly once, got %+v", records)
 	}
-	if records[0].Status != http.StatusOK {
-		t.Fatalf("the headers were already sent as 200, got %d", records[0].Status)
+	if got := answeredStatus(t, records[0]); got != http.StatusOK {
+		t.Fatalf("the headers were already sent as 200, got %d", got)
 	}
 }
 

@@ -33,7 +33,13 @@ type Record struct {
 	// never a credential, never part of the caller's metering key, and a
 	// generated id never travels upstream.
 	RequestID string `json:"request_id"`
-	Status    int    `json:"status"`
+	// Status is the HTTP status the proxy answered with. Present on every
+	// record the proxy answered; absent on the records it never answered — a
+	// caller that left before the proxy wrote any status. Absent means
+	// absent: the usage/v1 null rule omits a required key whose value is
+	// genuinely unknown and never invents one (provider-contract §5), so a
+	// departure record carries no status instead of a phantom 200.
+	Status *int `json:"status,omitempty"`
 	// QueueWaitMillis is how many milliseconds the request spent in the
 	// admission queue before admission or before a wait-expiry refusal.
 	// Positive when present; omitted when the request never waited (instant
@@ -513,9 +519,14 @@ func (c *ImageCount) scan(chunk []byte) {
 
 // StatusRecorder remembers the status code written to the caller and keeps the
 // response flushable: wrapping a streaming writer must not turn a stream into
-// one late lump.
+// one late lump. Status stays 0 while nothing has been written: a handler that
+// returns unwritten — a caller that left before any answer — leaves it at 0,
+// and the usage record reads that as "answered no status" rather than inventing
+// an answered one.
 type StatusRecorder struct {
 	http.ResponseWriter
+	// Status is the status written to the caller, 0 when nothing has been
+	// written yet.
 	Status int
 }
 
