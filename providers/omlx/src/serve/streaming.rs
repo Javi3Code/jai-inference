@@ -149,15 +149,23 @@ pub(super) fn usage_from_tail(tail: &[u8]) -> Option<Usage> {
 /// the valid-UTF-8 inputs every test names, this is the result the
 /// lossy-`String` path produced; raw bytes are never replaced with
 /// substitution characters.
+///
+/// A streaming provider may emit usage per chunk: the LAST parseable block
+/// is authoritative (nan's `authoritativeUsage` reads the region of the last
+/// usage object, `providers/nan/internal/telemetry/telemetry.go`), and a
+/// superseded early block never reaches the record. A block that cannot
+/// parse (no token counts) does not mask the last parseable one — the best
+/// evidence in the tail wins, never a fabricated count.
 pub(super) fn usage_from_segments(first: &[u8], second: &[u8]) -> Option<Usage> {
     let mut search_from = 0;
+    let mut latest = None;
     while let Some(key_at) = find_usage_key(first, second, search_from) {
         if let Some(usage) = usage_after_key(first, second, key_at) {
-            return Some(usage);
+            latest = Some(usage);
         }
         search_from = key_at + USAGE_KEY.len();
     }
-    None
+    latest
 }
 
 /// Find the next `"usage"` key at or after `from`, across up to two

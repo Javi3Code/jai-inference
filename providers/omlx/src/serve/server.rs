@@ -65,8 +65,10 @@ usage: omlx-client serve [--port N] [--request-log PATH]
 
     --port <N>           port to listen on (default: 8082, config serve.port);
                          1-65535, not 0
-    --request-log <PATH> append one JSON line per forwarded request,
-                         interrupted streams included (a usage/v1 record):
+    --request-log <PATH> append one JSON line per request the proxy
+                         answers — forwarded requests, interrupted streams,
+                         admission refusals and dead-upstream 502s included
+                         (a usage/v1 record):
                          ts, model, status, wait_time_ms,
                          prompt/completion tokens, cached_tokens and
                          reasoning_tokens when the upstream usage block is
@@ -820,6 +822,15 @@ pub(super) fn route(
                     // counter records the exhaustion.
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                     stats.error();
+                    // The proxy-answered 502 reaches the usage/v1 log like its
+                    // siblings (one row per proxy-answered request): the retry
+                    // could not be re-acquired under the gates, no upstream
+                    // attempt followed — usage_seen false, the model the
+                    // pre-loop parse named when it named one, the token keys
+                    // absent.
+                    if let Some(log) = request_log {
+                        log.record(&request_log_row(model.as_deref(), 502, wait_time_ms, None));
+                    }
                     let mut headers =
                         backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                     headers.extend(rate_limit_headers(limiter));
@@ -834,6 +845,14 @@ pub(super) fn route(
                 }
                 let wait_time_ms = admission_start.elapsed().as_millis() as u64;
                 stats.error();
+                // The refusal reaches the usage/v1 log too (nan's
+                // recordRefusal: "a refusal is a failure with no tokens"): the
+                // proxy answered the refusal status, the upstream was never
+                // touched — usage_seen false, the model the admission path
+                // read from the body when it named one, the token keys absent.
+                if let Some(log) = request_log {
+                    log.record(&request_log_row(model.as_deref(), 503, wait_time_ms, None));
+                }
                 let mut headers = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 // A shed (Overloaded) carries the Retry-After hint so the
                 // client backs off instead of hammering a full queue (S9).
@@ -938,6 +957,16 @@ pub(super) fn route(
                     stats.retry_exhausted.fetch_add(1, Ordering::Relaxed);
                 }
                 stats.error();
+                // The dead-upstream attempt reaches the usage/v1 log too (nan
+                // logs dead-upstream attempts the same way): the proxy answered
+                // its own 502, the upstream never answered — usage_seen false,
+                // the model the body named when it named one, the token keys
+                // absent. The failure cause stays out of the row: omlx's row
+                // vocabulary carries none, and the shared schema reserves
+                // `upstream_failure` for nan.
+                if let Some(log) = request_log {
+                    log.record(&request_log_row(model.as_deref(), 502, wait_time_ms, None));
+                }
                 let mut extra = backpressure_headers(wait_time_ms, stats, limiter, model_pool);
                 extra.extend(rate_limit_headers(limiter));
                 let _ =

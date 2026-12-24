@@ -17,8 +17,10 @@
 //! S1/S8) is one of the fields carried through: forwarded byte for byte,
 //! never parsed for admission, never used to reorder, shed or time
 //! requests — inert until a future scheduler reads it. `--request-log`
-//! appends one metadata-only JSON line per forwarded request — interrupted
-//! streams included (never bodies, headers or credentials); without the
+//! appends one metadata-only JSON line per request the proxy answers —
+//! forwarded requests (interrupted streams included), dead-upstream 502s
+//! and admission refusals alike (never bodies, headers or credentials);
+//! without the
 //! flag the durable default
 //! `~/.omlx/omlx-requests.jsonl` applies, so the usage/v1 source exists
 //! without configuration. The log is bounded: it rotates at 64 MiB to

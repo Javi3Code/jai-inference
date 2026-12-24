@@ -341,6 +341,56 @@ fn extracts_usage_from_the_stream_tail() {
     assert_eq!(usage_from_tail(b"data: {\"choices\": []}\n\n"), None);
 }
 
+/// Gap 2 (authoritative usage): a streaming provider emits usage per chunk —
+/// the last parseable block is authoritative (nan's `authoritativeUsage`
+/// reads the region of the last usage object, `telemetry.go`), never a
+/// superseded early one. A later block that cannot parse does not mask the
+/// last parseable one, and a single block is a no-op for the rule.
+#[test]
+fn the_usage_extractor_keeps_the_last_parseable_block() {
+    // The streamed answer repeats its usage: the final block is the one the
+    // record states.
+    let repeated = b"data: {\"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 2}}\n\n\
+d: {\"usage\": {\"prompt_tokens\": 20, \"completion_tokens\": 5}}\n\n\
+data: [DONE]\n\n";
+    assert_eq!(
+        usage_from_tail(repeated),
+        Some(Usage {
+            prompt_tokens: 20,
+            completion_tokens: 5,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        })
+    );
+    // A later block that carries no counts does not mask the last parseable
+    // one: the extraction stays honest — the best evidence in the tail wins,
+    // never a fabricated count.
+    let mixed = b"{\"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 2}}\n\
+{\"usage\": {\"note\": \"no counts here\"}}";
+    assert_eq!(
+        usage_from_tail(mixed),
+        Some(Usage {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        })
+    );
+    // One block: unchanged — the last-wins rule is a no-op for a single
+    // block, the shape the pre-fix behaviour pinned.
+    let single = b"data: {\"usage\": {\"prompt_tokens\": 14, \"completion_tokens\": 8}}\n\
+data: [DONE]\n\n";
+    assert_eq!(
+        usage_from_tail(single),
+        Some(Usage {
+            prompt_tokens: 14,
+            completion_tokens: 8,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        })
+    );
+}
+
 #[test]
 fn the_tail_ring_keeps_the_last_capacity_bytes() {
     // S3: the bounded response tail is a ring — the per-chunk cost is
@@ -2182,6 +2232,101 @@ fn start_recording_stub() -> (u16, std::sync::mpsc::Receiver<String>) {
     (port, rx)
 }
 
+/// A stub upstream that answers with a response head and one SSE event,
+/// then holds the connection open (no EOF, no further bytes) until a bounded
+/// read expires — the shape a client disconnect interrupts: the proxy's
+/// forwarding thread waits for a second event that never comes. Framing is
+/// close-delimited (no length, no chunking): the body ends at EOF, which
+/// only arrives when the hold expires or the proxy closes.
+fn start_holding_stub() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+    let port = listener.local_addr().expect("the stub port").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                let mut line = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Connection: close\r\n\r\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n",
+                );
+                let _ = stream.flush();
+                // Hold: no EOF, no second event. The bounded read keeps the
+                // stub thread from lingering once the proxy closes.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let mut byte = [0u8; 1];
+                let _ = stream.read(&mut byte);
+            });
+        }
+    });
+    port
+}
+
+/// A stub upstream that answers its first attempt with a retryable
+/// `503 + Retry-After: 2` and signals the test when the attempt reached it —
+/// the shape the retry re-acquire failure needs: the stated 2 s Retry-After
+/// is the window in which the test's holder can take the only slot.
+fn start_retry_refusal_stub() -> (u16, std::sync::mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the stub binds");
+    let port = listener.local_addr().expect("the stub port").port();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("the stub clones"));
+                let mut line = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+                let _ = tx.send(());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\n\
+                      Content-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}",
+                );
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, rx)
+}
+
 /// Runs one request through the real request path: `route` on a server
 /// stream with the given request log attached, the body posted from the
 /// client side, the response read and the route thread joined.
@@ -2211,6 +2356,17 @@ fn route_once(stub_port: u16, log_path: &Path, body: &str) -> (u16, Vec<(String,
         .expect("the route thread must not panic")
         .expect("the route succeeds");
     result
+}
+
+/// Reads the request log's rows: every JSON line of the file. The caller
+/// reads only after the route thread has finished, so every row the route
+/// recorded has landed (RequestLog flushes per append) — no polling.
+fn read_log_rows(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .expect("the request log file exists")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one valid JSON row"))
+        .collect()
 }
 
 /// S6: the single-parse request path keeps every observable effect — the
@@ -2283,6 +2439,468 @@ fn the_single_parse_path_keeps_the_log_row_and_forwarding_effects() {
     assert_eq!(rows[1]["status"], 200);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Gap 1 (dead upstream): the upstream never answers — the connection is
+/// refused on a port nothing listens on — and the proxy answers its own 502.
+/// nan logs dead-upstream attempts the same way; without the row omlx's log
+/// understated failure rates. The row lands: status 502, `usage_seen` false,
+/// the model the body named (never invented), the token keys absent.
+#[test]
+fn the_dead_upstream_502_reaches_the_request_log() {
+    // A port bound a moment ago and released: nothing listens, the
+    // connection is refused at once. Retry is off by default, so the single
+    // attempt goes straight to the classified 502.
+    let dead_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the probe binds");
+        let port = listener.local_addr().expect("the probe port").port();
+        drop(listener);
+        port
+    };
+    let config = test_config(dead_port);
+    let limiter = limiter(2);
+    let stats = Arc::new(proxy_stats(2, None));
+    let dir = ScratchDir::new("dead-upstream-row");
+    let log_path = dir.path("requests.jsonl");
+    let log = RequestLog::open(&log_path).expect("the log opens");
+    let (mut client, server) = client_pair();
+    let route_limiter = Arc::new(limiter);
+    let route_stats = Arc::clone(&stats);
+    let handle = std::thread::spawn(move || {
+        let mut server = server;
+        route(
+            &mut server,
+            &config,
+            &route_limiter,
+            Some(&log),
+            &route_stats,
+            None,
+            None,
+        )
+    });
+    let (status, _headers, body) = post_request(&mut client, r#"{"model":"fake-small"}"#);
+    assert_eq!(
+        status, 502,
+        "the proxy's own 502 for the dead upstream: {body}"
+    );
+    handle
+        .join()
+        .expect("the route thread must not panic")
+        .expect_err("the 502 ends the route with an error");
+
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1, "exactly one row: the dead-upstream attempt");
+    let row = &rows[0];
+    assert_eq!(row["status"], 502);
+    assert_eq!(row["model"], "fake-small", "the body named the model");
+    assert_eq!(row["usage_seen"], false, "the upstream never answered");
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+    }
+    assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(row["wait_time_ms"].as_u64().is_some());
+}
+
+/// Gap 1 (refusal): the admission refusal — a full concurrency bound with no
+/// waiters — answers 503 before any upstream is touched. nan logs such a
+/// refusal ("a refusal is a failure with no tokens", `recordRefusal`), and
+/// omlx's row must land too: status 503, `usage_seen` false, the model the
+/// admission path read from the body, the token keys absent.
+#[test]
+fn the_admission_refusal_503_reaches_the_request_log() {
+    let limiter = adapter::RateLimiter::new(
+        adapter::Config::builder()
+            .max_concurrent(1)
+            .slot_ttl(Duration::from_secs(600))
+            .max_waiters(0)
+            .try_build()
+            .expect("valid test configuration"),
+    );
+    // The held lease spends the only slot: the request is shed at once,
+    // before any upstream is touched.
+    let holder = limiter.acquire().expect("the held lease");
+    let config = test_config(start_stub_upstream());
+    let stats = ProxyStats::new(None, Arc::new(limiter.clone()));
+    let dir = ScratchDir::new("refusal-row");
+    let log_path = dir.path("requests.jsonl");
+    let log = RequestLog::open(&log_path).expect("the log opens");
+    let (mut client, server) = client_pair();
+    let route_handle = std::thread::spawn(move || {
+        let mut server = server;
+        route(&mut server, &config, &limiter, Some(&log), &stats, None, None)
+    });
+    let (status, _headers, body) = post_request(&mut client, r#"{"model":"fake-small"}"#);
+    assert_eq!(status, 503, "the shed refusal: {body}");
+    drop(holder);
+    route_handle
+        .join()
+        .expect("the route thread must not panic")
+        .expect_err("the refusal ends the route with an error");
+
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1, "exactly one row: the refused request");
+    let row = &rows[0];
+    assert_eq!(row["status"], 503);
+    assert_eq!(
+        row["model"], "fake-small",
+        "the admission path read the model from the body"
+    );
+    assert_eq!(
+        row["usage_seen"], false,
+        "a refusal never reached the upstream"
+    );
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+    }
+    assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(row["wait_time_ms"].as_u64().is_some());
+}
+
+/// Gap 2 (authoritative usage): a streaming provider emits usage per chunk —
+/// the last block is authoritative (nan's `authoritativeUsage`), never a
+/// superseded early one. The row carries the last block's counts through
+/// the real request path.
+#[test]
+fn the_last_usage_block_is_the_one_the_log_row_records() {
+    let payload: &'static [u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 2}}\n\n",
+        "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 20, \"completion_tokens\": 5}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes();
+    let stub_port = start_stub_upstream_with_payload(payload);
+    let dir = ScratchDir::new("last-usage-row");
+    let log_path = dir.path("requests.jsonl");
+    let (status, _headers, _body) =
+        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    assert_eq!(status, 200);
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["status"], 200);
+    assert_eq!(row["model"], "fake-small");
+    assert_eq!(row["usage_seen"], true);
+    assert_eq!(
+        row["prompt_tokens"], 20,
+        "the last usage block is authoritative, never the superseded first"
+    );
+    assert_eq!(row["completion_tokens"], 5);
+}
+
+/// Sibling pin: a clean forwarded 200 row is unchanged by the new log rows —
+/// every key keeps its name and meaning: status, model, wait_time_ms, the
+/// usage breakdowns, `usage_seen` true, ts.
+#[test]
+fn a_clean_forwarded_row_keeps_its_shape_and_counts() {
+    let payload: &'static [u8] = concat!(
+        "{\"choices\": [], \"usage\": {\"prompt_tokens\": 1240, \"completion_tokens\": 312, ",
+        "\"prompt_tokens_details\": {\"cached_tokens\": 512}, ",
+        "\"completion_tokens_details\": {\"reasoning_tokens\": 96}}}"
+    )
+    .as_bytes();
+    let stub_port = start_stub_upstream_with_payload(payload);
+    let dir = ScratchDir::new("clean-row");
+    let log_path = dir.path("requests.jsonl");
+    let (status, _headers, _body) =
+        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    assert_eq!(status, 200);
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["status"], 200);
+    assert_eq!(row["model"], "fake-small");
+    assert_eq!(row["usage_seen"], true);
+    assert_eq!(row["prompt_tokens"], 1240);
+    assert_eq!(row["completion_tokens"], 312);
+    assert_eq!(row["cached_tokens"], 512);
+    assert_eq!(row["reasoning_tokens"], 96);
+    assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(row["wait_time_ms"].as_u64().is_some());
+}
+
+/// Sibling pin: a stream with a single usage block (the usage event rides
+/// the final chunk, before [DONE]) logs the same counts as before — the
+/// last-wins rule is a no-op for one block.
+#[test]
+fn a_single_usage_block_stream_logs_the_same_counts_as_before() {
+    let payload: &'static [u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "data: {\"choices\": [{\"delta\": {\"content\": \"Hi\"}}]}\n\n",
+        "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 14, \"completion_tokens\": 8, \"prompt_tokens_details\": {\"cached_tokens\": 12}}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes();
+    let stub_port = start_stub_upstream_with_payload(payload);
+    let dir = ScratchDir::new("single-block-row");
+    let log_path = dir.path("requests.jsonl");
+    let (status, _headers, _body) =
+        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    assert_eq!(status, 200);
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["usage_seen"], true);
+    assert_eq!(row["prompt_tokens"], 14);
+    assert_eq!(row["completion_tokens"], 8);
+    assert_eq!(row["cached_tokens"], 12);
+    assert!(row.get("reasoning_tokens").is_none());
+}
+
+/// Sibling pin (S11/F8): the interrupted stream still reaches the log —
+/// exactly one row, the status the wire already carried, an honest
+/// `usage_seen` false with the token keys absent. The client reads the head
+/// and the first event (proof the stream is flowing), then leaves; the
+/// proxy's forwarding thread waits for a second event the stub never sends,
+/// notices the FIN, and settles the interrupted request. The route thread
+/// records the row before it ends, so the join is the barrier — no polling.
+#[test]
+fn the_interrupted_stream_row_is_still_logged_once() {
+    let stub_port = start_holding_stub();
+    let dir = ScratchDir::new("interrupted-row");
+    let log_path = dir.path("requests.jsonl");
+    let config = test_config(stub_port);
+    let limiter = limiter(2);
+    let stats = Arc::new(proxy_stats(2, None));
+    let log = RequestLog::open(&log_path).expect("the log opens");
+    let (mut client, server) = client_pair();
+    let route_limiter = Arc::new(limiter);
+    let route_stats = Arc::clone(&stats);
+    let handle = std::thread::spawn(move || {
+        let mut server = server;
+        route(
+            &mut server,
+            &config,
+            &route_limiter,
+            Some(&log),
+            &route_stats,
+            None,
+            None,
+        )
+    });
+
+    let body = r#"{"model":"fake-small"}"#;
+    let _ = client.write_all(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .as_bytes(),
+    );
+    let _ = client.flush();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the head read is bounded");
+    let mut reader = BufReader::new(client.try_clone().expect("the client clones"));
+    // Read the response head...
+    let mut line = String::new();
+    let mut head_status = 0u16;
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the response head"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the response head: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if first {
+            head_status = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            first = false;
+        }
+    }
+    assert_eq!(head_status, 200, "the stream head passes through");
+    // ...then the first event: proof the proxy is forwarding, and the stub
+    // now holds the second event.
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => panic!("the proxy closed before the first event"),
+            Ok(_) => {}
+            Err(err) => panic!("reading the first event: {err}"),
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.starts_with("data:") {
+            assert!(trimmed.contains("Hola"), "the first event arrived: {trimmed}");
+            break;
+        }
+    }
+    // The client is gone mid-stream: both copies close, so the proxy sees
+    // the FIN while it waits for the stub's second event.
+    drop(reader);
+    drop(client);
+
+    // The proxy notices the FIN and settles the interrupted request — the
+    // route ends with an error after recording the row, so the join is the
+    // barrier.
+    handle
+        .join()
+        .expect("the route thread must not panic")
+        .expect_err("the interrupted stream ends the route with an error");
+
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1, "exactly one row: the interrupted request");
+    let row = &rows[0];
+    assert_eq!(
+        row["status"], 200,
+        "the row carries the status the wire already carried"
+    );
+    assert_eq!(row["model"], "fake-small");
+    assert_eq!(
+        row["usage_seen"], false,
+        "no usage block rode the interrupted stream"
+    );
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+    }
+    assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(row["wait_time_ms"].as_u64().is_some());
+}
+
+/// The third proxy-answered-502-without-row site (the contract's intent: one
+/// row per proxy-answered request): the retry re-acquire failure under the
+/// gates — attempt 1 answered a retryable 503, the lease was released for
+/// the stated 2 s Retry-After wait, and the re-acquire found the gate full.
+/// The proxy answers its own 502; the row must land: status 502,
+/// `usage_seen` false, the model the pre-loop parse named, the token keys
+/// absent, wait_time_ms from the branch.
+#[test]
+fn the_retry_reacquire_failure_502_reaches_the_request_log() {
+    let (stub_port, attempts) = start_retry_refusal_stub();
+    let mut config = test_config(stub_port);
+    // Retry on: the valid Idempotency-Key below gates the retry path.
+    config.serve.retry.enabled = true;
+    let limiter = adapter::RateLimiter::new(
+        adapter::Config::builder()
+            .max_concurrent(1)
+            .slot_ttl(Duration::from_secs(600))
+            .max_waiters(0)
+            .try_build()
+            .expect("valid test configuration"),
+    );
+    let stats = Arc::new(ProxyStats::new(None, Arc::new(limiter.clone())));
+    let dir = ScratchDir::new("reacquire-row");
+    let log_path = dir.path("requests.jsonl");
+    let log = RequestLog::open(&log_path).expect("the log opens");
+    let (mut client, server) = client_pair();
+    let route_limiter = Arc::new(limiter.clone());
+    let route_stats = Arc::clone(&stats);
+    let handle = std::thread::spawn(move || {
+        let mut server = server;
+        route(
+            &mut server,
+            &config,
+            &route_limiter,
+            Some(&log),
+            &route_stats,
+            None,
+            None,
+        )
+    });
+
+    // The retrying request: a valid Idempotency-Key opens the retry path.
+    let body = r#"{"model":"fake-small"}"#;
+    let _ = client.write_all(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nIdempotency-Key: test-key-1\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .as_bytes(),
+    );
+    let _ = client.flush();
+    client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("the response read is bounded");
+
+    // The stub saw attempt 1; the proxy releases the lease for the stated
+    // 2 s Retry-After wait. The holder takes the only slot inside that wait
+    // — the bounded retry loop lands right after the release, a full second
+    // before the re-acquire.
+    attempts
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first attempt reached the stub");
+    let holder_deadline = Instant::now() + Duration::from_millis(1900);
+    let holder = loop {
+        if let Ok(slot) = limiter.acquire() {
+            break slot;
+        }
+        assert!(
+            Instant::now() < holder_deadline,
+            "the holder never took the slot inside the retry wait"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let (status, _headers, resp) = read_response(&mut client);
+    assert_eq!(
+        status, 502,
+        "the re-acquire failure is answered with the classified error: {resp}"
+    );
+    assert!(
+        resp.contains("re-acquired"),
+        "the error names the re-acquire failure: {resp}"
+    );
+    drop(holder);
+    handle
+        .join()
+        .expect("the route thread must not panic")
+        .expect_err("the re-acquire failure ends the route with an error");
+
+    let rows = read_log_rows(&log_path);
+    assert_eq!(rows.len(), 1, "exactly one row: the re-acquire failure");
+    let row = &rows[0];
+    assert_eq!(row["status"], 502);
+    assert_eq!(
+        row["model"], "fake-small",
+        "the pre-loop parse named the model"
+    );
+    assert_eq!(
+        row["usage_seen"], false,
+        "no upstream attempt followed the gate failure"
+    );
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+    }
+    assert!(row["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(row["wait_time_ms"].as_u64().is_some());
 }
 
 /// S8/S9: a proxied response carries the exact draft-12 headers on top of

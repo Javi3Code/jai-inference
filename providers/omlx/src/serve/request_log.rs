@@ -34,8 +34,11 @@ pub(super) fn resolve_request_log_path(
         .or_else(|| home.map(|home| home.join(".omlx").join(DEFAULT_REQUEST_LOG_FILE)))
 }
 
-/// The append-only JSONL request log: one line per forwarded request,
-/// bounded by rotation (S2, nan's usage-log discipline): when the next line
+/// The append-only JSONL request log: one line per request the proxy
+/// answers — forwarded requests, interrupted streams, admission refusals and
+/// dead-upstream 502s (nan logs the same set: "a refusal is a failure with
+/// no tokens") — bounded by rotation (S2, nan's usage-log discipline): when
+/// the next line
 /// would pass the cap, the file moves aside to `<path>.1` (replacing any
 /// previous rotated file) and a fresh one opens. A rotation that cannot
 /// complete keeps the log writable through the existing file — the line
