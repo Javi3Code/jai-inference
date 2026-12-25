@@ -14,6 +14,7 @@ reproducible load benchmarks against the real providers.
 - [Hard constraints (non-negotiable)](#hard-constraints-non-negotiable)
 - [Exit statuses](#exit-statuses)
 - [Profiles](#profiles)
+- [Soak mode](#soak-mode)
 - [Reproduce a run](#reproduce-a-run)
 - [Harness self-test (no provider, no credits)](#harness-self-test-no-provider-no-credits)
 - [Results document](#results-document)
@@ -82,6 +83,41 @@ Each level runs `--requests-per-level` requests (default 10) with a fixed
 small prompt set cycled round-robin (`PROMPTS` in `load_bench.py`). All
 levels of one profile share the 60 s deadline.
 
+## Soak mode
+
+`--soak --soak-minutes N` runs a prolonged stability test: continuous
+low-concurrency load for an operator-chosen duration, split into fixed
+windows. `N` is a positive integer hard-capped at 720 minutes (12 h,
+`SOAK_MAX_MINUTES` in `load_bench.py`); anything outside 1..720, a missing
+`--soak-minutes`, or `--soak-minutes` without `--soak` is an argument
+error (exit 2). `--soak` is incompatible with `--profile` (exit 2): soak
+ignores profile levels and runs its own continuous load at concurrency 1
+(`SOAK_CONCURRENCY`, within the 1–2 low-concurrency band). The 60 s
+per-profile cap applies to load profiles only; the soak duration is its own
+bounded knob.
+
+The soak is split into 60 s windows (`SOAK_WINDOW_SECONDS`). Each window
+records an aggregate with the same shape as a level aggregate (plus a
+`window` index and `error_rate`, the share of attempted requests that were
+non-2xx answers or transport errors): p50/p95/p99 latency, `response_rps`
+and `successful_rps`, `completed`, `status_counts`, and the same deadline
+accounting (`deadline_skipped`/`deadline_overrun`). Windows are written
+atomically as they complete, like levels.
+
+The results document also carries a degradation trend in `doc["soak"]`
+(`minutes`, `duration_s`, `window_seconds`, `concurrency`,
+`degradation_trend`, `trend_reasons`), computed by a simple documented
+heuristic (`compute_degradation_trend`): the flag is true when the last
+window's p95 latency is strictly greater than 2× the first window's p95,
+or the last window's error rate is strictly higher than the first window's
+(comparing first vs last only — a transient mid-soak spike that recovers
+does not flag). Fewer than two windows never flag a trend; `trend_reasons`
+explains the verdict either way.
+
+Soak runs follow the same exit-status contract: 0 when at least one
+request completed, 4 when every request failed, 2 on argument or write
+failure, 3 when the endpoint is not measured.
+
 ## Reproduce a run
 
 From the repository root:
@@ -96,6 +132,10 @@ NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)" \
 python3 bench/load_bench.py --endpoint http://127.0.0.1:8083 \
     --profile low --profile mid --model glm5.3-flash \
     --auth-env NAN_API_KEY
+
+# soak: 2 h of continuous low-concurrency load against the omlx proxy
+python3 bench/load_bench.py --endpoint http://127.0.0.1:8082 \
+    --soak --soak-minutes 120 --model qwen4
 ```
 
 Results are written to `bench/results/<UTC timestamp>_<profile>_<endpoint>_<unique suffix>.json`
@@ -134,6 +174,8 @@ lsof -nP -iTCP -sTCP:LISTEN | grep omlx
 ```sh
 python3 -m unittest discover -s bench -p 'test_*.py'   # deterministic unit tests
 python3 bench/load_bench.py --stub --profile low --model stub-model
+python3 bench/load_bench.py --stub --soak --soak-minutes 1 --model stub-model \
+    --out-dir "$(mktemp -d)"   # soak smoke against the in-process stub
 ```
 
 Without `--out-dir` a `--stub` run writes its artifact into `bench/results/`
@@ -173,3 +215,9 @@ rank, over all answered and transport-failed requests), `response_rps`
 (all answered responses per second, including 429/5xx — the rate of
 responses, not of useful work), `successful_rps` (2xx responses only per
 second), `retry_after_seen`, `error_samples`.
+
+A soak run (`--soak`) uses the same document shape with `profile: "soak"`:
+`levels` holds one window aggregate per 60 s window (level-shaped, plus
+`window` and `error_rate`), `totals` sums the windows, and a `soak` block
+carries the run parameters and the degradation trend verdict
+(`degradation_trend`, `trend_reasons` — see [Soak mode](#soak-mode)).

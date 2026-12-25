@@ -22,10 +22,21 @@ Usage examples:
   NAN_API_KEY=... python3 bench/load_bench.py \
       --endpoint http://127.0.0.1:8083 --profile low --model glm5.3-flash \
       --auth-env NAN_API_KEY
+  python3 bench/load_bench.py --endpoint http://127.0.0.1:8082 \
+      --soak --soak-minutes 120 --model qwen4
+
+Soak mode (--soak --soak-minutes N, 1..720): continuous low-concurrency
+load for N minutes, split into 60 s windows. Each window records p50/p95
+latency, req/s, error rate and completed count; the results document also
+carries a degradation trend flag computed by a simple documented heuristic
+(see compute_degradation_trend). Soak ignores --profile levels and is
+incompatible with --profile; the 60 s per-profile cap applies to load
+profiles only, the soak duration is its own bounded knob.
 """
 
 import argparse
 import atexit
+import itertools
 import json
 import math
 import os
@@ -37,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # --- hard caps (host budget; see bench/README.md) -------------------------
 MAX_CONCURRENCY = 8
@@ -48,6 +59,18 @@ MAX_PROFILE_SECONDS = 60
 # and far beyond what the 60 s per-profile deadline can complete at any
 # realistic LLM latency, so the cap cannot cut off a measurable run.
 MAX_REQUESTS_PER_LEVEL = 1000
+
+# Soak mode (external review P1-A / S4): continuous low-concurrency load
+# for an operator-chosen duration, hard-capped at 720 minutes (12 h). The
+# 60 s per-profile cap above applies to load profiles only; the soak
+# duration is its own bounded knob. SOAK_SECONDS_PER_MINUTE exists so
+# tests can shrink the duration without touching the production bounds.
+SOAK_MAX_MINUTES = 720
+SOAK_WINDOW_SECONDS = 60.0
+SOAK_SECONDS_PER_MINUTE = 60.0
+# Low-concurrency band (1-2): soak pins concurrency 1 so the per-window
+# aggregates stay comparable across windows for the trend heuristic.
+SOAK_CONCURRENCY = 1
 
 # Exit statuses (documented in bench/README.md):
 #   0  measured run completed with at least one completed request
@@ -291,6 +314,125 @@ def run_level(url, payloads, headers, concurrency, requests, deadline,
         "error_samples": [r["error"] for r in results
                           if r.get("error")][:3],
     }
+
+
+def run_soak_window(url, payloads, headers, concurrency, deadline,
+                    timeout=DEFAULT_TIMEOUT_S):
+    """Run one soak window: continuous low-concurrency load until `deadline`.
+
+    Requests are submitted with a bounded in-flight queue (at most
+    2 * concurrency futures outstanding) so a fast target cannot grow the
+    executor queue without bound. A request in flight when the deadline
+    passes is attributed to the harness budget (deadline_overrun), exactly
+    like run_level. Returns the window aggregate: level-shaped (so
+    summarize_levels and render_table work unchanged) plus `error_rate`,
+    the share of attempted requests that were non-2xx answers or transport
+    errors. The caller stamps the `window` index.
+    """
+    started = time.perf_counter()
+    results = []
+    skipped = 0
+    overrun = 0
+
+    def task(idx):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ("skipped", None)
+        payload = payloads[idx % len(payloads)]
+        result = one_request(url, payload, headers, min(timeout, remaining))
+        if time.monotonic() > deadline:
+            return ("overrun", None)
+        return ("result", result)
+
+    def book(kind, r):
+        nonlocal skipped, overrun
+        if kind == "skipped":
+            skipped += 1
+        elif kind == "overrun":
+            overrun += 1
+        else:
+            results.append(r)
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        inflight = set()
+        idx = 0
+        while True:
+            if time.monotonic() >= deadline:
+                break
+            while (len(inflight) < concurrency * 2
+                   and time.monotonic() < deadline):
+                inflight.add(pool.submit(task, idx))
+                idx += 1
+            if not inflight:
+                continue
+            done, _ = wait(inflight,
+                           timeout=max(0.0, deadline - time.monotonic()),
+                           return_when=FIRST_COMPLETED)
+            inflight -= done
+            for fut in done:
+                book(*fut.result())
+        for fut in inflight:
+            book(*fut.result())
+    wall_s = time.perf_counter() - started
+
+    statuses = [r["status"] for r in results if r["status"] is not None]
+    transport_errors = sum(1 for r in results if r["status"] is None)
+    latencies = sorted(r["latency_ms"] for r in results)
+    completed = len(statuses)
+    successful = sum(1 for s in statuses if 200 <= s < 300)
+    attempted = completed + transport_errors + overrun
+    error_rate = ((transport_errors + completed - successful) / attempted
+                  if attempted else 0.0)
+    return {
+        "window": None,  # stamped by the caller
+        "concurrency": concurrency,
+        "wall_s": round(wall_s, 3),
+        "attempted": attempted,
+        "completed": completed,
+        "deadline_skipped": skipped,
+        "deadline_overrun": overrun,
+        "transport_errors": transport_errors,
+        "status_counts": count_statuses(statuses),
+        "latency_ms": ({
+            "p50": round(percentile(latencies, 0.50), 1),
+            "p95": round(percentile(latencies, 0.95), 1),
+            "p99": round(percentile(latencies, 0.99), 1),
+        } if latencies else None),
+        "response_rps": round(completed / wall_s, 2) if wall_s > 0 else 0.0,
+        "successful_rps": round(successful / wall_s, 2) if wall_s > 0 else 0.0,
+        "error_rate": round(error_rate, 4),
+        "retry_after_seen": sorted({r["retry_after"] for r in results
+                                    if r["retry_after"]}),
+        "error_samples": [r["error"] for r in results
+                          if r.get("error")][:3],
+    }
+
+
+def compute_degradation_trend(windows):
+    """Degradation trend heuristic over the soak windows (documented, simple).
+
+    Returns (degradation_trend, reasons). The flag is True when either:
+      * the last window's p95 latency is strictly greater than 2x the first
+        window's p95 latency (both present), or
+      * the last window's error rate is strictly higher than the first
+        window's error rate (rising across windows).
+    Fewer than two windows never flag a trend (the reasons explain why).
+    """
+    reasons = []
+    if len(windows) < 2:
+        return False, ["insufficient windows for a trend (< 2)"]
+    first, last = windows[0], windows[-1]
+    first_p95 = (first.get("latency_ms") or {}).get("p95")
+    last_p95 = (last.get("latency_ms") or {}).get("p95")
+    if first_p95 and last_p95 and last_p95 > 2.0 * first_p95:
+        reasons.append("last-window p95 %.1f ms > 2x first-window p95 "
+                       "%.1f ms" % (last_p95, first_p95))
+    first_err = first.get("error_rate") or 0.0
+    last_err = last.get("error_rate") or 0.0
+    if last_err > first_err:
+        reasons.append("error rate rising across windows (first %.4f -> "
+                       "last %.4f)" % (first_err, last_err))
+    return bool(reasons), reasons
 
 
 def probe_health(endpoint):
@@ -542,6 +684,14 @@ def parse_args(argv):
                    help="self-test: run against an in-process stub server "
                         "instead of a live endpoint (harness verification "
                         "only, not a provider measurement)")
+    p.add_argument("--soak", action="store_true",
+                   help="soak mode: continuous low-concurrency load for "
+                        "--soak-minutes, split into 60 s windows with a "
+                        "degradation trend flag; ignores --profile levels "
+                        "and is incompatible with --profile")
+    p.add_argument("--soak-minutes", type=int, default=None, metavar="N",
+                   help="soak duration in minutes, 1..%d (requires --soak)"
+                        % SOAK_MAX_MINUTES)
     args = p.parse_args(argv)
 
     if not args.endpoint and not args.stub:
@@ -549,6 +699,19 @@ def parse_args(argv):
     if args.stub and args.endpoint:
         p.error("--endpoint and --stub are mutually exclusive: --stub picks "
                 "the target")
+    if args.soak and args.profile:
+        p.error("--soak is incompatible with --profile: soak runs its own "
+                "continuous low-concurrency load, not profile levels")
+    if args.soak_minutes is not None and not args.soak:
+        p.error("--soak-minutes requires --soak")
+    if args.soak:
+        if args.soak_minutes is None:
+            p.error("--soak requires --soak-minutes N (1..%d)"
+                    % SOAK_MAX_MINUTES)
+        elif args.soak_minutes < 1 or args.soak_minutes > SOAK_MAX_MINUTES:
+            p.error("--soak-minutes must be 1..%d (got %d): the soak "
+                    "duration is a hard cap by design (no CLI override)"
+                    % (SOAK_MAX_MINUTES, args.soak_minutes))
     if not args.profile:
         args.profile = ["low"]
     if "all" in args.profile:
@@ -630,6 +793,8 @@ def main(argv=None):
     # re-sampling per profile mixed host states inside a single run.
     host_facts = collect_host_facts()
 
+    run_label = "soak" if args.soak else "+".join(args.profile)
+
     if args.stub:
         server = start_stub()
         endpoint = "http://127.0.0.1:%d" % server.server_port
@@ -643,7 +808,7 @@ def main(argv=None):
             # Provenance is wired on this write path too (finding R3-003):
             # a self-test artifact must never be labelled a live measurement.
             doc = build_result_document(
-                profile="+".join(args.profile), endpoint=endpoint,
+                profile=run_label, endpoint=endpoint,
                 model=args.model, prompts=PROMPTS, max_tokens=args.max_tokens,
                 timeout_s=args.timeout,
                 requests_per_level=args.requests_per_level,
@@ -682,35 +847,47 @@ def main(argv=None):
     write_failed = False
     try:
         target = endpoint + "/v1/chat/completions"
-        for profile in args.profile:
-            levels_cfg = PROFILES[profile]
-            deadline = time.monotonic() + MAX_PROFILE_SECONDS
+        if args.soak:
+            # Soak mode (S4): continuous low-concurrency load for the
+            # operator-chosen duration, split into fixed windows. Each
+            # window is written as it completes (atomic, incremental),
+            # exactly like a level in the profile path.
+            duration_s = args.soak_minutes * SOAK_SECONDS_PER_MINUTE
+            window_s = SOAK_WINDOW_SECONDS
+            deadline = time.monotonic() + duration_s
             payloads = [build_payload(args.model, p, args.max_tokens)
                         for p in PROMPTS]
             doc = build_result_document(
-                profile=profile, endpoint=endpoint, model=args.model,
+                profile="soak", endpoint=endpoint, model=args.model,
                 prompts=PROMPTS, max_tokens=args.max_tokens,
-                timeout_s=args.timeout,
-                requests_per_level=args.requests_per_level,
+                timeout_s=args.timeout, requests_per_level=None,
                 auth_source=args.auth_source, health=health, levels=[],
                 host=host_facts,
                 provenance=("stub-self-test" if args.stub
                             else "live-endpoint"))
+            doc["soak"] = {
+                "minutes": args.soak_minutes,
+                "duration_s": duration_s,
+                "window_seconds": window_s,
+                "concurrency": SOAK_CONCURRENCY,
+                "degradation_trend": False,
+                "trend_reasons": ["no windows yet"],
+            }
             path = os.path.join(
-                out_dir, result_filename(profile=profile, endpoint=endpoint))
-            for c in levels_cfg:
-                level = run_level(target, payloads, args.headers, c,
-                                  args.requests_per_level, deadline,
-                                  args.timeout)
-                doc["levels"].append(level)
-                total_completed += level["completed"]
-                # Recompute the derived totals from the levels written so
-                # far (finding R3-final-doc-unproved): never frozen from the
-                # empty build-time list.
+                out_dir, result_filename(profile="soak", endpoint=endpoint))
+            widx = 0
+            while time.monotonic() < deadline:
+                window = run_soak_window(
+                    target, payloads, args.headers, SOAK_CONCURRENCY,
+                    min(time.monotonic() + window_s, deadline),
+                    args.timeout)
+                window["window"] = widx
+                doc["levels"].append(window)
+                total_completed += window["completed"]
                 doc["totals"] = summarize_levels(doc["levels"])
-                # Write each level's aggregate as it completes, atomically,
-                # so a later write failure does not lose the levels already
-                # done (finding R4-001).
+                trend, reasons = compute_degradation_trend(doc["levels"])
+                doc["soak"]["degradation_trend"] = trend
+                doc["soak"]["trend_reasons"] = reasons
                 try:
                     write_results_atomic(path, doc)
                 except OSError as e:
@@ -720,20 +897,69 @@ def main(argv=None):
                     break
                 except Exception as e:
                     # Non-OSError (e.g. a serialization bug): classified and
-                    # reported, never silently swallowed (advisory L9 item
-                    # 4). The run stops exactly like a disk failure.
+                    # reported, never silently swallowed (advisory L9 item 4).
                     print("ERROR: internal error writing results file %s "
                           "(%s: %s) — harness error, not a disk failure"
                           % (path, type(e).__name__, e), file=sys.stderr)
                     write_failed = True
                     break
-            if write_failed:
-                # Stop the profile loop (finding R4-002): do not print a
-                # success-shaped summary for a file that was not written,
-                # and do not run the remaining profiles at full load.
-                break
-            print(render_table(doc))
-            print("results: %s\n" % path)
+                widx += 1
+            if not write_failed:
+                print(render_table(doc))
+                print("results: %s\n" % path)
+        else:
+            for profile in args.profile:
+                levels_cfg = PROFILES[profile]
+                deadline = time.monotonic() + MAX_PROFILE_SECONDS
+                payloads = [build_payload(args.model, p, args.max_tokens)
+                            for p in PROMPTS]
+                doc = build_result_document(
+                    profile=profile, endpoint=endpoint, model=args.model,
+                    prompts=PROMPTS, max_tokens=args.max_tokens,
+                    timeout_s=args.timeout,
+                    requests_per_level=args.requests_per_level,
+                    auth_source=args.auth_source, health=health, levels=[],
+                    host=host_facts,
+                    provenance=("stub-self-test" if args.stub
+                                else "live-endpoint"))
+                path = os.path.join(
+                    out_dir, result_filename(profile=profile, endpoint=endpoint))
+                for c in levels_cfg:
+                    level = run_level(target, payloads, args.headers, c,
+                                      args.requests_per_level, deadline,
+                                      args.timeout)
+                    doc["levels"].append(level)
+                    total_completed += level["completed"]
+                    # Recompute the derived totals from the levels written so
+                    # far (finding R3-final-doc-unproved): never frozen from the
+                    # empty build-time list.
+                    doc["totals"] = summarize_levels(doc["levels"])
+                    # Write each level's aggregate as it completes, atomically,
+                    # so a later write failure does not lose the levels already
+                    # done (finding R4-001).
+                    try:
+                        write_results_atomic(path, doc)
+                    except OSError as e:
+                        print("ERROR: cannot write results file %s: %s"
+                              % (path, e), file=sys.stderr)
+                        write_failed = True
+                        break
+                    except Exception as e:
+                        # Non-OSError (e.g. a serialization bug): classified and
+                        # reported, never silently swallowed (advisory L9 item
+                        # 4). The run stops exactly like a disk failure.
+                        print("ERROR: internal error writing results file %s "
+                              "(%s: %s) — harness error, not a disk failure"
+                              % (path, type(e).__name__, e), file=sys.stderr)
+                        write_failed = True
+                        break
+                if write_failed:
+                    # Stop the profile loop (finding R4-002): do not print a
+                    # success-shaped summary for a file that was not written,
+                    # and do not run the remaining profiles at full load.
+                    break
+                print(render_table(doc))
+                print("results: %s\n" % path)
     finally:
         if server is not None:
             server.shutdown()
@@ -743,7 +969,7 @@ def main(argv=None):
     if total_completed == 0:
         print("ALL REQUESTS FAILED: measured run completed 0 requests across "
               "profile(s) %s — see the results files for the error detail"
-              % "+".join(args.profile), file=sys.stderr)
+              % run_label, file=sys.stderr)
         return EXIT_ALL_FAILED
     return EXIT_OK
 

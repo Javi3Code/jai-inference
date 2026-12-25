@@ -1409,5 +1409,246 @@ class TestRateMetricsSplit(unittest.TestCase):
         self.assertNotIn("throughput_rps", out)
 
 
+class TestSoakArgValidation(unittest.TestCase):
+    """S4 soak mode CLI contract: --soak / --soak-minutes bounds, the
+    --profile incompatibility, and exit 2 on every refusal."""
+
+    BASE = ["--endpoint", "http://127.0.0.1:8082", "--model", "m"]
+
+    def _refused(self, argv):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                load_bench.parse_args(argv)
+        self.assertEqual(cm.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_soak_without_minutes_refused(self):
+        out = self._refused(self.BASE + ["--soak"])
+        self.assertIn("--soak-minutes", out)
+
+    def test_soak_minutes_without_soak_refused(self):
+        out = self._refused(self.BASE + ["--soak-minutes", "5"])
+        self.assertIn("--soak", out)
+
+    def test_soak_minutes_above_cap_refused(self):
+        out = self._refused(self.BASE + ["--soak", "--soak-minutes", "721"])
+        self.assertIn("720", out)
+
+    def test_soak_minutes_below_one_refused(self):
+        out = self._refused(self.BASE + ["--soak", "--soak-minutes", "0"])
+        self.assertIn("--soak-minutes", out)
+
+    def test_soak_and_profile_are_incompatible(self):
+        out = self._refused(self.BASE + ["--soak", "--soak-minutes", "5",
+                                         "--profile", "low"])
+        self.assertIn("--profile", out)
+
+    def test_soak_minutes_at_cap_accepted(self):
+        args = load_bench.parse_args(self.BASE + ["--soak",
+                                                  "--soak-minutes", "720"])
+        self.assertTrue(args.soak)
+        self.assertEqual(args.soak_minutes, 720)
+
+    def test_soak_minutes_one_accepted(self):
+        args = load_bench.parse_args(self.BASE + ["--soak",
+                                                  "--soak-minutes", "1"])
+        self.assertEqual(args.soak_minutes, 1)
+
+    def test_soak_cap_constant_is_720(self):
+        self.assertEqual(load_bench.SOAK_MAX_MINUTES, 720)
+
+
+class TestSoakTrendHeuristic(unittest.TestCase):
+    """S4 degradation trend: the documented heuristic over synthetic
+    windows — last-window p95 > 2x first-window p95, or error rate rising
+    across windows; a single window never flags a trend."""
+
+    def _win(self, p95, error_rate):
+        return {"latency_ms": {"p50": p95 / 2.0, "p95": p95, "p99": p95},
+                "error_rate": error_rate}
+
+    def test_single_window_never_flags_trend(self):
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0)])
+        self.assertFalse(trend)
+        self.assertTrue(reasons)  # explains why: not enough windows
+
+    def test_empty_windows_never_flag_trend(self):
+        trend, reasons = load_bench.compute_degradation_trend([])
+        self.assertFalse(trend)
+        self.assertTrue(reasons)
+
+    def test_stable_windows_do_not_flag_trend(self):
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0), self._win(110.0, 0.0),
+             self._win(95.0, 0.0)])
+        self.assertFalse(trend)
+
+    def test_p95_doubling_flags_trend(self):
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0), self._win(210.0, 0.0)])
+        self.assertTrue(trend)
+        self.assertTrue(any("p95" in r for r in reasons))
+
+    def test_p95_exactly_2x_does_not_flag(self):
+        # The rule is strict: last > 2x first, not >=.
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0), self._win(200.0, 0.0)])
+        self.assertFalse(trend)
+
+    def test_rising_error_rate_flags_trend(self):
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0), self._win(101.0, 0.25)])
+        self.assertTrue(trend)
+        self.assertTrue(any("error rate" in r for r in reasons))
+
+    def test_missing_latency_does_not_crash(self):
+        windows = [{"latency_ms": None, "error_rate": 0.0},
+                   {"latency_ms": None, "error_rate": 0.0}]
+        trend, reasons = load_bench.compute_degradation_trend(windows)
+        self.assertFalse(trend)
+
+
+class TestSoakAgainstStub(unittest.TestCase):
+    """S4 end-to-end soak mode against the in-process stub: window
+    aggregates in the results document, trend flag, exit statuses, and
+    provenance. Test-only speed comes from monkeypatching the module's
+    duration/window constants; production bounds stay intact."""
+
+    def _run_soak(self, out_dir, extra_argv=None):
+        argv = ["--stub", "--soak", "--soak-minutes", "1",
+                "--model", "stub-model", "--out-dir", out_dir]
+        argv += (extra_argv or [])
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 0.3), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05):
+            with contextlib.redirect_stdout(stdout):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(argv)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def _one_doc(self, out_dir):
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            return json.load(f)
+
+    def test_soak_stub_run_produces_windows_and_exits_zero(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_ok_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        rc, stdout, stderr = self._run_soak(out_dir)
+        self.assertEqual(rc, 0, stderr)
+        doc = self._one_doc(out_dir)
+        self.assertTrue(doc["measured"])
+        self.assertEqual(doc["provenance"], "stub-self-test")
+        self.assertEqual(doc["profile"], "soak")
+        soak = doc["soak"]
+        self.assertEqual(soak["minutes"], 1)
+        self.assertEqual(soak["concurrency"], load_bench.SOAK_CONCURRENCY)
+        self.assertGreaterEqual(len(doc["levels"]), 2)  # >1 window
+        # Window indices are sequential from 0.
+        self.assertEqual([w["window"] for w in doc["levels"]],
+                         list(range(len(doc["levels"]))))
+        total = 0
+        for w in doc["levels"]:
+            self.assertGreaterEqual(w["completed"], 1)
+            self.assertIn("p50", w["latency_ms"])
+            self.assertIn("p95", w["latency_ms"])
+            self.assertIn("error_rate", w)
+            self.assertEqual(w["status_counts"], {"200": w["completed"]})
+            total += w["completed"]
+        # Totals are derived from the written windows.
+        self.assertEqual(doc["totals"]["completed"], total)
+        self.assertEqual(doc["totals"]["levels"], len(doc["levels"]))
+        # Clean stub: no degradation.
+        self.assertFalse(soak["degradation_trend"])
+        # The auth record never carries a credential value.
+        self.assertNotIn("value", json.dumps(doc["auth"]))
+        self.assertIn("results:", stdout)
+
+    def test_soak_all_requests_failed_exits_four(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_fail_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        failed = {"status": None, "latency_ms": 1.0, "retry_after": None,
+                  "error": "ConnectionRefusedError: stub"}
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "one_request",
+                               return_value=dict(failed)):
+            with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE",
+                                   0.2), \
+                    mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with contextlib.redirect_stderr(stderr):
+                        rc = load_bench.main(
+                            ["--stub", "--soak", "--soak-minutes", "1",
+                             "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 4)
+        self.assertIn("ALL REQUESTS FAILED", stderr.getvalue())
+
+    def test_soak_write_failure_exits_two(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_write_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        real_open = builtins.open
+
+        def failing_open(path, mode="r", *a, **k):
+            if "w" in mode:
+                raise OSError(28, "No space left on device")
+            return real_open(path, mode, *a, **k)
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 0.2), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05):
+            with mock.patch.object(builtins, "open", side_effect=failing_open):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with contextlib.redirect_stderr(stderr):
+                        rc = load_bench.main(
+                            ["--stub", "--soak", "--soak-minutes", "1",
+                             "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 2)
+        self.assertIn("No space left", stderr.getvalue())
+
+
+class TestSoakRunWindow(unittest.TestCase):
+    """S4 unit-level: run_soak_window aggregates a bounded continuous
+    window against the in-process stub."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.url = "http://127.0.0.1:%d/v1/chat/completions" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        _StubHandler.delay_s = 0.01
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_window_aggregates_continuous_load(self):
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_soak_window(
+            self.url, payload, {}, 1, time.monotonic() + 0.3)
+        self.assertGreaterEqual(res["completed"], 1)
+        self.assertEqual(res["status_counts"], {"200": res["completed"]})
+        self.assertEqual(res["error_rate"], 0.0)
+        self.assertIn("p50", res["latency_ms"])
+        self.assertIn("p95", res["latency_ms"])
+        self.assertGreater(res["response_rps"], 0.0)
+        self.assertLessEqual(res["deadline_overrun"], res["attempted"])
+
+    def test_window_past_deadline_completes_nothing(self):
+        payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+        res = load_bench.run_soak_window(
+            self.url, payload, {}, 1, time.monotonic() - 1)
+        self.assertEqual(res["completed"], 0)
+        self.assertEqual(res["attempted"], 0)
+        self.assertEqual(res["error_rate"], 0.0)
+        self.assertIsNone(res["latency_ms"])
+
+
 if __name__ == "__main__":
     unittest.main()
