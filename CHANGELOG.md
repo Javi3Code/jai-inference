@@ -8,7 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The nan failure-observability wave: honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows in the request log, and the atomic nan-installer swap and rollback. |
+| [Unreleased](#unreleased) | — | The nan failure-observability wave, the nan rate-gate exactness and metrics-persistence wave, and the bench soak-mode wave: honest usage records, exact rolling-window rate admission, counters that survive restarts, and prolonged stability runs with per-window aggregates. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
@@ -19,11 +19,23 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
-The nan failure-observability wave and the installer-robustness pass that followed it: every relay failure leaves one structured log line and an honest usage record, invalid UTF-8 and usage-log failures become observable counters, the omlx request log stops understating failure rates, and the installer swaps and rolls back binaries, plist and limits atomically.
+Three waves merged since v0.4.0: the nan failure-observability wave (honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows, atomic installer swap and rollback), the nan rate-gate exactness and metrics-persistence wave (exact rolling-window admission, exact refunds, counters that survive restarts), and the bench soak-mode wave (prolonged stability runs with per-window aggregates and a degradation trend).
 
-> **Highlight** — the nan relay became honest about its own failures: a caller departure no longer logs a phantom 200, every failure carries one correlated key=value log line with request id, model, caller and cause, and invalid-UTF-8 bodies, usage-log write failures and rotation failures each move their own counter.
+> **Highlight** — the nan per-credential rate gate became exact: it admitted up to ~2x the budget in one rolling minute (burst = full budget plus continuous refill), outrunning the upstream key bound it mirrors; it now admits at most requestsPerMinute in any rolling 60 s window, and refunds remove the most recent admission.
+
+### Added
+
+- **nan: /metrics counters survive restarts** — cumulative `nan_proxy_*_total` lines persist behind `NAN_PROXY_METRICS_STATE` with a tolerant load (missing = zero start, damaged = one warning and zero start, never blocking startup) and an atomic 0600 snapshot saved every 5 s only when a counter changed; new lines `nan_proxy_counters_since_seconds` and `nan_proxy_metrics_state_write_failures_total`; the installer defaults `~/.local/state/nan-proxy/metrics.json` (`7388da4`).
+- **bench: bounded soak mode** — `--soak --soak-minutes` (1..720 hard cap) runs continuous low-concurrency load split into 60 s windows, each with p50/p95/p99, response/successful rps, error rate and status counts, plus a documented first-vs-last degradation trend flag; every existing hard constraint and exit status is preserved (`da89791`).
 
 ### Fixed
+
+- **nan: exact rolling-window requestsPerMinute gate** — the per-credential rate gate admitted up to ~2x the budget in one rolling minute; it now admits at most requestsPerMinute in any rolling 60 s window, refunds remove the most recent admission, memory stays bounded by the budget, and queueing, concurrency and refusal shapes are unchanged (`d5db708`).
+- **nan: exact rate-admission refund and metrics-state env** — AllowID/RefundID refund the admission the request actually took (prune before splice), so out-of-order refunds cannot delete a live admission and over-admit; the installer only defaults `NAN_PROXY_METRICS_STATE` when it is truly unset, so a set-but-empty value travels verbatim (`bb33b3c`).
+- **nan: non-regular metrics-state path refused at startup** — startup stats the configured path and refuses an existing directory or any other non-regular target, degrading to per-process counters with the single documented warning instead of a pump that fails and warns every 5 s (`9435aa4`).
+- **nan: one answered-status policy** — `writeUpstreamFailureError` derives its status and code from `relayAnsweredStatus` (one classification site); `Config.Usage` normalizes unset and typed-nil to a no-op log through a single accessor so `main.go` needs no per-site guard (`9349839`).
+- **nan: departures and invalid UTF-8 counted only when real** — the SSE watcher confirms terminal delivery on a successful write, so a failed write before delivery is a real departure; the UTF-8 validator scans only bytes the client accepted, so undelivered bytes never count, mark or warn (`a07e0f1`).
+- **bench: soak hardening from native review** — `error_rate` divides by known outcomes only (deadline overruns excluded from the denominator, still recorded separately); the trend reads `error_rate` with explicit None handling; the trend verdict is recomputed and persisted after the loop on every exit path; SIGINT/SIGTERM stop a soak gracefully with partial results; handler wiring is proven by a mutation-verified test (`853eb95`, `790dc04`, `fa768fe`).
 
 - **nan: usage records omit what is unknown** — a client-departure record omits `status` instead of inventing a phantom 200 (the contract's null semantics: a required key genuinely unknown is omitted, never invented), and an upstream-failure record keeps the admission-time model instead of an empty one; `status` leaves the schema's required keys (`a033405`).
 - **nan: structured failure log lines** — every relay-authored failure logs one key=value line with request_id, model, caller, path, status, cause, attempts and duration_ms, and `nan_proxy_stream_client_left_total` moves only when the client leaves before the terminal completion signal (`8f36d15`).
@@ -37,11 +49,13 @@ The nan failure-observability wave and the installer-robustness pass that follow
 
 ### Docs
 
+- **nan: rolling-window gate documented** — the rolling-window rate gate and the concurrency headroom recommendation are documented for operators (`72ef84e`).
 - **READMEs simplified and decorated** — the root README is rebuilt as a scannable front door (TOC, components table, port table, docs map), the component READMEs get consistent TOCs, the gitignored local-only citations are dropped and two LICENSE links now point at the tracked LICENSE.md (`8867766`).
 - **usage schema description** — the local-only `docs/provider-contract.md` citation is dropped from the schema's top-level `description`; the `status` null rule is unchanged (`1cc4ce8`).
 
 ### Tests
 
+- **bench soak coverage** — 37 tests across the soak mode and its hardening (suite 77 → 114), including the mutation-verified handler-wiring proof, the mid-window skipped accounting and the known-outcome error-rate pins (`da89791`..`fa768fe`).
 - **nan failure-path coverage** — six client-departure and model-fallback tests through the public relay path (`a033405`), the failure-log suite and its escaping cases (`8f36d15`, `1abe425`), and the invalid-UTF-8 and usage-failure suites (`8f98084`, `7863f6d`).
 - **omlx request-log coverage** — eight tests through the public route path, with the full suite green at 289 + 32 (`040f4da`).
 - **installer safety-property checks** — `check_no_live_copy` now proves the real property: in-place writes onto a served binary still fail, and a rename passes only when proven same-directory, with unproven and cross-device variants observed failing (`008cf6f`, `f1a9835`).
