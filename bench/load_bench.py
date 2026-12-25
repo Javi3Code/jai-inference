@@ -424,7 +424,8 @@ def compute_degradation_trend(windows):
     first, last = windows[0], windows[-1]
     first_p95 = (first.get("latency_ms") or {}).get("p95")
     last_p95 = (last.get("latency_ms") or {}).get("p95")
-    if first_p95 and last_p95 and last_p95 > 2.0 * first_p95:
+    if first_p95 is not None and last_p95 is not None \
+            and last_p95 > 2.0 * first_p95:
         reasons.append("last-window p95 %.1f ms > 2x first-window p95 "
                        "%.1f ms" % (last_p95, first_p95))
     first_err = first.get("error_rate") or 0.0
@@ -665,7 +666,7 @@ def parse_args(argv):
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
                    help="per-request timeout in seconds")
     p.add_argument("--requests-per-level", type=int,
-                   default=DEFAULT_REQUESTS_PER_LEVEL,
+                   default=None,
                    help="requests per level, 1..%d (default %d); the upper "
                         "bound keeps the executor queue bounded" % (
                             MAX_REQUESTS_PER_LEVEL, DEFAULT_REQUESTS_PER_LEVEL))
@@ -712,6 +713,12 @@ def parse_args(argv):
             p.error("--soak-minutes must be 1..%d (got %d): the soak "
                     "duration is a hard cap by design (no CLI override)"
                     % (SOAK_MAX_MINUTES, args.soak_minutes))
+    if args.soak and args.requests_per_level is not None:
+        p.error("--soak is incompatible with an explicit "
+                "--requests-per-level: soak runs continuous windowed load; "
+                "requests-per-level applies to profile levels only")
+    if args.requests_per_level is None:
+        args.requests_per_level = DEFAULT_REQUESTS_PER_LEVEL
     if not args.profile:
         args.profile = ["low"]
     if "all" in args.profile:

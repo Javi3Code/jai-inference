@@ -1458,6 +1458,21 @@ class TestSoakArgValidation(unittest.TestCase):
     def test_soak_cap_constant_is_720(self):
         self.assertEqual(load_bench.SOAK_MAX_MINUTES, 720)
 
+    def test_soak_with_explicit_requests_per_level_refused(self):
+        # R4-soak-requests-per-level-ignored: an explicit
+        # --requests-per-level with --soak is a hard conflict (exit 2),
+        # consistent with the --profile conflict.
+        out = self._refused(self.BASE + ["--soak", "--soak-minutes", "5",
+                                         "--requests-per-level", "5"])
+        self.assertIn("--requests-per-level", out)
+
+    def test_soak_without_requests_per_level_uses_default(self):
+        # PRESERVE: the no-flag path still works and lands on the default.
+        args = load_bench.parse_args(self.BASE + ["--soak",
+                                                  "--soak-minutes", "5"])
+        self.assertEqual(args.requests_per_level,
+                         load_bench.DEFAULT_REQUESTS_PER_LEVEL)
+
 
 class TestSoakTrendHeuristic(unittest.TestCase):
     """S4 degradation trend: the documented heuristic over synthetic
@@ -1507,6 +1522,22 @@ class TestSoakTrendHeuristic(unittest.TestCase):
         windows = [{"latency_ms": None, "error_rate": 0.0},
                    {"latency_ms": None, "error_rate": 0.0}]
         trend, reasons = load_bench.compute_degradation_trend(windows)
+        self.assertFalse(trend)
+
+    def test_zero_first_p95_can_flag_latency_trend(self):
+        # R3-soak-trend-p95-zero: a first window with p95 == 0.0 must not
+        # be skipped by truthiness; the documented rule (last p95 > 2x
+        # first p95) still evaluates: 10.0 > 2*0.0 flags the latency rule.
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(0.0, 0.0), self._win(10.0, 0.0)])
+        self.assertTrue(trend)
+        self.assertTrue(any("p95" in r for r in reasons))
+
+    def test_both_p95_zero_do_not_flag(self):
+        # PRESERVE boundary: 0.0 > 2*0.0 is false, so equal zero p95s stay
+        # unflagged even with the explicit None checks.
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(0.0, 0.0), self._win(0.0, 0.0)])
         self.assertFalse(trend)
 
 
@@ -1564,6 +1595,9 @@ class TestSoakAgainstStub(unittest.TestCase):
         self.assertEqual(doc["totals"]["levels"], len(doc["levels"]))
         # Clean stub: no degradation.
         self.assertFalse(soak["degradation_trend"])
+        # Soak documents record requests_per_level as None (the knob does
+        # not apply to soak; an explicit value is a parse-time conflict).
+        self.assertIsNone(doc["requests_per_level"])
         # The auth record never carries a credential value.
         self.assertNotIn("value", json.dumps(doc["auth"]))
         self.assertIn("results:", stdout)
@@ -1648,6 +1682,23 @@ class TestSoakRunWindow(unittest.TestCase):
         self.assertEqual(res["attempted"], 0)
         self.assertEqual(res["error_rate"], 0.0)
         self.assertIsNone(res["latency_ms"])
+
+    def test_window_exercises_skipped_path_when_deadline_passes_mid_window(self):
+        # R3-soak-window-past-deadline-untested: with a slow stub (300 ms)
+        # and a 100 ms window at concurrency 1, the first request is in
+        # flight when the deadline passes (deadline_overrun) and the queued
+        # second request starts only after it: remaining <= 0, so it is
+        # counted as deadline_skipped and never sent.
+        _StubHandler.delay_s = 0.3
+        try:
+            payload = [load_bench.build_payload("stub", load_bench.PROMPTS[0], 16)]
+            res = load_bench.run_soak_window(
+                self.url, payload, {}, 1, time.monotonic() + 0.1)
+            self.assertEqual(res["completed"], 0)
+            self.assertGreaterEqual(res["deadline_overrun"], 1)
+            self.assertGreaterEqual(res["deadline_skipped"], 1)
+        finally:
+            _StubHandler.delay_s = 0.01
 
 
 if __name__ == "__main__":
