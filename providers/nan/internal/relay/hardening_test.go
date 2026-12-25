@@ -1204,15 +1204,37 @@ func TestAJsonCountInsideAStringValueIsNotDebited(t *testing.T) {
 // ---------------------------------------------------------------------------
 // The slot TTL, driven deterministically instead of by a real sleep.
 
+// TestSlotTtlReleasesAHungUpstream is the S3 case, driven through the relay's
+// injected afterTTL hook: when a lease is TTL-reclaimed while its upstream
+// request is still in flight, the reclaim must BOTH hand the capacity back AND
+// cancel the in-flight request. The upstream handler observes the cancellation
+// on its own request context — the reclaim propagates to the upstream, not just
+// to the counters.
 func TestSlotTtlReleasesAHungUpstream(t *testing.T) {
 	started := make(chan struct{}, 1)
 	hold := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
 	var calls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
+			// Read the request body first: that is what arms the server's
+			// connection-close detection, so the relay's cancellation becomes
+			// visible on r.Context() — exactly what a real upstream handler
+			// does with the request it is about to process.
+			_, _ = io.ReadAll(r.Body)
 			started <- struct{}{}
-			<-hold
-			return
+			select {
+			case <-hold:
+				return
+			case <-r.Context().Done():
+				// The relay cancelled the in-flight request: the TTL reclaim
+				// reached the upstream, it did not only free the counters.
+				select {
+				case cancelled <- struct{}{}:
+				default:
+				}
+				return
+			}
 		}
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -1244,9 +1266,18 @@ func TestSlotTtlReleasesAHungUpstream(t *testing.T) {
 	if gotTTL != time.Second {
 		t.Fatalf("the slot TTL must be the stated 1s, got %s", gotTTL)
 	}
-	// Fire the TTL by hand: the hung request's lease expires, capacity returns.
+	// Fire the TTL by hand: the hung request's lease expires.
 	releaseSlot()
 
+	// The reclaim must cancel the in-flight upstream request: the upstream
+	// handler observes the cancellation on its own request context.
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the TTL reclaim must cancel the in-flight upstream request, but the upstream handler never observed a cancellation")
+	}
+
+	// And the capacity is genuinely back: a new request is admitted.
 	probe := httptest.NewRecorder()
 	server.ServeHTTP(probe, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
 	if probe.Code != http.StatusOK {
@@ -1258,6 +1289,133 @@ func TestSlotTtlReleasesAHungUpstream(t *testing.T) {
 
 	closeHold()
 	<-firstDone
+}
+
+// TestReclaimedGenerationDoesNotCancelASubsequentLease is the generation
+// isolation half of S3: a lease reclaimed by the TTL must never cancel a later
+// lease that reused the slot. The first request is reclaimed mid-flight; the
+// second reuses the slot and runs to a real answer even though the reclaimed
+// generation's release fires again; a third request proves every admission
+// carries its own working abort, so the aborts are per generation and not a
+// single shared handle a stale reclaim could reach.
+func TestReclaimedGenerationDoesNotCancelASubsequentLease(t *testing.T) {
+	startedA := make(chan struct{}, 1)
+	startedB := make(chan struct{}, 1)
+	startedC := make(chan struct{}, 1)
+	holdA := make(chan struct{})
+	holdB := make(chan struct{})
+	holdC := make(chan struct{})
+	cancelledA := make(chan struct{}, 1)
+	cancelledC := make(chan struct{}, 1)
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signal := func(ch chan struct{}) {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+		// Reading the request body arms the server's connection-close
+		// detection, so a cancellation by the relay is visible on r.Context()
+		// — what every real upstream handler does with its request.
+		_, _ = io.ReadAll(r.Body)
+		switch calls.Add(1) {
+		case 1:
+			signal(startedA)
+			select {
+			case <-holdA:
+			case <-r.Context().Done():
+				signal(cancelledA)
+			}
+		case 2:
+			signal(startedB)
+			select {
+			case <-holdB:
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case <-r.Context().Done():
+				// B must never be cancelled by the reclaimed generation; if it
+				// is, the body check below fails because nothing is written.
+				return
+			}
+		default:
+			signal(startedC)
+			select {
+			case <-holdC:
+			case <-r.Context().Done():
+				signal(cancelledC)
+			}
+		}
+	}))
+	defer upstream.Close()
+	// Each hold channel is closed at most once, whether the test releases it
+	// mid-run or the deferred cleanup does, so an explicit release and the
+	// cleanup never double-close.
+	var onceA, onceB, onceC sync.Once
+	closeA := func() { onceA.Do(func() { close(holdA) }) }
+	closeB := func() { onceB.Do(func() { close(holdB) }) }
+	closeC := func() { onceC.Do(func() { close(holdC) }) }
+	defer func() { closeA(); closeB(); closeC() }()
+
+	server := serverWith(t, upstream, enforcing(gates.Limits{MaxConcurrent: ptr(1), SlotTTLSecs: ptr(1)}), nil)
+
+	leases := make(chan func(), 4)
+	server.afterTTL = func(d time.Duration, release func()) func() {
+		leases <- release
+		return func() {}
+	}
+
+	// A holds the only slot and hangs; its lease is then reclaimed.
+	aDone := make(chan struct{})
+	go func() {
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+		close(aDone)
+	}()
+	<-startedA
+	leaseA := <-leases
+	leaseA()
+	select {
+	case <-cancelledA:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the TTL reclaim must cancel the in-flight upstream request")
+	}
+	<-aDone
+	if held := server.globalInFlight(); held != 0 {
+		t.Fatalf("the reclaimed lease must return its token, %d still held", held)
+	}
+
+	// B reuses the reclaimed slot and hangs. Firing the reclaimed generation's
+	// release again must not reach B: B holds a different generation.
+	bRecorder := httptest.NewRecorder()
+	bDone := make(chan struct{})
+	go func() {
+		server.ServeHTTP(bRecorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+		close(bDone)
+	}()
+	<-startedB
+	<-leases // drain B's lease so the FIFO order stays aligned with C's
+	leaseA() // the reclaimed generation fires again: idempotent, and it must not touch B
+	closeB()
+	<-bDone
+	if bRecorder.Code != http.StatusOK || bRecorder.Body.String() != `{"ok":true}` {
+		t.Fatalf("the reclaimed generation must not cancel the subsequent lease: B got %d %q", bRecorder.Code, bRecorder.Body.String())
+	}
+
+	// C proves every admission carries its own working abort: C's own reclaim
+	// cancels C, so the aborts are per generation, not one shared handle.
+	cDone := make(chan struct{})
+	go func() {
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+		close(cDone)
+	}()
+	<-startedC
+	leaseC := <-leases
+	leaseC()
+	select {
+	case <-cancelledC:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the subsequent lease must carry its own working abort: its reclaim must cancel it")
+	}
+	<-cDone
 }
 
 func TestNoSlotTtlIsScheduledWhenTheGateStatesNone(t *testing.T) {

@@ -730,7 +730,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.forward(w, r, caller, result.release, model, requestID, result.queueWaitMillis)
+	s.forward(w, r, caller, result.release, result.abort, model, requestID, result.queueWaitMillis)
 }
 
 // recordRefusal logs a request the relay refused before it reached the
@@ -849,7 +849,10 @@ func (s *Server) acquireSlot(model string) (func(), *slotBound, bool) {
 	if bound := s.fullBoundLocked(model); bound != nil {
 		return nil, bound, false
 	}
-	return s.countAdmissionLocked(model), nil, true
+	// The abort handle is not part of this helper's contract: it fills slots for
+	// bound accounting, never forwards a request whose reclaim must cancel.
+	release, _ := s.countAdmissionLocked(model)
+	return release, nil, true
 }
 
 // fullBoundLocked reports the bound that is full for model, or nil when every
@@ -880,14 +883,58 @@ func (s *Server) fullBoundLocked(model string) *slotBound {
 	return nil
 }
 
+// leaseAbort is one admission's abort handle: the generation's TTL timer fires
+// it when the lease is reclaimed, cancelling the in-flight upstream request the
+// generation's holder is running (S3). Every admission creates a fresh handle,
+// so a reclaimed generation can never abort a later lease that reused the slot —
+// the next admission's handle is a different one, and the reclaimed generation's
+// handle is already fired. The handle is set by the request goroutine and fired
+// by the TTL timer, so it is guarded; a generation reclaimed before the request
+// ties itself to it aborts on sight.
+type leaseAbort struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	fired  bool
+}
+
+// set ties the handle to the request's cancel. If the generation was already
+// reclaimed, the cancel fires at once so the request ends instead of running on
+// a lease that no longer exists.
+func (a *leaseAbort) set(cancel context.CancelFunc) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fired {
+		cancel()
+		return
+	}
+	a.cancel = cancel
+}
+
+// fire aborts the tied request and marks the generation reclaimed: a later set
+// aborts on sight, and a second fire is a no-op, so the idempotent release and
+// a repeated TTL expiry never abort twice.
+func (a *leaseAbort) fire() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fired = true
+	if a.cancel != nil {
+		a.cancel()
+	}
+}
+
 // countAdmissionLocked counts one admission — the global token, and the bucket
 // token when the request names a model that normalizes to a non-empty name —
 // and arms the slot TTL for it. The bucket count is tracked even while no cap
 // is in force, so a reload that later states a cap counts requests already in
 // flight. The release it returns is idempotent and wakes the queue, so a
 // request's own deferred release, a TTL expiry and a repeated release return
-// the same tokens exactly once and never lose a wake. It runs under slotsMu.
-func (s *Server) countAdmissionLocked(model string) func() {
+// the same tokens exactly once and never lose a wake. The abort it returns is
+// the generation's own handle: the TTL timer fires it before the release, so a
+// reclaimed lease cancels the in-flight request it was holding, while the
+// ordinary release never does — a retry hand-off, which releases and re-acquires
+// mid-request, is therefore never aborted by its own release. It runs under
+// slotsMu.
+func (s *Server) countAdmissionLocked(model string) (func(), *leaseAbort) {
 	s.globalHeld++
 	// The bucket is keyed by the normalized model name, so every alias of a
 	// model spends the same count. The name is captured at admission: a reload
@@ -924,10 +971,17 @@ func (s *Server) countAdmissionLocked(model string) func() {
 		})
 	}
 	if ttl > 0 {
-		cancel := s.afterTTL(ttl, release)
-		return func() { cancel(); release() }
+		abort := &leaseAbort{}
+		// The reclaim aborts the in-flight request before returning the capacity:
+		// the lease is gone, so the request holding it is done. The abort is this
+		// generation's own handle, so it can never reach a later lease.
+		cancel := s.afterTTL(ttl, func() {
+			abort.fire()
+			release()
+		})
+		return func() { cancel(); release() }, abort
 	}
-	return release
+	return release, &leaseAbort{}
 }
 
 // admissionBlock is the reason one request cannot be admitted right now:
@@ -956,11 +1010,13 @@ func (s *Server) admissionBlockLocked(model, caller string, limiter *ratelimit.L
 	return admissionBlock{}
 }
 
-// admitted is one successful admission: the idempotent release, whether a
-// rate admission was spent (and is therefore refundable on a later refusal),
-// and the identity of that admission so the refund returns exactly it.
+// admitted is one successful admission: the idempotent release, the generation's
+// abort handle, whether a rate admission was spent (and is therefore refundable
+// on a later refusal), and the identity of that admission so the refund returns
+// exactly it.
 type admitted struct {
 	release      func()
+	abort        *leaseAbort
 	rateConsumed bool
 	rateID       uint64
 }
@@ -986,7 +1042,8 @@ func (s *Server) tryAdmitLocked(model, caller string, limiter *ratelimit.Limiter
 		rateConsumed = true
 		rateID = id
 	}
-	return admitted{release: s.countAdmissionLocked(model), rateConsumed: rateConsumed, rateID: rateID}, admissionBlock{}
+	release, abort := s.countAdmissionLocked(model)
+	return admitted{release: release, abort: abort, rateConsumed: rateConsumed, rateID: rateID}, admissionBlock{}
 }
 
 // slotResult is what one bounded admission attempt produced.
@@ -995,6 +1052,10 @@ type slotResult struct {
 	// and wakes the queue, so the deferred release and any TTL expiry return the
 	// same tokens exactly once.
 	release func()
+	// abort is the admitted generation's abort handle, set when admitted: the
+	// generation's TTL reclaim fires it to cancel the in-flight request. It is
+	// nil on a refusal or a cancellation, which hold no slot.
+	abort *leaseAbort
 	// rateConsumed reports whether a rate admission was spent on admission and must
 	// be refunded if the request is later cancelled or refused.
 	rateConsumed bool
@@ -1039,7 +1100,7 @@ type slotResult struct {
 func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx context.Context) slotResult {
 	admission, block := s.tryAdmitLocked(model, caller, limiter)
 	if admission.release != nil {
-		return slotResult{release: admission.release, rateConsumed: admission.rateConsumed, rateID: admission.rateID}
+		return slotResult{release: admission.release, abort: admission.abort, rateConsumed: admission.rateConsumed, rateID: admission.rateID}
 	}
 
 	s.slotsMu.Lock()
@@ -1084,6 +1145,7 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		// the release were set — so the admission is observed here exactly once.
 		return slotResult{
 			release:         waiter.release,
+			abort:           waiter.abort,
 			rateConsumed:    waiter.rateConsumed,
 			rateID:          waiter.rateID,
 			queueWaitMillis: waitedMillis(queuedAt),
@@ -1104,10 +1166,11 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 		case slotAdmitted:
 			// Admitted a moment before the window closed: the wait served its
 			// purpose, and the request is forwarded.
-			release, rateConsumed, rateID := waiter.release, waiter.rateConsumed, waiter.rateID
+			release, abort, rateConsumed, rateID := waiter.release, waiter.abort, waiter.rateConsumed, waiter.rateID
 			s.slotsMu.Unlock()
 			return slotResult{
 				release:         release,
+				abort:           abort,
 				rateConsumed:    rateConsumed,
 				rateID:          rateID,
 				queueWaitMillis: waitedMillis(queuedAt),
@@ -1126,12 +1189,12 @@ func (s *Server) admitSlot(model, caller string, limiter *ratelimit.Limiter, ctx
 			s.slotsMu.Unlock()
 			return slotResult{cancelled: true}
 		case slotAdmitted:
-			release, rateConsumed, rateID := waiter.release, waiter.rateConsumed, waiter.rateID
+			release, abort, rateConsumed, rateID := waiter.release, waiter.abort, waiter.rateConsumed, waiter.rateID
 			s.slotsMu.Unlock()
 			// Admitted a moment before the client left: hand the slot straight
 			// back so nothing is held for a caller that is gone.
 			release()
-			return slotResult{cancelled: true, rateConsumed: rateConsumed, rateID: rateID}
+			return slotResult{cancelled: true, rateConsumed: rateConsumed, rateID: rateID, abort: abort}
 		default:
 			s.slotsMu.Unlock()
 			return slotResult{cancelled: true}
@@ -1215,7 +1278,7 @@ func (s *Server) wakeWaitersLocked() {
 		}
 		s.stopRateTimerLocked(waiter)
 		waiter.state = slotAdmitted
-		waiter.release = s.countAdmissionLocked(waiter.model)
+		waiter.release, waiter.abort = s.countAdmissionLocked(waiter.model)
 		waiter.rateConsumed = rateConsumed
 		waiter.rateID = rateID
 		close(waiter.ready)
@@ -1257,6 +1320,7 @@ type slotWaiter struct {
 	state        slotWaitState
 	block        admissionBlock // the bound that made it wait, refreshed on each wake
 	release      func()         // set on admission: the release a held request would hold
+	abort        *leaseAbort    // set on admission: the generation's abort handle
 	rateConsumed bool           // set on admission when a rate admission was spent
 	rateID       uint64         // the identity of the spent admission, refunded by RefundID
 	skipRate     bool           // true for retry re-admissions: the rate admission was already spent
@@ -1286,7 +1350,7 @@ func (s *Server) modelInFlight(model string) int {
 	return s.modelHeld[gates.NormalizeModelName(model)]
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), model string, requestID string, queueWaitMillis int) {
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, release func(), abort *leaseAbort, model string, requestID string, queueWaitMillis int) {
 	started := time.Now()
 	// queuedMillis accumulates every admission wait this request endured: the
 	// first admission before the forward, and any re-admission a retry fired
@@ -1393,7 +1457,20 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		)
 	}()
 
-	ctx := r.Context()
+	// The in-flight request is tied to its lease generation (S3): a TTL reclaim
+	// of the generation fires the abort handle and cancels this context, so the
+	// upstream request ends with the lease instead of running on until an
+	// independent timeout fires. The tie is the generation's own handle, so a
+	// reclaimed generation can never cancel a later lease that reused the slot.
+	// The independent bounds below — the request-timeout deadline and the stream
+	// idle watchdog — derive from this context and stay exactly as they were.
+	abortCtx, cancelAbort := context.WithCancel(r.Context())
+	defer cancelAbort()
+	if abort != nil {
+		abort.set(cancelAbort)
+	}
+
+	ctx := abortCtx
 	if s.requestTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
@@ -1491,7 +1568,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 		response, doErr = s.client.Do(outbound)
 		if doErr != nil {
 			if ctx.Err() != nil {
-				return // the caller left; the slot is already released by defer
+				// The request's context ended it: the caller left, the relay's own
+				// bound fired, or this lease's TTL was reclaimed and cancelled the
+				// in-flight request. The slot is already returned — by the reclaim
+				// or by the deferred release — so nothing else is owed here.
+				return
 			}
 			s.Metrics.UpstreamTransportFailures.Add(1)
 			upstreamFailure = classifyTransportFailure(doErr)
@@ -1524,6 +1605,11 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 					return // the caller left; the slot is already released by defer
 				}
 				currentRelease = decision.release
+				// Re-tie the abort to the re-acquired generation: the request now
+				// holds that lease, so its TTL reclaim is what cancels the next
+				// attempt. The released generation's handle is abandoned with its
+				// stopped timer, so it can never reach this request.
+				decision.abort.set(cancelAbort)
 				queuedMillis += decision.queueWaitMillis
 				continue
 			}
@@ -1578,6 +1664,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 				return // the caller left during the wait or the re-acquire
 			}
 			currentRelease = decision.release
+			// Re-tie the abort to the re-acquired generation, exactly as the
+			// transport-failure path does: the next attempt runs under the new
+			// lease, so the new lease's reclaim is what cancels it.
+			decision.abort.set(cancelAbort)
 			queuedMillis += decision.queueWaitMillis
 			continue
 		}
@@ -2330,6 +2420,10 @@ type retryDecision struct {
 	proceed bool
 	// release is the re-acquired slot, set when proceed.
 	release func()
+	// abort is the re-acquired generation's abort handle, set when proceed: the
+	// request re-ties its in-flight context to it, so the new generation's TTL
+	// reclaim cancels the next attempt.
+	abort *leaseAbort
 	// queueWaitMillis is the admission wait the re-acquire endured.
 	queueWaitMillis int
 	// boundFull reports the re-acquire found the bound full: the request ends
@@ -2367,7 +2461,7 @@ func (s *Server) retryAttempt(ctx context.Context, model string, wait time.Durat
 	if result.refusal {
 		return retryDecision{boundFull: true, queueWaitMillis: result.queueWaitMillis}
 	}
-	return retryDecision{proceed: true, release: result.release, queueWaitMillis: result.queueWaitMillis}
+	return retryDecision{proceed: true, release: result.release, abort: result.abort, queueWaitMillis: result.queueWaitMillis}
 }
 
 // isResponseHeaderDeadline reports whether err is the relay's own
