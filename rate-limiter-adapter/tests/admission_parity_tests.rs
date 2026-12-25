@@ -276,7 +276,7 @@ fn load_fixture() -> Json {
     parser.skip_ws();
     assert_eq!(
         parser.pos,
-        text.as_bytes().len(),
+        text.len(),
         "trailing content after the fixture JSON"
     );
     value
