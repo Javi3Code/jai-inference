@@ -1909,6 +1909,114 @@ class TestSoakStopMechanism(unittest.TestCase):
         self.assertIn("stopped early", stderr.getvalue())
         self.assertIn("ALL REQUESTS FAILED", stderr.getvalue())
 
+    def test_soak_branch_installs_and_restores_handlers(self):
+        # R3-001: prove the end-to-end signal wiring — the soak branch must
+        # install the stop handlers before the first window and restore the
+        # previous handlers after the run. Mocked helpers driving a real
+        # short stub soak; no real-signal timing involved.
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_wiring_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        seq = []
+
+        def spy_install():
+            seq.append("install")
+            return {}
+
+        def spy_restore(previous):
+            seq.append("restore")
+
+        real_window = load_bench.run_soak_window
+
+        def spy_window(*a, **k):
+            seq.append("window")
+            return real_window(*a, **k)
+
+        with mock.patch.object(load_bench, "_install_soak_signal_handlers",
+                               side_effect=spy_install), \
+                mock.patch.object(load_bench, "_restore_soak_signal_handlers",
+                                  side_effect=spy_restore), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=spy_window), \
+                mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 0.2), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = load_bench.main(
+                    ["--stub", "--soak", "--soak-minutes", "1",
+                     "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seq[0], "install")   # installed before the first window
+        self.assertEqual(seq[-1], "restore")  # restored after the run
+        self.assertIn("window", seq)
+        self.assertLess(seq.index("install"), seq.index("window"))
+
+    def test_soak_stop_message_not_suppressed_by_write_failure(self):
+        # R3-002: a signal stop coinciding with a window write failure must
+        # report both facts; the stop indication is no longer gated on
+        # write_failed. Exit contract unchanged (write failure -> 2).
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_stopfail_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+
+        def fake_window(*a, **k):
+            load_bench._soak_stop_event.set()
+            return self._fake_window(1)
+
+        def failing_write(path, doc):
+            raise OSError(28, "No space left on device")
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 5.0), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=fake_window), \
+                mock.patch.object(load_bench, "write_results_atomic",
+                                  side_effect=failing_write):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(
+                        ["--stub", "--soak", "--soak-minutes", "1",
+                         "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 2)
+        self.assertIn("stopped early", stderr.getvalue())
+        self.assertIn("No space left", stderr.getvalue())
+
+    def test_handlers_stay_installed_through_final_write(self):
+        # R4-001: the final best-effort write must run with the soak stop
+        # handlers still installed; a SIGINT there must not escape as an
+        # unhandled KeyboardInterrupt. Deterministic: the stop flag is set
+        # during the only window, so exactly one incremental write plus one
+        # finalisation write happen.
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_handlerwin_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        seen = {"handler_during_final_write": None}
+        real_write = load_bench.write_results_atomic
+        calls = {"n": 0}
+
+        def spy_write(path, doc):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the finalisation write
+                seen["handler_during_final_write"] = (
+                    signal.getsignal(signal.SIGINT)
+                    is load_bench._soak_stop_handler)
+            return real_write(path, doc)
+
+        def fake_window(*a, **k):
+            load_bench._soak_stop_event.set()
+            return self._fake_window(1)
+
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 5.0), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=fake_window), \
+                mock.patch.object(load_bench, "write_results_atomic",
+                                  side_effect=spy_write):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = load_bench.main(
+                    ["--stub", "--soak", "--soak-minutes", "1",
+                     "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["n"], 2)  # one window + finalisation
+        self.assertIs(seen["handler_during_final_write"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

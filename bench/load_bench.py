@@ -975,26 +975,32 @@ def main(argv=None):
                         write_failed = True
                         break
                     widx += 1
+                # Finalise (R3-soak-trend-recomputed-not-finalised):
+                # recompute the trend from the levels actually in the
+                # document and best-effort write once more — normal exit,
+                # write-failure break, and signal stop alike — so the
+                # persisted verdict matches the shipped levels. The stop
+                # handlers stay installed through this write (R4-001): a
+                # SIGINT during the final write sets the stop flag instead
+                # of raising an unhandled KeyboardInterrupt.
+                trend, reasons = compute_degradation_trend(doc["levels"])
+                doc["soak"]["degradation_trend"] = trend
+                doc["soak"]["trend_reasons"] = reasons
+                try:
+                    write_results_atomic(path, doc)
+                except Exception as e:
+                    # Best-effort: the exit status is decided by the
+                    # incremental writes and the stop/failure path, not by
+                    # this final consistency write.
+                    print("WARNING: final soak results write failed (%s: %s) "
+                          "— the results file may not carry the final trend "
+                          "verdict" % (type(e).__name__, e), file=sys.stderr)
+                stopped_early = _soak_stop_event.is_set()
             finally:
                 _restore_soak_signal_handlers(previous_handlers)
-            stopped_early = _soak_stop_event.is_set() and not write_failed
-            # Finalise (R3-soak-trend-recomputed-not-finalised): recompute
-            # the trend from the levels actually in the document and
-            # best-effort write once more — normal exit, write-failure
-            # break, and signal stop alike — so the persisted verdict
-            # matches the shipped levels.
-            trend, reasons = compute_degradation_trend(doc["levels"])
-            doc["soak"]["degradation_trend"] = trend
-            doc["soak"]["trend_reasons"] = reasons
-            try:
-                write_results_atomic(path, doc)
-            except Exception as e:
-                # Best-effort: the exit status is decided by the incremental
-                # writes and the stop/failure path, not by this final
-                # consistency write.
-                print("WARNING: final soak results write failed (%s: %s) — "
-                      "the results file may not carry the final trend "
-                      "verdict" % (type(e).__name__, e), file=sys.stderr)
+            # R3-002: the stop indication is reported independently of
+            # write_failed — a signal stop coinciding with a write failure
+            # must show both facts.
             if stopped_early:
                 print("soak stopped early (SIGINT/SIGTERM): %d window(s) "
                       "recorded" % len(doc["levels"]), file=sys.stderr)
