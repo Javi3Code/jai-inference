@@ -8,7 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The nan failure-observability wave, the nan rate-gate exactness and metrics-persistence wave, and the bench soak-mode wave: honest usage records, exact rolling-window rate admission, counters that survive restarts, and prolonged stability runs with per-window aggregates. |
+| [Unreleased](#unreleased) | — | The audit-hardening wave, the nan failure-observability wave, the nan rate-gate exactness and metrics-persistence wave, and the bench soak-mode wave: deterministic timing and poisoned-lock recovery, TTL reclaim that cancels the in-flight upstream request, cross-language admission parity, honest usage records, exact rolling-window rate admission, counters that survive restarts, and prolonged stability runs with per-window aggregates. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
@@ -19,7 +19,9 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
-Three waves merged since v0.4.0: the nan failure-observability wave (honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows, atomic installer swap and rollback), the nan rate-gate exactness and metrics-persistence wave (exact rolling-window admission, exact refunds, counters that survive restarts), and the bench soak-mode wave (prolonged stability runs with per-window aggregates and a degradation trend).
+Four waves merged since v0.4.0: the audit-hardening wave (an injectable monotonic clock with poisoned-lock recovery tests, TTL reclaim that cancels the in-flight upstream request, kill-during-write recovery tests, a shared cross-language admission-parity fixture, the pre-existing fmt/clippy/gofmt gate fixes and README maturity labels), the nan failure-observability wave (honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows, atomic installer swap and rollback), the nan rate-gate exactness and metrics-persistence wave (exact rolling-window admission, exact refunds, counters that survive restarts), and the bench soak-mode wave (prolonged stability runs with per-window aggregates and a degradation trend).
+
+> **Highlight** — the audit-hardening wave closed the external audit's genuine gaps: every timing decision now runs through an injectable monotonic clock so it is testable deterministically, a TTL-reclaimed lease cancels its in-flight upstream request instead of only freeing logical capacity, and both stacks prove admission semantics against one shared cross-language fixture.
 
 > **Highlight** — the nan per-credential rate gate became exact: it admitted up to ~2x the budget in one rolling minute (burst = full budget plus continuous refill), outrunning the upstream key bound it mirrors; it now admits at most requestsPerMinute in any rolling 60 s window, and refunds remove the most recent admission.
 
@@ -27,6 +29,7 @@ Three waves merged since v0.4.0: the nan failure-observability wave (honest usag
 
 - **nan: /metrics counters survive restarts** — cumulative `nan_proxy_*_total` lines persist behind `NAN_PROXY_METRICS_STATE` with a tolerant load (missing = zero start, damaged = one warning and zero start, never blocking startup) and an atomic 0600 snapshot saved every 5 s only when a counter changed; new lines `nan_proxy_counters_since_seconds` and `nan_proxy_metrics_state_write_failures_total`; the installer defaults `~/.local/state/nan-proxy/metrics.json` (`7388da4`).
 - **bench: bounded soak mode** — `--soak --soak-minutes` (1..720 hard cap) runs continuous low-concurrency load split into 60 s windows, each with p50/p95/p99, response/successful rps, error rate and status counts, plus a documented first-vs-last degradation trend flag; every existing hard constraint and exit status is preserved (`da89791`).
+- **rate-limiter: injectable monotonic clock** — the core reads every timing decision through `MonoClock`: `SystemClock` stays the default (byte-identical behavior) and `clock::test_clock::FakeClock` makes window slides, TTL reclamation and idle eviction deterministic and sleep-free; `RateLimiter::new_with_clock` / `KeyedRateLimiter::try_new_with_clock` are additive constructors and the clock never travels through `Config` (`8079ba9`).
 
 ### Fixed
 
@@ -46,12 +49,15 @@ Three waves merged since v0.4.0: the nan failure-observability wave (honest usag
 - **nan-installer: rollback restores via direct rename** — the `.prev` backup binary, plist and limits are restored with a same-directory rename instead of an install copy: atomic, no data copy, zero extra disk space, so rollback survives disk pressure (`f1a9835`, `f952990`).
 - **nan-installer: check-install hygiene** — the installer passes all 98 check-install checks: the help text no longer matches the source-line regex, every write statement targets a documented destination, and the served binary is never written in place (`46fe8d4`).
 - **omlx: failure rows in the request log** — dead-upstream transport failures (proxy-answered 502), admission refusals (503) and the retry re-acquire-failure 502 each append one usage/v1 row in the existing shape, and the log now keeps the last parseable usage block instead of the first, matching nan (`040f4da`).
+- **nan: TTL reclaim cancels the in-flight upstream request** — a lease TTL-reclaimed while its upstream request is still in flight now cancels that request through the per-generation abort handle, so reclaim frees real execution and not just logical capacity; a reclaimed generation can never cancel a later lease that reused the slot, and the independent bounds (response-header wait, request timeout, stream idle watchdog, client-disconnect cancellation) stay intact (`b73a99a`).
+- **gate: pre-existing fmt/clippy/gofmt failures fixed** — the omlx serve-test formatting and one clippy lint, and gofmt on three untouched nan files, were repaired so `scripts/check.sh` passes end to end (`2b45732`).
 
 ### Docs
 
 - **nan: rolling-window gate documented** — the rolling-window rate gate and the concurrency headroom recommendation are documented for operators (`72ef84e`).
 - **READMEs simplified and decorated** — the root README is rebuilt as a scannable front door (TOC, components table, port table, docs map), the component READMEs get consistent TOCs, the gitignored local-only citations are dropped and two LICENSE links now point at the tracked LICENSE.md (`8867766`).
 - **usage schema description** — the local-only `docs/provider-contract.md` citation is dropped from the schema's top-level `description`; the `status` null rule is unchanged (`1cc4ce8`).
+- **README maturity labels** — production-proven versus experimental labeling of the components plus the clock-API note (`9ad3b2f`).
 
 ### Tests
 
@@ -59,6 +65,9 @@ Three waves merged since v0.4.0: the nan failure-observability wave (honest usag
 - **nan failure-path coverage** — six client-departure and model-fallback tests through the public relay path (`a033405`), the failure-log suite and its escaping cases (`8f36d15`, `1abe425`), and the invalid-UTF-8 and usage-failure suites (`8f98084`, `7863f6d`).
 - **omlx request-log coverage** — eight tests through the public route path, with the full suite green at 289 + 32 (`040f4da`).
 - **installer safety-property checks** — `check_no_live_copy` now proves the real property: in-place writes onto a served binary still fail, and a rename passes only when proven same-directory, with unproven and cross-device variants observed failing (`008cf6f`, `f1a9835`).
+- **rate-limiter: poisoned-lock recovery** — poisoning the pool, window and semaphore locks and asserting recovery through the `into_inner` paths, proven load-bearing by mutation probe (`8079ba9`).
+- **nan: kill-during-write recovery** — SIGKILL mid-write against the persisted metrics-state and budget files, asserting safe recovery on restart; the atomic temp+rename design is pinned by the tests (`7b3bace`).
+- **cross-language admission parity** — `contracts/admission-parity-v1.json` golden vectors (window-edge admission, FIFO expiry order, retry-after reporting, RPM window, plus Rust-only slot/TTL scenarios) consumed by `rate-limiter-adapter/tests/admission_parity_tests.rs` and `providers/nan/internal/ratelimit/admission_parity_test.go`; neither stack hardcodes vectors (`61e1b52`).
 
 ---
 
