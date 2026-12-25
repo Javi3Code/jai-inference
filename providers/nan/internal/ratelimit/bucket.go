@@ -39,9 +39,9 @@ type bucket struct {
 // metering entirely, which is how an empty limit in the artifact is honoured:
 // Allow always reports true and RetryAfter is zero.
 type Limiter struct {
-	mu    sync.Mutex
-	limit int // admissions allowed in any rolling 60 s window, per key
-	clock func() time.Time
+	mu     sync.Mutex
+	limit  int // admissions allowed in any rolling 60 s window, per key
+	clock  func() time.Time
 	nextID uint64 // fresh identity per admission; 0 means "no admission"
 
 	buckets map[string]*bucket

@@ -2500,7 +2500,10 @@ fn the_dead_upstream_502_reaches_the_request_log() {
         "cached_tokens",
         "reasoning_tokens",
     ] {
-        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
     }
     assert!(row["ts"].as_str().unwrap().ends_with('Z'));
     assert!(row["wait_time_ms"].as_u64().is_some());
@@ -2532,7 +2535,15 @@ fn the_admission_refusal_503_reaches_the_request_log() {
     let (mut client, server) = client_pair();
     let route_handle = std::thread::spawn(move || {
         let mut server = server;
-        route(&mut server, &config, &limiter, Some(&log), &stats, None, None)
+        route(
+            &mut server,
+            &config,
+            &limiter,
+            Some(&log),
+            &stats,
+            None,
+            None,
+        )
     });
     let (status, _headers, body) = post_request(&mut client, r#"{"model":"fake-small"}"#);
     assert_eq!(status, 503, "the shed refusal: {body}");
@@ -2560,7 +2571,10 @@ fn the_admission_refusal_503_reaches_the_request_log() {
         "cached_tokens",
         "reasoning_tokens",
     ] {
-        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
     }
     assert!(row["ts"].as_str().unwrap().ends_with('Z'));
     assert!(row["wait_time_ms"].as_u64().is_some());
@@ -2585,8 +2599,7 @@ fn the_last_usage_block_is_the_one_the_log_row_records() {
     let stub_port = start_stub_upstream_with_payload(payload);
     let dir = ScratchDir::new("last-usage-row");
     let log_path = dir.path("requests.jsonl");
-    let (status, _headers, _body) =
-        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    let (status, _headers, _body) = route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
     assert_eq!(status, 200);
     let rows = read_log_rows(&log_path);
     assert_eq!(rows.len(), 1);
@@ -2615,8 +2628,7 @@ fn a_clean_forwarded_row_keeps_its_shape_and_counts() {
     let stub_port = start_stub_upstream_with_payload(payload);
     let dir = ScratchDir::new("clean-row");
     let log_path = dir.path("requests.jsonl");
-    let (status, _headers, _body) =
-        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    let (status, _headers, _body) = route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
     assert_eq!(status, 200);
     let rows = read_log_rows(&log_path);
     assert_eq!(rows.len(), 1);
@@ -2650,8 +2662,7 @@ fn a_single_usage_block_stream_logs_the_same_counts_as_before() {
     let stub_port = start_stub_upstream_with_payload(payload);
     let dir = ScratchDir::new("single-block-row");
     let log_path = dir.path("requests.jsonl");
-    let (status, _headers, _body) =
-        route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
+    let (status, _headers, _body) = route_once(stub_port, &log_path, r#"{"model":"fake-small"}"#);
     assert_eq!(status, 200);
     let rows = read_log_rows(&log_path);
     assert_eq!(rows.len(), 1);
@@ -2746,7 +2757,10 @@ fn the_interrupted_stream_row_is_still_logged_once() {
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
         if trimmed.starts_with("data:") {
-            assert!(trimmed.contains("Hola"), "the first event arrived: {trimmed}");
+            assert!(
+                trimmed.contains("Hola"),
+                "the first event arrived: {trimmed}"
+            );
             break;
         }
     }
@@ -2781,7 +2795,10 @@ fn the_interrupted_stream_row_is_still_logged_once() {
         "cached_tokens",
         "reasoning_tokens",
     ] {
-        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
     }
     assert!(row["ts"].as_str().unwrap().ends_with('Z'));
     assert!(row["wait_time_ms"].as_u64().is_some());
@@ -2864,7 +2881,7 @@ fn the_retry_reacquire_failure_502_reaches_the_request_log() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    let (status, _headers, resp) = read_response(&mut client);
+    let (status, _headers, resp) = read_response(&client);
     assert_eq!(
         status, 502,
         "the re-acquire failure is answered with the classified error: {resp}"
@@ -2897,7 +2914,10 @@ fn the_retry_reacquire_failure_502_reaches_the_request_log() {
         "cached_tokens",
         "reasoning_tokens",
     ] {
-        assert!(row.get(key).is_none(), "{key} stays absent — never zero-invented");
+        assert!(
+            row.get(key).is_none(),
+            "{key} stays absent — never zero-invented"
+        );
     }
     assert!(row["ts"].as_str().unwrap().ends_with('Z'));
     assert!(row["wait_time_ms"].as_u64().is_some());
