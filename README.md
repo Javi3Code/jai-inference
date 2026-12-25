@@ -16,6 +16,7 @@ non-core one-shot audio wrapper.
 ## Contents
 
 - [Components](#components)
+- [Maturity labels](#maturity-labels)
 - [How the pieces fit](#how-the-pieces-fit)
 - [Jev audio: a non-core sibling](#jev-audio-a-non-core-sibling)
 - [Defaults and opt-in features](#defaults-and-opt-in-features)
@@ -30,7 +31,7 @@ non-core one-shot audio wrapper.
 
 | Path | What it is |
 | --- | --- |
-| [`rate-limiter-adapter/`](rate-limiter-adapter/README.md) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1) |
+| [`rate-limiter-adapter/`](rate-limiter-adapter/README.md) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1). Timing behavior is testable without real-clock sleeps: `test_clock::FakeClock` plus the additive constructors `RateLimiter::new_with_clock` / `KeyedRateLimiter::try_new_with_clock` (commit `8079ba9`); the default `new` / `try_new` behavior is unchanged |
 | [`providers/omlx/`](providers/omlx/README.md) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
 | [`providers/nan/`](providers/nan/README.md) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider |
 | [`providers/jev-audio/`](providers/jev-audio/README.md) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`); runtime-profile layer (`--profile` / `JEV_AUDIO_PROFILE`, operator configuration only, ADR 0003); local admission cap (default 1, refusal before the runtime, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
@@ -39,6 +40,25 @@ non-core one-shot audio wrapper.
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
 | [`bench/`](bench/README.md) | reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
+
+## Maturity labels
+
+Each component/surface is labeled **production-proven** vs **provisional /
+experimental** on recorded evidence only — `CHANGELOG.md` releases,
+`docs/benchmarks.md` measured runs and installation telemetry, and the
+`odd/tasks/*.md` feature docs. Where the evidence is thin, the row says so;
+no label claims more than its evidence.
+
+| Component / surface | Label | Evidence |
+| --- | --- | --- |
+| rate-limiter core (`rate-limiter-adapter/`) | Production-proven | Foundation of the omlx proxy; workspace suite 517/517 (`odd/tasks/audit-hardening-wave.md` L3–L4); carries the proxy's real traffic — 48,112 durable usage/v1 records over 17.6 days (`docs/benchmarks.md`, "Proxy overhead from local usage"); zero external dependencies |
+| omlx proxy (`providers/omlx/`) | Production-proven | 48,112 real-traffic usage/v1 records over 17.6 days with p50 admission wait 0 (`docs/benchmarks.md`); launchd install path; suite 289 + 32 (`CHANGELOG.md` Unreleased, Tests) |
+| nan relay (`providers/nan/`) | Production-proven | 26,450 real usage records over 3 days and measured direct-vs-through runs against the real provider (`docs/benchmarks.md`, 2026-12-21 and 2026-12-25); `go test ./...` 7/7 packages (`odd/tasks/audit-hardening-wave.md` L5). Caveat: the nan telemetry window is 3 days — a short-window observation, not a stability claim |
+| jev-audio wrapper (`providers/jev-audio/`) | Provisional / experimental | Declared "Provisional" since 0.2.0 and hardened through 0.3.0/0.4.0 (real-concurrent-process validation, real-hardware MLX lifecycle proof — `CHANGELOG.md`); remains a non-core sibling with personal / non-commercial use only, and no sustained real-traffic evidence like the two proxies |
+| loop-guard (`loop-guard/` + both proxies) | Shipped, opt-in; real-world evidence thin | Default off in both proxies (byte-identical when disabled); cross-language contract tripwires (`docs/provider-contract.md` §9.5); no recorded real-world activation in the installation's telemetry |
+| bench (`bench/`) | Production-proven as measurement tooling (not a runtime surface) | Recorded runs against real endpoints and installation telemetry (`docs/benchmarks.md`: measured pass 2026-12-21, capacity runs, telemetry analysis); bounded soak mode added in Unreleased (`CHANGELOG.md`) |
+| adaptive concurrency (omlx `limits.adaptive`, core R9) | Shipped, opt-in; real-world evidence thin | Feature complete and closed (`odd/tasks/adaptive-overload-control.md`, status COMPLETE at L11); deterministic injectable-sampler tests; omlx-only by contract (`docs/provider-contract.md` §8.3); no recorded use in the local install |
+| shadow mode (core admission mode) | Shipped, opt-in; real-world evidence thin | "Decide but do not apply" mode (`docs/semantic-dictionary.md` entry 8); omlx defaults to `enforce` (`providers/omlx/src/config.rs:183`), so shadow is opt-in; tested, but no recorded use in the local install |
 
 ## How the pieces fit
 
