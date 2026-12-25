@@ -40,6 +40,7 @@ import itertools
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,46 @@ SOAK_SECONDS_PER_MINUTE = 60.0
 # Low-concurrency band (1-2): soak pins concurrency 1 so the per-window
 # aggregates stay comparable across windows for the trend heuristic.
 SOAK_CONCURRENCY = 1
+
+# --- soak stop flag (R4-soak-no-signal-handling) --------------------------
+# A soak can run up to SOAK_MAX_MINUTES; SIGINT/SIGTERM must leave it with
+# the partial results finalised instead of an unclean shutdown. The handlers
+# installed for the soak branch only set this event; the window loop checks
+# it before starting each window. Bounded by design: no worker-thread
+# changes, no partial-window writes — the stop takes effect at the next
+# window boundary.
+_soak_stop_event = threading.Event()
+
+
+def _soak_stop_handler(signum, frame):
+    _soak_stop_event.set()
+
+
+def soak_stop_requested():
+    """True once a SIGINT/SIGTERM handler has requested a soak stop."""
+    return _soak_stop_event.is_set()
+
+
+def _install_soak_signal_handlers():
+    """Install the soak stop handlers for SIGINT/SIGTERM and return the
+    previous handlers so the caller can restore them. signal.signal only
+    works on the main thread; off the main thread the soak simply keeps the
+    default behaviour."""
+    previous = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            previous[sig] = signal.signal(sig, _soak_stop_handler)
+        except (ValueError, OSError, AttributeError):
+            previous.pop(sig, None)
+    return previous
+
+
+def _restore_soak_signal_handlers(previous):
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError, AttributeError):
+            pass
 
 # Exit statuses (documented in bench/README.md):
 #   0  measured run completed with at least one completed request
@@ -326,8 +367,12 @@ def run_soak_window(url, payloads, headers, concurrency, deadline,
     passes is attributed to the harness budget (deadline_overrun), exactly
     like run_level. Returns the window aggregate: level-shaped (so
     summarize_levels and render_table work unchanged) plus `error_rate`,
-    the share of attempted requests that were non-2xx answers or transport
-    errors. The caller stamps the `window` index.
+    the share of known-outcome requests — completed answers plus transport
+    errors — that were non-2xx answers or transport errors; deadline
+    overruns are excluded from the denominator and recorded separately
+    (their outcomes are discarded, so including them would let an
+    overrun-dominated window report a near-zero error rate). The caller
+    stamps the `window` index.
     """
     started = time.perf_counter()
     results = []
@@ -381,8 +426,14 @@ def run_soak_window(url, payloads, headers, concurrency, deadline,
     completed = len(statuses)
     successful = sum(1 for s in statuses if 200 <= s < 300)
     attempted = completed + transport_errors + overrun
-    error_rate = ((transport_errors + completed - successful) / attempted
-                  if attempted else 0.0)
+    # error_rate is over known outcomes only (findings
+    # R3-soak-error-rate-denominator / R4-soak-overrun-error-rate-blind-spot):
+    # overrun requests' outcomes are discarded, so they must not dilute the
+    # rate the trend heuristic compares. `attempted` stays the total budget
+    # including overruns.
+    known = completed + transport_errors
+    error_rate = ((transport_errors + completed - successful) / known
+                  if known else 0.0)
     return {
         "window": None,  # stamped by the caller
         "concurrency": concurrency,
@@ -416,9 +467,13 @@ def compute_degradation_trend(windows):
         window's p95 latency (both present), or
       * the last window's error rate is strictly higher than the first
         window's error rate (rising across windows).
-    Fewer than two windows never flag a trend (the reasons explain why).
+    A missing (None) error_rate is not a genuine 0.0: the error-rate rule
+    is skipped with a note instead of being evaluated or flagged
+    (R4-soak-error-rate-or-zero). Fewer than two windows never flag a
+    trend (the reasons explain why).
     """
     reasons = []
+    flagged = False
     if len(windows) < 2:
         return False, ["insufficient windows for a trend (< 2)"]
     first, last = windows[0], windows[-1]
@@ -426,14 +481,19 @@ def compute_degradation_trend(windows):
     last_p95 = (last.get("latency_ms") or {}).get("p95")
     if first_p95 is not None and last_p95 is not None \
             and last_p95 > 2.0 * first_p95:
+        flagged = True
         reasons.append("last-window p95 %.1f ms > 2x first-window p95 "
                        "%.1f ms" % (last_p95, first_p95))
-    first_err = first.get("error_rate") or 0.0
-    last_err = last.get("error_rate") or 0.0
-    if last_err > first_err:
+    first_err = first.get("error_rate")
+    last_err = last.get("error_rate")
+    if first_err is None or last_err is None:
+        reasons.append("error rate rule skipped: missing error_rate in the "
+                       "first or last window")
+    elif last_err > first_err:
+        flagged = True
         reasons.append("error rate rising across windows (first %.4f -> "
                        "last %.4f)" % (first_err, last_err))
-    return bool(reasons), reasons
+    return flagged, reasons
 
 
 def probe_health(endpoint):
@@ -882,35 +942,62 @@ def main(argv=None):
             }
             path = os.path.join(
                 out_dir, result_filename(profile="soak", endpoint=endpoint))
+            _soak_stop_event.clear()
+            previous_handlers = _install_soak_signal_handlers()
             widx = 0
-            while time.monotonic() < deadline:
-                window = run_soak_window(
-                    target, payloads, args.headers, SOAK_CONCURRENCY,
-                    min(time.monotonic() + window_s, deadline),
-                    args.timeout)
-                window["window"] = widx
-                doc["levels"].append(window)
-                total_completed += window["completed"]
-                doc["totals"] = summarize_levels(doc["levels"])
-                trend, reasons = compute_degradation_trend(doc["levels"])
-                doc["soak"]["degradation_trend"] = trend
-                doc["soak"]["trend_reasons"] = reasons
-                try:
-                    write_results_atomic(path, doc)
-                except OSError as e:
-                    print("ERROR: cannot write results file %s: %s"
-                          % (path, e), file=sys.stderr)
-                    write_failed = True
-                    break
-                except Exception as e:
-                    # Non-OSError (e.g. a serialization bug): classified and
-                    # reported, never silently swallowed (advisory L9 item 4).
-                    print("ERROR: internal error writing results file %s "
-                          "(%s: %s) — harness error, not a disk failure"
-                          % (path, type(e).__name__, e), file=sys.stderr)
-                    write_failed = True
-                    break
-                widx += 1
+            try:
+                while (time.monotonic() < deadline
+                       and not _soak_stop_event.is_set()):
+                    window = run_soak_window(
+                        target, payloads, args.headers, SOAK_CONCURRENCY,
+                        min(time.monotonic() + window_s, deadline),
+                        args.timeout)
+                    window["window"] = widx
+                    doc["levels"].append(window)
+                    total_completed += window["completed"]
+                    doc["totals"] = summarize_levels(doc["levels"])
+                    trend, reasons = compute_degradation_trend(doc["levels"])
+                    doc["soak"]["degradation_trend"] = trend
+                    doc["soak"]["trend_reasons"] = reasons
+                    try:
+                        write_results_atomic(path, doc)
+                    except OSError as e:
+                        print("ERROR: cannot write results file %s: %s"
+                              % (path, e), file=sys.stderr)
+                        write_failed = True
+                        break
+                    except Exception as e:
+                        # Non-OSError (e.g. a serialization bug): classified and
+                        # reported, never silently swallowed (advisory L9 item 4).
+                        print("ERROR: internal error writing results file %s "
+                              "(%s: %s) — harness error, not a disk failure"
+                              % (path, type(e).__name__, e), file=sys.stderr)
+                        write_failed = True
+                        break
+                    widx += 1
+            finally:
+                _restore_soak_signal_handlers(previous_handlers)
+            stopped_early = _soak_stop_event.is_set() and not write_failed
+            # Finalise (R3-soak-trend-recomputed-not-finalised): recompute
+            # the trend from the levels actually in the document and
+            # best-effort write once more — normal exit, write-failure
+            # break, and signal stop alike — so the persisted verdict
+            # matches the shipped levels.
+            trend, reasons = compute_degradation_trend(doc["levels"])
+            doc["soak"]["degradation_trend"] = trend
+            doc["soak"]["trend_reasons"] = reasons
+            try:
+                write_results_atomic(path, doc)
+            except Exception as e:
+                # Best-effort: the exit status is decided by the incremental
+                # writes and the stop/failure path, not by this final
+                # consistency write.
+                print("WARNING: final soak results write failed (%s: %s) — "
+                      "the results file may not carry the final trend "
+                      "verdict" % (type(e).__name__, e), file=sys.stderr)
+            if stopped_early:
+                print("soak stopped early (SIGINT/SIGTERM): %d window(s) "
+                      "recorded" % len(doc["levels"]), file=sys.stderr)
             if not write_failed:
                 print(render_table(doc))
                 print("results: %s\n" % path)

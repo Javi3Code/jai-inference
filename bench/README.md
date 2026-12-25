@@ -98,11 +98,16 @@ bounded knob.
 
 The soak is split into 60 s windows (`SOAK_WINDOW_SECONDS`). Each window
 records an aggregate with the same shape as a level aggregate (plus a
-`window` index and `error_rate`, the share of attempted requests that were
-non-2xx answers or transport errors): p50/p95/p99 latency, `response_rps`
-and `successful_rps`, `completed`, `status_counts`, and the same deadline
-accounting (`deadline_skipped`/`deadline_overrun`). Windows are written
-atomically as they complete, like levels.
+`window` index and `error_rate`, the share of known-outcome requests —
+completed answers plus transport errors — that were non-2xx answers or
+transport errors; deadline overruns are excluded from the denominator and
+recorded separately, since their outcomes are discarded): p50/p95/p99
+latency, `response_rps` and `successful_rps`, `completed`,
+`status_counts`, and the same deadline accounting
+(`deadline_skipped`/`deadline_overrun`). Windows are written atomically as
+they complete, like levels; each completed window rewrites the full
+document, which is the cost of per-window crash resilience over long soaks
+— a deliberate trade-off, not an accident.
 
 The results document also carries a degradation trend in `doc["soak"]`
 (`minutes`, `duration_s`, `window_seconds`, `concurrency`,

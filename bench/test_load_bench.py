@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -1540,6 +1541,27 @@ class TestSoakTrendHeuristic(unittest.TestCase):
             [self._win(0.0, 0.0), self._win(0.0, 0.0)])
         self.assertFalse(trend)
 
+    def test_missing_error_rate_skips_rule_not_flags(self):
+        # R4-soak-error-rate-or-zero: a missing/None error_rate is not a
+        # genuine 0.0; the error-rate rule must be skipped with a note,
+        # never flagged on missing data.
+        windows = [
+            {"latency_ms": {"p50": 1.0, "p95": 2.0, "p99": 3.0},
+             "error_rate": None},
+            {"latency_ms": {"p50": 1.0, "p95": 2.0, "p99": 3.0},
+             "error_rate": 0.5},
+        ]
+        trend, reasons = load_bench.compute_degradation_trend(windows)
+        self.assertFalse(trend)
+        self.assertTrue(any("missing" in r for r in reasons))
+
+    def test_zero_to_rising_error_rate_still_flags(self):
+        # PRESERVE: a genuine 0.0 -> 0.5 rise still flags the rule.
+        trend, reasons = load_bench.compute_degradation_trend(
+            [self._win(100.0, 0.0), self._win(100.0, 0.5)])
+        self.assertTrue(trend)
+        self.assertTrue(any("error rate" in r for r in reasons))
+
 
 class TestSoakAgainstStub(unittest.TestCase):
     """S4 end-to-end soak mode against the in-process stub: window
@@ -1601,6 +1623,45 @@ class TestSoakAgainstStub(unittest.TestCase):
         # The auth record never carries a credential value.
         self.assertNotIn("value", json.dumps(doc["auth"]))
         self.assertIn("results:", stdout)
+
+    def test_write_failure_still_finalises_trend_from_shipped_levels(self):
+        # R3-soak-trend-recomputed-not-finalised: when a window's write
+        # fails, the finalisation pass must recompute the trend from the
+        # levels actually in the document and best-effort write once more,
+        # so the persisted verdict matches the shipped levels.
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_final_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        real_write = load_bench.write_results_atomic
+        calls = {"n": 0}
+
+        def flaky_write(path, doc):
+            calls["n"] += 1
+            if calls["n"] == 3:  # the third window's incremental write fails
+                raise OSError(28, "No space left on device")
+            return real_write(path, doc)
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 0.3), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "write_results_atomic",
+                                  side_effect=flaky_write):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(
+                        ["--stub", "--soak", "--soak-minutes", "1",
+                         "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 2)
+        self.assertIn("No space left", stderr.getvalue())
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            doc = json.load(f)
+        # The finalisation write persisted every booked window, including
+        # the one whose incremental write failed.
+        self.assertEqual(len(doc["levels"]), 3)
+        trend, reasons = load_bench.compute_degradation_trend(doc["levels"])
+        self.assertEqual(doc["soak"]["degradation_trend"], trend)
+        self.assertEqual(doc["soak"]["trend_reasons"], reasons)
 
     def test_soak_all_requests_failed_exits_four(self):
         out_dir = tempfile.mkdtemp(prefix="bench_soak_fail_")
@@ -1699,6 +1760,154 @@ class TestSoakRunWindow(unittest.TestCase):
             self.assertGreaterEqual(res["deadline_skipped"], 1)
         finally:
             _StubHandler.delay_s = 0.01
+
+    def test_error_rate_uses_known_outcomes_only(self):
+        # R3-soak-error-rate-denominator / R4-soak-overrun-error-rate-blind-spot:
+        # 1 transport error (a known outcome, an error) + 1 overrun (its
+        # outcome is discarded). error_rate is over known outcomes only:
+        # 1/1 = 1.0, not 1/2 = 0.5. attempted stays the total budget
+        # including overruns.
+        calls = {"n": 0}
+
+        def fake_one_request(url, payload, headers, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"status": None, "latency_ms": 1.0,
+                        "retry_after": None,
+                        "error": "ConnectionRefusedError: stub"}
+            time.sleep(0.15)  # completes after the deadline -> overrun
+            return {"status": 200, "latency_ms": 150.0, "retry_after": None}
+
+        with mock.patch.object(load_bench, "one_request",
+                               side_effect=fake_one_request):
+            res = load_bench.run_soak_window(
+                "http://stub.invalid/v1/chat/completions",
+                [load_bench.build_payload("m", "p", 8)], {}, 1,
+                time.monotonic() + 0.1)
+        self.assertEqual(res["completed"], 0)
+        self.assertEqual(res["transport_errors"], 1)
+        self.assertEqual(res["deadline_overrun"], 1)
+        self.assertEqual(res["attempted"], 2)
+        self.assertEqual(res["error_rate"], 1.0)
+
+    def test_overrun_window_records_fields(self):
+        # The task's worked example: 1 success + 1 overrun -> error_rate
+        # 0.0 over the single known outcome, attempted 2 (budget incl.
+        # overruns), deadline_overrun 1.
+        calls = {"n": 0}
+
+        def fake_one_request(url, payload, headers, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                time.sleep(0.05)  # completes before the deadline
+                return {"status": 200, "latency_ms": 50.0, "retry_after": None}
+            time.sleep(0.15)  # completes after the deadline -> overrun
+            return {"status": 200, "latency_ms": 150.0, "retry_after": None}
+
+        with mock.patch.object(load_bench, "one_request",
+                               side_effect=fake_one_request):
+            res = load_bench.run_soak_window(
+                "http://stub.invalid/v1/chat/completions",
+                [load_bench.build_payload("m", "p", 8)], {}, 1,
+                time.monotonic() + 0.1)
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(res["deadline_overrun"], 1)
+        self.assertEqual(res["attempted"], 2)
+        self.assertEqual(res["error_rate"], 0.0)
+
+
+class TestSoakStopMechanism(unittest.TestCase):
+    """R4-soak-no-signal-handling: the soak stop flag/handler helpers and
+    the early-stop loop behaviour, tested without real signals (no
+    timing-flaky signal tests)."""
+
+    def setUp(self):
+        load_bench._soak_stop_event.clear()
+        self.addCleanup(load_bench._soak_stop_event.clear)
+
+    def test_handler_sets_stop_flag(self):
+        self.assertFalse(load_bench.soak_stop_requested())
+        load_bench._soak_stop_handler(signal.SIGINT, None)
+        self.assertTrue(load_bench.soak_stop_requested())
+        load_bench._soak_stop_event.clear()
+        self.assertFalse(load_bench.soak_stop_requested())
+
+    def test_install_and_restore_roundtrip(self):
+        previous = load_bench._install_soak_signal_handlers()
+        self.assertIs(signal.getsignal(signal.SIGINT),
+                      load_bench._soak_stop_handler)
+        self.assertIs(signal.getsignal(signal.SIGTERM),
+                      load_bench._soak_stop_handler)
+        load_bench._restore_soak_signal_handlers(previous)
+        self.assertIsNot(signal.getsignal(signal.SIGINT),
+                         load_bench._soak_stop_handler)
+
+    def _fake_window(self, completed):
+        return {"window": None, "concurrency": 1, "wall_s": 0.05,
+                "attempted": completed, "completed": completed,
+                "deadline_skipped": 0, "deadline_overrun": 0,
+                "transport_errors": 0,
+                "status_counts": {"200": completed} if completed else {},
+                "latency_ms": ({"p50": 1.0, "p95": 2.0, "p99": 3.0}
+                               if completed else None),
+                "response_rps": 20.0 if completed else 0.0,
+                "successful_rps": 20.0 if completed else 0.0,
+                "error_rate": 0.0, "retry_after_seen": [],
+                "error_samples": []}
+
+    def test_soak_stops_at_window_boundary_and_finalises(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_stop_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+
+        def fake_window(*a, **k):
+            # The stop arrives during the first window; the loop must not
+            # start a second one (the 5 s patched duration would otherwise
+            # run ~100 windows).
+            load_bench._soak_stop_event.set()
+            return self._fake_window(1)
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 5.0), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=fake_window):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(
+                        ["--stub", "--soak", "--soak-minutes", "1",
+                         "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 0)  # at least one window completed
+        self.assertIn("stopped early", stderr.getvalue())
+        files = [f for f in os.listdir(out_dir) if f.endswith(".json")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(out_dir, files[0])) as f:
+            doc = json.load(f)
+        self.assertEqual(len(doc["levels"]), 1)  # no second window started
+        trend, reasons = load_bench.compute_degradation_trend(doc["levels"])
+        self.assertEqual(doc["soak"]["degradation_trend"], trend)
+        self.assertEqual(doc["soak"]["trend_reasons"], reasons)
+
+    def test_soak_stop_with_no_completed_requests_exits_four(self):
+        out_dir = tempfile.mkdtemp(prefix="bench_soak_stop4_")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+
+        def fake_window(*a, **k):
+            load_bench._soak_stop_event.set()
+            return self._fake_window(0)
+
+        stderr = io.StringIO()
+        with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 5.0), \
+                mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=fake_window):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(stderr):
+                    rc = load_bench.main(
+                        ["--stub", "--soak", "--soak-minutes", "1",
+                         "--model", "stub-model", "--out-dir", out_dir])
+        self.assertEqual(rc, 4)
+        self.assertIn("stopped early", stderr.getvalue())
+        self.assertIn("ALL REQUESTS FAILED", stderr.getvalue())
 
 
 if __name__ == "__main__":
