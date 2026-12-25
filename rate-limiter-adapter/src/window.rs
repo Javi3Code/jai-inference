@@ -87,6 +87,17 @@ impl SlidingWindow {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Test-only hook (S4 audit hardening): poison this window's state
+    /// mutex by panicking while holding its guard, so the recovery tests
+    /// (`tests/poison_tests.rs`) can pin the `PoisonError::into_inner`
+    /// tolerance above. Never called by the crate itself; the panic is the
+    /// mechanism, not a bug.
+    #[doc(hidden)]
+    pub(crate) fn poison_lock_for_tests(&self) -> ! {
+        let _guard = Self::lock(&self.state);
+        panic!("rate-limiter test hook: poisoned the window lock");
+    }
+
     /// Drop grants that have left the window, subtracting each leaving
     /// weight from the running sum (S5). Caller holds the lock.
     fn prune_locked(state: &mut WindowState, now: Instant, window: Duration) {

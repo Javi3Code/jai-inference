@@ -1,6 +1,14 @@
 //! Tests para el límite de requests por minuto (sliding window).
+//!
+//! The window-slide tests use the injectable fake clock (S4/T2) so the
+//! timing is deterministic without sleeps; the blocking-acquire test keeps
+//! the real clock on purpose — a parked waiter wakes on a signal or on its
+//! bounded real-time park expiry, never on a clock advance, so that path
+//! cannot be driven by a fake clock. It stays as the real-clock smoke test.
 
+use jai_inference_rate_limiter_adapter::test_clock::FakeClock;
 use jai_inference_rate_limiter_adapter::{Config, RateLimiter};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
@@ -72,13 +80,17 @@ fn rpm_blocks_when_concurrency_free() {
 
 #[test]
 fn rpm_window_slides() {
-    let config = Config::builder()
-        .max_concurrent(10)
-        .slot_ttl(Duration::from_secs(30))
-        .max_requests_per_minute(2)
-        .rate_window(Duration::from_millis(150))
-        .build();
-    let rl = RateLimiter::new(config);
+    // Fake clock (S4/T2): the window slides on a clock advance, no sleep.
+    let clock = Arc::new(FakeClock::new());
+    let rl = RateLimiter::new_with_clock(
+        Config::builder()
+            .max_concurrent(10)
+            .slot_ttl(Duration::from_secs(30))
+            .max_requests_per_minute(2)
+            .rate_window(Duration::from_millis(150))
+            .build(),
+        clock.clone(),
+    );
 
     let _a = rl.try_acquire().expect("request 1");
     drop(_a);
@@ -86,8 +98,8 @@ fn rpm_window_slides() {
     drop(_b);
     assert!(rl.try_acquire().is_none(), "window full");
 
-    // Wait for the window to slide past both timestamps
-    std::thread::sleep(Duration::from_millis(200));
+    // Advance the clock past both timestamps — the window slides.
+    clock.advance(Duration::from_millis(150));
     assert!(
         rl.try_acquire().is_some(),
         "old timestamps must leave the window"
@@ -96,6 +108,9 @@ fn rpm_window_slides() {
 
 #[test]
 fn rpm_acquire_blocks_until_window_slides() {
+    // Real-clock smoke test (kept on purpose): the blocking acquire parks on
+    // a condvar whose wait is real time — a fake clock cannot drive it — so
+    // this path keeps the real clock and the real window slide.
     let config = Config::builder()
         .max_concurrent(10)
         .slot_ttl(Duration::from_secs(30))

@@ -110,6 +110,11 @@ struct KeyedState {
     /// an insert only proceeds while it stays <= `max_keys` — the bound can
     /// never be exceeded, and a transient overcount only ever refuses early.
     entries: AtomicUsize,
+    /// S4/T2: the monotonic clock the idle clock reads — `last_touched`
+    /// stamps and the idle comparisons. [`crate::SystemClock`] by default;
+    /// a test can inject a manually advanced clock
+    /// ([`KeyedRateLimiter::try_new_with_clock`]).
+    clock: Arc<dyn crate::MonoClock>,
 }
 
 /// Acquire the shard lock, recovering the guard even if the mutex was
@@ -211,6 +216,26 @@ impl KeyedRateLimiter {
     /// The [`Config`] itself is not re-validated here: build it with
     /// [`Config::builder`] (its `try_build` validates the fields).
     pub fn try_new(config: Config, options: KeyedOptions) -> Result<Self, ConfigError> {
+        Self::try_new_with_clock(config, options, Arc::new(crate::SystemClock))
+    }
+
+    /// Build a keyed limiter from a [`Config`], [`KeyedOptions`] and an
+    /// injectable monotonic clock (S4/T2, mirroring the Go bucket's
+    /// `NewWithClock`): the idle clock — `last_touched` stamps and the
+    /// idle comparisons behind [`KeyedRateLimiter::evict_idle`] — reads
+    /// `clock` instead of `Instant::now`, so a
+    /// [`clock::test_clock::FakeClock`] makes idle eviction deterministic
+    /// without real-clock sleeps.
+    ///
+    /// # Errors
+    ///
+    /// Same cases as [`KeyedRateLimiter::try_new`]:
+    /// [`ConfigError::ZeroMaxKeys`] and [`ConfigError::ZeroIdleTtl`].
+    pub fn try_new_with_clock(
+        config: Config,
+        options: KeyedOptions,
+        clock: Arc<dyn crate::MonoClock>,
+    ) -> Result<Self, ConfigError> {
         if options.max_keys == 0 {
             return Err(ConfigError::ZeroMaxKeys);
         }
@@ -229,6 +254,7 @@ impl KeyedRateLimiter {
                 idle_ttl: options.idle_ttl,
                 shards,
                 entries: AtomicUsize::new(0),
+                clock,
             }),
         })
     }
@@ -288,7 +314,7 @@ impl KeyedRateLimiter {
     /// in this crate: no background thread. An evicted key's budget does not
     /// survive; a later access starts from a fresh limiter.
     pub fn evict_idle(&self) -> usize {
-        let now = Instant::now();
+        let now = self.state.clock.now();
         let mut swept = 0;
         for shard in &self.state.shards {
             let mut entries = lock_shard(&shard.entries);
@@ -309,6 +335,18 @@ impl KeyedRateLimiter {
         (hasher.finish() % SHARDS as u64) as usize
     }
 
+    /// Test-only hook (S4 audit hardening): poison the shard mutex that
+    /// owns `key` by panicking while holding its guard, so the recovery
+    /// tests (`tests/poison_tests.rs`) can pin the `PoisonError::into_inner`
+    /// tolerance in [`lock_shard`]. Never called by the crate itself; the
+    /// panic is the mechanism, not a bug.
+    #[doc(hidden)]
+    pub(crate) fn poison_shard_lock_for_tests(&self, key: &str) -> ! {
+        let shard = &self.state.shards[Self::shard_index(key)];
+        let _guard = lock_shard(&shard.entries);
+        panic!("rate-limiter test hook: poisoned the keyed shard lock");
+    }
+
     /// Look up `key`'s limiter, optionally touching it (restarting its idle
     /// clock). Takes the shard lock only; the returned limiter is an `Arc`
     /// clone, so the lock is released before any pool work.
@@ -317,7 +355,7 @@ impl KeyedRateLimiter {
         let mut entries = lock_shard(&shard.entries);
         let entry = entries.get_mut(key)?;
         if touch {
-            entry.last_touched = Instant::now();
+            entry.last_touched = self.state.clock.now();
         }
         Some(entry.limiter.clone())
     }
@@ -359,16 +397,19 @@ impl KeyedRateLimiter {
         if let Some(entry) = entries.get_mut(key) {
             // A concurrent insert of the same key won the race: release our
             // ticket and share their limiter.
-            entry.last_touched = Instant::now();
+            entry.last_touched = self.state.clock.now();
             self.state.entries.fetch_sub(1, Ordering::SeqCst);
             return Ok(entry.limiter.clone());
         }
-        let limiter = RateLimiter::new(self.state.config.clone());
+        // The key's pool inherits the keyed clock (S4/T2): its TTL and
+        // window timing read the same clock as the idle clock.
+        let limiter =
+            RateLimiter::new_with_clock(self.state.config.clone(), Arc::clone(&self.state.clock));
         entries.insert(
             key.to_string(),
             Entry {
                 limiter: limiter.clone(),
-                last_touched: Instant::now(),
+                last_touched: self.state.clock.now(),
             },
         );
         Ok(limiter)
@@ -381,7 +422,7 @@ impl KeyedRateLimiter {
     /// since the scan is skipped. The safe direction is always taken — a
     /// candidate that turned live is refused, never evicted.
     fn evict_one_idle(&self) -> Option<String> {
-        let now = Instant::now();
+        let now = self.state.clock.now();
         let mut candidates: Vec<(usize, String, Instant)> = Vec::new();
         for (index, shard) in self.state.shards.iter().enumerate() {
             let entries = lock_shard(&shard.entries);
@@ -397,7 +438,7 @@ impl KeyedRateLimiter {
             let shard = &self.state.shards[index];
             let mut entries = lock_shard(&shard.entries);
             let evicted = match entries.get(&key) {
-                Some(entry) if is_idle(entry, Instant::now(), self.state.idle_ttl) => {
+                Some(entry) if is_idle(entry, self.state.clock.now(), self.state.idle_ttl) => {
                     entries.remove(&key);
                     true
                 }

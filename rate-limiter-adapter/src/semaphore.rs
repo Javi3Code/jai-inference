@@ -775,12 +775,18 @@ struct Pool {
     wait_nanos_total: AtomicU64,
     /// Callers currently blocked inside a blocking acquire.
     waiting: AtomicUsize,
+    /// S4/T2: the monotonic clock every timing decision reads — lease TTL
+    /// deadlines, the RPM window's prune and slide edges, the waiter-queue
+    /// ages. [`crate::SystemClock`] by default; a test can inject a
+    /// manually advanced clock ([`crate::RateLimiter::new_with_clock`]).
+    clock: Arc<dyn crate::MonoClock>,
 }
 
 impl Pool {
     // S4 added `rate_window` (the runtime RPM setter builds a fresh window
-    // when enabling RPM limiting on a limiter configured without it); the
-    // constructor stays a flat parameter list rather than a new struct.
+    // when enabling RPM limiting on a limiter configured without it); S4/T2
+    // added `clock` (the injectable monotonic clock); the constructor stays
+    // a flat parameter list rather than a new struct.
     #[allow(clippy::too_many_arguments)]
     fn new(
         max_concurrent: usize,
@@ -792,6 +798,7 @@ impl Pool {
         enforce_permille: u16,
         classes: Vec<crate::ClassSpec>,
         adaptive: Option<crate::AdaptiveSpec>,
+        clock: Arc<dyn crate::MonoClock>,
     ) -> Self {
         let never_admits =
             max_concurrent == 0 || rpm.as_ref().is_some_and(|window| window.limit() == 0);
@@ -844,6 +851,7 @@ impl Pool {
             shadow_blocked_total: AtomicU64::new(0),
             wait_nanos_total: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
+            clock,
         }
     }
 
@@ -862,16 +870,18 @@ impl Pool {
     /// when the caller admits, times out or is refused. `cost` is the
     /// R2 weighted rate budget the waiter spends when it admits (the
     /// pre-cost API registers cost 1); `tier` is the R8/S5 tier the waiter
-    /// acquires for (shared or a named class).
+    /// acquires for (shared or a named class); `now` is the clock's current
+    /// instant (S4/T2), recorded as the waiter's start.
     fn register_waiter_locked(
         state: &mut PoolState,
         cost: NonZeroU32,
         tier: usize,
+        now: Instant,
     ) -> (u64, Arc<Condvar>, Instant) {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         let cvar = Arc::new(Condvar::new());
-        let started_waiting_at = Instant::now();
+        let started_waiting_at = now;
         state.queue.push_back(
             ticket,
             Waiter {
@@ -1208,7 +1218,7 @@ impl Pool {
                 // Signal exactly the waiters that could now proceed — each
                 // through its own signal — instead of notifying an
                 // arbitrary one on a shared condvar.
-                Self::wake_admissible(self, &state, Instant::now());
+                Self::wake_admissible(self, &state, self.clock.now());
             }
         }
     }
@@ -1373,7 +1383,7 @@ impl Pool {
                 adaptive.since_increase = 0;
                 // The recovered capacity may admit parked waiters: signal
                 // exactly those that could now proceed (no lost wake).
-                Self::wake_admissible(self, &state, Instant::now());
+                Self::wake_admissible(self, &state, self.clock.now());
             }
         }
     }
@@ -1431,7 +1441,7 @@ impl Pool {
         // Raising the limit frees capacity for parked waiters: signal
         // exactly those that could now proceed. Lowering signals nobody —
         // in-flight leases are untouched and no new admission fits.
-        let now = Instant::now();
+        let now = self.clock.now();
         Self::wake_admissible(self, &state, now);
         Ok(())
     }
@@ -1476,7 +1486,7 @@ impl Pool {
         );
         // A raised budget may admit parked waiters now; a lowered one
         // simply stops further grants until the window slides.
-        let now = Instant::now();
+        let now = self.clock.now();
         Self::wake_admissible(self, &state, now);
         Ok(())
     }
@@ -1496,7 +1506,7 @@ impl Pool {
     /// ticket spent. RPM limiting off accepts any cost.
     fn try_acquire(&self, cost: NonZeroU32, tier: usize) -> Option<(usize, u64)> {
         let mut state = Self::lock_state(&self.state);
-        let now = Instant::now();
+        let now = self.clock.now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if self.cost_too_large_error(&state, cost).is_some() {
@@ -1557,7 +1567,7 @@ impl Pool {
         // Reclaim before the queue-bound check so a zombie's freed capacity
         // is visible to it: a shed caller is never refused capacity that
         // reclaim would have granted it.
-        let now = Instant::now();
+        let now = self.clock.now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if reclaimed > 0 {
@@ -1587,10 +1597,10 @@ impl Pool {
         // `waiting == k` through `stats()` (same lock) is guaranteed to see
         // `k` tickets queued in order.
         let (ticket, cvar, started_waiting_at) =
-            Self::register_waiter_locked(&mut state, cost, tier);
+            Self::register_waiter_locked(&mut state, cost, tier, now);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         loop {
-            let now = Instant::now();
+            let now = self.clock.now();
             let reclaimed = Self::reclaim_expired_locked(&mut state, now);
             self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
             if reclaimed > 0 {
@@ -1710,7 +1720,7 @@ impl Pool {
         let mut state = Self::lock_state(&self.state);
         // Reclaim before the queue-bound check so a zombie's freed capacity
         // is visible to it (see `acquire_blocking`).
-        let now = Instant::now();
+        let now = self.clock.now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if reclaimed > 0 {
@@ -1736,11 +1746,11 @@ impl Pool {
             return Err(crate::AcquireError::Overloaded(err));
         }
         let (ticket, cvar, started_waiting_at) =
-            Self::register_waiter_locked(&mut state, cost, tier);
+            Self::register_waiter_locked(&mut state, cost, tier, now);
         self.waiting.fetch_add(1, Ordering::Relaxed);
-        let caller_deadline = Instant::now().checked_add(timeout);
+        let caller_deadline = self.clock.now().checked_add(timeout);
         loop {
-            let now = Instant::now();
+            let now = self.clock.now();
             let reclaimed = Self::reclaim_expired_locked(&mut state, now);
             self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
             if reclaimed > 0 {
@@ -1866,7 +1876,7 @@ impl Pool {
     /// Reclaim zombie leases. Returns the count reclaimed.
     fn reclaim_expired(&self) -> usize {
         let mut state = Self::lock_state(&self.state);
-        let now = Instant::now();
+        let now = self.clock.now();
         let reclaimed = Self::reclaim_expired_locked(&mut state, now);
         self.expired_total.fetch_add(reclaimed, Ordering::Relaxed);
         if reclaimed > 0 {
@@ -1879,7 +1889,7 @@ impl Pool {
     /// Count zombie leases without reclaiming them.
     fn count_expired(&self) -> usize {
         let state = Self::lock_state(&self.state);
-        let now = Instant::now();
+        let now = self.clock.now();
         state
             .active
             .iter()
@@ -1904,7 +1914,7 @@ impl Pool {
     /// per-acquire `enforce_permille` sample is not reproduced either: it
     /// consumes the sequence counter, which a read-only probe must not do.
     fn admission(&self) -> crate::Admission {
-        let now = Instant::now();
+        let now = self.clock.now();
         let state = Self::lock_state(&self.state);
         // Precedence, exactly as the acquire paths ask it: a parked waiter
         // or full capacity blocks admission first; the rate budget is the
@@ -1934,7 +1944,7 @@ impl Pool {
         // the pool lock guards the read; lock order stays state→window.
         let state = Self::lock_state(&self.state);
         let window = state.rpm.as_ref()?;
-        let now = Instant::now();
+        let now = self.clock.now();
         let limit = window.limit();
         let used = window.used(now);
         Some(crate::RateLimitSnapshot {
@@ -1949,7 +1959,7 @@ impl Pool {
     /// time (pool lock for capacity, window lock under it for RPM), so this
     /// is a snapshot, not a consistent view. Lock order stays state→window.
     fn stats(&self) -> crate::Stats {
-        let now = Instant::now();
+        let now = self.clock.now();
         let state = Self::lock_state(&self.state);
         let active = state.in_use;
         // R7 `oldest_wait`: the head parked waiter's age right now, read
@@ -2035,6 +2045,8 @@ pub struct Semaphore {
 
 impl Semaphore {
     // S4 added `rate_window` (see `Pool::new`); flat parameter list kept.
+    // S4/T2 added `clock` (see `Pool::new`): `new` keeps its signature and
+    // wires the default `SystemClock`; `with_clock` injects one.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         max_concurrent: usize,
@@ -2047,6 +2059,35 @@ impl Semaphore {
         classes: Vec<crate::ClassSpec>,
         adaptive: Option<crate::AdaptiveSpec>,
     ) -> Self {
+        Self::with_clock(
+            max_concurrent,
+            slot_ttl,
+            rpm,
+            rate_window,
+            max_waiters,
+            mode,
+            enforce_permille,
+            classes,
+            adaptive,
+            Arc::new(crate::SystemClock),
+        )
+    }
+
+    /// S4/T2: the full constructor with an injectable monotonic clock
+    /// (see [`Pool::new`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_clock(
+        max_concurrent: usize,
+        slot_ttl: Duration,
+        rpm: Option<crate::window::SlidingWindow>,
+        rate_window: Duration,
+        max_waiters: Option<usize>,
+        mode: crate::Mode,
+        enforce_permille: u16,
+        classes: Vec<crate::ClassSpec>,
+        adaptive: Option<crate::AdaptiveSpec>,
+        clock: Arc<dyn crate::MonoClock>,
+    ) -> Self {
         let pool = Arc::new(Pool::new(
             max_concurrent,
             slot_ttl,
@@ -2057,6 +2098,7 @@ impl Semaphore {
             enforce_permille,
             classes,
             adaptive,
+            clock,
         ));
         Self { pool }
     }
@@ -2218,6 +2260,34 @@ impl Semaphore {
     ) -> Result<(), crate::ConfigError> {
         self.pool.set_max_requests_per_minute(value)
     }
+
+    /// Test-only hook (S4 audit hardening): poison the pool state mutex by
+    /// panicking while holding its guard, so the recovery tests
+    /// (`tests/poison_tests.rs`) can pin the `PoisonError::into_inner`
+    /// tolerance in [`Pool::lock_state`]. Never called by the crate itself;
+    /// the panic is the mechanism, not a bug.
+    #[doc(hidden)]
+    pub(crate) fn poison_pool_lock_for_tests(&self) -> ! {
+        let _guard = Pool::lock_state(&self.pool.state);
+        panic!("rate-limiter test hook: poisoned the pool lock");
+    }
+
+    /// Test-only hook (S4 audit hardening): poison the RPM window's state
+    /// mutex. The window lives behind the pool lock, so the pool guard is
+    /// necessarily held while the window lock is taken — both interior
+    /// mutexes end up poisoned; the window tolerance (`src/window.rs`) is
+    /// the one under test, and the pool tolerance is pinned separately by
+    /// [`Self::poison_pool_lock_for_tests`]. Never called by the crate
+    /// itself; the panic is the mechanism, not a bug.
+    #[doc(hidden)]
+    pub(crate) fn poison_window_lock_for_tests(&self) -> ! {
+        let state = Pool::lock_state(&self.pool.state);
+        let window = state
+            .rpm
+            .as_ref()
+            .expect("test hook: RPM limiting must be configured");
+        window.poison_lock_for_tests()
+    }
 }
 
 #[cfg(test)]
@@ -2267,7 +2337,7 @@ mod queue_cost_probe {
         (0..depth)
             .map(|_| {
                 let (ticket, _cvar, _started) =
-                    Pool::register_waiter_locked(&mut state, cost_one(), tier);
+                    Pool::register_waiter_locked(&mut state, cost_one(), tier, Instant::now());
                 ticket
             })
             .collect()

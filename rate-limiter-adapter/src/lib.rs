@@ -339,13 +339,17 @@
 //! );
 //! ```
 
+mod clock;
 mod keyed;
 mod semaphore;
 mod window;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub use clock::test_clock;
+pub use clock::{MonoClock, SystemClock};
 pub use keyed::{KeyedOptions, KeyedRateLimiter};
 pub use semaphore::Slot;
 
@@ -1307,7 +1311,10 @@ impl std::fmt::Debug for RateLimiter {
 }
 
 impl RateLimiter {
-    /// Create a new rate limiter with the given configuration.
+    /// Create a new rate limiter with the given configuration, reading its
+    /// time through the system monotonic clock ([`SystemClock`],
+    /// `Instant::now` — the default, byte-identical to the pre-clock
+    /// behaviour).
     pub fn new(config: Config) -> Self {
         let rpm = config
             .max_requests_per_minute
@@ -1323,6 +1330,38 @@ impl RateLimiter {
                 config.enforce_permille,
                 config.classes,
                 config.adaptive,
+            ),
+        }
+    }
+
+    /// Create a new rate limiter with the given configuration and an
+    /// injectable monotonic clock (S4/T2, mirroring the Go bucket's
+    /// `NewWithClock`): every timing decision — lease TTL deadlines, the
+    /// RPM window's prune and slide edges, the waiter-queue ages — reads
+    /// `clock` instead of `Instant::now`. Pass a
+    /// [`clock::test_clock::FakeClock`] to make the timing behavior
+    /// deterministic without real-clock sleeps.
+    ///
+    /// Note: the blocking acquire paths park on a `Condvar` whose wait is
+    /// real time — a fake clock makes the timing *decisions* deterministic
+    /// but cannot wake a parked waiter on demand (see the `clock` module
+    /// docs).
+    pub fn new_with_clock(config: Config, clock: Arc<dyn MonoClock>) -> Self {
+        let rpm = config
+            .max_requests_per_minute
+            .map(|limit| window::SlidingWindow::new(limit, config.rate_window));
+        Self {
+            semaphore: semaphore::Semaphore::with_clock(
+                config.max_concurrent,
+                config.slot_ttl,
+                rpm,
+                config.rate_window,
+                config.max_waiters,
+                config.mode,
+                config.enforce_permille,
+                config.classes,
+                config.adaptive,
+                clock,
             ),
         }
     }
@@ -1627,4 +1666,38 @@ impl RateLimiter {
 /// `try_acquire` and `try_acquire_for` are exactly cost 1).
 fn cost_one() -> NonZeroU32 {
     NonZeroU32::new(1).expect("1 is a valid NonZeroU32")
+}
+
+/// Test-only hooks for the S4 audit hardening tests
+/// (`tests/poison_tests.rs`): poison the crate's interior mutexes — the
+/// pool lock, the RPM window lock and the keyed table's shard locks — so
+/// the `PoisonError::into_inner` recovery tolerance can be pinned at the
+/// behavior level.
+///
+/// **Not a supported API.** Every function here panics by design (the
+/// panic while holding the lock IS the poisoning mechanism) and is
+/// `#[doc(hidden)]`; the crate itself never calls them. The interior
+/// mutexes are private by construction, so these hooks are the only way
+/// the integration tests can reach them.
+#[doc(hidden)]
+pub mod test_support {
+    /// Poison the pool state mutex of `rl` (the tolerance in
+    /// `src/semaphore.rs`, `Pool::lock_state`). Panics by design.
+    pub fn poison_pool_lock(rl: &crate::RateLimiter) -> ! {
+        rl.semaphore.poison_pool_lock_for_tests()
+    }
+
+    /// Poison the RPM window state mutex of `rl` (the tolerance in
+    /// `src/window.rs`, `SlidingWindow::lock`). The window lives behind
+    /// the pool lock, so the pool mutex is poisoned too; `rl` must have
+    /// RPM limiting configured. Panics by design.
+    pub fn poison_window_lock(rl: &crate::RateLimiter) -> ! {
+        rl.semaphore.poison_window_lock_for_tests()
+    }
+
+    /// Poison the keyed table shard mutex that owns `key` (the tolerance
+    /// in `src/keyed.rs`, `lock_shard`). Panics by design.
+    pub fn poison_keyed_shard_lock(keyed: &crate::KeyedRateLimiter, key: &str) -> ! {
+        keyed.poison_shard_lock_for_tests(key)
+    }
 }

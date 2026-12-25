@@ -9,13 +9,19 @@
 //!
 //! Every assertion goes through the public API (`acquire_cost`,
 //! `try_acquire_cost`, `try_acquire_for_cost`, `stats`) — nothing under
-//! `src/` is reached into. Tests that let the real clock slide the window
-//! name the real-clock dependency and use generous margins; the ticket-order
-//! tests are deterministic via `stats().waiting` observation, exactly like
+//! `src/` is reached into. Window-slide tests use the injectable fake clock
+//! (S4/T2) so the timing is deterministic without sleeps; the tests that
+//! park a waiter (`timed_out_cost_waiter_spends_nothing`,
+//! `big_cost_head_admits_when_its_cost_fits_while_small_follower_waits`)
+//! keep the real clock on purpose — a parked waiter wakes on a signal or on
+//! its bounded real-time park expiry, never on a clock advance — and name
+//! the real-clock dependency with generous margins; the ticket-order tests
+//! are deterministic via `stats().waiting` observation, exactly like
 //! `fairness_tests.rs`.
 
 mod common;
 
+use jai_inference_rate_limiter_adapter::test_clock::FakeClock;
 use jai_inference_rate_limiter_adapter::{AcquireError, Config, Mode, RateLimiter};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -47,14 +53,16 @@ fn wait_for_parked(rl: &RateLimiter, target: usize) {
 
 #[test]
 fn weighted_grants_admit_only_while_the_sum_fits_the_limit() {
-    // Real clock: the window must slide before a fresh grant fits.
-    let rl = RateLimiter::new(
+    // Fake clock (S4/T2): the window slides on a clock advance, no sleep.
+    let clock = Arc::new(FakeClock::new());
+    let rl = RateLimiter::new_with_clock(
         Config::builder()
             .max_concurrent(10)
             .slot_ttl(TTL)
             .max_requests_per_minute(4)
             .rate_window(Duration::from_millis(200))
             .build(),
+        clock.clone(),
     );
 
     let s1 = rl
@@ -82,7 +90,7 @@ fn weighted_grants_admit_only_while_the_sum_fits_the_limit() {
     );
 
     // Once the window slides, a cost-3 grant is admissible again.
-    std::thread::sleep(Duration::from_millis(250));
+    clock.advance(Duration::from_millis(200));
     let s3 = rl
         .try_acquire_cost(cost(3))
         .expect("the slid window admits cost 3 again");
