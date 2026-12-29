@@ -63,6 +63,14 @@ through the profile's declared default entry. A missing or malformed
 preset is the named error `invalid-profile` — never an empty set and
 never a fallback.
 
+The preset fallback applies ONLY when the declaration's `models` is
+ABSENT or an EMPTY list (R2-MalformedProfilePresetFallback): a
+`models` list that is present and non-empty IS the declared set and
+must be well-formed — a non-list `models`, a non-object entry, a
+missing or blank `model_id`, or a malformed per-model `entry` is the
+named error `invalid-profile`, never a preset fallback and never a
+success.
+
 Exit codes / output contract (pinned by tests/test_runner.py):
   success              exit 0, stdout `RUN OK identity=<provider>+<model-id> exit=0`
   named failure         exit 1, stdout `RUN FAIL reason=<name> detail=<...>`:
@@ -175,25 +183,76 @@ def _load_profile(path):
     return profile
 
 
+def _validated_model_entry(model, source):
+    """Validate ONE entry of a `models` list — a profile declaration or a
+    local install preset — and return its `(model_id, entry_or_None)`
+    pair. A malformed entry is the named error `invalid-profile`, never a
+    silent skip and never a fallback: the guards are the SAME for both
+    sources (each model needs a `model_id`; an `entry` override needs
+    {binary, argv_template} with the same guards as the top-level entry).
+    """
+    if (not isinstance(model, dict)
+            or not isinstance(model.get("model_id"), str)):
+        _fail("invalid-profile",
+              "%s has a malformed models entry (each model needs a "
+              "`model_id`)" % source)
+    entry = model.get("entry")
+    if entry is not None and (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("binary"), str)
+            or not entry.get("binary")
+            or not isinstance(entry.get("argv_template"), list)
+            or not entry.get("argv_template")):
+        _fail("invalid-profile",
+              "%s has a malformed per-model entry (an `entry` override "
+              "needs {binary, argv_template})" % source)
+    return model["model_id"], entry
+
+
 def _resolve_model_id(profile, requested):
     """The caller's model id must be one of the RESOLVED set — a model
     absent from the resolved set is the named error `model-absent`, never
     a fallback, never a substitution (S7, ADR 0003). The resolved list is
     echoed for the operator's eye only; it is never a selection order.
 
-    Resolution (R1-001): a profile that declares its own non-empty
-    `models` list is the declared set (the classic shape). A tracked
-    declaration that leaves `models` empty or absent carries no
-    installed-pack inventory (S4): the installed set — model ids and
-    their per-model entries — is resolved from the local-only install
-    preset (T5). Returns `(model_id, entry_or_None)`: the per-model
-    `entry` override (a dict with binary + argv_template) when the
-    resolved entry declares one, else None (the top-level entry applies)."""
-    declared = [(m.get("model_id"), m.get("entry"))
-                for m in profile.get("models") or []
-                if isinstance(m, dict) and isinstance(m.get("model_id"), str)]
-    if not declared:
+    Resolution (R1-001, corrected by R2-MalformedProfilePresetFallback):
+    the local-preset fallback applies ONLY when the declaration's
+    `models` is ABSENT or an EMPTY list — a tracked declaration then
+    carries no installed-pack inventory (S4) and the installed set (model
+    ids + per-model entries) is resolved from the local-only install
+    preset (T5). A `models` list that is present and NON-EMPTY is the
+    declared set (the classic shape) and must be well-formed: a non-list
+    `models`, a non-object entry, a missing or blank `model_id`, or a
+    malformed per-model `entry` is the named error `invalid-profile` —
+    never a fallback to the preset and never a success.
+
+    Returns `(model_id, entry_or_None)`: the per-model `entry` override
+    (a dict with binary + argv_template) when the resolved entry declares
+    one, else None (the top-level entry applies)."""
+    declared_models = profile.get("models")
+    if "models" not in profile or declared_models == []:
+        # Absent or an empty list: the declaration carries no
+        # installed-pack inventory — the installed set is resolved from
+        # the local-only install preset (the ONLY fallback case).
         declared = _load_preset_models()
+    else:
+        # Present and non-empty: the declared set, validated entry by
+        # entry — malformed is the named error `invalid-profile`, never a
+        # silent skip into the preset (R2-MalformedProfilePresetFallback).
+        if not isinstance(declared_models, list):
+            _fail("invalid-profile",
+                  "the profile declaration's `models` must be a list "
+                  "(only an absent or empty `models` resolves the "
+                  "installed set from the local install preset)")
+        declared = []
+        for model in declared_models:
+            model_id, entry = _validated_model_entry(
+                model, "the profile declaration")
+            if not model_id.strip():
+                _fail("invalid-profile",
+                      "the profile declaration has a blank `model_id` "
+                      "(each model needs a non-blank `model_id`)")
+            declared.append((model_id, entry))
     for model_id, entry in declared:
         if model_id == requested:
             return requested, entry
@@ -234,23 +293,8 @@ def _load_preset_models():
               "`models` list" % path)
     models = []
     for item in doc["models"]:
-        if (not isinstance(item, dict)
-                or not isinstance(item.get("model_id"), str)):
-            _fail("invalid-profile",
-                  "the local install preset %s has a malformed models "
-                  "entry (each model needs a `model_id`)" % path)
-        entry = item.get("entry")
-        if entry is not None and (
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("binary"), str)
-                or not entry.get("binary")
-                or not isinstance(entry.get("argv_template"), list)
-                or not entry.get("argv_template")):
-            _fail("invalid-profile",
-                  "the local install preset %s has a malformed per-model "
-                  "entry (an `entry` override needs {binary, "
-                  "argv_template})" % path)
-        models.append((item["model_id"], entry))
+        models.append(_validated_model_entry(
+            item, "the local install preset %s" % path))
     return models
 
 

@@ -57,7 +57,14 @@ MODEL_A = "example-org/image-pack-alpha"
 MODEL_B = "example-org/image-pack-beta"
 MODEL_UP = "example-org/upscale-pack"
 MODEL_PLAIN = "example-org/plain-pack"
+# A declaration that lists its OWN models (the classic shape, R2 pin): the
+# declared set, never the preset, when `models` is present and non-empty.
+MODEL_DECLARED = "example-org/declared-pack-alpha"
+MODEL_DECLARED_ENTRY = "example-org/declared-pack-beta"
 ABSENT = "example-org/pack-not-installed"
+
+# Sentinel for `_write_profile`: the key is left untouched unless given.
+_UNSET = object()
 
 # The per-family CLI entry points the local runtime exposes (mflux 0.24.0
 # has per-family CLIs, not a single generic run — R3-001). The preset
@@ -176,6 +183,19 @@ class RunnerTest(unittest.TestCase):
     def _write_preset(self, models):
         self.preset.write_text(json.dumps(
             {"provider": "mflux", "models": models}))
+
+    def _write_profile(self, models=_UNSET, drop_models=False):
+        """Write a temp profile declaration built from the tracked one,
+        with `models` set to `models` — or the key REMOVED when
+        `drop_models` is set (the absent-declaration shape)."""
+        profile = json.loads(PROFILE.read_text())
+        if drop_models:
+            profile.pop("models", None)
+        elif models is not _UNSET:
+            profile["models"] = models
+        path = self.dir / "profile.json"
+        path.write_text(json.dumps(profile))
+        return str(path)
 
     def _run(self, *args):
         """One in-process runner invocation; return (code, stdout, stderr).
@@ -299,6 +319,107 @@ class RunnerTest(unittest.TestCase):
         code, out, err = self._run("--receipt", str(self.receipt))
         self.assertEqual(code, 2)
         self.assertIn("--model", err)
+
+    # --- R2-MalformedProfilePresetFallback: the local-preset fallback
+    #     applies ONLY when the declaration's `models` is absent or an
+    #     EMPTY list; a `models` list that is present and non-empty but
+    #     malformed is the named error `invalid-profile` — never a preset
+    #     fallback and never a success.
+
+    def test_absent_models_declaration_resolves_from_the_local_preset(self):
+        # The absent-declaration shape: the tracked declaration carries no
+        # installed-pack inventory (S4/R1-001), so the installed set is
+        # resolved from the local-only install preset (T5).
+        profile = self._write_profile(drop_models=True)
+        code, out, err = self._run("--model", MODEL_A, "--profile", profile,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        self.assertIn("RUN OK identity=mflux+%s" % MODEL_A, out)
+
+    def test_empty_models_declaration_resolves_from_the_local_preset(self):
+        # The empty-declaration shape: an EMPTY `models` list is the only
+        # non-absent declaration that resolves the installed set from the
+        # local preset.
+        profile = self._write_profile([])
+        code, out, err = self._run("--model", MODEL_A, "--profile", profile,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        self.assertIn("RUN OK identity=mflux+%s" % MODEL_A, out)
+
+    def test_malformed_nonempty_models_is_invalid_profile_not_preset_fallback(self):
+        # The local preset is CORRUPTED for this test: had a malformed
+        # declaration ever fallen back to it, the run would either succeed
+        # via the preset or fail with the preset's own read error — the
+        # assertions below pin that the preset is never consulted and the
+        # failure names the declaration.
+        self.preset.write_text("not json at all")
+        cases = {
+            "models is not a list": (
+                "not-a-list", "must be a list"),
+            "models entry is not an object": (
+                ["hello"], "malformed models entry"),
+            "models entry missing model_id": (
+                [{"entry": ENTRY_A}], "malformed models entry"),
+            "models entry with blank model_id": (
+                [{"model_id": "   "}], "blank `model_id`"),
+            "per-model entry missing argv_template": (
+                [{"model_id": "x",
+                  "entry": {"binary": "mflux-generate-flux2"}}],
+                "malformed per-model entry"),
+            "per-model entry is not an object": (
+                [{"model_id": "x", "entry": "nope"}],
+                "malformed per-model entry"),
+        }
+        for name, (models, expected) in cases.items():
+            with self.subTest(case=name):
+                self.marker.unlink(missing_ok=True)
+                profile = self._write_profile(models)
+                code, out, err = self._run("--model", MODEL_A,
+                                          "--profile", profile)
+                self.assertEqual(code, 1, out)
+                self.assertIn("RUN FAIL reason=invalid-profile", out)
+                # The failure names the DECLARATION's malformed `models`,
+                # never a silent skip into the preset.
+                self.assertIn(expected, out)
+                # The corrupted preset was never read: a preset fallback
+                # would surface its own read error instead.
+                self.assertNotIn("cannot read", out)
+                # Never a success: the CLI was never contacted and no
+                # receipt was written.
+                self.assertNotIn("RUN OK", out)
+                self.assertFalse(self.marker.exists())
+                self.assertFalse(self.receipt.exists())
+
+    def test_nonempty_models_declaration_is_the_declared_set_not_the_preset(self):
+        # A VALID non-empty `models` list IS the declared set (the classic
+        # shape): the preset is not consulted — a model the declaration
+        # lists runs (with its per-model entry override when it declares
+        # one), and a model that exists ONLY in the preset is the named
+        # error `model-absent`, never a fallback into the preset (S7).
+        profile = self._write_profile([
+            {"model_id": MODEL_DECLARED},
+            {"model_id": MODEL_DECLARED_ENTRY, "entry": ENTRY_B},
+        ])
+        code, out, err = self._run("--model", MODEL_DECLARED,
+                                   "--profile", profile,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        self.assertIn("RUN OK identity=mflux+%s" % MODEL_DECLARED, out)
+        self.assertEqual(
+            json.loads(self.marker.read_text())["argv"],
+            ["--model", MODEL_DECLARED])
+        code, out, err = self._run("--model", MODEL_DECLARED_ENTRY,
+                                   "--profile", profile)
+        self.assertEqual(code, 0, err)
+        # The per-model entry override applies to a DECLARED model too.
+        self.assertEqual(
+            json.loads(self.marker.read_text())["argv"],
+            ["--model", MODEL_DECLARED_ENTRY])
+        # MODEL_A exists ONLY in the preset: with a non-empty declaration
+        # the preset is not consulted, so it is `model-absent`.
+        code, out, err = self._run("--model", MODEL_A, "--profile", profile)
+        self.assertEqual(code, 1, out)
+        self.assertIn("RUN FAIL reason=model-absent", out)
 
     # --- admission lease: refusal before contact (jev-audio precedent) ----
 
