@@ -56,6 +56,9 @@ NEUTRINO2_PROFILE = REPO_ROOT / "providers" / "neutrino-2" / "local-profile.json
 # T3 (odd/tasks/local-provider-core.md): the real mflux one-shot adapter
 # declaration must validate against the schema exactly like the fixtures.
 MFLUX_PROFILE = REPO_ROOT / "providers" / "mflux" / "local-profile.json"
+# T4 (odd/tasks/local-provider-core.md): the real jev-audio adapter
+# declaration must validate against the schema exactly like the fixtures.
+JEV_AUDIO_PROFILE = REPO_ROOT / "providers" / "jev-audio" / "local-profile.json"
 
 # The JSON Schema keywords the minimal validator below implements. The
 # guard test fails loudly if the schema ever uses a keyword outside this
@@ -307,6 +310,40 @@ class MfluxDeclarationValidationTest(unittest.TestCase):
         self.assertEqual(self.mflux.get("models", []), [],
                          "the tracked mflux declaration must not carry "
                          "installed-pack inventory; models must be empty")
+
+
+class JevAudioDeclarationValidationTest(unittest.TestCase):
+    """T4 tripwire: the real jev-audio adapter declaration under
+    providers/jev-audio/ is contract content — it must validate against
+    the schema through the same public entry the fixtures use (load
+    schema, load profile, validate). The fixture profiles above stay
+    untouched. The jev-audio profile layer (jev_audio/profiles.py) stays
+    the source of truth for its own pins: the declaration is a
+    contract-conforming projection of that layer, never a second source."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = json.loads(SCHEMA_PATH.read_text())
+        cls.jev_audio = json.loads(JEV_AUDIO_PROFILE.read_text())
+
+    def test_jev_audio_declaration_validates(self):
+        errors = validate(self.jev_audio, self.schema)
+        self.assertEqual(
+            errors, [],
+            "providers/jev-audio/local-profile.json must validate against "
+            "local-profile/v1: %s" % "; ".join(errors))
+
+    def test_jev_audio_declaration_carries_no_host_checkpoint_inventory(self):
+        # T4/S4 (R1-001, as the mflux adapter established): the
+        # model/checkpoint ids travel in the local-only install preset
+        # (T5) — the tracked jev-audio declaration must not hardcode this
+        # host's checkpoint, so its `models` list is empty. The pins stay
+        # in the jev-audio profile layer (jev_audio/profiles.py, sourced
+        # from the verified pins in jev_audio/pins.py): the source of
+        # truth for its own pins, never duplicated here.
+        self.assertEqual(self.jev_audio.get("models", []), [],
+                         "the tracked jev-audio declaration must not carry "
+                         "host checkpoint inventory; models must be empty")
 
 
 class PresetResolvedModelsTest(unittest.TestCase):

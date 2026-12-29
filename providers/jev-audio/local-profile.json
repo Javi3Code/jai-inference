@@ -1,0 +1,25 @@
+{
+  "provider": "jev-audio",
+  "shape": "one-shot-cli",
+  "capabilities": [
+    {
+      "task": "decision",
+      "note": "One-shot CLI audio-decision wrapper (schemas `choice` / `noul` / `score`; audio in, typed decision out): a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8; the receipt precedent providers/jev-audio/jev_audio/receipt.py and the documented launcher in providers/jev-audio/README.md). The cross-provider identity is `jev-audio+<checkpoint repo>@<revision sha>` (ADR 0002 axis 3), built from the ACTIVE runtime profile: the wrapper's profile layer (jev_audio/profiles.py, sourced from the verified pins in jev_audio/pins.py) remains the source of truth for its own pins, and this declaration is a contract-conforming PROJECTION of that layer, never a second source. The tracked declaration carries NO checkpoint inventory (S4/T4, R1-001 as the mflux adapter established): `models` is deliberately EMPTY — the concrete checkpoint id travels in the local-only install preset (T5), so the declaration never hardcodes this host's checkpoint, and the core validates, identifies, probes and admits this runtime without ever selecting, substituting or rewriting the model (S7, ADR 0003). The entry projects the documented CLI launcher `bin/jev-audio` (providers/jev-audio/README.md) as the command name `jev-audio` — the schema's binary is a PATH command name, never an absolute host path; the wrapper binds the checkpoint through its profile layer, so the argv template declares no `{model_id}` placeholder and the decide parameters (schema, question, audio) remain the caller's concern. [documented: providers/jev-audio/README.md; odd/tasks/local-provider-core.md S8/S9; contracts/local-profile-v1.schema.json; local_llm/docs/models/registry.md row `vanch007/Qwen-Audio-3.1-Jev-Tiny-MLX-8bit` — single source of host model facts, row not duplicated here (S5)]"
+    }
+  ],
+  "entry": {
+    "binary": "jev-audio",
+    "argv_template": ["decide"]
+  },
+  "models": [],
+  "probe": {
+    "argv": ["jev-audio", "--help"],
+    "expected_exit_code": 0
+  },
+  "admission": {
+    "hooks": ["acquire", "release"],
+    "limits": {
+      "max_concurrent": 1
+    }
+  }
+}

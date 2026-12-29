@@ -100,6 +100,26 @@ content (audio format, schema, question text). The profile layer unifies
 resource and lifecycle facts (identity, format requirements, timeout bounds);
 it never homogenizes inference semantics across providers.
 
+**Shared profile contract (T4):** `local-profile.json` declares this
+runtime against `contracts/local-profile-v1.schema.json` — provider
+`jev-audio`, shape `one-shot-cli`, capability `decision` (the
+`choice`/`noul`/`score` schemas), an **empty** `models` list (no host
+checkpoint inventory in a tracked file; the concrete checkpoint id travels
+in the local-only install preset, T5, as the mflux adapter established),
+probe `{argv: ["jev-audio", "--help"], expected_exit_code: 0}`, and
+admission hooks `acquire`/`release` with `max_concurrent: 1`. It is a
+contract-conforming **projection** of the layer above — `profiles.py` /
+`pins.py` remain the source of truth for its pins, and the receipt identity
+`jev-audio+<checkpoint repo>@<revision sha>` is unchanged. Schema gaps are
+noted instead of papered over with invented fields: the schema's
+`entry.binary` is a PATH command name, so the documented `bin/jev-audio`
+launcher is projected as the command name `jev-audio`; the argv template
+carries no `{model_id}` placeholder because the wrapper binds the
+checkpoint through its profile layer; and the wall-clock run bound
+(default 120 s) has no field in the contract's admission vocabulary. The
+contract tripwire is `scripts/test_local_profile_contract.py`
+(`JevAudioDeclarationValidationTest`).
+
 ## Admission (local concurrency cap)
 
 `decide` takes a lease under a conservative local cap before the runtime is
@@ -200,3 +220,7 @@ one real one-shot decide per schema against the installed pinned runtime.
 - `jev_audio/cli.py` — the CLI.
 - `bin/jev-audio` — launcher (uses the pinned venv's python; override with
   `JEV_AUDIO_PYTHON`).
+- `local-profile.json` — the runtime profile declaration against
+  `contracts/local-profile-v1.schema.json` (T4): a contract-conforming
+  projection of the profile layer above, never a second source; validated
+  by `scripts/test_local_profile_contract.py`.
