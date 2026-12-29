@@ -1,0 +1,27 @@
+{
+  "provider": "neutrino-2",
+  "shape": "resident-server",
+  "capabilities": [
+    {
+      "task": "chat",
+      "note": "Resident OpenAI-compatible server (Fermion native runtime) serving the model id `neutrino-2`; identity `neutrino-2+neutrino-2`. The chat surface also serves tool-calling (tool_calls on /v1/chat/completions): the schema's task vocabulary is closed and has no tool-calling kind, so it is declared here as a note on chat, never an invented kind (S7). The core validates, identifies, probes and admits this runtime; it never selects or substitutes the model (S7, ADR 0003). [documented: local_llm/docs/models/registry.md row FermionResearch/Neutrino-2; docs/provider-contract.md section 10]"
+    }
+  ],
+  "entry": {
+    "host": "127.0.0.1",
+    "port": 8010,
+    "health_path": "/health"
+  },
+  "models": [
+    {
+      "model_id": "neutrino-2",
+      "probe": {
+        "health_path": "/v1/models"
+      }
+    }
+  ],
+  "probe": {
+    "path": "/health",
+    "expected_status": 200
+  }
+}

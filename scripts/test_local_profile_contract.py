@@ -10,7 +10,9 @@ the contract in its own stack; this test is the contract tripwire on the
 Python side, wired into `scripts/check.sh`'s python component.
 
 The suite validates BOTH fixture profiles (one per shape —
-`resident-server` and `one-shot-cli`) against the schema and asserts the
+`resident-server` and `one-shot-cli`) and the real Neutrino-2 adapter
+declaration (`providers/neutrino-2/local-profile.json`, T2) against the
+schema and asserts the
 rejections S7 and S8 require, through the schema-validation public entry
 only (load schema, load profile, validate — no private internals):
 
@@ -41,6 +43,9 @@ SCHEMA_PATH = CONTRACTS / "local-profile-v1.schema.json"
 USAGE_SCHEMA_PATH = CONTRACTS / "usage-v1.schema.json"
 RESIDENT_FIXTURE = CONTRACTS / "local-profile-v1-resident-fixture.json"
 ONE_SHOT_FIXTURE = CONTRACTS / "local-profile-v1-one-shot-fixture.json"
+# T2 (odd/tasks/local-provider-core.md): the real Neutrino-2 adapter
+# declaration must validate against the schema exactly like the fixtures.
+NEUTRINO2_PROFILE = REPO_ROOT / "providers" / "neutrino-2" / "local-profile.json"
 
 # The JSON Schema keywords the minimal validator below implements. The
 # guard test fails loudly if the schema ever uses a keyword outside this
@@ -244,6 +249,25 @@ class FixtureValidationTest(unittest.TestCase):
         self.assertEqual(errors, [],
                          "one-shot-cli fixture must validate: %s"
                          % "; ".join(errors))
+
+
+class Neutrino2DeclarationValidationTest(unittest.TestCase):
+    """T2 tripwire: the real adapter declaration under providers/
+    neutrino-2/ is contract content — it must validate against the schema
+    through the same public entry the fixtures use (load schema, load
+    profile, validate). The fixture profiles above stay untouched."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = json.loads(SCHEMA_PATH.read_text())
+        cls.neutrino2 = json.loads(NEUTRINO2_PROFILE.read_text())
+
+    def test_neutrino2_declaration_validates(self):
+        errors = validate(self.neutrino2, self.schema)
+        self.assertEqual(
+            errors, [],
+            "providers/neutrino-2/local-profile.json must validate against "
+            "local-profile/v1: %s" % "; ".join(errors))
 
 
 class RejectionTests(unittest.TestCase):
