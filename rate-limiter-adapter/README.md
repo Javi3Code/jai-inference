@@ -82,7 +82,7 @@ assert!(!shadow.is_enforced());
 // remains the authoritative reservation.
 match rl.admission() {
     Admission::Ready => {}
-    Admission::Busy => {} // parked waiters or full capacity
+    Admission::Busy => {} // parked waiters, full capacity, or the class rule
     Admission::RateLimited { retry_after } => {} // budget full; the edge is known
 }
 
@@ -316,8 +316,11 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
   `acquire_cost` / `try_acquire_cost` / `try_acquire_for_cost` take a
   `NonZeroU32`. A cost larger than the configured limit can never be admitted:
   with RPM limiting on it is refused at once with `AcquireError::CostTooLarge`
-  (never parked, never timed out, nothing spent — shadow mode included);
-  with RPM limiting off any cost is accepted by capacity alone. A refused or
+  (never parked, never timed out, nothing spent — shadow mode included); a
+  waiter already parked when a runtime RPM lowering or enable puts its cost
+  above the limit retires with the same error promptly (the setter signals
+  exactly those waiters; no debit, no stale ticket); with RPM limiting off any
+  cost is accepted by capacity alone. A refused or
   timed-out cost acquire spends nothing. `Stats.rpm_used` is the summed weight
   inside the window (identical to the grant count when every cost is 1) and
   `Stats.rpm_remaining` the budget left (`None` when RPM limiting is off).
@@ -357,7 +360,8 @@ handle `ConfigError` for runtime-wrong values; `build()` panics by contract.
 - **`stats()` is a snapshot** — fine for dashboards and logs, not exact invariants.
 - **Admission probe (R10).** `admission()` is a read-only orchestration hint:
   what a cost-1 `try_acquire` would decide right now, under the acquire paths'
-  precedence — parked waiters or full capacity are `Admission::Busy`; an
+  precedence — parked waiters, full capacity or the class rule refusing the
+  shared tier are `Admission::Busy`; an
   exhausted rate budget is `Admission::RateLimited { retry_after }` with the
   exact earliest slide edge for a cost-1 grant; otherwise `Admission::Ready`.
   It consumes no ticket, no capacity and no rate budget, and takes the pool

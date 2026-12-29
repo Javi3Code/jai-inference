@@ -17,11 +17,19 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{Admission, ClassSpec, Config, ConfigError, RateLimiter};
+use jai_inference_rate_limiter_adapter::{
+    AcquireError, Admission, ClassSpec, Config, ConfigError, RateLimiter,
+};
+use std::num::NonZeroU32;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(30);
+
+/// The weighted cost helper (R2): test costs are non-zero by construction.
+fn cost(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).expect("test costs are non-zero")
+}
 
 /// Run `f` on a bounded thread and require a result within `bound`.
 /// A caller that parks instead of returning fails here with a timeout
@@ -375,6 +383,213 @@ fn set_rpm_limit_raise_wakes_a_rate_blocked_waiter() {
     .expect("the raised RPM limit must wake the parked waiter");
     drop(slot);
     assert_eq!(rl.stats().waiting, 0);
+}
+
+// ---------------------------------------------------------------------------
+// RPM lowering below a parked waiter's weighted cost (S6/T6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lowering_rpm_below_a_parked_waiter_cost_retires_it_promptly() {
+    // A cost-5 grant holds the window (5 of 10 units) and its slot for the
+    // whole test — the holder is never released.
+    let rl = limiter(4, Some(10));
+    let holder = rl.try_acquire_cost(cost(5)).expect("cost 5 fits");
+    assert_eq!(rl.stats().rpm_used, Some(5));
+
+    // Park a blocking cost-8 acquire: 5 + 8 > 10, so it holds the head
+    // position on the rate budget (the 60 s window and the 30 s TTL are
+    // far beyond the bounds below — a waiter that sleeps until either
+    // fails this test).
+    let rl2 = rl.clone();
+    let waiter = common::spawn_bounded(move || rl2.acquire_cost(cost(8)));
+    assert!(
+        wait_for(Duration::from_secs(5), || rl.stats().waiting == 1),
+        "the waiter must park"
+    );
+
+    // Lower the RPM limit below the waiter's cost: the grant can never be
+    // admitted. The waiter must retire promptly with `CostTooLarge`
+    // carrying the current limit and its cost — no debit, no stale ticket,
+    // no sleeping until a timeout or the TTL.
+    rl.set_max_requests_per_minute(Some(6))
+        .expect("6 is a valid RPM limit");
+    let result = within(Duration::from_secs(5), move || {
+        waiter.join().expect("waiter thread")
+    })
+    .expect("the lowered limit must wake the parked waiter");
+    match result {
+        Err(AcquireError::CostTooLarge(err)) => {
+            assert_eq!(err.cost.get(), 8, "the error carries the waiter's cost");
+            assert_eq!(err.limit, 6, "the error carries the current limit");
+        }
+        other => panic!("expected CostTooLarge, got {other:?}"),
+    }
+
+    // Nothing spent and no stale ticket left behind: the window keeps its
+    // grants (the retired waiter recorded no token), the queue drained, and
+    // the pool still admits with the holder still held.
+    assert_eq!(
+        rl.stats().rpm_used,
+        Some(5),
+        "the retired waiter spent nothing"
+    );
+    assert_eq!(rl.stats().waiting, 0, "no stale ticket remains");
+    assert_eq!(
+        rl.stats().timed_out_total,
+        0,
+        "a CostTooLarge retirement is not a timeout"
+    );
+    drop(holder);
+    let _again = rl
+        .try_acquire()
+        .expect("the pool admits after the retirement");
+}
+
+#[test]
+fn lowering_rpm_below_a_parked_waiter_cost_retires_a_timed_acquire_promptly() {
+    let rl = limiter(4, Some(10));
+    let holder = rl.try_acquire_cost(cost(5)).expect("cost 5 fits");
+
+    // A 30 s bounded cost-8 acquire: it parks on the rate budget like the
+    // blocking case. With the limit lowered below its cost it must retire
+    // with `CostTooLarge` — not sleep until its own deadline and report
+    // `TimedOut`.
+    let rl2 = rl.clone();
+    let waiter =
+        common::spawn_bounded(move || rl2.try_acquire_for_cost(Duration::from_secs(30), cost(8)));
+    assert!(
+        wait_for(Duration::from_secs(5), || rl.stats().waiting == 1),
+        "the waiter must park"
+    );
+
+    rl.set_max_requests_per_minute(Some(6))
+        .expect("6 is a valid RPM limit");
+    let result = within(Duration::from_secs(5), move || {
+        waiter.join().expect("waiter thread")
+    })
+    .expect("the lowered limit must wake the timed waiter");
+    match result {
+        Err(AcquireError::CostTooLarge(err)) => {
+            assert_eq!(err.cost.get(), 8, "the error carries the waiter's cost");
+            assert_eq!(err.limit, 6, "the error carries the current limit");
+        }
+        other => panic!("expected CostTooLarge, got {other:?}"),
+    }
+
+    assert_eq!(
+        rl.stats().rpm_used,
+        Some(5),
+        "the retired waiter spent nothing"
+    );
+    assert_eq!(rl.stats().waiting, 0, "no stale ticket remains");
+    assert_eq!(
+        rl.stats().timed_out_total,
+        0,
+        "a CostTooLarge retirement is not a timeout"
+    );
+    drop(holder);
+}
+
+#[test]
+fn lowering_rpm_retires_a_non_head_invalid_waiter_without_stranding_others() {
+    // Two waiters park behind a cost-5 grant (window 5 of 10): the head
+    // asks cost 6 (5 + 6 > 10 — budget-blocked, valid cost) and the
+    // non-head asks cost 8. Lowering the limit to 7 makes the non-head's
+    // cost too large: it must retire promptly while the valid head keeps
+    // its bounded park — and admitting the head later must not be stranded
+    // by the non-head's retirement.
+    let rl = limiter(4, Some(10));
+    let holder = rl.try_acquire_cost(cost(5)).expect("cost 5 fits");
+
+    let rl2 = rl.clone();
+    let head = common::spawn_bounded(move || rl2.acquire_cost(cost(6)));
+    assert!(
+        wait_for(Duration::from_secs(5), || rl.stats().waiting == 1),
+        "the head waiter must park"
+    );
+    let rl3 = rl.clone();
+    let tail = common::spawn_bounded(move || rl3.acquire_cost(cost(8)));
+    assert!(
+        wait_for(Duration::from_secs(5), || rl.stats().waiting == 2),
+        "the non-head waiter must park behind the head"
+    );
+
+    // Lower 10 -> 7: the non-head's cost (8) exceeds it, the head's (6)
+    // does not. The non-head retires with CostTooLarge; the head keeps
+    // waiting (5 + 6 > 7 still blocks it).
+    rl.set_max_requests_per_minute(Some(7))
+        .expect("7 is a valid RPM limit");
+    let tail_result = within(Duration::from_secs(5), move || {
+        tail.join().expect("tail thread")
+    })
+    .expect("the lowered limit must wake the non-head waiter");
+    match tail_result {
+        Err(AcquireError::CostTooLarge(err)) => {
+            assert_eq!(err.cost.get(), 8);
+            assert_eq!(err.limit, 7);
+        }
+        other => panic!("expected CostTooLarge for the non-head, got {other:?}"),
+    }
+    assert_eq!(
+        rl.stats().waiting,
+        1,
+        "the valid head keeps waiting — it was not retired or stranded"
+    );
+    assert_eq!(
+        rl.stats().rpm_used,
+        Some(5),
+        "the retired waiter spent nothing"
+    );
+
+    // Raising the budget back admits the head through the existing wake
+    // path: the non-head's retirement left no stale ticket behind.
+    rl.set_max_requests_per_minute(Some(11))
+        .expect("11 is a valid RPM limit");
+    let _slot = within(Duration::from_secs(5), move || {
+        head.join().expect("head thread")
+    })
+    .expect("the raised limit admits the head waiter");
+    assert_eq!(rl.stats().waiting, 0);
+    drop(holder);
+}
+
+#[test]
+fn lowering_rpm_above_a_parked_waiter_cost_keeps_it_waiting() {
+    // PRESERVE: the retirement applies only when the cost exceeds the new
+    // limit. A waiter whose cost still fits keeps its bounded park
+    // (head-of-line on the budget) exactly as before and admits on a later
+    // raise.
+    let rl = limiter(4, Some(10));
+    let holder = rl.try_acquire_cost(cost(8)).expect("cost 8 fits");
+
+    let rl2 = rl.clone();
+    let waiter = common::spawn_bounded(move || rl2.acquire_cost(cost(4)));
+    assert!(
+        wait_for(Duration::from_secs(5), || rl.stats().waiting == 1),
+        "the waiter must park"
+    );
+
+    // Lower 10 -> 6: the cost (4) still fits the limit, so the waiter is
+    // NOT retired — it keeps waiting (8 + 4 > 6 keeps it blocked).
+    rl.set_max_requests_per_minute(Some(6))
+        .expect("6 is a valid RPM limit");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        rl.stats().waiting,
+        1,
+        "a cost that still fits the limit keeps waiting"
+    );
+
+    // Raising the budget back admits it through the existing wake path.
+    rl.set_max_requests_per_minute(Some(12))
+        .expect("12 is a valid RPM limit");
+    let _slot = within(Duration::from_secs(5), move || {
+        waiter.join().expect("waiter thread")
+    })
+    .expect("the raised limit admits the waiter");
+    assert_eq!(rl.stats().waiting, 0);
+    drop(holder);
 }
 
 // ---------------------------------------------------------------------------

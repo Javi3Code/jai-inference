@@ -19,7 +19,9 @@
 
 mod common;
 
-use jai_inference_rate_limiter_adapter::{AcquireError, Admission, Config, Mode, RateLimiter};
+use jai_inference_rate_limiter_adapter::{
+    AcquireError, Admission, ClassSpec, Config, Mode, RateLimiter,
+};
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
@@ -246,6 +248,55 @@ fn admission_reports_the_enforced_decision_under_shadow_and_kill_switch() {
         Admission::Busy,
         "the kill switch does not flip the probe to Ready"
     );
+}
+
+#[test]
+fn admission_is_busy_when_the_shared_tier_is_class_blocked() {
+    // Capacity 10 with class "a" reserving 500‰ (5 slots): fill 4 class-a
+    // leases and 5 shared leases. Capacity is free (9 of 10) and the budget
+    // is off, but the shared tier is class-blocked — the class rule reads
+    // 9 + 1 + 1 unused class reserve = 11 > 10 — so a cost-1 `try_acquire`
+    // on the shared tier is refused and the probe must agree: Busy, not
+    // Ready (S6/T6).
+    let rl = RateLimiter::new(
+        Config::builder()
+            .max_concurrent(10)
+            .slot_ttl(TTL)
+            .class(ClassSpec {
+                name: "a".to_string(),
+                reserved_permille: 500,
+            })
+            .build(),
+    );
+    let mut class_held = Vec::new();
+    for _ in 0..4 {
+        class_held.push(rl.try_acquire_class("a").expect("class-a lease"));
+    }
+    let mut shared_held = Vec::new();
+    for _ in 0..5 {
+        shared_held.push(rl.try_acquire().expect("shared lease"));
+    }
+
+    // The authoritative reservation agrees: the shared tier is refused by
+    // the class rule while capacity is still free.
+    assert!(
+        rl.try_acquire().is_none(),
+        "the class rule blocks the shared tier"
+    );
+
+    // The probe reports the same enforced decision — and mutates nothing.
+    let before = rl.stats();
+    for _ in 0..10 {
+        assert_eq!(rl.admission(), Admission::Busy);
+    }
+    assert_eq!(before, rl.stats(), "the probe mutates no counter");
+
+    // The class tier itself is still admissible (its own rule holds), so
+    // the Busy answer is specific to the class-blocked shared tier.
+    let extra = rl.try_acquire_class("a").expect("the class tier admits");
+    drop(extra);
+    drop(class_held);
+    drop(shared_held);
 }
 
 #[test]

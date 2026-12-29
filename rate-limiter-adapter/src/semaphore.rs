@@ -37,6 +37,13 @@
 //! locked state, so the head always wakes and admits when the budget
 //! returns.
 //!
+//! One refinement (S4/T6): a runtime RPM lowering (or enable) below a
+//! parked waiter's weighted cost makes that grant permanently inadmissible —
+//! the setter signals exactly those waiters and each retires promptly with
+//! `CostTooLarge` (no debit, no stale ticket), instead of sleeping until a
+//! timeout or the TTL. A raise or an unchanged limit never signals them;
+//! the acquire and release hot paths never scan the queue.
+//!
 //! With priority classes configured (R8/S5) one refinement applies: a
 //! waiter blocked *only* by its own class's share is skipped by later
 //! waiters whose bounds allow (their arrival order preserved among them),
@@ -75,7 +82,10 @@
 //! queue when the waiter admits, times out or is refused. On release, reclaim,
 //! admission or retirement, the pool signals exactly the waiters that can
 //! proceed — the first `min(queue length, free capacity, remaining rate
-//! budget)` entries — each through its own signal. Delivery is O(1) per
+//! budget)` entries — each through its own signal. The rare runtime RPM
+//! setter additionally signals the waiters a lowered limit makes permanently
+//! inadmissible (they retire with `CostTooLarge`; see the fairness section).
+//! Delivery is O(1) per
 //! admission and aimed at the right waiter; no forwarding exists.
 //!
 //! The liveness property: **no wake can be lost.** Signalling always happens
@@ -451,6 +461,21 @@ impl TicketQueue {
     /// of the tier that can stand ahead of any given ticket.
     fn tier_front(&self, tier: usize) -> Option<&WaiterNode> {
         self.tier_head[tier].and_then(|idx| self.nodes[idx].as_ref())
+    }
+
+    /// Visit every live entry in ticket (arrival) order. The rare runtime
+    /// setter path only (S4/T6: signalling the waiters a lowered RPM limit
+    /// makes permanently inadmissible) — every acquire-path operation stays
+    /// O(1) and the wake sweep never scans the queue (S8/F4).
+    fn for_each_in_ticket_order(&self, mut visit: impl FnMut(&WaiterNode)) {
+        let mut idx = self.head;
+        while let Some(i) = idx {
+            let Some(node) = self.nodes[i].as_ref() else {
+                break;
+            };
+            visit(node);
+            idx = node.g_next;
+        }
     }
 
     /// The arena index of a tier's FIFO front (the wake sweep's cursor seed).
@@ -1270,6 +1295,23 @@ impl Pool {
         }
     }
 
+    /// S4/T6: signal every parked waiter whose weighted cost now exceeds
+    /// the RPM limit — the grant can never be admitted, so the waiter
+    /// retires with `CostTooLarge` on its next check instead of sleeping
+    /// until a timeout or the TTL. Rare setter path only: a single bounded
+    /// walk of the ticket queue in arrival order (the acquire hot paths
+    /// never scan it, and the wake sweep stays a per-tier merge). A signal
+    /// can never be lost: it happens under the pool lock, and a waiter
+    /// rechecks the state under that same lock just before parking. Caller
+    /// holds the lock.
+    fn signal_cost_exceeded_waiters_locked(&self, state: &PoolState, limit: usize) {
+        state.queue.for_each_in_ticket_order(|node| {
+            if node.waiter.cost.get() as usize > limit {
+                node.waiter.cvar.notify_one();
+            }
+        });
+    }
+
     /// R6 shadow admission (S7): admit immediately — never parks, never
     /// sheds, never times out. The lease is a full lease (TTL deadline,
     /// generation-guarded drop, lazy reclaim); a weighted rate token is
@@ -1455,7 +1497,10 @@ impl Pool {
     /// The grants already inside the window are kept: a lowered limit
     /// makes the window full for further grants until they slide out
     /// (`remaining` saturates to 0), a raised one admits immediately and
-    /// signals the parked waiters the new budget admits. `None` → `Some`
+    /// signals the parked waiters the new budget admits. A lowered (or
+    /// newly enabled) limit below a parked waiter's weighted cost retires
+    /// that waiter promptly with `CostTooLarge` — the setter signals exactly
+    /// those waiters, no debit, no stale ticket (S4/T6). `None` → `Some`
     /// enables RPM limiting with a fresh window; `Some` → `None` disables
     /// it (any cost is then accepted by capacity alone).
     fn set_max_requests_per_minute(&self, value: Option<usize>) -> Result<(), crate::ConfigError> {
@@ -1469,6 +1514,14 @@ impl Pool {
             }
         }
         let mut state = Self::lock_state(&self.state);
+        // The limit before the change: the cost-exceeded sweep below runs
+        // only when the new budget can leave a parked waiter's cost above
+        // it — a strict lowering or a fresh enable (None → Some). A raised
+        // or unchanged limit never makes a cost too large (the queue
+        // invariant: every live waiter's cost fits the limit it parked
+        // under), and `Some` → `None` admits more, never less — so those
+        // paths skip the sweep entirely (S4/T6).
+        let previous_limit = state.rpm.as_ref().map(|window| window.limit());
         match (&mut state.rpm, value) {
             (Some(window), Some(limit)) => window.set_limit(limit),
             (None, Some(limit)) => {
@@ -1484,6 +1537,24 @@ impl Pool {
                 || state.rpm.as_ref().is_some_and(|window| window.limit() == 0),
             Ordering::Relaxed,
         );
+        // A lowered (or newly enabled) limit can leave a parked waiter's
+        // weighted cost above it: the grant can then never be admitted, so
+        // signal exactly those waiters — they retire with `CostTooLarge`
+        // on their next check instead of sleeping until a timeout or the
+        // TTL (S4/T6). Rare setter path only: skipped entirely on a raise,
+        // an unchanged limit, a disable, or an empty queue; the acquire and
+        // release hot paths never scan the queue.
+        let budget_narrowed = match (previous_limit, value) {
+            (None, Some(_)) => true,
+            (Some(previous), Some(limit)) => limit < previous,
+            _ => false,
+        };
+        if budget_narrowed && !state.queue.is_empty() {
+            if let Some(window) = state.rpm.as_ref() {
+                let limit = window.limit();
+                self.signal_cost_exceeded_waiters_locked(&state, limit);
+            }
+        }
         // A raised budget may admit parked waiters now; a lowered one
         // simply stops further grants until the window slides.
         let now = self.clock.now();
@@ -1607,6 +1678,21 @@ impl Pool {
                 // This reclaim may have freed capacity for the head waiter
                 // even when this caller is not the head.
                 Self::wake_admissible(self, &state, now);
+            }
+            // S4/T6: the RPM limit can be lowered at runtime below this
+            // waiter's cost (or RPM limiting enabled with a limit under it):
+            // the grant can then never be admitted. Retire promptly with
+            // `CostTooLarge` carrying the current limit and the cost — no
+            // debit, no stale ticket, no sleeping until a timeout or the
+            // TTL. The RPM setter signals exactly these waiters, so the
+            // retirement is prompt; the entry check above covers a limit
+            // already too low at registration. Degenerate configurations
+            // (`never_admits`) keep surfacing `Exhausted` below.
+            if let Some(err) = self.cost_too_large_error(&state, cost) {
+                Self::retire_ticket_locked(&mut state, ticket);
+                self.waiting.fetch_sub(1, Ordering::Relaxed);
+                Self::wake_admissible(self, &state, now);
+                return Err(crate::AcquireError::CostTooLarge(err));
             }
             // Strict FIFO: only the head ticket may admit. A caller that is
             // not the head waits its turn even when capacity is free. With
@@ -1756,6 +1842,21 @@ impl Pool {
             if reclaimed > 0 {
                 Self::wake_admissible(self, &state, now);
             }
+            // S4/T6: the RPM limit can be lowered at runtime below this
+            // waiter's cost (or RPM limiting enabled with a limit under it):
+            // the grant can then never be admitted. Retire promptly with
+            // `CostTooLarge` carrying the current limit and the cost — no
+            // debit, no stale ticket, no sleeping until the caller's
+            // deadline. The RPM setter signals exactly these waiters, so the
+            // retirement is prompt; the entry check above covers a limit
+            // already too low at registration. Degenerate configurations
+            // (`never_admits`) keep surfacing `Exhausted` below.
+            if let Some(err) = self.cost_too_large_error(&state, cost) {
+                Self::retire_ticket_locked(&mut state, ticket);
+                self.waiting.fetch_sub(1, Ordering::Relaxed);
+                Self::wake_admissible(self, &state, now);
+                return Err(crate::AcquireError::CostTooLarge(err));
+            }
             // R8/S5: with classes configured a waiter blocked only by its
             // own class's share is skipped by later admissible waiters;
             // a waiter blocked by total capacity or by the rate budget
@@ -1899,11 +2000,11 @@ impl Pool {
     }
 
     /// R10/S6 admission probe: what a cost-1 `try_acquire` would decide
-    /// right now, under the acquire paths' precedence — parked waiters or
-    /// full capacity mean [`crate::Admission::Busy`]; otherwise an exhausted
-    /// rate budget means [`crate::Admission::RateLimited`] carrying the
-    /// exact earliest slide edge for a cost-1 grant; otherwise
-    /// [`crate::Admission::Ready`].
+    /// right now, under the acquire paths' precedence — parked waiters, full
+    /// capacity or the class rule refusing the shared tier mean
+    /// [`crate::Admission::Busy`]; otherwise an exhausted rate budget means
+    /// [`crate::Admission::RateLimited`] carrying the exact earliest slide
+    /// edge for a cost-1 grant; otherwise [`crate::Admission::Ready`].
     ///
     /// Read-only: it consumes no ticket, no capacity and no rate budget, and
     /// it takes the pool lock briefly without reclaiming anything (a zombie
@@ -1916,11 +2017,18 @@ impl Pool {
     fn admission(&self) -> crate::Admission {
         let now = self.clock.now();
         let state = Self::lock_state(&self.state);
-        // Precedence, exactly as the acquire paths ask it: a parked waiter
-        // or full capacity blocks admission first; the rate budget is the
-        // last gate before Ready. R9/S8: the capacity side reads the
-        // effective (adaptive) limit.
-        if !state.queue.is_empty() || state.in_use >= self.effective_limit(&state) {
+        // Precedence, exactly as the acquire paths ask it: a parked waiter,
+        // full capacity or the class rule refusing the shared tier blocks
+        // admission first; the rate budget is the last gate before Ready.
+        // R9/S8: the capacity side reads the effective (adaptive) limit.
+        // S4/T6: the class rule is the same one `try_acquire` applies to the
+        // shared tier, so the probe never reports Ready for a tier the
+        // authoritative path would refuse (with no classes configured it
+        // reduces to the plain capacity check).
+        if !state.queue.is_empty()
+            || state.in_use >= self.effective_limit(&state)
+            || !self.class_rule_holds(&state, TIER_SHARED)
+        {
             return crate::Admission::Busy;
         }
         if let Some(window) = &state.rpm {

@@ -185,7 +185,11 @@
 //! in-flight leases: they keep full lease semantics (drop, [`Slot::extend`],
 //! TTL reclaim, generation guard) and the pool simply stops admitting new
 //! leases until `in_use` falls below the new limit. Raising either limit
-//! signals exactly the parked waiters the new budget admits. Class reserves
+//! signals exactly the parked waiters the new budget admits. Lowering the
+//! RPM limit below a parked waiter's weighted cost retires that waiter
+//! promptly with [`AcquireError::CostTooLarge`] — the setter signals
+//! exactly those waiters (a raise or an unchanged limit never does), no
+//! debit, no stale ticket. Class reserves
 //! (R8) are recomputed from the effective limit. [`Stats::max_concurrent`]
 //! and the existing [`Stats::rpm_limit`] /
 //! [`RateLimiter::rate_limit_snapshot`] report the effective limits.
@@ -226,9 +230,10 @@
 //!
 //! [`RateLimiter::admission`] is a read-only orchestration hint: what a
 //! cost-1 [`RateLimiter::try_acquire`] would decide right now —
-//! [`Admission::Ready`], [`Admission::Busy`] (parked waiters or full
-//! capacity) or [`Admission::RateLimited`] (an exhausted rate budget, with
-//! the exact earliest slide edge for a cost-1 grant). It consumes nothing,
+//! [`Admission::Ready`], [`Admission::Busy`] (parked waiters, full capacity,
+//! or the class rule refusing the shared tier) or [`Admission::RateLimited`]
+//! (an exhausted rate budget, with the exact earliest slide edge for a
+//! cost-1 grant). It consumes nothing,
 //! allocates nothing and takes the pool lock briefly. It reports the
 //! **enforced** decision: shadow mode and the kill switch are the documented
 //! exception to enforcement and the probe does not reproduce them, and the
@@ -1078,12 +1083,15 @@ pub enum AcquireError {
     /// A bounded acquire (`try_acquire_for`) gave up before a slot was
     /// granted; it consumed no rate token.
     TimedOut(AcquireTimeout),
-    /// The requested weighted cost exceeds the configured RPM limit (R2/S3):
-    /// the grant could never be admitted, so it is refused at once — never
-    /// parked, never timed out, nothing spent (no ticket, no capacity, no
-    /// rate token). Unreachable while RPM limiting is off (any cost is then
-    /// accepted) and while the configuration is degenerate (`Exhausted`
-    /// comes first there).
+    /// The requested weighted cost exceeds the RPM limit (R2/S3): the grant
+    /// could never be admitted, so it is refused at once — never parked,
+    /// never timed out, nothing spent (no ticket, no capacity, no rate
+    /// token). A waiter already parked when a runtime RPM lowering
+    /// ([`RateLimiter::set_max_requests_per_minute`]) or a runtime enable
+    /// put its cost above the limit retires with this error too — promptly,
+    /// no debit, no stale ticket. Unreachable while RPM limiting is off
+    /// (any cost is then accepted) and while the configuration is
+    /// degenerate (`Exhausted` comes first there).
     CostTooLarge(CostTooLargeError),
     /// The acquire named a class the limiter was not configured with
     /// (R8/S5): refused at once — never parked, never timed out, nothing
@@ -1126,11 +1134,13 @@ impl std::error::Error for AcquireTimeout {}
 /// R2/S3).
 ///
 /// The refusal is immediate — the caller is never parked and never timed
-/// out — and spends nothing: no ticket, no capacity, no rate token.
-/// Reachable only while RPM limiting is on (`max_requests_per_minute:
-/// Some`, a validated non-zero limit); with RPM limiting off any cost is
-/// accepted by capacity alone, and degenerate configurations surface
-/// [`ExhaustedError`] instead.
+/// out — and spends nothing: no ticket, no capacity, no rate token. A
+/// waiter already parked when a runtime RPM lowering or enable put its cost
+/// above the limit retires with this error too (the setter signals exactly
+/// those waiters; no debit, no stale ticket). Reachable only while RPM
+/// limiting is on (`max_requests_per_minute: Some`, a validated non-zero
+/// limit); with RPM limiting off any cost is accepted by capacity alone,
+/// and degenerate configurations surface [`ExhaustedError`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CostTooLargeError {
     /// The rejected cost — the weighted units the request asked for.
@@ -1456,7 +1466,11 @@ impl RateLimiter {
     /// rejection. The grants already inside the window are kept: a lowered
     /// limit makes the window full for further grants until they slide out,
     /// a raised one admits immediately and signals the parked waiters the
-    /// new budget admits. `None` → `Some` enables RPM limiting with a fresh
+    /// new budget admits. A lowered (or newly enabled) limit below a parked
+    /// waiter's weighted cost retires that waiter promptly with
+    /// [`AcquireError::CostTooLarge`] — the setter signals exactly those
+    /// waiters (a raise or an unchanged limit never does), no debit, no
+    /// stale ticket. `None` → `Some` enables RPM limiting with a fresh
     /// window; `Some` → `None` disables it (any cost is then accepted by
     /// capacity alone). The effective limit is observable through
     /// [`Stats::rpm_limit`] and [`RateLimiter::rate_limit_snapshot`].
@@ -1638,10 +1652,11 @@ impl RateLimiter {
 
     /// Admission probe for orchestration (R10/S6): what a cost-1
     /// [`RateLimiter::try_acquire`] would decide right now, under the
-    /// acquire paths' precedence — parked waiters or full capacity are
-    /// [`Admission::Busy`]; an exhausted rate budget is
-    /// [`Admission::RateLimited`] with the exact earliest slide edge for a
-    /// cost-1 grant; otherwise [`Admission::Ready`].
+    /// acquire paths' precedence — parked waiters, full capacity or the
+    /// class rule refusing the shared tier are [`Admission::Busy`]; an
+    /// exhausted rate budget is [`Admission::RateLimited`] with the exact
+    /// earliest slide edge for a cost-1 grant; otherwise
+    /// [`Admission::Ready`].
     ///
     /// Read-only: it consumes no ticket, no capacity and no rate budget, and
     /// takes the pool lock briefly. It reports the **enforced** decision —
