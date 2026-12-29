@@ -20,7 +20,11 @@
   },
   "models": [
     {
-      "model_id": "z-image-turbo"
+      "model_id": "z-image-turbo",
+      "entry": {
+        "binary": "mflux-generate-z-image-turbo",
+        "argv_template": ["--model", "{model_id}"]
+      }
     },
     {
       "model_id": "flux2-klein-4b"

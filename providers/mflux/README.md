@@ -1,31 +1,34 @@
 # providers/mflux — mflux one-shot runtime profile adapter
 
 T3 of `odd/tasks/local-provider-core.md` (S7, S8, S9): the declarative
-`local-profile/v1` runtime profile for the mflux image runtimes installed
-on this host, plus a one-shot runner with a receipt and an admission
-lease. Adapter code and profile declarations are publishable repository
-content; install-specific data stays local (S4).
+`local-profile/v1` runtime profile for the mflux image runtime, plus a
+one-shot runner with a receipt and an admission lease. Adapter code and
+profile declarations are publishable repository content; install-specific
+data — including which packs are installed on this host — stays local
+and unpublished (S4).
 
 ## What this adapter is
 
 - `local-profile.json` — the runtime profile declaration conforming to
   `contracts/local-profile-v1.schema.json`: provider `mflux`, shape
-  `one-shot-cli`, capabilities `image` (generation) and `upscale`, entry
-  binary `mflux` with the argv template `run --model {model_id}`, the two
-  installed image packs as the declared-ready model set
-  (`mflux-community/z-image-turbo-mflux-q4`,
-  `mflux-community/flux2-klein-4b-mflux-q4`), the probe declaration
-  `{argv: ["mflux", "--help"], expected_exit_code: 0}`, and the
-  admission hooks `acquire`/`release` with `max_concurrent: 1`.
-- `run.py` — a one-shot runner (stdlib only): validates the caller's
-  model id against the declared set, takes the admission lease, invokes
-  the declared CLI with `{model_id}` filled from the CALLER's id, and
-  writes a JSON receipt carrying the engine-scoped identity
-  `<provider>+<model-id>` (e.g. `mflux+mflux-community/z-image-turbo-mflux-q4`).
-  Named failures, never a fallback (S7): `model-absent`,
-  `invalid-profile`, `cli-absent`, `runtime-failed`, `runtime-timeout`
-  (exit 1), validation errors (exit 2), admission refusal (exit 5 with a
-  refusal receipt, the runtime never contacted).
+  `one-shot-cli`, capabilities `image` (generation) and `upscale`, a
+  per-family entry surface (binary `mflux-generate-z-image-turbo` with
+  the argv template `--model {model_id}` as the declared default), an
+  **empty** `models` list (the tracked declaration carries no
+  installed-pack inventory — the installed set is resolved from the
+  local-only install preset, see below), the probe declaration
+  `{argv: ["mflux-generate-z-image-turbo", "--help"], expected_exit_code: 0}`,
+  and the admission hooks `acquire`/`release` with `max_concurrent: 1`.
+- `run.py` — a one-shot runner (stdlib only): resolves the caller's
+  model id against the local install preset (or the profile's declared
+  list when a profile declares models), takes the admission lease,
+  invokes the model's **per-model entry** — the per-family CLI the
+  runtime actually exposes — with `{model_id}` filled from the CALLER's
+  id, and writes a JSON receipt carrying the engine-scoped identity
+  `<provider>+<model-id>`. Named failures, never a fallback (S7):
+  `model-absent`, `invalid-profile`, `cli-absent`, `runtime-failed`,
+  `runtime-timeout` (exit 1), validation errors (exit 2), admission
+  refusal (exit 5 with a refusal receipt, the runtime never contacted).
 - `admission.py` — the self-contained one-shot admission lease. The
   discipline mirrors the documented precedent
   `providers/jev-audio/jev_audio/admission.py` (durable cap, refusal
@@ -38,10 +41,38 @@ content; install-specific data stays local (S4).
   `~/.local/share/mflux-oneshot/admission.json` (overridable with
   `MFLUX_ADMISSION_STATE`; cap overridable with `MFLUX_MAX_CONCURRENT`).
 
+## The installed set lives in the local preset (S4/R1-001, T5)
+
+Which packs are installed on this host is install-specific data: it
+never appears in a tracked file. The tracked declaration therefore
+declares an **empty** `models` list, and the runner resolves the
+installed set — model ids plus each model's per-family entry — from the
+local-only install preset (T5):
+
+- path: env `MFLUX_LOCAL_PRESET`, else
+  `~/.config/jai-inference/mflux-local-preset.json` — outside every
+  repository;
+- shape: `{"provider": "mflux", "models": [{"model_id": "...",
+  "entry": {"binary": "mflux-generate-z-image-turbo", "argv_template":
+  ["--model", "{model_id}"]}}, ...]}` — the per-model `entry` override
+  is the schema's per-model / per-family entry mechanism; a model
+  without an override runs through the profile's declared default entry;
+- a missing or malformed preset is the named error `invalid-profile`;
+  a model id absent from the preset is the named error `model-absent`,
+  checked BEFORE any admission state is touched and before the CLI is
+  contacted.
+
+This is the local-only half of the contract made concrete: the tracked
+declaration is publishable, the operator's installed inventory is not.
+The T5 operator artifact (the idempotent installer of the local preset)
+is the producer of this file; until it exists, a run on a host without a
+preset ends in the named error `invalid-profile` — never a silent empty
+set, never a fallback.
+
 ## Surface consumed
 
-Only the official mflux CLI surface (a uv tool installed on this host) and
-the registry rows of the single source of host model facts — never a
+Only the official mflux CLI surface (a uv tool installed on this host)
+and the registry rows of the single source of host model facts — never a
 runtime internal interface, never the weights containers:
 
 - [documentado: `local_llm/docs/models/registry.md` nota «Servidor
@@ -56,57 +87,61 @@ runtime internal interface, never the weights containers:
   upscale: SeedVR2 (candidato)» — la ruta de upscale pasa por
   `ByteDance-Seed/SeedVR2-3B` (apache-2.0) vía `mflux-upscale-seedvr2`
   del mflux 0.24.0 instalado; `odd/tasks/media-runtimes-fit.md` S2a]
+- [documentado: `local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md`
+  §5 — `mflux-generate-z-image-turbo --model <model-id> ...` (la ejecución
+  de generación del familia z-image-turbo, citada por la fila del
+  registry)]
 - [documentado: `contracts/local-profile-v1.schema.json` y
-  `docs/provider-contract.md` §10 — profile shape, identity, probe and
-  anti-router rules]
+  `docs/provider-contract.md` §10 — profile shape, identity, probe,
+  per-model entry overrides and anti-router rules]
 
 Flagged per S6 (cited `[observado]` only — flagged, not assumed
 documented): the mflux 0.24.0 uv tool entry points on this host were
-observed, not read from vendor documentation in the registry rows —
-`mflux-upscale-seedvr2 --help` exit 0 (2026-12-18); generation verified
-with `mflux-generate-z-image-turbo --model
-mflux-community/z-image-turbo-mflux-q4` (job-1 exit 0 after 35m22s,
-`local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md` §5, 2026-12-16);
-`mflux-community/flux2-klein-4b-mflux-q4` weights on disk with no
-execution or measurement (2026-12-27). The host's `~/.local/bin` exposes
-the per-family entry points of the uv tool (`mflux-generate-z-image-turbo`,
-`mflux-generate-flux2`, `mflux-upscale-seedvr2`, …), observed read-only.
+observed, not read from vendor documentation — the per-family CLIs
+(`mflux-generate-z-image-turbo`, `mflux-generate-flux2`,
+`mflux-upscale-seedvr2`, …) were observed on the host's `~/.local/bin`
+PATH listing (read-only); `mflux-upscale-seedvr2 --help` exit 0
+(2026-12-18, registry row); generation with the z-image-turbo family CLI
+verified with mflux 0.24.0 (job-1 exit 0 after 35m22s,
+`local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md` §5,
+2026-12-16). Which packs back those entry points on THIS host is
+install-specific data and stays in the local preset (above) — never in
+this tracked file.
 
-## Readiness distinction: upscale declared, weights not ready (T3/S9)
+## Readiness distinction: declared vs ready (T3/S9)
 
-The upscale capability is declared with its CLI (`mflux-upscale-seedvr2`,
-shipped by the installed mflux 0.24.0 uv tool), but the
+The upscale capability is declared with its per-family CLI
+(`mflux-upscale-seedvr2`, shipped by the mflux 0.24.0 uv tool), but the
 `ByteDance-Seed/SeedVR2-3B` weights are **not downloaded**: the model is
-declared, not ready. The declaration keeps that distinction visible:
+declared, not ready. The distinction is now machine-resolved, not a
+human-readable note alone:
 
-- the model is **absent from `models`** — the schema's models list
-  declares what is READY, so a weights-not-downloaded model must not be
-  listed there;
-- the distinction rides in the `upscale` capability note (the CLI is
-  present; the weights are not; a run is the named error `model-absent`,
-  never a fallback).
+- readiness = membership in the local install preset: a model is ready
+  exactly when the operator's preset lists it with its per-model entry;
+- `ByteDance-Seed/SeedVR2-3B` is absent from the preset until its
+  weights are downloaded and the operator lists it, so a run against it
+  is the named error `model-absent` — never a fallback to another model
+  or runtime (S7, ADR 0003).
 
-### Schema gaps reported (not invented fields)
+### Schema gaps (resolved and remaining)
 
-The schema (`contracts/local-profile-v1.schema.json`) cannot express two
-things this runtime needs; both are reported here instead of papered over:
-
-1. **No machine-readable per-model declared-not-installed marker.** A
-   per-model override is only `probe.expected_exit_code` (a readiness
-   EXPECTATION) or `health_path`; there is no readiness/installed flag.
-   The distinction therefore lives in the capability note plus absence
-   from `models` (human-readable, not machine-queryable).
-2. **Single entry per profile.** `entry` is one binary + argv template;
-   mflux 0.24.0 exposes per-family CLIs (`mflux-generate-z-image-turbo`
-   for the z-image pack, `mflux-generate-flux2` for the flux2 family,
-   `mflux-upscale-seedvr2` for the SeedVR2 route — all observed), which
-   the single-entry shape cannot declare per model. The declaration
-   follows the contract's canonical one-shot fixture entry (binary
-   `mflux`, argv `run --model {model_id}`); the observed per-family
-   entry points are recorded above, not invented as declaration fields.
-   The `{model_id}` placeholder is also the only declared placeholder —
-   generation parameters (prompt, output, steps, …) have no declared
-   placeholder and are a caller concern outside this unit.
+1. **Per-model / per-family entry (RESOLVED).** `entry` was one binary +
+   argv template, but mflux 0.24.0 exposes per-family CLIs
+   (`mflux-generate-z-image-turbo` for the z-image-turbo family,
+   `mflux-generate-flux2` for the flux2 family, `mflux-upscale-seedvr2`
+   for the SeedVR2 route). The schema now carries an optional per-model
+   `entry` override (`binary` + `argv_template`, the same guards as the
+   top-level entry), and the tracked declaration uses the documented
+   generation family CLI as its default entry.
+2. **Declared-not-installed marker (RESOLVED through the preset).** The
+   schema still has no per-model installed/ready flag, and it should not
+   carry one: which packs are installed is install-specific (S4).
+   Readiness is resolved instead through preset membership — a model not
+   in the local preset is `model-absent` — so the tracked declaration
+   needs no installed/not-installed marker at all.
+3. **Generation parameters remain a caller concern.** The `{model_id}`
+   placeholder is still the only declared placeholder; generation
+   parameters (prompt, output, steps, …) have no declared placeholder.
 
 ## What this adapter does NOT add
 
@@ -114,32 +149,29 @@ No server, no proxy, no daemon, no resident process of any kind (S8):
 mflux is a one-shot CLI, never a second resident server (the registry's
 single-server rule). The runner starts a CLI child per run, bounds it
 with a wall clock, and exits. No weights are downloaded or touched by
-this adapter; the real mflux CLI is never invoked by its tests (a stub
-stands in on PATH).
+this adapter; the real mflux CLI is never invoked by its tests (stub
+per-family CLIs stand in on PATH, and the model list and per-model
+entries come from a temp preset — the tests never need, and never carry,
+this host's installed-pack inventory).
 
 ## Anti-router (S7, ADR 0003)
 
 The runner validates, identifies and admits; it never selects,
-substitutes or rewrites a model, endpoint or parameter. A model id absent
-from the declared set is the named error `model-absent` — never a
-fallback to another pack, never a rewrite. The identity is always the
-engine-scoped pair `<provider>+<model-id>`, never the bare model id.
-
-## Install-specific values stay local (T5)
-
-The declaration above is tracked, publishable content. Which packs are
-installed on this host (single source:
-`local_llm/docs/models/registry.md`), the local install preset, absolute
-paths and this host's binaries all live in the local-only operator
-artifact of T5 — never committed, never duplicated in the registry (S4).
+substitutes or rewrites a model, endpoint or parameter. A model id
+absent from the resolved set (the local preset, or the profile's
+declared list when the profile declares models) is the named error
+`model-absent` — never a fallback to another pack, never a rewrite. The
+identity is always the engine-scoped pair `<provider>+<model-id>`, never
+the bare model id.
 
 ## Verification
 
 Stdlib only, no third-party dependency, no GPU work, no real mflux
-invocation:
+invocation, no host inventory needed by the tests:
 
 ```sh
-# mflux suite (stub CLI on PATH, hermetic admission state)
+# mflux suite (stub per-family CLIs on PATH, temp local preset,
+# hermetic admission state)
 cd providers/mflux && python3 -m unittest discover -s tests
 
 # contract tripwire (includes the declaration validation)

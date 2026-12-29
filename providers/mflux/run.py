@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""One-shot runner for the mflux local runtime profile (T3; S7, S8).
+"""One-shot runner for the mflux local runtime profile (T3; S7, S8;
+R1-001 / R3-001 corrections).
 
 This runner executes the declared CLI of
 `providers/mflux/local-profile.json` for a model id REQUESTED BY THE
-CALLER: it validates the id against the declared set, takes the one-shot
-admission lease (the jev-audio discipline, self-contained — see
-`admission.py`), invokes the declared binary with the declared argv
-template (`{model_id}` filled from the caller's id — the core never
-chooses, substitutes or rewrites it, S7), and writes a JSON receipt
-carrying the engine-scoped identity `<provider>+<model-id>` (ADR 0002
-axis 3; never a bare model id).
+CALLER: it resolves the id against the LOCAL INSTALL PRESET (the tracked
+declaration carries no installed-pack inventory — S4: which packs are
+installed stays local and unpublished, so `models` is empty in the
+tracked declaration and the installed set is resolved from the local-only
+preset, T5), takes the one-shot admission lease (the jev-audio
+discipline, self-contained — see `admission.py`), invokes the model's
+PER-MODEL ENTRY — mflux 0.24.0 exposes per-family CLI entry points,
+not a single generic run (R3-001) — with `{model_id}` filled from the
+caller's id (the core never chooses, substitutes or rewrites it, S7),
+and writes a JSON receipt carrying the engine-scoped identity
+`<provider>+<model-id>` (ADR 0002 axis 3; never a bare model id).
 
 ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and
 admits — it never selects, substitutes or rewrites a model, endpoint or
-parameter. A model id absent from the declared set is the named error
-`model-absent`, never a fallback to another pack. The upscale model
-(`ByteDance-Seed/SeedVR2-3B`) is declared as a capability but NOT ready
-(weights not downloaded): it is absent from `models`, so a run against it
-is the same named error — never a fallback, never a silent substitution.
+parameter. A model id absent from the resolved set (the local preset, or
+the profile's declared list when the profile declares models) is the
+named error `model-absent`, never a fallback to another pack. The
+upscale route (`ByteDance-Seed/SeedVR2-3B`) is declared as a capability
+but NOT ready (weights not downloaded): it is absent from the local
+preset until the operator lists it, so a run against it is the same
+named error — never a fallback, never a silent substitution.
 
 ONE-SHOT (S8): a process started per run that exits at the end — no port,
 no server, no proxy, no daemon; a one-shot runtime never becomes resident
@@ -32,9 +39,9 @@ Usage:
            [--max-concurrent N] [--profile PATH]
 
   --model           the model id the caller requests — filled into the
-                    declared argv template's `{model_id}` placeholder;
-                    must be one of the declared models (named error
-                    `model-absent` otherwise)
+                    resolved entry's argv template's `{model_id}`
+                    placeholder; must be one of the resolved models
+                    (named error `model-absent` otherwise)
   --receipt         path of the JSON receipt to write (optional; the
                     identity is also on the stdout result line)
   --timeout         wall-clock bound for the CLI child in seconds
@@ -46,13 +53,24 @@ Usage:
   --profile         the declaration file (default: local-profile.json
                     beside this script)
 
+The installed set (model ids + per-model entries) is resolved from the
+local-only install preset (T5): env MFLUX_LOCAL_PRESET, else
+~/.config/jai-inference/mflux-local-preset.json — outside every
+repository (S4). The preset is `{"provider": "mflux", "models":
+[{"model_id": "...", "entry": {"binary": "...", "argv_template":
+["--model", "{model_id}"]}}, ...]}`; a model without an `entry` runs
+through the profile's declared default entry. A missing or malformed
+preset is the named error `invalid-profile` — never an empty set and
+never a fallback.
+
 Exit codes / output contract (pinned by tests/test_runner.py):
   success              exit 0, stdout `RUN OK identity=<provider>+<model-id> exit=0`
   named failure         exit 1, stdout `RUN FAIL reason=<name> detail=<...>`:
                        `model-absent` (S7 named error, never a fallback),
-                       `invalid-profile` (the declaration is missing,
-                       unreadable or not a one-shot-cli profile),
-                       `cli-absent` (the declared binary is not on PATH),
+                       `invalid-profile` (the declaration or the local
+                       install preset is missing, unreadable or malformed),
+                       `cli-absent` (the resolved entry binary is not on
+                       PATH),
                        `runtime-failed` (the CLI exited non-zero; the
                        receipt carries the real exit status),
                        `runtime-timeout` (the CLI exceeded its bound)
@@ -68,6 +86,7 @@ error warns on stderr and the run's result line still stands.
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -81,6 +100,18 @@ PROVIDER_DIR = Path(__file__).resolve().parent
 DEFAULT_PROFILE = PROVIDER_DIR / "local-profile.json"
 DEFAULT_TIMEOUT_S = admission.DEFAULT_RUN_BOUND_S
 MODEL_ID_PLACEHOLDER = "{model_id}"
+
+# The local-only install preset (T5): the installed set (model ids +
+# per-model entries) lives OUTSIDE every repository (S4 — which packs are
+# installed stays local and unpublished). Env override first, then the
+# default location; never a path inside this repository.
+PRESET_ENV_VAR = "MFLUX_LOCAL_PRESET"
+
+
+def default_preset_path():
+    """The local install preset's default location (outside the repo)."""
+    return (Path.home() / ".config" / "jai-inference"
+            / "mflux-local-preset.json")
 
 # ADR 0002 axis 1 wire kind for mflux: a process started per run that
 # exits at the end; no port, no server, no proxy.
@@ -145,29 +176,95 @@ def _load_profile(path):
 
 
 def _resolve_model_id(profile, requested):
-    """The caller's model id must be one of the declared set — a model
-    absent from the profile is the named error `model-absent`, never a
-    fallback, never a substitution (S7, ADR 0003). The declared list is
-    echoed for the operator's eye only; it is never a selection order."""
-    declared = [m.get("model_id")
+    """The caller's model id must be one of the RESOLVED set — a model
+    absent from the resolved set is the named error `model-absent`, never
+    a fallback, never a substitution (S7, ADR 0003). The resolved list is
+    echoed for the operator's eye only; it is never a selection order.
+
+    Resolution (R1-001): a profile that declares its own non-empty
+    `models` list is the declared set (the classic shape). A tracked
+    declaration that leaves `models` empty or absent carries no
+    installed-pack inventory (S4): the installed set — model ids and
+    their per-model entries — is resolved from the local-only install
+    preset (T5). Returns `(model_id, entry_or_None)`: the per-model
+    `entry` override (a dict with binary + argv_template) when the
+    resolved entry declares one, else None (the top-level entry applies)."""
+    declared = [(m.get("model_id"), m.get("entry"))
                 for m in profile.get("models") or []
                 if isinstance(m, dict) and isinstance(m.get("model_id"), str)]
-    if requested in declared:
-        return requested
+    if not declared:
+        declared = _load_preset_models()
+    for model_id, entry in declared:
+        if model_id == requested:
+            return requested, entry
     _fail("model-absent",
-          "model %r is not declared ready in the profile; no fallback, "
-          "no substitution (S7, ADR 0003); declared models: %s"
-          % (requested, ", ".join(sorted(declared)) or "(none)"))
+          "model %r is not declared ready in the resolved set (local "
+          "install preset when the profile declares no models); no "
+          "fallback, no substitution (S7, ADR 0003); resolved models: %s"
+          % (requested, ", ".join(sorted(m for m, _ in declared)) or "(none)"))
 
 
-def _build_argv(profile, model_id, cli_path):
-    """The argv the CLI is executed with: the resolved binary plus the
-    declared argv template with the ONLY declared placeholder
+def _preset_path():
+    """The local install preset's path: env MFLUX_LOCAL_PRESET, else the
+    default outside every repository (S4)."""
+    env = os.environ.get(PRESET_ENV_VAR)
+    if env:
+        return Path(env)
+    return default_preset_path()
+
+
+def _load_preset_models():
+    """Resolve the installed set from the local-only install preset
+    (T5). A missing or malformed preset is the named error
+    `invalid-profile` — never a silent empty set and never a fallback:
+    without the preset the installed set cannot be resolved at all.
+    Returns a list of `(model_id, entry_or_None)` pairs."""
+    path = _preset_path()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        _fail("invalid-profile",
+              "cannot read the local install preset %s: %s — the tracked "
+              "declaration carries no installed-pack inventory (S4), so "
+              "the installed set is resolved from the local-only preset "
+              "(T5, env %s)" % (path, error, PRESET_ENV_VAR))
+    if not isinstance(doc, dict) or not isinstance(doc.get("models"), list):
+        _fail("invalid-profile",
+              "the local install preset %s must be a JSON object with a "
+              "`models` list" % path)
+    models = []
+    for item in doc["models"]:
+        if (not isinstance(item, dict)
+                or not isinstance(item.get("model_id"), str)):
+            _fail("invalid-profile",
+                  "the local install preset %s has a malformed models "
+                  "entry (each model needs a `model_id`)" % path)
+        entry = item.get("entry")
+        if entry is not None and (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("binary"), str)
+                or not entry.get("binary")
+                or not isinstance(entry.get("argv_template"), list)
+                or not entry.get("argv_template")):
+            _fail("invalid-profile",
+                  "the local install preset %s has a malformed per-model "
+                  "entry (an `entry` override needs {binary, "
+                  "argv_template})" % path)
+        models.append((item["model_id"], entry))
+    return models
+
+
+def _build_argv(entry, model_id, cli_path):
+    """The argv the CLI is executed with: the resolved entry binary plus
+    the entry's argv template with the ONLY declared placeholder
     (`{model_id}`) filled from the model id the CALLER requested — the
-    runner never chooses, substitutes or rewrites it (S7)."""
+    runner never chooses, substitutes or rewrites it (S7). The entry is
+    the model's per-model override when one exists (R3-001: mflux 0.24.0
+    exposes per-family CLI entry points), else the profile's declared
+    top-level entry."""
     return [cli_path] + [
         token.replace(MODEL_ID_PLACEHOLDER, model_id)
-        for token in profile["entry"]["argv_template"]]
+        for token in entry["argv_template"]]
 
 
 def _excerpt(raw):
@@ -194,7 +291,9 @@ def main(argv=None):
                     "(no server, no proxy, no daemon; S7, S8).")
     parser.add_argument("--model", required=True,
                         help="the model id the caller requests (must be "
-                             "one of the declared models)")
+                             "one of the resolved models: the local "
+                             "install preset when the profile declares "
+                             "no models)")
     parser.add_argument("--receipt", default=None,
                         help="path of the JSON receipt to write")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
@@ -210,11 +309,13 @@ def main(argv=None):
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
 
-    # 1. Identify: load the declaration, resolve the requested model id.
+    # 1. Identify: load the declaration, resolve the requested model id
+    #    against the resolved set (the local install preset when the
+    #    profile declares no models) and the model's per-model entry.
     #    An absent model is the named error `model-absent` — checked
     #    BEFORE any admission state is touched (S7).
     profile = _load_profile(args.profile)
-    model_id = _resolve_model_id(profile, args.model)
+    model_id, model_entry = _resolve_model_id(profile, args.model)
     identity = _identity(profile, model_id)
 
     # 2. Admit: the local concurrency cap is held -> refuse with a
@@ -253,12 +354,15 @@ def main(argv=None):
     #    bounded wall clock; the lease is released in the finally path —
     #    a crash or a named failure must not leak a lease beyond the TTL.
     try:
-        binary = profile["entry"]["binary"]
+        # The model's entry: the per-model override when the resolved
+        # set declares one (R3-001), else the profile's default entry.
+        entry = model_entry or profile["entry"]
+        binary = entry["binary"]
         cli_path = shutil.which(binary)
         if cli_path is None:
             _fail("cli-absent",
-                  "the declared CLI %r is not on PATH" % binary)
-        argv = _build_argv(profile, model_id, cli_path)
+                  "the resolved CLI %r is not on PATH" % binary)
+        argv = _build_argv(entry, model_id, cli_path)
         started = time.monotonic()
         timed_out = False
         exit_status = None

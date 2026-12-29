@@ -4,27 +4,20 @@
   "capabilities": [
     {
       "task": "image",
-      "note": "One-shot CLI image generation (diffusion): a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8; registry note 'Servidor único': mflux es un CLI one-shot, jamás un segundo servidor residente [documentado: docs/adr/0003-single-native-server.md y el AGENTS.md del workspace ai_suite]). Installed packs declared ready: mflux-community/z-image-turbo-mflux-q4 (generation verified with mflux 0.24.0, job-1 exit 0 after 35m22s [observado: local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md §5, 2026-12-16]) and mflux-community/flux2-klein-4b-mflux-q4 (weights on disk, no execution or measurement [observado: registry.md fila, 2026-12-27]). The core validates, identifies, probes and admits this runtime; it never selects, substitutes or rewrites the model (S7, ADR 0003). [documentado: local_llm/docs/models/registry.md filas mflux-community/z-image-turbo-mflux-q4 y mflux-community/flux2-klein-4b-mflux-q4; odd/tasks/media-runtimes-fit.md S1/L2 — ningún trabajo de imagen pasa por el primario Qwen]"
+      "note": "One-shot CLI image generation (diffusion): a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8; registry note 'Servidor único': mflux es un CLI one-shot, jamás un segundo servidor residente [documentado: docs/adr/0003-single-native-server.md y el AGENTS.md del workspace ai_suite]). The installed set is install-specific and stays local (S4/R1-001): `models` is deliberately EMPTY in this tracked declaration — the model ids and their per-model entries are resolved by the runner from the local-only install preset (T5, env MFLUX_LOCAL_PRESET). mflux 0.24.0 exposes PER-FAMILY CLI entry points, not a single generic run (R3-001): the z-image-turbo generation family is served by `mflux-generate-z-image-turbo --model {model_id}` (the default entry below), the flux2 generation family by `mflux-generate-flux2` [observado: per S6 this entry name was observed on the host's PATH listing, not read from vendor documentation — flagged, not assumed documented], and each installed model's entry is declared in the local preset's per-model `entry` override. The core validates, identifies, probes and admits this runtime; it never selects, substitutes or rewrites the model (S7, ADR 0003). [documentado: local_llm/docs/models/registry.md fila de generación z-image-turbo y nota 'Servidor único'; local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md §5; odd/tasks/media-runtimes-fit.md S1/L2 — ningún trabajo de imagen pasa por el primario Qwen]"
     },
     {
       "task": "upscale",
-      "note": "Upscale CLI declared WITHOUT treating the undownloaded weights as ready (T3/S9): the CLI mflux-upscale-seedvr2 ships with the installed mflux 0.24.0 uv tool (observed `mflux-upscale-seedvr2 --help` exit 0, 2026-12-18 [observado: registry.md fila ByteDance-Seed/SeedVR2-3B]), but the ByteDance-Seed/SeedVR2-3B weights are NOT downloaded — the model is declared, not ready. The schema's models list declares what is READY and has no machine-readable per-model declared-not-installed marker (per-model probe overrides are readiness EXPECTATIONS only), so the weights-not-downloaded model is deliberately absent from `models` and the distinction rides in this note — a reported contract gap, never an invented field. A run against ByteDance-Seed/SeedVR2-3B is the named error model-absent, never a fallback to another model or runtime (S7, ADR 0003). [documentado: local_llm/docs/models/registry.md fila ByteDance-Seed/SeedVR2-3B y nota 'Ruta de upscale: SeedVR2 (candidato)'; odd/tasks/media-runtimes-fit.md S2a — la ruta de upscale pasa por SeedVR2 vía mflux-upscale-seedvr2 del mflux 0.24.0 instalado]"
+      "note": "Upscale route declared WITH its per-family CLI and WITHOUT treating the undownloaded weights as ready (T3/S9): the upscale route is `ByteDance-Seed/SeedVR2-3B` via `mflux-upscale-seedvr2` of the installed mflux 0.24.0 uv tool [documentado: local_llm/docs/models/registry.md fila ByteDance-Seed/SeedVR2-3B y nota 'Ruta de upscale: SeedVR2 (candidato)'; odd/tasks/media-runtimes-fit.md S2a]. The weights are NOT downloaded — the model is declared, not ready. Readiness is machine-resolved through the local preset: a model is ready exactly when the local install preset (T5) lists it with its per-model entry; a model absent from the preset — like the weights-not-downloaded SeedVR2 route until its weights are downloaded and the operator lists it — is the named error `model-absent`, never a fallback to another model or runtime (S7, ADR 0003)."
     }
   ],
   "entry": {
-    "binary": "mflux",
-    "argv_template": ["run", "--model", "{model_id}"]
+    "binary": "mflux-generate-z-image-turbo",
+    "argv_template": ["--model", "{model_id}"]
   },
-  "models": [
-    {
-      "model_id": "mflux-community/z-image-turbo-mflux-q4"
-    },
-    {
-      "model_id": "mflux-community/flux2-klein-4b-mflux-q4"
-    }
-  ],
+  "models": [],
   "probe": {
-    "argv": ["mflux", "--help"],
+    "argv": ["mflux-generate-z-image-turbo", "--help"],
     "expected_exit_code": 0
   },
   "admission": {

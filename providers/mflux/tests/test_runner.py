@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""One-shot runner tests for the mflux local runtime profile (T3; S7, S8).
+"""One-shot runner tests for the mflux local runtime profile (T3; S7, S8;
+R1-001 / R3-001 corrections).
 
 The runner (`providers/mflux/run.py`) is a one-shot stdlib runner: it
-validates the requested model id against the declared set (a model absent
-from the profile is the named error `model-absent`, never a fallback —
-S7, ADR 0003), takes the one-shot admission lease the way
+resolves the caller's model id against the LOCAL INSTALL PRESET (the
+tracked declaration carries no installed-pack inventory — S4/R1-001),
+takes the one-shot admission lease the way
 providers/jev-audio/jev_audio/admission.py does (refusal BEFORE the
-runtime is contacted, exit 5 + a refusal receipt), invokes the declared
-CLI for the requested model id, and writes a JSON receipt carrying the
-`<provider>+<model-id>` identity.
+runtime is contacted, exit 5 + a refusal receipt), invokes the model's
+PER-MODEL ENTRY — the per-family CLI the local runtime actually exposes
+(mflux 0.24.0 has no generic `mflux run`; R3-001) — for the requested
+model id, and writes a JSON receipt carrying the `<provider>+<model-id>`
+identity.
 
-A STUB CLI stands in for the real mflux on PATH: the real mflux is never
-invoked, no weights are downloaded, and no GPU work happens here. The
-admission state is hermetic (a temp dir via `MFLUX_ADMISSION_STATE`); the
-real ~/.local/share state is never touched.
+A STUB CLI stands in for the real per-family CLIs on PATH: the real mflux
+is never invoked, no weights are downloaded, and no GPU work happens here.
+The model list and the per-model entries come from a TEMP PRESET written
+per test (`MFLUX_LOCAL_PRESET`) — the tests never need, and never carry,
+this host's installed-pack inventory. The admission state is hermetic (a
+temp dir via `MFLUX_ADMISSION_STATE`); the real ~/.local/share state is
+never touched.
 
 Exit-code / output contract pinned by these tests (the jev-audio CLI
 precedent for 2/5, the neutrino-2 probe precedent for the named reasons):
@@ -44,13 +50,29 @@ import admission  # noqa: E402  (self-contained sibling, same dir)
 import run  # noqa: E402
 
 PROFILE = PROVIDER_DIR / "local-profile.json"
-Z_IMAGE = "mflux-community/z-image-turbo-mflux-q4"
-KLEIN = "mflux-community/flux2-klein-4b-mflux-q4"
-ABSENT = "mflux-community/some-pack-not-installed"
+
+# EXAMPLE model ids — deliberately not this host's installed packs (S4:
+# the tracked test suite never carries the installed-pack inventory).
+MODEL_A = "example-org/image-pack-alpha"
+MODEL_B = "example-org/image-pack-beta"
+MODEL_UP = "example-org/upscale-pack"
+MODEL_PLAIN = "example-org/plain-pack"
+ABSENT = "example-org/pack-not-installed"
+
+# The per-family CLI entry points the local runtime exposes (mflux 0.24.0
+# has per-family CLIs, not a single generic run — R3-001). The preset
+# maps each example model id to its family entry.
+ENTRY_A = {"binary": "mflux-generate-z-image-turbo",
+           "argv_template": ["--model", "{model_id}"]}
+ENTRY_B = {"binary": "mflux-generate-flux2",
+           "argv_template": ["--model", "{model_id}"]}
+ENTRY_UP = {"binary": "mflux-upscale-seedvr2",
+            "argv_template": ["--input", "{model_id}"]}
 
 # The stub records its argv and exits with MFLUX_TEST_EXIT (default 0):
-# the tests assert the placeholder was filled with the CALLER's model id
-# (never substituted — S7) and that the stub was / was not contacted.
+# the tests assert the per-model entry selected the right CLI and the
+# {model_id} placeholder was filled with the CALLER's model id (never
+# substituted — S7), and that the stub was / was not contacted.
 STUB_BODY = (
     "import json, os, sys\n"
     "marker = os.environ['MFLUX_TEST_MARKER']\n"
@@ -98,15 +120,38 @@ class RunnerTest(unittest.TestCase):
         self.state = self.dir / "admission.json"
         self.marker = self.dir / "marker.json"
         self.receipt = self.dir / "receipt.json"
-        # Hermetic PATH (stub dir first) and hermetic admission state:
-        # never touch the real mflux install or the real state dir.
+        self.preset = self.dir / "local-preset.json"
+        # The default local preset for the tests: three example models,
+        # each with its per-family entry, plus one model WITHOUT an entry
+        # override (the top-level profile entry applies to it).
+        self._write_preset(models=[
+            {"model_id": MODEL_A, "entry": ENTRY_A},
+            {"model_id": MODEL_B, "entry": ENTRY_B},
+            {"model_id": MODEL_UP, "entry": ENTRY_UP},
+            {"model_id": MODEL_PLAIN},
+        ])
+        # Hermetic PATH (stub dir first), hermetic admission state, and a
+        # hermetic local preset: never touch the real mflux install, the
+        # real state dir, or any host inventory.
         env = mock.patch.dict(os.environ, {
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             admission.STATE_ENV_VAR: str(self.state),
+            # The preset seam is part of the runner's contract: the env
+            # var name is pinned here (the implementation must honour it).
+            "MFLUX_LOCAL_PRESET": str(self.preset),
             "MFLUX_TEST_MARKER": str(self.marker),
         })
         env.start()
         self.addCleanup(env.stop)
+        # Stub every per-family CLI the tests may select (plus the
+        # profile's top-level default entry binary).
+        for name in ("mflux-generate-z-image-turbo", "mflux-generate-flux2",
+                     "mflux-upscale-seedvr2"):
+            _write_stub(self.bin, name, STUB_BODY)
+
+    def _write_preset(self, models):
+        self.preset.write_text(json.dumps(
+            {"provider": "mflux", "models": models}))
 
     def _run(self, *args):
         """One in-process runner invocation; return (code, stdout, stderr).
@@ -136,43 +181,64 @@ class RunnerTest(unittest.TestCase):
             return None
         return json.loads(self.state.read_text()).get("leases", [])
 
-    # --- success path: receipt identity -----------------------------------
+    # --- success path: per-model entry selection + receipt identity ------
 
-    def test_success_writes_receipt_with_engine_scoped_identity(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
-        code, out, err = self._run("--model", Z_IMAGE,
+    def test_success_uses_the_per_model_entry_and_engine_scoped_identity(self):
+        code, out, err = self._run("--model", MODEL_A,
                                    "--receipt", str(self.receipt))
         self.assertEqual(code, 0, err)
-        self.assertIn("RUN OK identity=mflux+%s" % Z_IMAGE, out)
+        self.assertIn("RUN OK identity=mflux+%s" % MODEL_A, out)
         doc = json.loads(self.receipt.read_text())
         # ADR 0002 axis 3: the engine-scoped pair, never the bare id.
-        self.assertEqual(doc["model_identity"], "mflux+" + Z_IMAGE)
+        self.assertEqual(doc["model_identity"], "mflux+" + MODEL_A)
         self.assertEqual(doc["provider_kind"], "one-shot-cli")
         self.assertEqual(doc["provider"], "mflux")
-        self.assertEqual(doc["model_id"], Z_IMAGE)
+        self.assertEqual(doc["model_id"], MODEL_A)
         self.assertEqual(doc["exit_status"], 0)
         self.assertFalse(doc["admission"]["refused"])
-        # The stub was contacted with exactly the declared argv: the
-        # {model_id} placeholder filled from the CALLER's id (S7).
+        # R3-001: the model ran through ITS per-family CLI entry — not a
+        # generic `mflux run` — with {model_id} filled from the CALLER's
+        # id (S7: never substituted).
         self.assertEqual(
             json.loads(self.marker.read_text())["argv"],
-            ["run", "--model", Z_IMAGE])
+            ["--model", MODEL_A])
 
-    def test_second_declared_pack_runs_with_its_own_identity(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
-        code, out, err = self._run("--model", KLEIN,
+    def test_second_model_uses_its_own_family_entry(self):
+        code, out, err = self._run("--model", MODEL_B,
                                    "--receipt", str(self.receipt))
         self.assertEqual(code, 0, err)
         doc = json.loads(self.receipt.read_text())
-        self.assertEqual(doc["model_identity"], "mflux+" + KLEIN)
+        self.assertEqual(doc["model_identity"], "mflux+" + MODEL_B)
         self.assertEqual(
             json.loads(self.marker.read_text())["argv"],
-            ["run", "--model", KLEIN])
+            ["--model", MODEL_B])
+
+    def test_upscale_model_uses_the_upscale_entry(self):
+        code, out, err = self._run("--model", MODEL_UP,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(self.receipt.read_text())
+        self.assertEqual(doc["model_identity"], "mflux+" + MODEL_UP)
+        self.assertEqual(
+            json.loads(self.marker.read_text())["argv"],
+            ["--input", MODEL_UP])
+
+    def test_model_without_entry_override_uses_the_profile_default_entry(self):
+        # A preset model with no per-model entry falls back to the
+        # profile's declared default entry — never to another model's
+        # entry (S7). The default entry binary is stubbed in setUp.
+        code, out, err = self._run("--model", MODEL_PLAIN,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        doc = json.loads(self.receipt.read_text())
+        self.assertEqual(doc["model_identity"], "mflux+" + MODEL_PLAIN)
+        self.assertEqual(
+            json.loads(self.marker.read_text())["argv"],
+            ["--model", MODEL_PLAIN])
 
     # --- S7: named errors, never a fallback --------------------------------
 
-    def test_unknown_model_id_is_named_error_never_a_fallback(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
+    def test_model_absent_from_the_preset_is_named_never_a_fallback(self):
         code, out, err = self._run("--model", ABSENT,
                                    "--receipt", str(self.receipt))
         self.assertEqual(code, 1, out)
@@ -181,7 +247,28 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("RUN OK", out)
         self.assertFalse(self.receipt.exists())
         # The CLI was never contacted: no fallback or substitution to a
-        # declared pack (S7, ADR 0003).
+        # preset model (S7, ADR 0003).
+        self.assertFalse(self.marker.exists())
+
+    def test_missing_preset_is_a_named_error(self):
+        # The tracked declaration carries no installed-pack inventory
+        # (S4/R1-001): without the local preset the installed set cannot
+        # be resolved, and that is the named error `invalid-profile` —
+        # never a silent empty set and never a fallback.
+        self.preset.unlink()
+        code, out, err = self._run("--model", MODEL_A,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 1, out)
+        self.assertIn("RUN FAIL reason=invalid-profile", out)
+        self.assertIn("preset", out)
+        self.assertFalse(self.marker.exists())
+
+    def test_malformed_preset_is_a_named_error(self):
+        self.preset.write_text(json.dumps(
+            {"provider": "mflux", "models": "not-a-list"}))
+        code, out, err = self._run("--model", MODEL_A)
+        self.assertEqual(code, 1, out)
+        self.assertIn("RUN FAIL reason=invalid-profile", out)
         self.assertFalse(self.marker.exists())
 
     def test_missing_model_argument_is_a_usage_error(self):
@@ -194,9 +281,8 @@ class RunnerTest(unittest.TestCase):
     def test_admission_refuses_second_concurrent_run(self):
         # A live lease for the current pid holds the default cap of 1: a
         # second run must be refused BEFORE the runtime is contacted.
-        _write_stub(self.bin, "mflux", STUB_BODY)
         self._seed_lease()
-        code, out, err = self._run("--model", Z_IMAGE,
+        code, out, err = self._run("--model", MODEL_A,
                                    "--receipt", str(self.receipt))
         self.assertEqual(code, 5, err)
         self.assertEqual(out, "")
@@ -212,7 +298,7 @@ class RunnerTest(unittest.TestCase):
         # The refusal receipt carries the same envelope fields as any
         # other receipt (the jev-audio refusal-receipt precedent).
         self.assertEqual(doc["provider_kind"], "one-shot-cli")
-        self.assertEqual(doc["model_identity"], "mflux+" + Z_IMAGE)
+        self.assertEqual(doc["model_identity"], "mflux+" + MODEL_A)
         # The runtime was never contacted; the held lease survives.
         self.assertFalse(self.marker.exists())
         self.assertEqual([l["run_id"] for l in self._leases()],
@@ -221,29 +307,25 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(state["refused_total"], 1)
 
     def test_successful_run_releases_lease(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
-        code, out, err = self._run("--model", Z_IMAGE)
+        code, out, err = self._run("--model", MODEL_A)
         self.assertEqual(code, 0, err)
         self.assertEqual(self._leases(), [])
 
     def test_dead_pid_lease_is_reclaimed_and_does_not_refuse(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
         self._seed_lease(pid=_dead_pid(), run_id="stale-dead")
-        code, out, err = self._run("--model", Z_IMAGE)
+        code, out, err = self._run("--model", MODEL_A)
         self.assertEqual(code, 0, err)
         self.assertEqual(self._leases(), [])
 
     def test_aged_lease_is_reclaimed_by_ttl(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
         self._seed_lease(age_s=admission.DEFAULT_LEASE_TTL_S + 10)
-        code, out, err = self._run("--model", Z_IMAGE)
+        code, out, err = self._run("--model", MODEL_A)
         self.assertEqual(code, 0, err)
         self.assertEqual(self._leases(), [])
 
     def test_max_concurrent_flag_allows_second_run(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
         self._seed_lease()
-        code, out, err = self._run("--model", Z_IMAGE,
+        code, out, err = self._run("--model", MODEL_A,
                                    "--max-concurrent", "2")
         self.assertEqual(code, 0, err)
         # The foreign lease survives; this run released only its own.
@@ -252,7 +334,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_invalid_max_concurrent_exits_2(self):
         for bad in ("0", "-1"):
-            code, out, err = self._run("--model", Z_IMAGE,
+            code, out, err = self._run("--model", MODEL_A,
                                        "--max-concurrent", bad)
             self.assertEqual(code, 2,
                              f"--max-concurrent {bad}: {err}")
@@ -262,22 +344,21 @@ class RunnerTest(unittest.TestCase):
     # --- named CLI/runtime failures -----------------------------------------
 
     def test_cli_absent_is_named_error_and_releases_the_lease(self):
-        # A PATH WITHOUT the stub: the declared CLI is absent -> the
-        # named reason `cli-absent`, and the held lease is released
-        # anyway (the finally path never leaks a lease).
+        # A PATH WITHOUT the stubs: the per-model entry binary is absent
+        # -> the named reason `cli-absent`, and the held lease is
+        # released anyway (the finally path never leaks a lease).
         empty = self.dir / "empty-bin"
         empty.mkdir()
         with mock.patch.dict(os.environ, {"PATH": str(empty)}):
-            code, out, err = self._run("--model", Z_IMAGE)
+            code, out, err = self._run("--model", MODEL_A)
         self.assertEqual(code, 1, out)
         self.assertIn("RUN FAIL reason=cli-absent", out)
         self.assertFalse(self.marker.exists())
         self.assertEqual(self._leases(), [])
 
     def test_runtime_failure_is_named_with_child_exit_in_receipt(self):
-        _write_stub(self.bin, "mflux", STUB_BODY)
         with mock.patch.dict(os.environ, {"MFLUX_TEST_EXIT": "3"}):
-            code, out, err = self._run("--model", Z_IMAGE,
+            code, out, err = self._run("--model", MODEL_A,
                                        "--receipt", str(self.receipt))
         self.assertEqual(code, 1, out)
         self.assertIn("RUN FAIL reason=runtime-failed", out)
@@ -287,8 +368,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self._leases(), [])
 
     def test_timeout_is_a_named_failure_and_bounds_the_run(self):
-        _write_stub(self.bin, "mflux", SLOW_STUB_BODY)
-        code, out, err = self._run("--model", Z_IMAGE,
+        _write_stub(self.bin, "mflux-generate-z-image-turbo", SLOW_STUB_BODY)
+        code, out, err = self._run("--model", MODEL_A,
                                    "--receipt", str(self.receipt),
                                    "--timeout", "0.3")
         self.assertEqual(code, 1, out)

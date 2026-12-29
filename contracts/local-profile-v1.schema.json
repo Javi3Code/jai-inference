@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "local-profile/v1",
-  "description": "One declared local runtime profile per local runtime (S8 of odd/tasks/local-provider-core.md, from local-inference-resource-governance S2/S5/S7): the language-neutral contract artifact (S10) each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy (S8). The cross-provider engine-scoped identity is the pair `<provider>+<model-id>` (ADR 0002 axis 3; the jev-audio receipt precedent, providers/jev-audio/jev_audio/receipt.py model_identity): `provider` is the identity provider key and each `models[].model_id` is the model-id half — never a bare model id as identity. ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and admits; it never selects, substitutes or rewrites a model, endpoint or parameter. This schema therefore declares NO field that expresses model selection, substitution, fallback model or routing — every object closes with additionalProperties:false, so any such field is an invalid profile, and a model absent from the profile set is a named error, never a fallback. NO secret fields and NO absolute host paths anywhere: this document is tracked, publishable content; install-specific values (absolute paths, this host's ports, which packs are installed, the local preset) live in the local-only install preset (T5), never in the tracked profile. Two shapes only: `resident-server` (a port + health path; host defaults to loopback) and `one-shot-cli` (a binary + argv template) — a one-shot runtime never becomes a resident server (S8). The optional `admission` object references the rate-limiter-adapter vocabulary (bounded concurrency, refusal before contact, guaranteed release — docs/provider-contract.md §8.2) and is a resource decision only, never a model decision.",
+  "description": "One declared local runtime profile per local runtime (S8 of odd/tasks/local-provider-core.md, from local-inference-resource-governance S2/S5/S7): the language-neutral contract artifact (S10) each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy (S8). The cross-provider engine-scoped identity is the pair `<provider>+<model-id>` (ADR 0002 axis 3; the jev-audio receipt precedent, providers/jev-audio/jev_audio/receipt.py model_identity): `provider` is the identity provider key and each `models[].model_id` is the model-id half — never a bare model id as identity. ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and admits; it never selects, substitutes or rewrites a model, endpoint or parameter. This schema therefore declares NO field that expresses model selection, substitution, fallback model or routing — every object closes with additionalProperties:false, so any such field is an invalid profile, and a model absent from the profile set is a named error, never a fallback. NO secret fields and NO absolute host paths anywhere: this document is tracked, publishable content; install-specific values (absolute paths, this host's ports, which packs are installed, the local preset) live in the local-only install preset (T5), never in the tracked profile — so a tracked declaration may leave `models` empty or absent, and the installed set is then resolved by the adapter from the local-only preset. Two shapes only: `resident-server` (a port + health path; host defaults to loopback) and `one-shot-cli` (a binary + argv template) — a one-shot runtime never becomes a resident server (S8). A one-shot-cli runtime whose CLI surface is per-model / per-family (e.g. mflux 0.24.0 exposes per-family entry points, not a single generic run) declares a per-model `entry` override (binary + argv_template, the same guards as the top-level entry) on each such model; absent means the top-level `entry` applies. The optional `admission` object references the rate-limiter-adapter vocabulary (bounded concurrency, refusal before contact, guaranteed release — docs/provider-contract.md §8.2) and is a resource decision only, never a model decision.",
   "type": "object",
-  "required": ["provider", "shape", "capabilities", "entry", "models", "probe"],
+  "required": ["provider", "shape", "capabilities", "entry", "probe"],
   "additionalProperties": false,
   "properties": {
     "provider": {
@@ -68,8 +68,7 @@
     },
     "models": {
       "type": "array",
-      "minItems": 1,
-      "description": "The model ids this runtime serves — the `<model-id>` half of the `<provider>+<model-id>` identity (ADR 0002 axis 3). At least one. The list is a declaration of what is declared ready; it is never a selection order, never a priority, never a fallback chain (S7): a model absent from this set is a named error, never a substitute.",
+      "description": "The model ids this runtime serves — the `<model-id>` half of the `<provider>+<model-id>` identity (ADR 0002 axis 3). The list is a declaration of what is declared ready; it is never a selection order, never a priority, never a fallback chain (S7): a model absent from this set is a named error, never a substitute. MAY be empty or absent in a tracked declaration: which packs are installed is install-specific data that stays local and unpublished (S4), so the installed set — the model ids and their per-model `entry` overrides — is then resolved by the adapter from the local-only install preset (T5), and a model absent from the resolved set is still the named error, never a fallback (S7).",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -79,6 +78,29 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._@/-]*$",
             "description": "The model-id half of the `<provider>+<model-id>` identity — e.g. `neutrino-2`, `z-image-turbo`, or jev-audio's `<checkpoint repo>@<revision sha>`. No leading slash: an absolute host path is not a model id. The core never substitutes this value with another model (S7)."
+          },
+          "entry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["binary", "argv_template"],
+            "description": "Optional per-model / per-family entry override for a one-shot-cli profile: a model served by a per-family CLI entry (mflux 0.24.0 exposes per-family entry points such as `mflux-generate-z-image-turbo`, not a single generic run) declares its own binary + argv template here, with the SAME guards as the top-level one-shot entry — the binary is a command name resolved on PATH (never an absolute host path) and no argv token may start with '/'. It declares HOW this model is reached, never which model is chosen (S7): the model id is the caller's, and the `{model_id}` placeholder is the only declared placeholder. Absent means the top-level `entry` applies to this model.",
+            "properties": {
+              "binary": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]+$",
+                "description": "The command name resolved on PATH for this model's per-family CLI entry — e.g. `mflux-generate-z-image-turbo`. NEVER an absolute host path: install-specific paths belong to the local-only preset (T5), never to the tracked profile (S4)."
+              },
+              "argv_template": {
+                "type": "array",
+                "minItems": 1,
+                "description": "The argv this model's CLI entry is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it (S7). No entry may be an absolute host path.",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!/)",
+                  "description": "One argv token. May contain the declared placeholder `{model_id}`; must not start with '/' (no absolute host paths)."
+                }
+              }
+            }
           },
           "probe": {
             "type": "object",

@@ -23,7 +23,14 @@ only (load schema, load profile, validate — no private internals):
 - a profile with a secret-looking field is rejected (no secret fields
   anywhere);
 - a profile with an unknown task kind is rejected (the task enum is the
-  closed vocabulary).
+  closed vocabulary);
+- a one-shot-cli declaration whose `models` is empty or absent VALIDATES
+  (R1-001 correction: which packs are installed is install-specific data
+  — S4 — so the installed set may be resolved from the local-only install
+  preset (T5) instead of the tracked profile), and a per-model `entry`
+  override (binary + argv_template, R3-001 correction: per-family CLI
+  entry points) validates with the same absolute-path and
+  additionalProperties guards as the top-level entry.
 
 Stdlib only — no pytest, no jsonschema dependency (the check.sh python
 gate is stdlib-only): the validation below is a minimal JSON Schema
@@ -290,6 +297,109 @@ class MfluxDeclarationValidationTest(unittest.TestCase):
             errors, [],
             "providers/mflux/local-profile.json must validate against "
             "local-profile/v1: %s" % "; ".join(errors))
+
+    def test_mflux_declaration_declares_no_installed_pack_inventory(self):
+        # R1-001 (S4): which packs are installed is install-specific data
+        # that stays local and unpublished — the tracked mflux declaration
+        # must not carry the host's installed-pack inventory, so its
+        # `models` list is empty and the installed set is resolved from
+        # the local-only install preset (T5).
+        self.assertEqual(self.mflux.get("models", []), [],
+                         "the tracked mflux declaration must not carry "
+                         "installed-pack inventory; models must be empty")
+
+
+class PresetResolvedModelsTest(unittest.TestCase):
+    """R1-001 correction: a tracked one-shot-cli declaration may leave
+    `models` empty or absent — the installed set is then resolved from the
+    local-only install preset (T5). The schema must accept both forms,
+    validated through the same public entry (load schema, validate)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = json.loads(SCHEMA_PATH.read_text())
+        cls.one_shot = json.loads(ONE_SHOT_FIXTURE.read_text())
+
+    def test_empty_models_list_validates(self):
+        mutated = json.loads(json.dumps(self.one_shot))
+        mutated["models"] = []
+        errors = validate(mutated, self.schema)
+        self.assertEqual(
+            errors, [],
+            "a one-shot-cli declaration with an empty models list must "
+            "validate (installed set resolved from the local preset): %s"
+            % "; ".join(errors))
+
+    def test_absent_models_list_validates(self):
+        mutated = json.loads(json.dumps(self.one_shot))
+        del mutated["models"]
+        errors = validate(mutated, self.schema)
+        self.assertEqual(
+            errors, [],
+            "a one-shot-cli declaration without a models list must "
+            "validate (installed set resolved from the local preset): %s"
+            % "; ".join(errors))
+
+
+class PerModelEntryOverrideTest(unittest.TestCase):
+    """R3-001 correction: a one-shot-cli runtime whose CLI surface is
+    per-model / per-family (mflux 0.24.0 exposes per-family entry points,
+    not a single generic run) declares a per-model `entry` override with
+    binary + argv_template. The override carries the same guards as the
+    top-level one-shot entry: a command name (never an absolute path),
+    argv tokens that never start with '/', and no undeclared property."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = json.loads(SCHEMA_PATH.read_text())
+        cls.one_shot = json.loads(ONE_SHOT_FIXTURE.read_text())
+
+    def _with_override(self, override):
+        mutated = json.loads(json.dumps(self.one_shot))
+        mutated["models"][0]["entry"] = override
+        return mutated
+
+    def test_per_model_entry_override_validates(self):
+        errors = validate(self._with_override({
+            "binary": "mflux-generate-z-image-turbo",
+            "argv_template": ["--model", "{model_id}"],
+        }), self.schema)
+        self.assertEqual(
+            errors, [],
+            "a per-model entry override must validate: %s"
+            % "; ".join(errors))
+
+    def test_override_with_absolute_binary_is_rejected(self):
+        errors = validate(self._with_override({
+            "binary": "/usr/local/bin/mflux-generate-z-image-turbo",
+            "argv_template": ["--model", "{model_id}"],
+        }), self.schema)
+        self.assertTrue(
+            errors,
+            "a per-model entry override with an absolute binary must fail")
+
+    def test_override_with_absolute_argv_token_is_rejected(self):
+        errors = validate(self._with_override({
+            "binary": "mflux-generate-z-image-turbo",
+            "argv_template": ["/opt/models/pack", "{model_id}"],
+        }), self.schema)
+        self.assertTrue(
+            errors,
+            "a per-model entry override with an absolute argv token must "
+            "fail")
+
+    def test_override_with_undeclared_property_is_rejected(self):
+        # additionalProperties:false stays intact on the override: a
+        # router- or secret-shaped key inside it is an invalid profile.
+        errors = validate(self._with_override({
+            "binary": "mflux-generate-z-image-turbo",
+            "argv_template": ["--model", "{model_id}"],
+            "fallback_binary": "some-other-cli",
+        }), self.schema)
+        self.assertTrue(
+            errors,
+            "a per-model entry override with an undeclared property must "
+            "fail")
 
 
 class RejectionTests(unittest.TestCase):
