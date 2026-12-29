@@ -4780,6 +4780,7 @@ fn repeat_guard(threshold: usize, stop_after: Option<usize>) -> crate::config::L
         enabled: true,
         provider: "omlx".to_string(),
         inject_prompt: crate::config::DEFAULT_LOOP_GUARD_INJECT_PROMPT.to_string(),
+        require_tool_signature: false,
         detectors: crate::config::LoopGuardDetectors {
             repeat_signature: Some(crate::config::RepeatSignatureConfig {
                 threshold,
@@ -4803,6 +4804,7 @@ fn loop_guard_test_config(stub_port: u16, guard: crate::config::LoopGuardConfig)
 fn loop_guard_state(guard: &crate::config::LoopGuardConfig) -> Arc<LoopGuardState> {
     Arc::new(LoopGuardState::new(
         guard.try_policy().expect("the test guard is valid"),
+        guard.require_tool_signature,
     ))
 }
 
@@ -5146,6 +5148,146 @@ fn the_loop_guard_signal_carries_the_request_evidence() {
     assert_eq!(
         fallback.tool_count, 2,
         "the fallback is not a declared tool call"
+    );
+}
+
+/// T3b (S3): with the opt-in declared-signature policy on, an unsigned
+/// request's signal carries no signature at all (unknown, never the request
+/// line); a declared signature still hashes and still counts as a tool call.
+#[test]
+fn the_loop_guard_require_tool_signature_signal_leaves_unsigned_requests_unknown() {
+    let mut guard_config = repeat_guard(3, None);
+    guard_config.require_tool_signature = true;
+    let guard = loop_guard_state(&guard_config);
+    let bare = http::RequestHead {
+        method: "POST".to_string(),
+        path: "/v1/chat/completions".to_string(),
+        headers: Vec::new(),
+    };
+    let signal = loop_guard_signal(&guard, &bare, "/v1/chat/completions", None);
+    assert_eq!(
+        signal.tool_signature_hash, None,
+        "an unsigned request stays unknown under the declared-signature policy"
+    );
+    assert_eq!(signal.tool_count, 0);
+    // A declared signature still hashes as before.
+    let head = http::RequestHead {
+        method: "POST".to_string(),
+        path: "/v1/chat/completions".to_string(),
+        headers: vec![(
+            "X-Omlx-Tool-Signature".to_string(),
+            "grep -rn x".to_string(),
+        )],
+    };
+    let declared = loop_guard_signal(&guard, &head, "/v1/chat/completions", None);
+    assert!(declared.tool_signature_hash.is_some());
+    assert_eq!(declared.tool_count, 1);
+}
+
+/// T3b (S3): the opt-in declared-signature policy in the wire behavior — with
+/// `require_tool_signature`, six DISTINCT unsigned POSTs to one path never
+/// false-repeat (the reproduction: threshold 3, stop_after 6), while declared
+/// signatures keep the full contract (inject at 3, stop at 6).
+#[test]
+fn the_loop_guard_require_tool_signature_treats_unsigned_traffic_as_unknown() {
+    let (stub_port, received) = start_counting_stub_upstream();
+    let mut guard_config = repeat_guard(3, Some(6));
+    guard_config.require_tool_signature = true;
+    let config = loop_guard_test_config(stub_port, guard_config.clone());
+    let limiter = Arc::new(limiter(2));
+    let guard = loop_guard_state(&guard_config);
+    let stats = Arc::new(
+        ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+    );
+    let body = r#"{"model":"m","messages":[]}"#;
+    // Six distinct unsigned requests on one path: unknown, never a false run.
+    for i in 1..=6 {
+        let (status, headers, body_text, result) =
+            route_post(config.clone(), Arc::clone(&limiter), Arc::clone(&stats), body, None);
+        assert_eq!(status, 200, "unsigned request {i} must be proxied: {body_text}");
+        result.expect("the route succeeds");
+        assert_eq!(
+            header_of(&headers, "x-omlx-loop-guard"),
+            None,
+            "unsigned request {i} must never fire under the declared-signature policy"
+        );
+    }
+    // Declared signatures keep the full contract: inject from the third,
+    // stop at the sixth.
+    for i in 1..=6 {
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            Some("same-tool"),
+        );
+        match i {
+            6 => {
+                assert_eq!(status, 409, "the sixth identical signature must stop: {body_text}");
+                assert_eq!(header_of(&headers, "x-omlx-loop-guard"), Some("stop"));
+                assert!(result.is_err(), "the route reports the refusal");
+            }
+            3..=5 => {
+                assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+                assert_eq!(
+                    header_of(&headers, "x-omlx-loop-guard"),
+                    Some("inject"),
+                    "the {i}th identical signature injects"
+                );
+                result.expect("the route succeeds");
+            }
+            _ => {
+                assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+                assert_eq!(
+                    header_of(&headers, "x-omlx-loop-guard"),
+                    None,
+                    "declared request {i} is below the threshold"
+                );
+                result.expect("the route succeeds");
+            }
+        }
+    }
+    // The stop refusal never reached the upstream: six unsigned + five signed.
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        11,
+        "the stop must refuse before the upstream"
+    );
+}
+
+/// T3b (S3) PRESERVE: the legacy default is unchanged — with the knob off,
+/// an unsigned request still signs with the request line, so three identical
+/// unsigned requests on one path inject at threshold 3.
+#[test]
+fn the_loop_guard_unsigned_request_line_fallback_is_the_default() {
+    let stub_port = start_stub_upstream();
+    let guard_config = repeat_guard(3, None);
+    let config = loop_guard_test_config(stub_port, guard_config.clone());
+    let limiter = Arc::new(limiter(2));
+    let guard = loop_guard_state(&guard_config);
+    let stats = Arc::new(
+        ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+    );
+    let body = r#"{"model":"m","messages":[]}"#;
+    for i in 1..=2 {
+        let (status, headers, body_text, result) =
+            route_post(config.clone(), Arc::clone(&limiter), Arc::clone(&stats), body, None);
+        assert_eq!(status, 200, "unsigned request {i} must be proxied: {body_text}");
+        result.expect("the route succeeds");
+        assert_eq!(
+            header_of(&headers, "x-omlx-loop-guard"),
+            None,
+            "unsigned request {i} is below the threshold"
+        );
+    }
+    let (status, headers, body_text, result) = route_post(config, limiter, stats, body, None);
+    assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+    result.expect("the route succeeds");
+    assert_eq!(
+        header_of(&headers, "x-omlx-loop-guard"),
+        Some("inject"),
+        "the third identical unsigned request injects on the request-line fallback"
     );
 }
 

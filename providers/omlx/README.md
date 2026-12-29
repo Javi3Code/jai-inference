@@ -464,7 +464,10 @@ contents; unknown fields stay unknown, never zero.
 
 - **Signals**: the tool-signature hash — the client-declared
   `X-Omlx-Tool-Signature` header when present, else the request line
-  (`METHOD path`); the proxy-observed turn counter (every evaluated request)
+  (`METHOD path`) — unless the opt-in declared-signature policy
+  (`require_tool_signature`, default off) keeps an unsigned request unknown
+  instead, so ordinary unsigned traffic cannot false-repeat; the
+  proxy-observed turn counter (every evaluated request)
   and tool counter (requests that carried a declared signature); the
   documented chars/4 body estimate as `tokens_in` (output stays unknown); and
   a caller-injected monotonic timestamp. A bounded history of recent signals
@@ -490,6 +493,7 @@ contents; unknown fields stay unknown, never zero.
 | `enabled` | `false` | opt-in switch; disabled is byte-identical |
 | `provider` | `"omlx"` | the provider key the policy belongs to |
 | `inject_prompt` | a short Spanish break prompt | the text every selected detector carries on `Inject` |
+| `require_tool_signature` | `false` | opt-in declared-signature policy: an unsigned request stays unknown instead of signing with the request line, so ordinary unsigned traffic cannot false-repeat; declared signatures keep the full contract |
 | `repeat_signature.threshold` | `3` | consecutive identical signatures that trigger `Inject` (≥ 2) |
 | `repeat_signature.stop_after` | none | consecutive identical signatures that trigger `Stop` (≥ `threshold`) |
 | `burn_rate.window_secs` | `60` | the burn-rate window width, in seconds |

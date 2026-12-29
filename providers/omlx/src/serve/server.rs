@@ -349,7 +349,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             policy.provider(),
             policy.detector_count()
         );
-        Some(Arc::new(LoopGuardState::new(policy)))
+        Some(Arc::new(LoopGuardState::new(
+            policy,
+            config.limits.loop_guard.require_tool_signature,
+        )))
     } else {
         None
     };

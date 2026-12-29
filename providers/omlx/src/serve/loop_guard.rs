@@ -26,6 +26,9 @@ pub(super) const LOOP_GUARD_HISTORY: usize = 64;
 pub(super) struct LoopGuardState {
     /// The composed policy evaluated on every serving request.
     pub(super) policy: LoopPolicy,
+    /// The opt-in declared-signature policy (T3b, S3): when true, an unsigned
+    /// request stays unknown instead of signing with the request line.
+    require_tool_signature: bool,
     /// The provider key the policy belongs to (the /stats report).
     provider: String,
     /// Monotonic origin for the caller-injected signal timestamps: the
@@ -49,10 +52,11 @@ pub(super) struct LoopGuardState {
 }
 
 impl LoopGuardState {
-    pub(super) fn new(policy: LoopPolicy) -> Self {
+    pub(super) fn new(policy: LoopPolicy, require_tool_signature: bool) -> Self {
         let provider = policy.provider().to_string();
         Self {
             policy,
+            require_tool_signature,
             provider,
             start: Instant::now(),
             history: Mutex::new(VecDeque::with_capacity(LOOP_GUARD_HISTORY)),
@@ -130,9 +134,12 @@ pub(super) fn hash_tool_signature(text: &str) -> u64 {
 
 /// Build the signal for one serving request from data the proxy already has
 /// (S5): the tool-signature hash — the client-declared `X-Omlx-Tool-Signature`
-/// header when present, else the request line (`METHOD path`); the
-/// proxy-observed turn and tool counters; the documented chars/4 body
-/// estimate as `tokens_in` (unknown output stays `None`); and a
+/// header when present; without it, the request line (`METHOD path`) stands in
+/// as the signature, unless the opt-in declared-signature policy
+/// (`require_tool_signature`, T3b/S3) keeps the request unknown instead — the
+/// detectors' unknown handling then breaks the run instead of counting a false
+/// repeat; the proxy-observed turn and tool counters; the documented chars/4
+/// body estimate as `tokens_in` (unknown output stays `None`); and a
 /// caller-injected monotonic timestamp. Conversation contents are never
 /// parsed; unknown fields stay `None`, never 0.
 pub(super) fn loop_guard_signal(
@@ -153,6 +160,9 @@ pub(super) fn loop_guard_signal(
     };
     let signature = match declared {
         Some(text) => Some(hash_tool_signature(text)),
+        // The declared-signature policy: an unsigned request is unknown, never
+        // the request line — the detectors break the run on unknown.
+        None if state.require_tool_signature => None,
         None => {
             // No declared tool call: the request line is the only
             // non-conversation signature the proxy can see.

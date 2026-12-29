@@ -393,7 +393,8 @@ is the backstop for stalled upstreams. Values are Go duration strings
 knobs above plus `NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG` and
 `NAN_PROXY_METRICS_STATE`, and the whole loop-guard family
 (`NAN_LOOP_GUARD_ENABLED`, `NAN_LOOP_GUARD_PROVIDER`,
-`NAN_LOOP_GUARD_INJECT_PROMPT`, the three repeat-signature variables, the four
+`NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE`, `NAN_LOOP_GUARD_INJECT_PROMPT`,
+the three repeat-signature variables, the four
 burn-rate variables and the four no-progress variables) — into the job's
 `EnvironmentVariables` when they are set in the installer's environment
 (installer help, `install-gentle-shell.sh:246`):

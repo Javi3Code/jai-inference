@@ -670,6 +670,12 @@ order — repeat-signature, burn-rate, no-progress — and the first non-Observe
 verdict wins. Evaluation runs before the relay's admission, so a stop refuses
 without a slot and without the upstream.
 
+With `NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE` set (opt-in, default off), an
+unsigned request stays unknown instead of signing with the request line — the
+detectors' unknown handling breaks the run, so ordinary unsigned traffic
+cannot false-repeat into inject/stop. Declared signatures keep the full
+contract; the default (unset) behavior is unchanged.
+
 The action contract is the one omlx speaks:
 
 | Action | Wire behaviour |
@@ -693,6 +699,7 @@ carries) and the client adapter carries its own copy.
 | `NAN_LOOP_GUARD_ENABLED` | unset (disabled) | `1`, `true`, `yes` or `on` enables the guard; `0`, `false`, `no` or `off` keeps it off; any other value stops the process |
 | `NAN_LOOP_GUARD_PROVIDER` | `nan` | the provider key the policy belongs to |
 | `NAN_LOOP_GUARD_INJECT_PROMPT` | the Spanish break prompt omlx carries | the break prompt the `Inject` action names; never sent on the wire |
+| `NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE` | unset (off) | opt-in declared-signature policy: an unsigned request stays unknown instead of signing with the request line, so ordinary unsigned traffic cannot false-repeat; declared signatures keep the full contract |
 | `NAN_LOOP_GUARD_REPEAT_SIGNATURE` | unset (not selected) | selects the repeat-signature detector: N consecutive identical tool signatures |
 | `NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD` | `3` | consecutive identical signatures that trigger `Inject` (>= 2) |
 | `NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER` | unset (never stops) | consecutive identical signatures that trigger `Stop` (>= threshold) |

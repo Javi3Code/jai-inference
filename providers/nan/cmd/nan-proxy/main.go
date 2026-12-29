@@ -86,17 +86,22 @@ const (
 	loopGuardEnabledEnv      = "NAN_LOOP_GUARD_ENABLED"
 	loopGuardProviderEnv     = "NAN_LOOP_GUARD_PROVIDER"
 	loopGuardInjectPromptEnv = "NAN_LOOP_GUARD_INJECT_PROMPT"
-	loopGuardRepeatEnv       = "NAN_LOOP_GUARD_REPEAT_SIGNATURE"
-	loopGuardRepeatThreshEnv = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD"
-	loopGuardRepeatStopEnv   = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER"
-	loopGuardBurnEnv         = "NAN_LOOP_GUARD_BURN_RATE"
-	loopGuardBurnWindowEnv   = "NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS"
-	loopGuardBurnMaxEnv      = "NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN"
-	loopGuardBurnStopEnv     = "NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER"
-	loopGuardNoProgressEnv   = "NAN_LOOP_GUARD_NO_PROGRESS"
-	loopGuardNoProgTurnEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"
-	loopGuardNoProgToolEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN"
-	loopGuardNoProgStopEnv   = "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
+	// loopGuardRequireSignatureEnv is the opt-in declared-signature policy
+	// (ODD local-inference-decisions T3b, S3): when set, an unsigned request
+	// stays unknown instead of signing with the request line, so ordinary
+	// unsigned traffic cannot false-repeat into inject/stop.
+	loopGuardRequireSignatureEnv = "NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE"
+	loopGuardRepeatEnv           = "NAN_LOOP_GUARD_REPEAT_SIGNATURE"
+	loopGuardRepeatThreshEnv     = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD"
+	loopGuardRepeatStopEnv       = "NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER"
+	loopGuardBurnEnv             = "NAN_LOOP_GUARD_BURN_RATE"
+	loopGuardBurnWindowEnv       = "NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS"
+	loopGuardBurnMaxEnv          = "NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN"
+	loopGuardBurnStopEnv         = "NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER"
+	loopGuardNoProgressEnv       = "NAN_LOOP_GUARD_NO_PROGRESS"
+	loopGuardNoProgTurnEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"
+	loopGuardNoProgToolEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN"
+	loopGuardNoProgStopEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
 	// metricsStateEnv is the explicit file path the relay's counters are
 	// persisted to (T3): unset keeps today's per-process counters, and a value
 	// that is set but empty or whitespace stops the process naming the variable
@@ -1249,7 +1254,9 @@ const loopGuardHeader = "X-Omlx-Loop-Guard"
 // loopGuardSignatureHeader is the client-declared tool signature, the same
 // header omlx reads: when present it is the signature the detectors compare;
 // without it the request line (METHOD path) is the only non-conversation
-// signature the proxy can see.
+// signature the proxy can see — unless the opt-in declared-signature policy
+// (NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE, T3b/S3) keeps the unsigned request
+// unknown instead.
 const loopGuardSignatureHeader = "X-Omlx-Tool-Signature"
 
 // defaultLoopGuardInjectPrompt is the break prompt the Inject action names
@@ -1430,7 +1437,13 @@ type loopGuardState struct {
 	provider     string
 	detectors    []loopDetector
 	injectPrompt string
-	start        time.Time
+	// requireToolSignature is the opt-in declared-signature policy (T3b, S3):
+	// when true, an unsigned request stays unknown (nil signature) instead of
+	// signing with the request line — the detectors' unknown handling breaks
+	// the run instead of counting a false repeat. Default false: the request
+	// line keeps standing in, the legacy behavior unchanged.
+	requireToolSignature bool
+	start                time.Time
 
 	// mu guards everything below: the history, the proxy-observed counters and
 	// the verdict counters. Evaluation itself is pure and runs outside the lock
@@ -1447,20 +1460,28 @@ type loopGuardState struct {
 
 // buildSignal builds the signal for one served request from data the proxy
 // already has (S5): the tool-signature hash — the client-declared
-// X-Omlx-Tool-Signature header when present, else the request line
-// (METHOD path); the proxy-observed turn and tool counters; the documented
-// body-size/4 estimate as tokens_in, taken from the request's Content-Length
-// without reading the body (unknown stays unknown, never 0); and the
-// caller-injected monotonic timestamp.
+// X-Omlx-Tool-Signature header when present; without it the request line
+// (METHOD path) stands in as the signature, unless the opt-in
+// declared-signature policy (requireToolSignature, T3b/S3) keeps the request
+// unknown instead (nil signature) — the detectors' unknown handling then
+// breaks the run instead of counting a false repeat; the proxy-observed turn
+// and tool counters; the documented body-size/4 estimate as tokens_in, taken
+// from the request's Content-Length without reading the body (unknown stays
+// unknown, never 0); and the caller-injected monotonic timestamp.
 func (g *loopGuardState) buildSignal(r *http.Request) loopSignal {
 	declared := strings.TrimSpace(r.Header.Get(loopGuardSignatureHeader))
-	// The signature text is the declared tool call when there is one, else the
-	// request line — the only non-conversation signature the proxy can see.
-	signatureText := r.Method + " " + r.URL.Path
+	// The signature is the declared tool call when there is one. Without it
+	// the request line stands in — the only non-conversation signature the
+	// proxy can see — unless the declared-signature policy keeps the request
+	// unknown (nil) instead.
+	var signature *uint64
 	if declared != "" {
-		signatureText = declared
+		hashed := hashLoopSignature(declared)
+		signature = &hashed
+	} else if !g.requireToolSignature {
+		hashed := hashLoopSignature(r.Method + " " + r.URL.Path)
+		signature = &hashed
 	}
-	signature := hashLoopSignature(signatureText)
 	g.mu.Lock()
 	g.turns++
 	turnIndex := g.turns
@@ -1472,7 +1493,7 @@ func (g *loopGuardState) buildSignal(r *http.Request) loopSignal {
 	g.mu.Unlock()
 
 	signal := loopSignal{
-		signature: &signature,
+		signature: signature,
 		turnIndex: turnIndex,
 		toolCount: toolCount,
 		timestamp: time.Since(g.start),
@@ -1542,6 +1563,13 @@ func (g *loopGuardState) metrics() (evaluations, observe, inject, stop uint64) {
 // disabled guard.
 func loopGuardFromEnv() (*loopGuardState, error) {
 	enabled, err := loopGuardBoolEnv(loopGuardEnabledEnv)
+	if err != nil {
+		return nil, err
+	}
+	// The opt-in declared-signature policy (T3b, S3): a guard-level knob like
+	// provider and inject_prompt — set-but-invalid is refused whatever the
+	// enabled switch says, like every other value in the family.
+	requireToolSignature, err := loopGuardBoolEnv(loopGuardRequireSignatureEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -1700,10 +1728,11 @@ func loopGuardFromEnv() (*loopGuardState, error) {
 		return nil, nil
 	}
 	return &loopGuardState{
-		provider:     provider,
-		detectors:    detectors,
-		injectPrompt: injectPrompt,
-		start:        time.Now(),
+		provider:             provider,
+		detectors:            detectors,
+		injectPrompt:         injectPrompt,
+		requireToolSignature: requireToolSignature,
+		start:                time.Now(),
 	}, nil
 }
 

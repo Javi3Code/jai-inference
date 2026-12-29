@@ -1818,6 +1818,15 @@ func sendSignature(mux *http.ServeMux, signature string) *httptest.ResponseRecor
 	return recorder
 }
 
+// sendUnsigned serves one chat request carrying no tool-signature header at
+// all — the traffic the declared-signature policy must leave unknown.
+func sendUnsigned(mux *http.ServeMux) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(chatBody))
+	mux.ServeHTTP(recorder, request)
+	return recorder
+}
+
 // TestLoopGuardDisabledIsByteIdentical pins the additive default: with no
 // NAN_LOOP_GUARD_* set — and with the guard explicitly disabled — the relay
 // answers exactly what a relay without the feature answers: the same status,
@@ -1992,6 +2001,91 @@ func TestLoopGuardNoProgressInjectsOnStalledSpan(t *testing.T) {
 	}
 }
 
+// TestLoopGuardRequireToolSignatureTreatsUnsignedTrafficAsUnknown pins the
+// opt-in declared-signature policy (ODD local-inference-decisions T3b, S3):
+// with NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE set, an unsigned request stays
+// unknown — the request line never stands in as its signature — so ordinary
+// unsigned traffic cannot false-repeat into inject/stop, while declared
+// signatures keep the full contract. The reproduction the policy exists for:
+// repeat threshold 3, stop_after 6, six DISTINCT unsigned POSTs to one path.
+func TestLoopGuardRequireToolSignatureTreatsUnsignedTrafficAsUnknown(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD", "3")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER", "6")
+	t.Setenv("NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	// Six distinct unsigned requests on the same path: every one is unknown,
+	// so nothing ever fires and every one reaches the upstream.
+	for i := 1; i <= 6; i++ {
+		recorder := sendUnsigned(mux)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("unsigned request %d must be proxied, got %d %q", i, recorder.Code, recorder.Body.String())
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("unsigned request %d must never carry a loop-guard header under the declared-signature policy, got %q", i, header)
+		}
+	}
+	if calls.Load() != 6 {
+		t.Fatalf("all six unsigned requests must reach the upstream, got %d", calls.Load())
+	}
+
+	// Declared signatures keep the full contract: inject from the third
+	// identical one, stop at the sixth.
+	const signature = "bash grep -rn https://"
+	for i := 1; i <= 6; i++ {
+		recorder := sendSignature(mux, signature)
+		got := recorder.Header().Get("X-Omlx-Loop-Guard")
+		switch {
+		case i >= 6:
+			if recorder.Code != http.StatusConflict || got != "stop" {
+				t.Fatalf("the sixth identical declared signature must stop with 409, got %d header %q", recorder.Code, got)
+			}
+			_, message := openAIError(t, recorder.Body.Bytes())
+			if message != "6 identical tool signatures in a row (stop threshold 6)" {
+				t.Fatalf("the refusal must state the reason, got %q", message)
+			}
+		case i >= 3:
+			if recorder.Code != http.StatusOK || got != "inject" {
+				t.Fatalf("the %dth identical declared signature must inject, got %d header %q", i, recorder.Code, got)
+			}
+		default:
+			if got != "" {
+				t.Fatalf("declared request %d is below the threshold, must carry no loop-guard header, got %q", i, got)
+			}
+		}
+	}
+	// The stop refusal never reached the upstream: six unsigned + five signed.
+	if calls.Load() != 11 {
+		t.Fatalf("the stop must refuse before the upstream, got %d upstream calls", calls.Load())
+	}
+}
+
+// TestLoopGuardUnsignedRequestLineFallbackIsTheDefault pins the legacy
+// behavior the opt-in policy must not change: with the knob unset, an
+// unsigned request still signs with the request line (METHOD path), so three
+// identical unsigned requests on one path inject at threshold 3.
+func TestLoopGuardUnsignedRequestLineFallbackIsTheDefault(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
+	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD", "3")
+	mux := loopGuardMux(t, upstream)
+
+	for i := 1; i <= 2; i++ {
+		recorder := sendUnsigned(mux)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("unsigned request %d must pass unmarked, got %d header %q", i, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+	recorder := sendUnsigned(mux)
+	if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("the third identical unsigned request must inject on the request-line fallback, got %d header %q", recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+	}
+}
+
 // TestLoopGuardRefusesSetButInvalidConfig pins the config discipline: every
 // NAN_LOOP_GUARD_* value that is set but invalid stops the process with an
 // error naming the variable — never a silent fallback (audit #8 discipline).
@@ -2012,6 +2106,7 @@ func TestLoopGuardRefusesSetButInvalidConfig(t *testing.T) {
 		{"no-progress span zero", map[string]string{"NAN_LOOP_GUARD_NO_PROGRESS": "1", "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN": "0"}, "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"},
 		{"no-progress stop below span", map[string]string{"NAN_LOOP_GUARD_NO_PROGRESS": "1", "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER": "99"}, "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"},
 		{"parameter without selector", map[string]string{"NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD": "5"}, "NAN_LOOP_GUARD_REPEAT_SIGNATURE"},
+		{"require signature typo", map[string]string{"NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE": "maybe"}, "NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2083,6 +2178,9 @@ func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	}
 	if guard.provider != "nan" {
 		t.Fatalf("the provider key must default to nan, got %q", guard.provider)
+	}
+	if guard.requireToolSignature {
+		t.Fatal("require_tool_signature must default to false: the request line keeps standing in for an unsigned request")
 	}
 	if guard.injectPrompt != fixture.BreakPrompt {
 		t.Fatalf("the break prompt must default to the shared fixture text %q, got %q", fixture.BreakPrompt, guard.injectPrompt)

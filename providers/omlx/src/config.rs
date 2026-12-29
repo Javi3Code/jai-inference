@@ -535,6 +535,13 @@ pub struct LoopGuardConfig {
     /// `Inject` action exposes to the client adapter, which decides how to
     /// deliver it. Default [`DEFAULT_LOOP_GUARD_INJECT_PROMPT`].
     pub inject_prompt: String,
+    /// The opt-in declared-signature policy (T3b, S3): when `true`, a request
+    /// without a declared `X-Omlx-Tool-Signature` header stays unknown (no
+    /// signature hash) instead of signing with the request line — the
+    /// detectors' unknown handling breaks the run instead of counting a false
+    /// repeat. Default `false`: the request line keeps standing in for an
+    /// unsigned request, the legacy behavior unchanged.
+    pub require_tool_signature: bool,
     /// The selected detectors: a present block selects the detector, an
     /// absent one leaves it out. Evaluation order is fixed —
     /// repeat-signature, burn-rate, no-progress — and the first non-Observe
@@ -548,6 +555,7 @@ impl Default for LoopGuardConfig {
             enabled: false,
             provider: "omlx".to_string(),
             inject_prompt: DEFAULT_LOOP_GUARD_INJECT_PROMPT.to_string(),
+            require_tool_signature: false,
             detectors: LoopGuardDetectors::default(),
         }
     }
@@ -711,12 +719,13 @@ fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), St
             "enabled"
                 | "provider"
                 | "inject_prompt"
+                | "require_tool_signature"
                 | "repeat_signature"
                 | "burn_rate"
                 | "no_progress"
         ) {
             return Err(format!(
-                "invalid loop_guard configuration: unknown key {key:?} (accepted: enabled, provider, inject_prompt, repeat_signature, burn_rate, no_progress)"
+                "invalid loop_guard configuration: unknown key {key:?} (accepted: enabled, provider, inject_prompt, require_tool_signature, repeat_signature, burn_rate, no_progress)"
             ));
         }
     }
@@ -740,6 +749,13 @@ fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), St
             .filter(|text| !text.is_empty())
             .ok_or_else(|| refuse_loop_guard_key("inject_prompt", prompt, "a non-empty string"))?;
         guard.inject_prompt = text.to_string();
+    }
+    if let Some(require) = value.get("require_tool_signature") {
+        guard.require_tool_signature = require
+            .as_bool()
+            .ok_or_else(|| {
+                refuse_loop_guard_key("require_tool_signature", require, "a boolean")
+            })?;
     }
     if let Some(detector) = value.get("repeat_signature") {
         guard.detectors.repeat_signature = Some(apply_repeat_signature(detector)?);
@@ -3254,6 +3270,24 @@ mod tests {
         assert_eq!(no_progress.stop_after, None);
     }
 
+    /// T3b (S3): the opt-in declared-signature policy — `require_tool_signature`
+    /// is a settable loop_guard key (default false: the request line keeps
+    /// standing in for an unsigned request) and layers like every other key.
+    #[test]
+    fn loop_guard_require_tool_signature_defaults_off_and_layers() {
+        let file = json!({"limits": {"loop_guard": {"enabled": true, "require_tool_signature": true}}});
+        let limits =
+            decide_limits(None, Some(&file)).expect("require_tool_signature must be a settable loop_guard key");
+        assert!(limits.loop_guard.require_tool_signature);
+
+        // The environment wins per field; the default stays false when unset.
+        let env = json!({"loop_guard": {"require_tool_signature": false}});
+        let limits = decide_limits(Some(&env), Some(&file)).expect("the env value is valid");
+        assert!(!limits.loop_guard.require_tool_signature);
+        let limits = decide_limits(None, None).expect("the defaults are valid");
+        assert!(!limits.loop_guard.require_tool_signature);
+    }
+
     /// T2: a set-but-invalid loop_guard value is refused with an error
     /// naming the key — never silently defaulted (research discipline).
     /// Unknown keys are refused too: a typo'd detector name must not
@@ -3269,6 +3303,8 @@ mod tests {
             (json!({"inject_prompt": ""}), "inject_prompt"),
             (json!({"inject_prompt": "   "}), "inject_prompt"),
             (json!({"inject_prompt": 7}), "inject_prompt"),
+            (json!({"require_tool_signature": "yes"}), "require_tool_signature"),
+            (json!({"require_tool_signature": 1}), "require_tool_signature"),
             (json!({"repeat_signature": "three"}), "repeat_signature"),
             (json!({"repeat_signature": {"threshold": 0}}), "threshold"),
             (
