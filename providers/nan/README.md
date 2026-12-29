@@ -135,6 +135,25 @@ parameter (ADR 0003). Question validation (the 1..64 bound, the question
 shape) is the upstream's: the relay parses nothing but the model name for its
 own bucket selection.
 
+The official request shape — one `predicate` question, from the provider's
+API reference:
+
+```bash
+curl -s http://127.0.0.1:8083/v1/decisions \
+  -H "Authorization: Bearer $NAN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen4-35b-a3b-decide","input":"Alert: checkout requests are timing out with HTTP 503.","questions":[{"type":"predicate","instructions":"Does this incident require paging the on-call engineer right now?"}]}'
+```
+
+`model` is optional — when omitted the upstream defaults it to
+`qwen4-35b-a3b-decide`; the relay never selects or substitutes a model
+(ADR 0003). `input` is a string or a text-message list; each question is
+`choice`, `predicate` or `score`. The upstream answers the typed answers in
+question order plus a usage object whose `output_tokens` is always `0` — the
+engine runs one zero-output calibrated readout pass per question, so output
+bills 0 credits; input still bills (uncached prompt tokens at 12 credits per
+1M, shared-cache tokens at 1.2 per 1M).
+
 The usage record reads the decisions usage shape into the same keys every
 other surface uses: `input_tokens` lands as `prompt_tokens`, `output_tokens`
 lands as `completion_tokens` — and the decisions API states `output_tokens` 0
@@ -712,6 +731,21 @@ carries) and the client adapter carries its own copy.
 | `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN` | `100` | tool calls without a signature change that trigger `Inject` (> 0) |
 | `NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER` | unset (never stops) | span that triggers `Stop` (>= either span limit) |
 
+A documented opt-in setup — the guard on, the declared-signature policy on,
+the repeat-signature detector selected:
+
+```bash
+NAN_LOOP_GUARD_ENABLED=1 \
+NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE=1 \
+NAN_LOOP_GUARD_REPEAT_SIGNATURE=1 \
+  ./bin/nan-proxy --gates gates.json
+```
+
+With `NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE` on, an unsigned request is still
+evaluated and counted, but its signature stays unknown — the detectors'
+unknown handling breaks the run, so unsigned traffic cannot false-repeat.
+Thresholds default as stated above.
+
 A detector parameter set without its selector is refused by naming the
 selector: the selector is the one way to select a detector. An enabled guard
 with no detector selected is pure telemetry — it evaluates and counts, and
@@ -720,6 +754,17 @@ nothing fires. The startup line states the enabled guard
 nothing. When enabled, `/metrics` gains the additive family above — the
 last-action fact travels as the per-action counters, since the Prometheus text
 format carries numbers, not strings.
+
+**Counters and protection limits.** The `/metrics` family above is the
+observable surface. The protection is bounded: the guard sees only declared
+signatures, request lines and
+proxy-observed counters — never conversation contents — so it detects
+repetition it can observe and nothing else; unknown is never zero; a client
+that legitimately repeats one signature past the threshold trips
+`Inject`/`Stop` by design, because the detector cannot know intent;
+`stop_after` is unset by default, so nothing stops unless stated; and the
+break prompt never rides the wire — the client adapter must carry its own
+copy.
 
 ## Capabilities
 
@@ -857,12 +902,20 @@ orphaned — the new job carries no `--limits` argument — the removal is repor
 like every other write and `--dry-run` plans it; the operator's source file is
 never touched. `--uninstall` removes the rollback backups with the job.
 
-Resilience knobs set in the environment at install time (`NAN_PROXY_RETRIES`,
+Resilience knobs set in the environment at install time — `NAN_PROXY_RETRIES`,
 `NAN_PROXY_RESPONSE_HEADER_TIMEOUT`, `NAN_PROXY_REQUEST_TIMEOUT`,
 `NAN_PROXY_STREAM_IDLE_TIMEOUT`, `NAN_PROXY_BUDGET_STATE`,
-`NAN_PROXY_USAGE_LOG`) are baked into the job. `--dry-run`
-prints the plan without writing; `--listen` changes the address; `--no-build`
-reuses `bin/nan-proxy`; `--pi-only` does only the Pi step.
+`NAN_PROXY_USAGE_LOG`, `NAN_PROXY_METRICS_STATE` and the whole
+`NAN_LOOP_GUARD_*` family — are persisted in the job's plist
+(`EnvironmentVariables`, verbatim and XML-escaped). The install summary
+states the loop-guard enabled switch and the install paths; the break prompt
+value never appears in the installer's stdout or stderr. The plist is
+regenerated from the installer's environment on every run: a reinstall
+without the variables drops them — the job falls back to the relay's own
+defaults — so restate them to keep them. `--dry-run` prints the plan without
+writing; `--listen` changes the address; `--no-build` reuses `bin/nan-proxy`;
+`--pi-only` does only the Pi step. The full forwarded list is the installer's
+help text.
 
 The installed job persists the metrics counters by default too:
 `NAN_PROXY_METRICS_STATE` takes `~/.local/state/nan-proxy/metrics.json` when

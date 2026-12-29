@@ -171,6 +171,13 @@ its line: it counts (`write_failures`), warns once per failure episode on
 stderr — the warning re-arms on the first success — and never breaks serving;
 both counters are visible on `/stats` under `request_log`.
 
+Two data sources, two roles: `/stats` (and the `X-Omlx-Limiter-In-Use`
+header) is the **live** state — the limiter's effective limits and counters,
+the single source of truth; the request log is the **historical** per-request
+record (`~/.omlx/omlx-requests.jsonl` by default, `--request-log PATH` to
+move it). Read live state from `/stats`, history from the log — never average
+the two.
+
 - **Forwarding**: requests go to the configured base URL with this binary's own
   credentials — the client's key never reaches the upstream; responses stream
   byte for byte, SSE cadence preserved; bodies and history are never rewritten,
@@ -414,6 +421,17 @@ refused at startup with an error naming the key, never silently defaulted;
 the pre-existing keys keep the layer's historical style (an out-of-range
 value is ignored, the default kept).
 
+**Safe enablement.** Enabling the controller is safe before a sampler exists:
+with neither `adaptive.sampler_bin` nor `OMLX_OS_MONITOR_BIN` set, every sample
+is unknown, the controller stays inert (startup warns; `/stats` reports
+`sampler_status: "unavailable"`) and nothing adapts on no evidence. Adaptation
+stays clamped to the `floor_percent`..`ceiling_percent` band (defaults
+50%..150%) around the configured limits, extreme pressure floors the limits
+rather than disabling enforcement, and `POST /admin/limits/reset` restores the
+startup defaults and clears any adaptive override. Read the live effective
+limits from `/stats` (`limiter.max_concurrent`,
+`adaptive.effective_max_concurrent`) — never the startup config.
+
 #### Raising or lowering an adapter without code changes
 
 Every tunable above is a config key: a "fine adapter" — tighter limits, a
@@ -503,6 +521,25 @@ contents; unknown fields stay unknown, never zero.
 | `no_progress.max_tool_span` | `100` | tool calls without a signature change that trigger `Inject` |
 | `no_progress.stop_after` | none | span that triggers `Stop` (≥ either span limit) |
 
+A documented opt-in setup — the declared-signature policy on, the
+repeat-signature detector selected:
+
+```json
+{
+  "limits": {
+    "loop_guard": {
+      "enabled": true,
+      "require_tool_signature": true,
+      "repeat_signature": { "threshold": 3 }
+    }
+  }
+}
+```
+
+With `require_tool_signature` on, an unsigned request is still evaluated and
+counted, but its signature stays unknown — the detectors' unknown handling
+breaks the run, so unsigned traffic cannot false-repeat.
+
 A detector block that is present selects the detector; an absent one leaves it
 out. An enabled guard with no detector block builds an observe-only policy
 (pure telemetry — nothing fires).
@@ -516,6 +553,18 @@ threshold below 2) belong to the loop-guard constructors and are refused with
 the config key named; an enabled guard is validated up front, so a bad config
 never reaches the proxy. A disabled guard is never validated — an inert block
 cannot break startup.
+
+**Counters and protection limits.** When enabled, `/stats` carries the
+additive `loop_guard` section — `evaluations` counts every evaluated request,
+`last_action`/`last_reason` carry the most recent verdict. The protection is
+bounded: the guard sees only declared signatures, request lines and
+proxy-observed counters — never conversation contents — so it detects
+repetition it can observe and nothing else; unknown is never zero; a client
+that legitimately repeats one signature past the threshold trips
+`Inject`/`Stop` by design, because the detector cannot know intent;
+`stop_after` is unset by default, so nothing stops unless stated; and the
+break prompt never rides the wire — the client adapter must carry its own
+copy.
 
 ### Admin control endpoints
 

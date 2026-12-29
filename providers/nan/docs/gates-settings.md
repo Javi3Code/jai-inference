@@ -399,10 +399,12 @@ burn-rate variables and the four no-progress variables) — into the job's
 `EnvironmentVariables` when they are set in the installer's environment
 (installer help, `install-gentle-shell.sh:246`):
 
-- **Verbatim and escaped, never printed.** A set value is XML-escaped into the
-  plist and `plistlib`/`plutil` read the exact bytes back; the installer prints
-  variable names, never values — the break prompt stays out of every line the
-  installer writes.
+- **Verbatim in the plist; the break prompt is the only value never printed.**
+  A set value is XML-escaped into the plist and `plistlib`/`plutil` read the
+  exact bytes back; the forwarding line prints variable names, never values.
+  The install summary states the loop-guard enabled switch and the install
+  paths (limits, usage log, metrics state); the break prompt value never
+  appears in the installer's stdout or stderr.
 - **Off stays off.** Unset stays unset: the loop guard is opt-in and the job
   behaves byte-identically to a build without it; an explicit off value
   (`0`, `false`, `no`, `off`) is forwarded too and the guard stays off. The
@@ -411,6 +413,10 @@ burn-rate variables and the four no-progress variables) — into the job's
 - **No arbitrary inheritance.** Only the listed names are forwarded: a relay
   variable outside the list (e.g. `NAN_PROXY_IMAGES_PER_MONTH`) never reaches
   the job, however it is set at install time.
+- **Reinstall drops what you do not restate.** The plist is regenerated from
+  the installer's environment on every run, so a reinstall without the
+  variables produces a job without them — the relay's own defaults apply.
+  Restate them to keep them; the same rule the `--limits` copy follows above.
 - **The canary validates the values.** The candidate boots with the installer's
   environment, and the relay validates every `NAN_LOOP_GUARD_*` and
   `NAN_PROXY_STREAM_IDLE_TIMEOUT` value before anything binds — a
