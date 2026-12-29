@@ -753,9 +753,7 @@ fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), St
     if let Some(require) = value.get("require_tool_signature") {
         guard.require_tool_signature = require
             .as_bool()
-            .ok_or_else(|| {
-                refuse_loop_guard_key("require_tool_signature", require, "a boolean")
-            })?;
+            .ok_or_else(|| refuse_loop_guard_key("require_tool_signature", require, "a boolean"))?;
     }
     if let Some(detector) = value.get("repeat_signature") {
         guard.detectors.repeat_signature = Some(apply_repeat_signature(detector)?);
@@ -3275,9 +3273,10 @@ mod tests {
     /// standing in for an unsigned request) and layers like every other key.
     #[test]
     fn loop_guard_require_tool_signature_defaults_off_and_layers() {
-        let file = json!({"limits": {"loop_guard": {"enabled": true, "require_tool_signature": true}}});
-        let limits =
-            decide_limits(None, Some(&file)).expect("require_tool_signature must be a settable loop_guard key");
+        let file =
+            json!({"limits": {"loop_guard": {"enabled": true, "require_tool_signature": true}}});
+        let limits = decide_limits(None, Some(&file))
+            .expect("require_tool_signature must be a settable loop_guard key");
         assert!(limits.loop_guard.require_tool_signature);
 
         // The environment wins per field; the default stays false when unset.
@@ -3303,8 +3302,14 @@ mod tests {
             (json!({"inject_prompt": ""}), "inject_prompt"),
             (json!({"inject_prompt": "   "}), "inject_prompt"),
             (json!({"inject_prompt": 7}), "inject_prompt"),
-            (json!({"require_tool_signature": "yes"}), "require_tool_signature"),
-            (json!({"require_tool_signature": 1}), "require_tool_signature"),
+            (
+                json!({"require_tool_signature": "yes"}),
+                "require_tool_signature",
+            ),
+            (
+                json!({"require_tool_signature": 1}),
+                "require_tool_signature",
+            ),
             (json!({"repeat_signature": "three"}), "repeat_signature"),
             (json!({"repeat_signature": {"threshold": 0}}), "threshold"),
             (

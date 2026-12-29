@@ -2007,7 +2007,7 @@ func TestLoopGuardNoProgressInjectsOnStalledSpan(t *testing.T) {
 // unknown — the request line never stands in as its signature — so ordinary
 // unsigned traffic cannot false-repeat into inject/stop, while declared
 // signatures keep the full contract. The reproduction the policy exists for:
-// repeat threshold 3, stop_after 6, six DISTINCT unsigned POSTs to one path.
+// repeat threshold 3, stop_after 6, six identical unsigned POSTs to one path.
 func TestLoopGuardRequireToolSignatureTreatsUnsignedTrafficAsUnknown(t *testing.T) {
 	upstream, calls := countingUpstream(t)
 	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
@@ -2017,7 +2017,7 @@ func TestLoopGuardRequireToolSignatureTreatsUnsignedTrafficAsUnknown(t *testing.
 	t.Setenv("NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE", "1")
 	mux := loopGuardMux(t, upstream)
 
-	// Six distinct unsigned requests on the same path: every one is unknown,
+	// Six identical unsigned requests on the same path: every one is unknown,
 	// so nothing ever fires and every one reaches the upstream.
 	for i := 1; i <= 6; i++ {
 		recorder := sendUnsigned(mux)

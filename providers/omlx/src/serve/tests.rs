@@ -5185,7 +5185,7 @@ fn the_loop_guard_require_tool_signature_signal_leaves_unsigned_requests_unknown
 }
 
 /// T3b (S3): the opt-in declared-signature policy in the wire behavior — with
-/// `require_tool_signature`, six DISTINCT unsigned POSTs to one path never
+/// `require_tool_signature`, six identical unsigned POSTs to one path never
 /// false-repeat (the reproduction: threshold 3, stop_after 6), while declared
 /// signatures keep the full contract (inject at 3, stop at 6).
 #[test]
@@ -5200,11 +5200,19 @@ fn the_loop_guard_require_tool_signature_treats_unsigned_traffic_as_unknown() {
         ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
     );
     let body = r#"{"model":"m","messages":[]}"#;
-    // Six distinct unsigned requests on one path: unknown, never a false run.
+    // Six identical unsigned requests on one path: unknown, never a false run.
     for i in 1..=6 {
-        let (status, headers, body_text, result) =
-            route_post(config.clone(), Arc::clone(&limiter), Arc::clone(&stats), body, None);
-        assert_eq!(status, 200, "unsigned request {i} must be proxied: {body_text}");
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            None,
+        );
+        assert_eq!(
+            status, 200,
+            "unsigned request {i} must be proxied: {body_text}"
+        );
         result.expect("the route succeeds");
         assert_eq!(
             header_of(&headers, "x-omlx-loop-guard"),
@@ -5224,12 +5232,18 @@ fn the_loop_guard_require_tool_signature_treats_unsigned_traffic_as_unknown() {
         );
         match i {
             6 => {
-                assert_eq!(status, 409, "the sixth identical signature must stop: {body_text}");
+                assert_eq!(
+                    status, 409,
+                    "the sixth identical signature must stop: {body_text}"
+                );
                 assert_eq!(header_of(&headers, "x-omlx-loop-guard"), Some("stop"));
                 assert!(result.is_err(), "the route reports the refusal");
             }
             3..=5 => {
-                assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+                assert_eq!(
+                    status, 200,
+                    "the stub answers through the proxy: {body_text}"
+                );
                 assert_eq!(
                     header_of(&headers, "x-omlx-loop-guard"),
                     Some("inject"),
@@ -5238,7 +5252,10 @@ fn the_loop_guard_require_tool_signature_treats_unsigned_traffic_as_unknown() {
                 result.expect("the route succeeds");
             }
             _ => {
-                assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+                assert_eq!(
+                    status, 200,
+                    "the stub answers through the proxy: {body_text}"
+                );
                 assert_eq!(
                     header_of(&headers, "x-omlx-loop-guard"),
                     None,
@@ -5271,9 +5288,17 @@ fn the_loop_guard_unsigned_request_line_fallback_is_the_default() {
     );
     let body = r#"{"model":"m","messages":[]}"#;
     for i in 1..=2 {
-        let (status, headers, body_text, result) =
-            route_post(config.clone(), Arc::clone(&limiter), Arc::clone(&stats), body, None);
-        assert_eq!(status, 200, "unsigned request {i} must be proxied: {body_text}");
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            None,
+        );
+        assert_eq!(
+            status, 200,
+            "unsigned request {i} must be proxied: {body_text}"
+        );
         result.expect("the route succeeds");
         assert_eq!(
             header_of(&headers, "x-omlx-loop-guard"),
@@ -5282,7 +5307,10 @@ fn the_loop_guard_unsigned_request_line_fallback_is_the_default() {
         );
     }
     let (status, headers, body_text, result) = route_post(config, limiter, stats, body, None);
-    assert_eq!(status, 200, "the stub answers through the proxy: {body_text}");
+    assert_eq!(
+        status, 200,
+        "the stub answers through the proxy: {body_text}"
+    );
     result.expect("the route succeeds");
     assert_eq!(
         header_of(&headers, "x-omlx-loop-guard"),
