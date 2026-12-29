@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Probe-runner tests for the Neutrino-2 local runtime profile (T2; S7, S8).
+"""Probe-runner tests for the Neutrino-2 local runtime profile.
 
 The runner (`providers/neutrino-2/probe.py`) is a one-shot stdlib probe:
 it executes the declared probe of `providers/neutrino-2/local-profile.json`
@@ -7,7 +7,7 @@ against a target base URL with a bounded timeout and exits 0 only when the
 runtime answers the declared health status AND the models list contains
 the declared model id. Any other outcome exits non-zero with a NAMED
 reason — unreachable, unexpected-status, model-absent — never a silent
-retry, never a fallback to another model or endpoint (S7, ADR 0003).
+retry, never a fallback to another model or endpoint.
 
 The fake server is in-process (stdlib http.server, the repo's fake-server
 pattern from `providers/omlx/tests/fake_omlx.py`), on an ephemeral
@@ -97,9 +97,8 @@ class ProbeAgainstFakeServerTest(unittest.TestCase):
         self.assertIn("PROBE FAIL reason=unexpected-status", result.stdout)
 
     def test_redirect_on_declared_health_path_is_unexpected_status_not_followed(self):
-        # Native review R3-RedirectFollowedAsHealthy / R4-
-        # RedirectBypassesDeclaredHealthStatus: the declared health path
-        # answers 302 with Location to /health-target, which answers 200.
+        # The declared health path answers 302 with Location to
+        # /health-target, which answers 200.
         # A runner that transparently follows redirects would report the
         # target's final 200 as the declared path's answer (PROBE OK).
         # The probe must instead report the declared path's 3xx with the
@@ -116,12 +115,10 @@ class ProbeAgainstFakeServerTest(unittest.TestCase):
         self.assertEqual(
             fake_neutrino2.REQUESTED_PATHS, ["/health"],
             "the probe must request only the declared path: the redirect "
-            "target must never be contacted "
-            "(R3-RedirectFollowedAsHealthy / "
-            "R4-RedirectBypassesDeclaredHealthStatus)")
+            "target must never be contacted")
 
     def test_missing_model_id_is_a_named_error_never_a_fallback(self):
-        # S7 (ADR 0003): the fake serves a DIFFERENT model id; the runner
+        # The fake serves a DIFFERENT model id; the runner
         # must fail with the named reason `model-absent` — it may not fall
         # back to the listed model, substitute it, or rewrite the request.
         base_url = self._start("missing-model")
@@ -145,7 +142,7 @@ class ProbeAgainstFakeServerTest(unittest.TestCase):
 
 
 class StandaloneEntryPortTest(unittest.TestCase):
-    """Pin the standalone entry's port contract (R2-FakeStandalonePortIgnored).
+    """Pin the standalone entry's port contract.
 
     `fake_neutrino2.py [port] [mode]` must bind — and report — exactly the
     port requested on the command line, never an ephemeral port the helper
@@ -190,8 +187,7 @@ class StandaloneEntryPortTest(unittest.TestCase):
                       % (reported, proc.stderr.read()))
         self.assertEqual(int(reported), fixed_port,
             "the standalone entry must bind the requested fixed port, not "
-            "an ephemeral port it chose itself "
-            "(R2-FakeStandalonePortIgnored)")
+            "an ephemeral port it chose itself")
         # The requested port must not merely be printed: it must actually
         # be the listener answering on that port.
         with urllib.request.urlopen(
@@ -216,11 +212,12 @@ class StandaloneEntryPortTest(unittest.TestCase):
 
 
 class DeclarationPinsTest(unittest.TestCase):
-    """Structural pins on the tracked declaration itself (T2 facts).
+    """Structural pins on the tracked declaration itself (the
+    declaration facts).
 
     The schema-validity of this file is pinned by
     scripts/test_local_profile_contract.py; this class pins the concrete
-    T2 values the profile must declare — provider key, resident-server
+    declared values the profile must declare — provider key, resident-server
     shape, loopback entry, served model id, probe paths — so a silent
     edit of the declaration cannot slip through.
     """
@@ -246,7 +243,7 @@ class DeclarationPinsTest(unittest.TestCase):
             self.profile["models"][0]["probe"]["health_path"], "/v1/models")
         # Capability: chat only — the closed task vocabulary has no
         # tool-calling kind; tool-calling rides the chat surface and is
-        # declared as a note, never an invented kind (S7).
+        # declared as a note, never an invented kind.
         tasks = [c["task"] for c in self.profile["capabilities"]]
         self.assertEqual(tasks, ["chat"])
 

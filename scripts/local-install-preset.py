@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Local-only install preset manager (T5; S4, S5 — odd/tasks/local-provider-core.md).
+"""Local-only install preset manager.
 
 This operator script manages the LOCAL-ONLY install preset artifact at
 `$HOME/.config/jai-inference/local-install.json` — OUTSIDE every repository,
-never committed (S4: install-specific data stays local and unpublished).
+never committed (install-specific data stays local and unpublished).
 It records which local runtime profiles are installed on this host and,
 for one-shot adapters, the model-id -> per-model entry mapping the
 adapters resolve: the exact shape `providers/mflux/run.py` already
@@ -19,11 +19,11 @@ WHAT THIS SCRIPT IS AND IS NOT:
   resolves inside the checkout. The script writes exactly one file — the
   managed artifact — atomically (temp file in the destination directory +
   rename), nothing else.
-- It NEVER duplicates the model registry (S5): the single source of host
-  model facts is `local_llm/docs/models/registry.md`; the artifact POINTS
-  at it (`registry_source`) and never copies its rows. The installed set
-  is the operator's declaration at run time (`--model`), so no host
-  inventory ever lives in this tracked script.
+- It NEVER duplicates the model registry: the single source of host
+  model facts is the host's model registry (external to this repository);
+  the artifact POINTS at it (`registry_source`) and never copies its rows.
+  The installed set is the operator's declaration at run time (`--model`),
+  so no host inventory ever lives in this tracked script.
 - It is IDEMPOTENT: the recorded document carries no timestamp and is
   rendered in a fixed order, so re-running with the same declaration
   produces a byte-identical artifact and reports `unchanged` without
@@ -108,29 +108,29 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PROVIDERS_DIR = REPO_ROOT / "providers"
 
 PRESET_VERSION = 1
-# S5: the single source of host model facts — the artifact points at it,
+# The single source of host model facts — the artifact points at it,
 # never copies its rows.
-REGISTRY_SOURCE = "local_llm/docs/models/registry.md"
-NOTE = ("Local-only install preset (T5, odd/tasks/local-provider-core.md): "
+REGISTRY_SOURCE = "the host's model registry (external to this repository)"
+NOTE = ("Local-only install preset: "
         "which local runtime profiles are installed on this host, plus the "
         "model-id -> per-model entry mapping the one-shot adapters resolve "
         "(the shape providers/mflux/run.py expects). Install-specific data "
-        "(S4): stays on this host, never committed; host model facts are "
+        "stays on this host, never committed; host model facts are "
         "NOT duplicated here — the single source is "
-        "local_llm/docs/models/registry.md (S5).")
+        "the host's model registry (external to this repository).")
 
 # The argv template a per-model entry override declares — the per-family
-# CLI convention documented in providers/mflux/local-profile.json (R3-001:
-# mflux 0.24.0 exposes per-family entry points, {model_id} is filled from
-# the caller's id, never chosen or rewritten by the core — S7).
+# CLI convention documented in providers/mflux/local-profile.json
+# (mflux 0.24.0 exposes per-family entry points, {model_id} is filled from
+# the caller's id, never chosen or rewritten by the core).
 ENTRY_ARGV_TEMPLATE = ["--model", "{model_id}"]
 
 VALID_SHAPES = ("resident-server", "one-shot-cli")
 
 
 def default_artifact_path():
-    """The managed artifact's default location: outside every repository
-    (S4), under the operator's HOME."""
+    """The managed artifact's default location: outside every repository,
+    under the operator's HOME."""
     return Path.home() / ".config" / "jai-inference" / "local-install.json"
 
 
@@ -237,7 +237,7 @@ def is_managed_preset(path):
     object carrying the preset's own `preset_version` and `providers`
     keys. `--uninstall` refuses (the named error `not-a-preset`) anything
     that is not this shape, so it can never unlink an arbitrary file that
-    merely happens to sit at the selected --out (R1-UninstallArbitraryFile).
+    merely happens to sit at the selected --out.
     """
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -248,12 +248,12 @@ def is_managed_preset(path):
 
 
 def check_destination(path):
-    """The repo-write guard (S4): the managed artifact lives OUTSIDE every
+    """The repo-write guard: the managed artifact lives OUTSIDE every
     repository — a destination that resolves inside the checkout is the
     named refusal `repo-write`, in every mode (create, dry-run, uninstall):
     this script never writes, and never deletes, anything in the repo.
     Both the resolved TARGET and the resolved CONTAINING DIRECTORY are
-    checked (R2-002): a symlinked parent can land the write inside the
+    checked: a symlinked parent can land the write inside the
     checkout even when the path text looks external, and an in-checkout
     symlink pointing outside would have its link entry replaced by a real
     file in the checkout — either way the real destination is refused."""
@@ -268,7 +268,7 @@ def check_destination(path):
         _fail("repo-write",
               "the artifact path %s (or its containing directory) resolves "
               "inside the repository %s — the local install preset stays "
-              "outside every repository (S4)" % (path, repo))
+              "outside every repository" % (path, repo))
     if path.exists() and path.is_dir():
         _fail("repo-write",
               "the artifact path %s is a directory, not a file" % path)
@@ -298,8 +298,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="local-install-preset.py",
         description="Manage the local-only install preset artifact at "
-                    "$HOME/.config/jai-inference/local-install.json (T5; "
-                    "S4, S5): which local runtime profiles are installed "
+                    "$HOME/.config/jai-inference/local-install.json: which "
+                    "local runtime profiles are installed "
                     "on this host, plus the model-id -> per-model entry "
                     "mapping the one-shot adapters resolve. Outside every "
                     "repository; never committed; idempotent; reversible.")
@@ -336,9 +336,8 @@ def main(argv=None):
 
     if args.uninstall:
         if out.exists():
-            # R1-UninstallArbitraryFile: remove ONLY a managed preset
-            # artifact — any other existing target is refused by name and
-            # left byte-intact.
+            # Remove ONLY a managed preset artifact — any other existing
+            # target is refused by name and left byte-intact.
             if not is_managed_preset(out):
                 _fail("not-a-preset",
                       "the artifact path %s is not a managed local-install "
@@ -353,8 +352,8 @@ def main(argv=None):
 
     catalog = load_catalog()
 
-    # Parse the declaration flags: every rejection is named (S7
-    # discipline), and nothing is written before validation completes.
+    # Parse the declaration flags: every rejection is named, and nothing
+    # is written before validation completes.
     models = {}
     seen = set()
     for value in args.model:
@@ -385,11 +384,9 @@ def main(argv=None):
                   "the profile %r names no catalog declaration; known "
                   "profiles: %s" % (provider, ", ".join(sorted(catalog))
                                     or "(none)"))
-        # R1-IgnoredResidentEntry / R2-001 / R3-001 /
-        # R4-ResidentEntrySilentlyIgnored: a resident-server profile
-        # resolves its served models from its own declaration, never from
-        # the one-shot preset — an --entry for one is rejected by name,
-        # never silently dropped while exiting 0.
+        # A resident-server profile resolves its served models from its
+        # own declaration, never from the one-shot preset — an --entry for
+        # one is rejected by name, never silently dropped while exiting 0.
         if catalog[provider]["shape"] == "resident-server":
             _fail("resident-entry",
                   "the entry names profile %r, a resident-server profile "
@@ -400,14 +397,14 @@ def main(argv=None):
             _fail("undeclared-model",
                   "the entry names model %r, which --model did not "
                   "declare for profile %r" % (model_id, provider))
-        # R3-001: a repeated --entry for the same provider+model is
-        # rejected by name, never a silent overwrite of the previous one.
+        # A repeated --entry for the same provider+model is rejected by
+        # name, never a silent overwrite of the previous one.
         if (provider, model_id) in entries:
             _fail("duplicate-entry",
                   "the entry for model %r, profile %r, is declared twice"
                   % (model_id, provider))
-        # R4-BlankEntryBinaryAccepted: a trailing '=' yields an empty
-        # entry binary — rejected by name, never persisted as PRESET OK.
+        # A trailing '=' yields an empty entry binary — rejected by name,
+        # never persisted as PRESET OK.
         if not binary.strip():
             _fail("blank-entry",
                   "the entry binary for model %r, profile %r, is empty "

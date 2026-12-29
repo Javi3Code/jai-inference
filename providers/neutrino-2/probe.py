@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """One-shot readiness probe for the Neutrino-2 local runtime profile.
 
-T2 of `odd/tasks/local-provider-core.md` (S7, S8): this runner executes
-the probe declared in `providers/neutrino-2/local-profile.json` against a
-target base URL with a bounded timeout. It exits 0 only when BOTH hold:
+This runner executes the probe declared in `providers/neutrino-2/local-profile.json`
+against a target base URL with a bounded timeout. It exits 0 only when BOTH hold:
 
   1. the runtime answers the declared probe path with the declared status
      (the resident `/health` endpoint, expected 200);
   2. the models list (`/v1/models`, the OpenAI-compatible listing the
      served endpoint documents) contains every declared model id.
 
-ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and
+ANTI-ROUTER: the core validates, identifies, probes and
 admits — it never selects, substitutes or rewrites a model, endpoint or
 parameter. A model id absent from the declared set is the named error
 `model-absent`, never a fallback to whatever the runtime happens to list.
 This runner is one-shot: it starts no resident process, no proxy, no
-server, no daemon (S8), and it is not a model selector.
+server, no daemon, and it is not a model selector.
 
 Stdlib only — no third-party dependency, matching the repo's portable
 python suites.
@@ -38,7 +37,7 @@ Named failure reasons: `unreachable` (connect refused, timeout, or any
 transport error), `unexpected-status` (a probed path answered a status
 other than the declared one — including a 3xx redirect, which is never
 followed), `model-absent` (a declared model id is not
-listed — S7 named error, never a fallback), `invalid-payload` (the models
+listed — a named error, never a fallback), `invalid-payload` (the models
 list is not the documented `{"object": "list", "data": [...]}` shape),
 `invalid-profile` (the declaration is missing, unreadable or not a
 resident-server profile).
@@ -55,7 +54,8 @@ from pathlib import Path
 PROVIDER_DIR = Path(__file__).resolve().parent
 DEFAULT_PROFILE = PROVIDER_DIR / "local-profile.json"
 # The OpenAI-compatible models listing every resident OpenAI-compatible
-# server documents (registry row FermionResearch/Neutrino-2: GET
+# server documents (the host's model registry — external to this
+# repository — documents row FermionResearch/Neutrino-2: GET
 # /v1/models -> {"object": "list", "data": [...]}). Used when a model
 # entry declares no per-model probe path override.
 DEFAULT_MODELS_LIST_PATH = "/v1/models"
@@ -66,7 +66,7 @@ EXIT_PROBE_FAILED = 1
 
 
 def _fail(reason, detail):
-    """End the run with a named reason — the S7 discipline: every
+    """End the run with a named reason — the named-error discipline: every
     rejection is named, never silent and never retried elsewhere."""
     sys.stdout.write("PROBE FAIL reason=%s detail=%s\n" % (reason, detail))
     raise SystemExit(EXIT_PROBE_FAILED)
@@ -101,12 +101,11 @@ def _base_url(profile, override):
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Never follow redirects (native review R3-RedirectFollowedAsHealthy /
-    R4-RedirectBypassesDeclaredHealthStatus): the probe validates the
-    declared path itself, so a 3xx answer on a declared path is reported
-    to the caller as the named failure `unexpected-status` — the final
-    status of a redirect chain is never presented as the declared path's
-    answer, and the redirect target is never contacted."""
+    """Never follow redirects: the probe validates the declared path
+    itself, so a 3xx answer on a declared path is reported to the caller
+    as the named failure `unexpected-status` — the final status of a
+    redirect chain is never presented as the declared path's answer, and
+    the redirect target is never contacted."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -121,9 +120,9 @@ _OPENER = urllib.request.build_opener(_NoRedirectHandler)
 def _get(url, timeout):
     """GET `url` with a bounded timeout; return (status, body). Transport
     failures end the run with the named reason `unreachable` — the probe
-    never retries against another endpoint (S7). Redirects are never
-    followed: a 3xx answer surfaces as a real HTTP answer with status 3xx,
-    which the caller reports as `unexpected-status` (R3/R4)."""
+    never retries against another endpoint. Redirects are never followed:
+    a 3xx answer surfaces as a real HTTP answer with status 3xx, which
+    the caller reports as `unexpected-status`."""
     request = urllib.request.Request(url, method="GET")
     try:
         with _OPENER.open(request, timeout=timeout) as response:
@@ -177,7 +176,8 @@ def main(argv=None):
     base = _base_url(profile, args.base_url)
 
     # 1. Runtime health: the declared probe path must answer the
-    #    declared status (S8: same-shaped health/probe across proxies).
+    #    declared status (the same-shaped health/probe rule across
+    #    proxies).
     probe = profile.get("probe") or {}
     health_path = probe.get("path")
     expected_status = probe.get("expected_status")
@@ -194,7 +194,7 @@ def main(argv=None):
 
     # 2. Model presence: every declared model id must be listed — a
     #    missing id is the named error `model-absent`, never a fallback
-    #    to another model (S7, ADR 0003).
+    #    to another model.
     provider = profile.get("provider")
     identities = []
     for model in profile.get("models") or []:
@@ -207,7 +207,7 @@ def main(argv=None):
         listed = _listed_model_ids(base + models_path, args.timeout)
         if model_id not in listed:
             _fail("model-absent",
-                  "model %s is not listed at %s; no fallback (S7, ADR 0003)"
+                  "model %s is not listed at %s; no fallback"
                   % (model_id, base + models_path))
         identities.append("%s+%s" % (provider, model_id))
 

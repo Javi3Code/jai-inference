@@ -4,7 +4,7 @@
   "capabilities": [
     {
       "task": "chat",
-      "note": "Resident OpenAI-compatible server. The core validates, identifies, probes and admits this runtime; it never selects or substitutes the model (S7, ADR 0003). Fixture example values — install-specific host/port facts live in the local-only preset (T5), never in the tracked profile."
+      "note": "Resident OpenAI-compatible server. The core validates, identifies, probes and admits this runtime; it never selects or substitutes the model. Fixture example values — install-specific host/port facts live in the local-only preset, never in the tracked profile."
     }
   ],
   "entry": {

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""One-shot runner tests for the mflux local runtime profile (T3; S7, S8;
-R1-001 / R3-001 corrections).
+"""One-shot runner tests for the mflux local runtime profile.
 
 The runner (`providers/mflux/run.py`) is a one-shot stdlib runner: it
 resolves the caller's model id against the LOCAL INSTALL PRESET (the
-tracked declaration carries no installed-pack inventory — S4/R1-001),
+tracked declaration carries no installed-pack inventory),
 takes the one-shot admission lease the way
 providers/jev-audio/jev_audio/admission.py does (refusal BEFORE the
 runtime is contacted, exit 5 + a refusal receipt), invokes the model's
 PER-MODEL ENTRY — the per-family CLI the local runtime actually exposes
-(mflux 0.24.0 has no generic `mflux run`; R3-001) — for the requested
+(mflux 0.24.0 has no generic `mflux run`) — for the requested
 model id, and writes a JSON receipt carrying the `<provider>+<model-id>`
 identity.
 
@@ -56,28 +55,28 @@ import run  # noqa: E402
 
 PROFILE = PROVIDER_DIR / "local-profile.json"
 
-# EXAMPLE model ids — deliberately not this host's installed packs (S4:
-# the tracked test suite never carries the installed-pack inventory).
+# EXAMPLE model ids — deliberately not this host's installed packs (the
+# tracked test suite never carries the installed-pack inventory).
 MODEL_A = "example-org/image-pack-alpha"
 MODEL_B = "example-org/image-pack-beta"
 MODEL_UP = "example-org/upscale-pack"
 MODEL_PLAIN = "example-org/plain-pack"
-# A declaration that lists its OWN models (the classic shape, R2 pin): the
+# A declaration that lists its OWN models (the classic shape): the
 # declared set, never the preset, when `models` is present and non-empty.
 MODEL_DECLARED = "example-org/declared-pack-alpha"
 MODEL_DECLARED_ENTRY = "example-org/declared-pack-beta"
 ABSENT = "example-org/pack-not-installed"
 # A model of ANOTHER provider's section in the local install preset
 # artifact: it must NEVER resolve mflux models — the adapter's
-# per-provider entry is the adapter's alone (S7).
+# per-provider entry is the adapter's alone.
 MODEL_JEV = "example-org/audio-decision-pack"
 
 # Sentinel for `_write_profile`: the key is left untouched unless given.
 _UNSET = object()
 
 # The per-family CLI entry points the local runtime exposes (mflux 0.24.0
-# has per-family CLIs, not a single generic run — R3-001). The preset
-# maps each example model id to its family entry.
+# has per-family CLIs, not a single generic run). The preset maps each
+# example model id to its family entry.
 ENTRY_A = {"binary": "mflux-generate-z-image-turbo",
            "argv_template": ["--model", "{model_id}"]}
 ENTRY_B = {"binary": "mflux-generate-flux2",
@@ -88,7 +87,7 @@ ENTRY_UP = {"binary": "mflux-upscale-seedvr2",
 # The stub records its argv and exits with MFLUX_TEST_EXIT (default 0):
 # the tests assert the per-model entry selected the right CLI and the
 # {model_id} placeholder was filled with the CALLER's model id (never
-# substituted — S7), and that the stub was / was not contacted.
+# substituted), and that the stub was / was not contacted.
 STUB_BODY = (
     "import json, os, sys\n"
     "marker = os.environ['MFLUX_TEST_MARKER']\n"
@@ -103,9 +102,8 @@ SLOW_STUB_BODY = (
     "sys.exit(0)\n"
 )
 
-# R3-001 sabotage stubs: the stub runs BETWEEN acquire and the runner's
-# finally-path release, so it can force the release-path I/O failures the
-# finding names. Both exit with MFLUX_TEST_EXIT (default 0): whatever the
+# Sabotage stubs: the stub runs BETWEEN acquire and the runner's
+# finally-path release, so it can force the release-path I/O failures. Both exit with MFLUX_TEST_EXIT (default 0): whatever the
 # release failure is, the run's own outcome must stand.
 SABOTAGE_LOCK_BODY = (
     "import os, sys\n"
@@ -234,13 +232,13 @@ class RunnerTest(unittest.TestCase):
             return None
         return json.loads(self.state.read_text()).get("leases", [])
 
-    # --- helpers for the T5 install-preset-artifact tests -----------------
+    # --- helpers for the install-preset-artifact tests ---------------------
 
     def _install_preset_document(self, models, extra_sections=None):
-        """An in-memory local install preset artifact (T5 shape): the
-        adapter's per-provider entry (the models list the one-shot
-        adapters resolve) plus any other provider sections — which must
-        NEVER resolve this adapter's models (S7)."""
+        """An in-memory local install preset artifact: the adapter's
+        per-provider entry (the models list the one-shot adapters
+        resolve) plus any other provider sections — which must NEVER
+        resolve this adapter's models."""
         providers = {
             "mflux": {
                 "provider": "mflux",
@@ -253,14 +251,14 @@ class RunnerTest(unittest.TestCase):
             providers.update(extra_sections)
         return {
             "preset_version": 1,
-            "registry_source": "local_llm/docs/models/registry.md",
+            "registry_source": "the host's model registry (external to this repository)",
             "providers": providers,
         }
 
     def _install_preset_home(self, text=None, document=None):
         """Point the runner's DEFAULT resolution at a temp HOME carrying
-        a local install preset artifact at the T5 default location
-        (outside every repository, S4); write `text` (raw) or the
+        a local install preset artifact at the default location (outside
+        every repository); write `text` (raw) or the
         `document` (JSON) into it. Returns the artifact path."""
         home = self.dir / "home"
         artifact = home / ".config" / "jai-inference" / "local-install.json"
@@ -294,16 +292,16 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("RUN OK identity=mflux+%s" % MODEL_A, out)
         doc = json.loads(self.receipt.read_text())
-        # ADR 0002 axis 3: the engine-scoped pair, never the bare id.
+        # The engine-scoped pair, never the bare id.
         self.assertEqual(doc["model_identity"], "mflux+" + MODEL_A)
         self.assertEqual(doc["provider_kind"], "one-shot-cli")
         self.assertEqual(doc["provider"], "mflux")
         self.assertEqual(doc["model_id"], MODEL_A)
         self.assertEqual(doc["exit_status"], 0)
         self.assertFalse(doc["admission"]["refused"])
-        # R3-001: the model ran through ITS per-family CLI entry — not a
+        # The model ran through ITS per-family CLI entry — not a
         # generic `mflux run` — with {model_id} filled from the CALLER's
-        # id (S7: never substituted).
+        # id (never substituted).
         self.assertEqual(
             json.loads(self.marker.read_text())["argv"],
             ["--model", MODEL_A])
@@ -331,7 +329,7 @@ class RunnerTest(unittest.TestCase):
     def test_model_without_entry_override_uses_the_profile_default_entry(self):
         # A preset model with no per-model entry falls back to the
         # profile's declared default entry — never to another model's
-        # entry (S7). The default entry binary is stubbed in setUp.
+        # entry. The default entry binary is stubbed in setUp.
         code, out, err = self._run("--model", MODEL_PLAIN,
                                    "--receipt", str(self.receipt))
         self.assertEqual(code, 0, err)
@@ -341,7 +339,7 @@ class RunnerTest(unittest.TestCase):
             json.loads(self.marker.read_text())["argv"],
             ["--model", MODEL_PLAIN])
 
-    # --- S7: named errors, never a fallback --------------------------------
+    # --- Named errors, never a fallback ------------------------------------
 
     def test_model_absent_from_the_preset_is_named_never_a_fallback(self):
         code, out, err = self._run("--model", ABSENT,
@@ -352,14 +350,14 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("RUN OK", out)
         self.assertFalse(self.receipt.exists())
         # The CLI was never contacted: no fallback or substitution to a
-        # preset model (S7, ADR 0003).
+        # preset model.
         self.assertFalse(self.marker.exists())
 
     def test_missing_preset_is_a_named_error(self):
-        # The tracked declaration carries no installed-pack inventory
-        # (S4/R1-001): without the local preset the installed set cannot
-        # be resolved, and that is the named error `invalid-profile` —
-        # never a silent empty set and never a fallback.
+        # The tracked declaration carries no installed-pack inventory:
+        # without the local preset the installed set cannot be resolved,
+        # and that is the named error `invalid-profile` — never a silent
+        # empty set and never a fallback.
         self.preset.unlink()
         code, out, err = self._run("--model", MODEL_A,
                                    "--receipt", str(self.receipt))
@@ -381,16 +379,15 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--model", err)
 
-    # --- R2-MalformedProfilePresetFallback: the local-preset fallback
-    #     applies ONLY when the declaration's `models` is absent or an
-    #     EMPTY list; a `models` list that is present and non-empty but
-    #     malformed is the named error `invalid-profile` — never a preset
-    #     fallback and never a success.
+    # --- The local-preset fallback applies ONLY when the declaration's
+    #     `models` is absent or an EMPTY list; a `models` list that is
+    #     present and non-empty but malformed is the named error
+    #     `invalid-profile` — never a preset fallback and never a success.
 
     def test_absent_models_declaration_resolves_from_the_local_preset(self):
         # The absent-declaration shape: the tracked declaration carries no
-        # installed-pack inventory (S4/R1-001), so the installed set is
-        # resolved from the local-only install preset (T5).
+        # installed-pack inventory, so the installed set is resolved from
+        # the local-only install preset.
         profile = self._write_profile(drop_models=True)
         code, out, err = self._run("--model", MODEL_A, "--profile", profile,
                                    "--receipt", str(self.receipt))
@@ -456,7 +453,7 @@ class RunnerTest(unittest.TestCase):
         # shape): the preset is not consulted — a model the declaration
         # lists runs (with its per-model entry override when it declares
         # one), and a model that exists ONLY in the preset is the named
-        # error `model-absent`, never a fallback into the preset (S7).
+        # error `model-absent`, never a fallback into the preset.
         profile = self._write_profile([
             {"model_id": MODEL_DECLARED},
             {"model_id": MODEL_DECLARED_ENTRY, "entry": ENTRY_B},
@@ -482,22 +479,22 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("RUN FAIL reason=model-absent", out)
 
-    # --- T5 wiring: the local install preset artifact ---------------------
+    # --- Wiring: the local install preset artifact --------------------------
     #
-    # The T5 artifact ($HOME/.config/jai-inference/local-install.json,
+    # The artifact ($HOME/.config/jai-inference/local-install.json,
     # produced by scripts/local-install-preset.py) is the runner's
     # DEFAULT resolution target: the adapter resolves its installed set
     # from its per-provider entry inside the artifact
     # (`providers.<provider>.models`). The explicit env override
     # MFLUX_LOCAL_PRESET takes precedence (it names any file, either
     # shape); the named errors are unchanged: a malformed preset is
-    # `invalid-profile`, a model not listed is `model-absent` (S7: never
+    # `invalid-profile`, a model not listed is `model-absent` (never
     # a fallback, never a silent empty set).
 
     def test_install_preset_artifact_resolves_the_installed_set(self):
-        # The T5 artifact IS the default resolution target (the wiring
-        # gap is closed): with NO env override, the installed set comes
-        # from the adapter's per-provider entry inside the artifact.
+        # The artifact IS the default resolution target (the wiring gap
+        # is closed): with NO env override, the installed set comes from
+        # the adapter's per-provider entry inside the artifact.
         self._install_preset_home(document=self._install_preset_document(
             [{"model_id": MODEL_A, "entry": ENTRY_A},
              {"model_id": MODEL_PLAIN}],
@@ -534,7 +531,7 @@ class RunnerTest(unittest.TestCase):
             ["--model", MODEL_PLAIN])
         # The per-provider entry is THE adapter's alone: a model listed
         # under ANOTHER provider's section is model-absent here — never a
-        # cross-provider resolution (S7, ADR 0003).
+        # cross-provider resolution.
         self.marker.unlink()
         code, out, err = self._run("--model", MODEL_JEV)
         self.assertEqual(code, 1, out)
@@ -546,7 +543,7 @@ class RunnerTest(unittest.TestCase):
         # (MFLUX_LOCAL_PRESET, the flat shape) wins — the artifact at the
         # default location is never consulted while the override is set.
         # A model only in the artifact is `model-absent`, never a
-        # fallback across sources (S7). (Precedence pin: it holds before
+        # fallback across sources. (Precedence pin: it holds before
         # AND after the wiring because the override never yielded to
         # anything — the RED that makes the artifact a competing source
         # is the resolution test above.)
@@ -633,7 +630,7 @@ class RunnerTest(unittest.TestCase):
     def test_model_absent_from_the_install_preset_artifact_is_named(self):
         # A model the artifact does not list is the named error
         # `model-absent` — checked before any admission state is touched,
-        # never a fallback to a listed model (S7, ADR 0003).
+        # never a fallback to a listed model.
         self._install_preset_home(document=self._install_preset_document(
             [{"model_id": MODEL_A, "entry": ENTRY_A}]))
         self._drop_preset_env()
@@ -648,7 +645,7 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
 
     def test_real_install_preset_script_output_is_what_the_runner_resolves(self):
-        # End-to-end shape agreement (T5 wiring): the artifact the REAL
+        # End-to-end shape agreement: the artifact the REAL
         # generator writes at the default location is exactly what the
         # runner's default resolution consumes — the two halves of the
         # contract pinned together, through their public surfaces only.
@@ -788,7 +785,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(doc["timeout"]["limit_s"], 0.3)
         self.assertEqual(self._leases(), [])
 
-    # --- R3-001: best-effort lease release (the finally-path contract) -----
+    # --- Best-effort lease release (the finally-path contract) -------------
     #
     # release() runs from the runner's finally path: an OSError there
     # (lock I/O or state-write failure) must NEVER change the run's

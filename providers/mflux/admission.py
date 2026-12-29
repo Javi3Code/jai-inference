@@ -1,7 +1,6 @@
 """Self-contained one-shot admission lease for the mflux runtime adapter.
 
-T3 of `odd/tasks/local-provider-core.md` (S7, S8): the admission
-declaration of the mflux profile (hooks `acquire`/`release`,
+The admission declaration of the mflux profile (hooks `acquire`/`release`,
 `max_concurrent: 1`) is implemented here with the SAME discipline as the
 documented precedent `providers/jev-audio/jev_audio/admission.py`
 (fc638c3 durable cap, 1e2b322 flock + run-bound TTL, 140cda1 refusal
@@ -26,8 +25,8 @@ counter):
   while its owner pid is alive and its age is within the TTL.
 
 THE SEAM: the connection to jev-audio is this DOCUMENTED PRECEDENT, never
-an import. S10 makes each runtime adapter self-contained (the contract is
-language-neutral, no shared-code library), so jev-audio internals are
+an import. The contract is language-neutral (each runtime adapter is
+self-contained, no shared-code library), so jev-audio internals are
 never imported here; the rules are mirrored, the code is independent.
 
 State file: ``~/.local/share/mflux-oneshot/admission.json`` (overridable
@@ -64,7 +63,7 @@ DEFAULT_MAX_CONCURRENT = 1
 # bound is generous but finite — the one-shot contract is start, run, exit,
 # never an unbounded hang. The lease TTL is DERIVED from this bound plus
 # the grace below (single source, no duplicated literal — the jev-audio
-# R2-TTL-DRIFT lesson).
+# TTL-drift lesson).
 DEFAULT_RUN_BOUND_S = 3600.0
 
 # Grace added to the configured run bound to derive the lease TTL: with a
@@ -83,7 +82,7 @@ CAP_ENV_VAR = "MFLUX_MAX_CONCURRENT"
 LOCK_WAIT_S = 10.0
 LOCK_POLL_S = 0.05
 
-# Bound on the release-failure warning text (R3-001): a pathological
+# Bound on the release-failure warning text: a pathological
 # OSError message must not flood stderr — the same bounded-excerpt
 # discipline the runner applies to CLI output in its receipt.
 RELEASE_WARNING_LIMIT = 200
@@ -106,8 +105,7 @@ class AdmissionRefused(Exception):
                 f"{LOCK_WAIT_S:g}s")
         elif cap is None and active is None:
             # A refusal constructed without cap/active (e.g. an unknown
-            # reason) must never print "None" — the jev-audio
-            # R2-admission-refused-cap-optional-misleading precedent.
+            # reason) must never print "None" — the jev-audio precedent.
             super().__init__(
                 "concurrency cap held (active lease count unknown)")
         elif cap is None:
@@ -358,8 +356,8 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
 
 
 def _warn_release_failure(exc: BaseException) -> None:
-    """Surface a release I/O failure as a BOUNDED stderr warning
-    (R3-001): release() runs from the runner's finally path, so a lock
+    """Surface a release I/O failure as a BOUNDED stderr warning:
+    release() runs from the runner's finally path, so a lock
     or state-write failure must neither raise nor be silent — the run's
     outcome stands, and the lease the release could not drop is
     reclaimed lazily by the TTL / dead-pid rules at the next acquire.
@@ -380,7 +378,7 @@ def release(lease: dict, *, state_file=None) -> None:
     leak a lease beyond the TTL). Runs under the inter-process state
     lock: the read→filter→write cycle is a transaction.
 
-    Best-effort cleanup (R3-001): NO failure here may ever change the
+    Best-effort cleanup: NO failure here may ever change the
     run's outcome or propagate out of the finally path — a lock timeout
     gives up silently, and an OSError (a lock I/O or state-write failure)
     surfaces only as a bounded stderr warning via
@@ -401,7 +399,7 @@ def release(lease: dict, *, state_file=None) -> None:
         # acquire.
         pass
     except OSError as exc:
-        # R3-001: a lock or state-write I/O failure here must never turn
+        # A lock or state-write I/O failure here must never turn
         # a completed run into an uncaught exception nor replace a named
         # failure: best-effort gives up and warns (bounded) on stderr.
         _warn_release_failure(exc)

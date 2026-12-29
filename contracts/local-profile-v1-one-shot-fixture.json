@@ -4,11 +4,11 @@
   "capabilities": [
     {
       "task": "image",
-      "note": "One-shot CLI: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8). Fixture example values — install-specific pack paths and this host's ports live in the local-only preset (T5), never in the tracked profile."
+      "note": "One-shot CLI: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident. Fixture example values — install-specific pack paths and this host's ports live in the local-only preset, never in the tracked profile."
     },
     {
       "task": "upscale",
-      "note": "Upscale CLI declared without treating undownloaded weights as ready: the probe is the declared argv + expected exit code, and a readiness failure is a named error, never a fallback (S7).",
+      "note": "Upscale CLI declared without treating undownloaded weights as ready: the probe is the declared argv + expected exit code, and a readiness failure is a named error, never a fallback.",
       "limits": {
         "max_concurrent": 1
       }

@@ -100,12 +100,12 @@ content (audio format, schema, question text). The profile layer unifies
 resource and lifecycle facts (identity, format requirements, timeout bounds);
 it never homogenizes inference semantics across providers.
 
-**Shared profile contract (T4):** `local-profile.json` declares this
+**Shared profile contract:** `local-profile.json` declares this
 runtime against `contracts/local-profile-v1.schema.json` — provider
 `jev-audio`, shape `one-shot-cli`, capability `decision` (the
 `choice`/`noul`/`score` schemas), an **empty** `models` list (no host
 checkpoint inventory in a tracked file; the concrete checkpoint id travels
-in the local-only install preset, T5, as the mflux adapter established),
+in the local-only install preset, as the mflux adapter established),
 probe `{argv: ["jev-audio", "--help"], expected_exit_code: 0}`, and
 admission hooks `acquire`/`release` with `max_concurrent: 1`. It is a
 contract-conforming **projection** of the layer above — `profiles.py` /
@@ -221,6 +221,6 @@ one real one-shot decide per schema against the installed pinned runtime.
 - `bin/jev-audio` — launcher (uses the pinned venv's python; override with
   `JEV_AUDIO_PYTHON`).
 - `local-profile.json` — the runtime profile declaration against
-  `contracts/local-profile-v1.schema.json` (T4): a contract-conforming
+  `contracts/local-profile-v1.schema.json`: a contract-conforming
   projection of the profile layer above, never a second source; validated
   by `scripts/test_local_profile_contract.py`.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "local-profile/v1",
-  "description": "One declared local runtime profile per local runtime (S8 of odd/tasks/local-provider-core.md, from local-inference-resource-governance S2/S5/S7): the language-neutral contract artifact (S10) each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy (S8). The cross-provider engine-scoped identity is the pair `<provider>+<model-id>` (ADR 0002 axis 3; the jev-audio receipt precedent, providers/jev-audio/jev_audio/receipt.py model_identity): `provider` is the identity provider key and each `models[].model_id` is the model-id half — never a bare model id as identity. ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and admits; it never selects, substitutes or rewrites a model, endpoint or parameter. This schema therefore declares NO field that expresses model selection, substitution, fallback model or routing — every object closes with additionalProperties:false, so any such field is an invalid profile, and a model absent from the profile set is a named error, never a fallback. NO secret fields and NO absolute host paths anywhere: this document is tracked, publishable content; install-specific values (absolute paths, this host's ports, which packs are installed, the local preset) live in the local-only install preset (T5), never in the tracked profile — so a tracked declaration may leave `models` empty or absent, and the installed set is then resolved by the adapter from the local-only preset. Two shapes only: `resident-server` (a port + health path; host defaults to loopback) and `one-shot-cli` (a binary + argv template) — a one-shot runtime never becomes a resident server (S8). A one-shot-cli runtime whose CLI surface is per-model / per-family (e.g. mflux 0.24.0 exposes per-family entry points, not a single generic run) declares a per-model `entry` override (binary + argv_template, the same guards as the top-level entry) on each such model; absent means the top-level `entry` applies. The optional `admission` object references the rate-limiter-adapter vocabulary (bounded concurrency, refusal before contact, guaranteed release — docs/provider-contract.md §8.2) and is a resource decision only, never a model decision.",
+  "description": "One declared local runtime profile per local runtime: the language-neutral contract artifact each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy. The cross-provider engine-scoped identity is the pair `<provider>+<model-id>` (the jev-audio receipt precedent, providers/jev-audio/jev_audio/receipt.py model_identity): `provider` is the identity provider key and each `models[].model_id` is the model-id half — never a bare model id as identity. ANTI-ROUTER: the core validates, identifies, probes and admits; it never selects, substitutes or rewrites a model, endpoint or parameter. This schema therefore declares NO field that expresses model selection, substitution, fallback model or routing — every object closes with additionalProperties:false, so any such field is an invalid profile, and a model absent from the profile set is a named error, never a fallback. NO secret fields and NO absolute host paths anywhere: this document is tracked, publishable content; install-specific values (absolute paths, this host's ports, which packs are installed, the local preset) live in the local-only install preset, never in the tracked profile — so a tracked declaration may leave `models` empty or absent, and the installed set is then resolved by the adapter from the local-only preset. Two shapes only: `resident-server` (a port + health path; host defaults to loopback) and `one-shot-cli` (a binary + argv template) — a one-shot runtime never becomes a resident server. A one-shot-cli runtime whose CLI surface is per-model / per-family (e.g. mflux 0.24.0 exposes per-family entry points, not a single generic run) declares a per-model `entry` override (binary + argv_template, the same guards as the top-level entry) on each such model; absent means the top-level `entry` applies. The optional `admission` object references the rate-limiter-adapter vocabulary (bounded concurrency, refusal before contact, guaranteed release — the provider contract §8.2) and is a resource decision only, never a model decision.",
   "type": "object",
   "required": ["provider", "shape", "capabilities", "entry", "probe"],
   "additionalProperties": false,
@@ -9,16 +9,16 @@
     "provider": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]*$",
-      "description": "The identity provider key — the `<provider>` half of the `<provider>+<model-id>` identity (e.g. omlx, neutrino-2, mflux, jev-audio). Lowercase, dot/dash/underscore safe. The core identifies by this key; it never uses it to select or substitute a model (S7)."
+      "description": "The identity provider key — the `<provider>` half of the `<provider>+<model-id>` identity (e.g. omlx, neutrino-2, mflux, jev-audio). Lowercase, dot/dash/underscore safe. The core identifies by this key; it never uses it to select or substitute a model."
     },
     "shape": {
       "enum": ["resident-server", "one-shot-cli"],
-      "description": "The lifecycle shape (ADR 0002 axis 1). `resident-server`: a process listening on a port with a health path. `one-shot-cli`: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8). The shape discriminates `entry` and `probe` below."
+      "description": "The lifecycle shape. `resident-server`: a process listening on a port with a health path. `one-shot-cli`: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident. The shape discriminates `entry` and `probe` below."
     },
     "capabilities": {
       "type": "array",
       "minItems": 1,
-      "description": "The task kinds this runtime serves — at least one. A capability list is a declaration of what the runtime can do; it is never a routing table (S7): which capability serves a request stays the caller's decision.",
+      "description": "The task kinds this runtime serves — at least one. A capability list is a declaration of what the runtime can do; it is never a routing table: which capability serves a request stays the caller's decision.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -30,12 +30,12 @@
           },
           "note": {
             "type": "string",
-            "description": "Optional human-readable note about this capability (bounds, caveats, official-surface citations per S6)."
+            "description": "Optional human-readable note about this capability (bounds, caveats, official-surface citations from documented sources)."
           },
           "limits": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Optional resource limits for this capability, expressed in the rate-limiter-adapter vocabulary (Config fields: max_concurrent, max_requests_per_minute, rate_window, max_waiters — rate-limiter-adapter/src/lib.rs). Resource decisions only, never model decisions (S7). No secrets.",
+            "description": "Optional resource limits for this capability, expressed in the rate-limiter-adapter vocabulary (Config fields: max_concurrent, max_requests_per_minute, rate_window, max_waiters — rate-limiter-adapter/src/lib.rs). Resource decisions only, never model decisions. No secrets.",
             "properties": {
               "max_concurrent": {
                 "type": "integer",
@@ -68,7 +68,7 @@
     },
     "models": {
       "type": "array",
-      "description": "The model ids this runtime serves — the `<model-id>` half of the `<provider>+<model-id>` identity (ADR 0002 axis 3). The list is a declaration of what is declared ready; it is never a selection order, never a priority, never a fallback chain (S7): a model absent from this set is a named error, never a substitute. MAY be empty or absent in a tracked declaration: which packs are installed is install-specific data that stays local and unpublished (S4), so the installed set — the model ids and their per-model `entry` overrides — is then resolved by the adapter from the local-only install preset (T5), and a model absent from the resolved set is still the named error, never a fallback (S7).",
+      "description": "The model ids this runtime serves — the `<model-id>` half of the `<provider>+<model-id>` identity. The list is a declaration of what is declared ready; it is never a selection order, never a priority, never a fallback chain: a model absent from this set is a named error, never a substitute. MAY be empty or absent in a tracked declaration: which packs are installed is install-specific data that stays local and unpublished, so the installed set — the model ids and their per-model `entry` overrides — is then resolved by the adapter from the local-only install preset, and a model absent from the resolved set is still the named error, never a fallback.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -77,23 +77,23 @@
           "model_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._@/-]*$",
-            "description": "The model-id half of the `<provider>+<model-id>` identity — e.g. `neutrino-2`, `z-image-turbo`, or jev-audio's `<checkpoint repo>@<revision sha>`. No leading slash: an absolute host path is not a model id. The core never substitutes this value with another model (S7)."
+            "description": "The model-id half of the `<provider>+<model-id>` identity — e.g. `neutrino-2`, `z-image-turbo`, or jev-audio's `<checkpoint repo>@<revision sha>`. No leading slash: an absolute host path is not a model id. The core never substitutes this value with another model."
           },
           "entry": {
             "type": "object",
             "additionalProperties": false,
             "required": ["binary", "argv_template"],
-            "description": "Optional per-model / per-family entry override for a one-shot-cli profile: a model served by a per-family CLI entry (mflux 0.24.0 exposes per-family entry points such as `mflux-generate-z-image-turbo`, not a single generic run) declares its own binary + argv template here, with the SAME guards as the top-level one-shot entry — the binary is a command name resolved on PATH (never an absolute host path) and no argv token may start with '/'. It declares HOW this model is reached, never which model is chosen (S7): the model id is the caller's, and the `{model_id}` placeholder is the only declared placeholder. Absent means the top-level `entry` applies to this model.",
+            "description": "Optional per-model / per-family entry override for a one-shot-cli profile: a model served by a per-family CLI entry (mflux 0.24.0 exposes per-family entry points such as `mflux-generate-z-image-turbo`, not a single generic run) declares its own binary + argv template here, with the SAME guards as the top-level one-shot entry — the binary is a command name resolved on PATH (never an absolute host path) and no argv token may start with '/'. It declares HOW this model is reached, never which model is chosen: the model id is the caller's, and the `{model_id}` placeholder is the only declared placeholder. Absent means the top-level `entry` applies to this model.",
             "properties": {
               "binary": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9._-]+$",
-                "description": "The command name resolved on PATH for this model's per-family CLI entry — e.g. `mflux-generate-z-image-turbo`. NEVER an absolute host path: install-specific paths belong to the local-only preset (T5), never to the tracked profile (S4)."
+                "description": "The command name resolved on PATH for this model's per-family CLI entry — e.g. `mflux-generate-z-image-turbo`. NEVER an absolute host path: install-specific paths belong to the local-only preset, never to the tracked profile."
               },
               "argv_template": {
                 "type": "array",
                 "minItems": 1,
-                "description": "The argv this model's CLI entry is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it (S7). No entry may be an absolute host path.",
+                "description": "The argv this model's CLI entry is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it. No entry may be an absolute host path.",
                 "items": {
                   "type": "string",
                   "pattern": "^(?!/)",
@@ -130,11 +130,11 @@
     "admission": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Optional admission declaration referencing the rate-limiter-adapter discipline (bounded concurrency, refusal before contact, lease lifecycle with a guaranteed release — docs/provider-contract.md §8.2; the jev-audio precedent providers/jev-audio/jev_audio/admission.py). Resource decisions only: hooks and limits never select, substitute or rewrite the model, endpoint or parameter (S7, ADR 0003). No secrets — this document is tracked, publishable content.",
+      "description": "Optional admission declaration referencing the rate-limiter-adapter discipline (bounded concurrency, refusal before contact, lease lifecycle with a guaranteed release — the provider contract §8.2; the jev-audio precedent providers/jev-audio/jev_audio/admission.py). Resource decisions only: hooks and limits never select, substitute or rewrite the model, endpoint or parameter. No secrets — this document is tracked, publishable content.",
       "properties": {
         "hooks": {
           "type": "array",
-          "description": "Lifecycle hook names the runtime must invoke around a run — e.g. `acquire` before contact and `release` after (§8.2 guarantees 2 and 3). An unknown hook name is a named error, never silently ignored (the S7 named-error discipline).",
+          "description": "Lifecycle hook names the runtime must invoke around a run — e.g. `acquire` before contact and `release` after (§8.2 guarantees 2 and 3). An unknown hook name is a named error, never silently ignored (the named-error discipline).",
           "items": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9_]*$"
@@ -143,7 +143,7 @@
         "limits": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Optional resource limits in the rate-limiter-adapter vocabulary (Config fields — rate-limiter-adapter/src/lib.rs). Resource decisions only (S7). No secrets.",
+          "description": "Optional resource limits in the rate-limiter-adapter vocabulary (Config fields — rate-limiter-adapter/src/lib.rs). Resource decisions only. No secrets.",
           "properties": {
             "max_concurrent": {
               "type": "integer",
@@ -186,13 +186,13 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9._:-]+$",
                 "default": "127.0.0.1",
-                "description": "Bare host name or IP — defaults to loopback (127.0.0.1) when absent. Never a URL with a scheme, never credentials or a secret (S4: install-specific host values stay in the local-only preset)."
+                "description": "Bare host name or IP — defaults to loopback (127.0.0.1) when absent. Never a URL with a scheme, never credentials or a secret (install-specific host values stay in the local-only preset)."
               },
               "port": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 65535,
-                "description": "The TCP port the resident server listens on. The value is a declaration; the core never rewrites it to another endpoint (S7)."
+                "description": "The TCP port the resident server listens on. The value is a declaration; the core never rewrites it to another endpoint."
               },
               "health_path": {
                 "type": "string",
@@ -215,7 +215,7 @@
                 "type": "integer",
                 "minimum": 100,
                 "maximum": 599,
-                "description": "The HTTP status the readiness check expects. A different status is a named readiness failure, never a silent retry against another endpoint (S7)."
+                "description": "The HTTP status the readiness check expects. A different status is a named readiness failure, never a silent retry against another endpoint."
               }
             }
           }
@@ -236,12 +236,12 @@
               "binary": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9._-]+$",
-                "description": "The command name resolved on PATH — e.g. `mflux`, `jev-decide`. NEVER an absolute host path: install-specific paths (where this host's binaries live) belong to the local-only preset (T5), never to the tracked profile (S4)."
+                "description": "The command name resolved on PATH — e.g. `mflux`, `jev-decide`. NEVER an absolute host path: install-specific paths (where this host's binaries live) belong to the local-only preset, never to the tracked profile."
               },
               "argv_template": {
                 "type": "array",
                 "minItems": 1,
-                "description": "The argv the runtime is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it (S7). No entry may be an absolute host path.",
+                "description": "The argv the runtime is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it. No entry may be an absolute host path.",
                 "items": {
                   "type": "string",
                   "pattern": "^(?!/)",
@@ -268,7 +268,7 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 255,
-                "description": "The exit code the readiness run must return. A different exit code is a named readiness failure, never a fallback to another runtime (S7)."
+                "description": "The exit code the readiness run must return. A different exit code is a named readiness failure, never a fallback to another runtime."
               }
             }
           }

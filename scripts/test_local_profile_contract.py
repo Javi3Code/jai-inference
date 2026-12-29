@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Contract test for `contracts/local-profile-v1.schema.json` (T1; S7, S8, S10).
+"""Contract test for `contracts/local-profile-v1.schema.json`.
 
-The local runtime profile v1 is a language-neutral contract artifact
-(S10): a JSON Schema under `contracts/` plus its section in
-`docs/provider-contract.md` (§10), following the existing cross-language
+The local runtime profile v1 is a language-neutral contract artifact: a
+JSON Schema under `contracts/` plus its section in the provider contract
+(§10), following the existing cross-language
 sharing pattern (`contracts/usage-v1.schema.json`,
 `contracts/admission-parity-v1.json`). Each runtime's adapter implements
 the contract in its own stack; this test is the contract tripwire on the
@@ -11,13 +11,14 @@ Python side, wired into `scripts/check.sh`'s python component.
 
 The suite validates BOTH fixture profiles (one per shape —
 `resident-server` and `one-shot-cli`) and the real adapter declarations
-(`providers/neutrino-2/local-profile.json`, T2; `providers/mflux/
-local-profile.json`, T3) against the schema and asserts the
-rejections S7 and S8 require, through the schema-validation public entry
-only (load schema, load profile, validate — no private internals):
+(`providers/neutrino-2/local-profile.json`; `providers/mflux/
+local-profile.json`) against the schema and asserts the
+rejections the contract requires, through the schema-validation public
+entry only (load schema, load profile, validate — no private
+internals):
 
-- a profile naming a fallback/substitute model is rejected (S7, ADR 0003);
-- a profile carrying an absolute host path is rejected (S4/S8 — install-
+- a profile naming a fallback/substitute model is rejected;
+- a profile carrying an absolute host path is rejected (install-
   specific values live in the local-only preset, never in the tracked
   profile);
 - a profile with a secret-looking field is rejected (no secret fields
@@ -25,12 +26,11 @@ only (load schema, load profile, validate — no private internals):
 - a profile with an unknown task kind is rejected (the task enum is the
   closed vocabulary);
 - a one-shot-cli declaration whose `models` is empty or absent VALIDATES
-  (R1-001 correction: which packs are installed is install-specific data
-  — S4 — so the installed set may be resolved from the local-only install
-  preset (T5) instead of the tracked profile), and a per-model `entry`
-  override (binary + argv_template, R3-001 correction: per-family CLI
-  entry points) validates with the same absolute-path and
-  additionalProperties guards as the top-level entry.
+  (which packs are installed is install-specific data, so the installed
+  set may be resolved from the local-only install preset instead of the
+  tracked profile), and a per-model `entry` override (binary +
+  argv_template: per-family CLI entry points) validates with the same
+  absolute-path and additionalProperties guards as the top-level entry.
 
 Stdlib only — no pytest, no jsonschema dependency (the check.sh python
 gate is stdlib-only): the validation below is a minimal JSON Schema
@@ -50,14 +50,14 @@ SCHEMA_PATH = CONTRACTS / "local-profile-v1.schema.json"
 USAGE_SCHEMA_PATH = CONTRACTS / "usage-v1.schema.json"
 RESIDENT_FIXTURE = CONTRACTS / "local-profile-v1-resident-fixture.json"
 ONE_SHOT_FIXTURE = CONTRACTS / "local-profile-v1-one-shot-fixture.json"
-# T2 (odd/tasks/local-provider-core.md): the real Neutrino-2 adapter
-# declaration must validate against the schema exactly like the fixtures.
+# The real Neutrino-2 adapter declaration must validate against the
+# schema exactly like the fixtures.
 NEUTRINO2_PROFILE = REPO_ROOT / "providers" / "neutrino-2" / "local-profile.json"
-# T3 (odd/tasks/local-provider-core.md): the real mflux one-shot adapter
-# declaration must validate against the schema exactly like the fixtures.
+# The real mflux one-shot adapter declaration must validate against the
+# schema exactly like the fixtures.
 MFLUX_PROFILE = REPO_ROOT / "providers" / "mflux" / "local-profile.json"
-# T4 (odd/tasks/local-provider-core.md): the real jev-audio adapter
-# declaration must validate against the schema exactly like the fixtures.
+# The real jev-audio adapter declaration must validate against the
+# schema exactly like the fixtures.
 JEV_AUDIO_PROFILE = REPO_ROOT / "providers" / "jev-audio" / "local-profile.json"
 
 # The JSON Schema keywords the minimal validator below implements. The
@@ -195,7 +195,7 @@ class LocalProfileSchemaTest(unittest.TestCase):
         cls.one_shot = json.loads(ONE_SHOT_FIXTURE.read_text())
 
     def test_same_draft_as_the_usage_v1_schema(self):
-        # S10: the contract shares the existing draft/style of
+        # The contract shares the existing draft/style of
         # contracts/usage-v1.schema.json — same $schema, same file home.
         self.assertEqual(self.schema["$schema"], self.usage_schema["$schema"])
 
@@ -211,7 +211,7 @@ class LocalProfileSchemaTest(unittest.TestCase):
             "does not implement: %s" % sorted(unsupported))
 
     def test_model_identity_format_is_documented_in_the_schema(self):
-        # S8: the identity is `<provider>+<model-id>`, never the bare model
+        # The identity is `<provider>+<model-id>`, never the bare model
         # id — documented in the schema descriptions.
         self.assertIn("<provider>+<model-id>", self.schema["description"])
         model_id_schema = self.schema["properties"]["models"]["items"] \
@@ -219,9 +219,9 @@ class LocalProfileSchemaTest(unittest.TestCase):
         self.assertIn("<provider>+<model-id>", model_id_schema["description"])
 
     def test_no_router_vocabulary_in_any_declared_property(self):
-        # S7 (ADR 0003): no field may express model selection,
-        # substitution, fallback or routing — enforced structurally by
-        # additionalProperties:false, pinned here at the vocabulary level.
+        # No field may express model selection, substitution, fallback or
+        # routing — enforced structurally by additionalProperties:false,
+        # pinned here at the vocabulary level.
         names = set()
         _property_names(self.schema, names)
         router = re.compile(
@@ -231,8 +231,8 @@ class LocalProfileSchemaTest(unittest.TestCase):
                          "schema declares router vocabulary: %s" % offenders)
 
     def test_no_secret_field_names_anywhere_in_the_schema(self):
-        # No secret fields anywhere (S4/S8): the tracked profile is
-        # publishable content; install-specific secrets stay out.
+        # No secret fields anywhere: the tracked profile is publishable
+        # content; install-specific secrets stay out.
         names = set()
         _property_names(self.schema, names)
         secret = re.compile(
@@ -265,10 +265,11 @@ class FixtureValidationTest(unittest.TestCase):
 
 
 class Neutrino2DeclarationValidationTest(unittest.TestCase):
-    """T2 tripwire: the real adapter declaration under providers/
-    neutrino-2/ is contract content — it must validate against the schema
-    through the same public entry the fixtures use (load schema, load
-    profile, validate). The fixture profiles above stay untouched."""
+    """Neutrino-2 adapter tripwire: the real adapter declaration under
+    providers/neutrino-2/ is contract content — it must validate against
+    the schema through the same public entry the fixtures use (load
+    schema, load profile, validate). The fixture profiles above stay
+    untouched."""
 
     @classmethod
     def setUpClass(cls):
@@ -284,10 +285,10 @@ class Neutrino2DeclarationValidationTest(unittest.TestCase):
 
 
 class MfluxDeclarationValidationTest(unittest.TestCase):
-    """T3 tripwire: the real mflux adapter declaration under providers/
-    mflux/ is contract content — it must validate against the schema
-    through the same public entry the fixtures use (load schema, load
-    profile, validate). The fixture profiles above stay untouched."""
+    """mflux adapter tripwire: the real mflux adapter declaration under
+    providers/mflux/ is contract content — it must validate against the
+    schema through the same public entry the fixtures use (load schema,
+    load profile, validate). The fixture profiles above stay untouched."""
 
     @classmethod
     def setUpClass(cls):
@@ -302,24 +303,25 @@ class MfluxDeclarationValidationTest(unittest.TestCase):
             "local-profile/v1: %s" % "; ".join(errors))
 
     def test_mflux_declaration_declares_no_installed_pack_inventory(self):
-        # R1-001 (S4): which packs are installed is install-specific data
-        # that stays local and unpublished — the tracked mflux declaration
-        # must not carry the host's installed-pack inventory, so its
-        # `models` list is empty and the installed set is resolved from
-        # the local-only install preset (T5).
+        # Which packs are installed is install-specific data that stays
+        # local and unpublished — the tracked mflux declaration must not
+        # carry the host's installed-pack inventory, so its `models` list
+        # is empty and the installed set is resolved from the local-only
+        # install preset.
         self.assertEqual(self.mflux.get("models", []), [],
                          "the tracked mflux declaration must not carry "
                          "installed-pack inventory; models must be empty")
 
 
 class JevAudioDeclarationValidationTest(unittest.TestCase):
-    """T4 tripwire: the real jev-audio adapter declaration under
-    providers/jev-audio/ is contract content — it must validate against
-    the schema through the same public entry the fixtures use (load
-    schema, load profile, validate). The fixture profiles above stay
-    untouched. The jev-audio profile layer (jev_audio/profiles.py) stays
-    the source of truth for its own pins: the declaration is a
-    contract-conforming projection of that layer, never a second source."""
+    """jev-audio adapter tripwire: the real jev-audio adapter declaration
+    under providers/jev-audio/ is contract content — it must validate
+    against the schema through the same public entry the fixtures use
+    (load schema, load profile, validate). The fixture profiles above
+    stay untouched. The jev-audio profile layer (jev_audio/profiles.py)
+    stays the source of truth for its own pins: the declaration is a
+    contract-conforming projection of that layer, never a second
+    source."""
 
     @classmethod
     def setUpClass(cls):
@@ -334,23 +336,23 @@ class JevAudioDeclarationValidationTest(unittest.TestCase):
             "local-profile/v1: %s" % "; ".join(errors))
 
     def test_jev_audio_declaration_carries_no_host_checkpoint_inventory(self):
-        # T4/S4 (R1-001, as the mflux adapter established): the
-        # model/checkpoint ids travel in the local-only install preset
-        # (T5) — the tracked jev-audio declaration must not hardcode this
-        # host's checkpoint, so its `models` list is empty. The pins stay
-        # in the jev-audio profile layer (jev_audio/profiles.py, sourced
-        # from the verified pins in jev_audio/pins.py): the source of
-        # truth for its own pins, never duplicated here.
+        # As the mflux adapter established: the model/checkpoint ids
+        # travel in the local-only install preset — the tracked jev-audio
+        # declaration must not hardcode this host's checkpoint, so its
+        # `models` list is empty. The pins stay in the jev-audio profile
+        # layer (jev_audio/profiles.py, sourced from the verified pins in
+        # jev_audio/pins.py): the source of truth for its own pins,
+        # never duplicated here.
         self.assertEqual(self.jev_audio.get("models", []), [],
                          "the tracked jev-audio declaration must not carry "
                          "host checkpoint inventory; models must be empty")
 
 
 class PresetResolvedModelsTest(unittest.TestCase):
-    """R1-001 correction: a tracked one-shot-cli declaration may leave
-    `models` empty or absent — the installed set is then resolved from the
-    local-only install preset (T5). The schema must accept both forms,
-    validated through the same public entry (load schema, validate)."""
+    """A tracked one-shot-cli declaration may leave `models` empty or
+    absent — the installed set is then resolved from the local-only
+    install preset. The schema must accept both forms, validated through
+    the same public entry (load schema, validate)."""
 
     @classmethod
     def setUpClass(cls):
@@ -379,10 +381,10 @@ class PresetResolvedModelsTest(unittest.TestCase):
 
 
 class PerModelEntryOverrideTest(unittest.TestCase):
-    """R3-001 correction: a one-shot-cli runtime whose CLI surface is
-    per-model / per-family (mflux 0.24.0 exposes per-family entry points,
-    not a single generic run) declares a per-model `entry` override with
-    binary + argv_template. The override carries the same guards as the
+    """A one-shot-cli runtime whose CLI surface is per-model / per-family
+    (mflux 0.24.0 exposes per-family entry points, not a single generic
+    run) declares a per-model `entry` override with binary +
+    argv_template. The override carries the same guards as the
     top-level one-shot entry: a command name (never an absolute path),
     argv tokens that never start with '/', and no undeclared property."""
 
@@ -440,8 +442,8 @@ class PerModelEntryOverrideTest(unittest.TestCase):
 
 
 class RejectionTests(unittest.TestCase):
-    """Each rejection asserts the S7/S8 rule through the same public
-    entry the fixtures use: load the schema, validate the mutated
+    """Each rejection asserts the contract's rules through the same
+    public entry the fixtures use: load the schema, validate the mutated
     profile, require a non-empty error list."""
 
     @classmethod
@@ -451,7 +453,7 @@ class RejectionTests(unittest.TestCase):
         cls.one_shot = json.loads(ONE_SHOT_FIXTURE.read_text())
 
     def test_fallback_or_substitute_model_field_is_rejected(self):
-        # S7: a profile naming a fallback/substitute model must fail.
+        # A profile naming a fallback/substitute model must fail.
         mutated = json.loads(json.dumps(self.resident))
         mutated["fallback_model"] = "some-other-model"
         mutated["models"][0]["substitute_model"] = "yet-another-model"
@@ -460,8 +462,8 @@ class RejectionTests(unittest.TestCase):
                         "must fail validation")
 
     def test_absolute_path_is_rejected(self):
-        # S4/S8: no absolute host paths in the tracked profile — the
-        # binary is a command name, argv entries never an absolute path.
+        # No absolute host paths in the tracked profile — the binary is a
+        # command name, argv entries never an absolute path.
         mutated = json.loads(json.dumps(self.one_shot))
         mutated["entry"]["binary"] = "/usr/local/bin/mflux"
         mutated["entry"]["argv_template"].append("/opt/models/pack")

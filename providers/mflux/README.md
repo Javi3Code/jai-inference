@@ -1,11 +1,10 @@
 # providers/mflux — mflux one-shot runtime profile adapter
 
-T3 of `odd/tasks/local-provider-core.md` (S7, S8, S9): the declarative
-`local-profile/v1` runtime profile for the mflux image runtime, plus a
-one-shot runner with a receipt and an admission lease. Adapter code and
-profile declarations are publishable repository content; install-specific
-data — including which packs are installed on this host — stays local
-and unpublished (S4).
+The declarative `local-profile/v1` runtime profile for the mflux image
+runtime, plus a one-shot runner with a receipt and an admission lease.
+Adapter code and profile declarations are publishable repository content;
+install-specific data — including which packs are installed on this host —
+stays local and unpublished.
 
 ## What this adapter is
 
@@ -25,7 +24,7 @@ and unpublished (S4).
   invokes the model's **per-model entry** — the per-family CLI the
   runtime actually exposes — with `{model_id}` filled from the CALLER's
   id, and writes a JSON receipt carrying the engine-scoped identity
-  `<provider>+<model-id>`. Named failures, never a fallback (S7):
+  `<provider>+<model-id>`. Named failures, never a fallback:
   `model-absent`, `invalid-profile`, `cli-absent`, `runtime-failed`,
   `runtime-timeout` (exit 1), validation errors (exit 2), admission
   refusal (exit 5 with a refusal receipt, the runtime never contacted).
@@ -35,19 +34,20 @@ and unpublished (S4).
   before contact, atomic state writes, flock-serialized lease cycle with
   a bounded wait, lazy stale-lease reclaim, durable refusal counter,
   run-bound-derived TTL) — **the seam between the two adapters is this
-  documented precedent, never an import**: S10 makes each runtime adapter
-  self-contained, so no jev-audio internals are shared or imported.
+  documented precedent, never an import**: the language-neutral contract
+  makes each runtime adapter self-contained, so no jev-audio internals
+  are shared or imported.
   State lives outside the repository at
   `~/.local/share/mflux-oneshot/admission.json` (overridable with
   `MFLUX_ADMISSION_STATE`; cap overridable with `MFLUX_MAX_CONCURRENT`).
 
-## The installed set lives in the local preset (S4/R1-001, T5)
+## The installed set lives in the local preset
 
 Which packs are installed on this host is install-specific data: it
 never appears in a tracked file. The tracked declaration therefore
 declares an **empty** `models` list, and the runner resolves the
 installed set — model ids plus each model's per-family entry — from the
-local-only install preset (T5):
+local-only install preset:
 
 - path: env `MFLUX_LOCAL_PRESET` (the explicit override — it names any
   file and takes precedence), else the local install preset artifact
@@ -68,7 +68,7 @@ local-only install preset (T5):
 
 This is the local-only half of the contract made concrete: the tracked
 declaration is publishable, the operator's installed inventory is not.
-The T5 operator script (`scripts/local-install-preset.py`) is the
+The operator script (`scripts/local-install-preset.py`) is the
 producer of the artifact; until a resolvable artifact exists on the
 host, a run ends in the named error `invalid-profile` — never a silent
 empty set, never a fallback.
@@ -76,30 +76,29 @@ empty set, never a fallback.
 ## Surface consumed
 
 Only the official mflux CLI surface (a uv tool installed on this host)
-and the registry rows of the single source of host model facts — never a
-runtime internal interface, never the weights containers:
+and the rows of the host's model registry (external to this repository,
+the single source of host model facts) — never a runtime internal
+interface, never the weights containers:
 
-- [documentado: `local_llm/docs/models/registry.md` nota «Servidor
-  único» — `mflux` es un CLI one-shot, jamás un segundo servidor
-  residente; `docs/adr/0003-single-native-server.md` y el `AGENTS.md` del
-  workspace `ai_suite`]
-- [documentado: `local_llm/docs/models/registry.md` nota «Runtimes de
-  media: CLIs one-shot (2026-12-18/19)» y regla del operador 2026-12-18 —
-  ningún trabajo de imagen, edición, upscale o vídeo pasa por el primario
-  Qwen; `odd/tasks/media-runtimes-fit.md` S1 y L2]
-- [documentado: `local_llm/docs/models/registry.md` nota «Ruta de
-  upscale: SeedVR2 (candidato)» — la ruta de upscale pasa por
-  `ByteDance-Seed/SeedVR2-3B` (apache-2.0) vía `mflux-upscale-seedvr2`
-  del mflux 0.24.0 instalado; `odd/tasks/media-runtimes-fit.md` S2a]
-- [documentado: `local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md`
-  §5 — `mflux-generate-z-image-turbo --model <model-id> ...` (la ejecución
-  de generación del familia z-image-turbo, citada por la fila del
-  registry)]
-- [documentado: `contracts/local-profile-v1.schema.json` y
-  `docs/provider-contract.md` §10 — profile shape, identity, probe,
-  per-model entry overrides and anti-router rules]
+- [documentado: the host's model registry (external to this repository),
+  nota «Servidor único» — `mflux` es un CLI one-shot, jamás un segundo
+  servidor residente; la regla de servidor único nativo]
+- [documentado: the host's model registry (external to this repository),
+  nota «Runtimes de media: CLIs one-shot (2026-12-18/19)» y regla del
+  operador 2026-12-18 — ningún trabajo de imagen, edición, upscale o
+  vídeo pasa por el primario Qwen]
+- [documentado: the host's model registry (external to this repository),
+  nota «Ruta de upscale: SeedVR2 (candidato)» — la ruta de upscale pasa
+  por `ByteDance-Seed/SeedVR2-3B` (apache-2.0) vía `mflux-upscale-seedvr2`
+  del mflux 0.24.0 instalado]
+- [documentado: la CLI documentada del familia z-image-turbo —
+  `mflux-generate-z-image-turbo --model <model-id> ...` (la ejecución de
+  generación del familia z-image-turbo)]
+- [documentado: `contracts/local-profile-v1.schema.json` y the provider
+  contract §10 — profile shape, identity, probe, per-model entry
+  overrides and anti-router rules]
 
-Flagged per S6 (cited `[observado]` only — flagged, not assumed
+Flagged (cited `[observado]` only — flagged, not assumed
 documented): the mflux 0.24.0 uv tool entry points on this host were
 observed, not read from vendor documentation — the per-family CLIs
 (`mflux-generate-z-image-turbo`, `mflux-generate-flux2`,
@@ -107,12 +106,11 @@ observed, not read from vendor documentation — the per-family CLIs
 PATH listing (read-only); `mflux-upscale-seedvr2 --help` exit 0
 (2026-12-18, registry row); generation with the z-image-turbo family CLI
 verified with mflux 0.24.0 (job-1 exit 0 after 35m22s,
-`local_llm/docs/ai/omlx-lab/image-model-mflux-z-image.md` §5,
 2026-12-16). Which packs back those entry points on THIS host is
 install-specific data and stays in the local preset (above) — never in
 this tracked file.
 
-## Readiness distinction: declared vs ready (T3/S9)
+## Readiness distinction: declared vs ready
 
 The upscale capability is declared with its per-family CLI
 (`mflux-upscale-seedvr2`, shipped by the mflux 0.24.0 uv tool), but the
@@ -125,7 +123,7 @@ human-readable note alone:
 - `ByteDance-Seed/SeedVR2-3B` is absent from the preset until its
   weights are downloaded and the operator lists it, so a run against it
   is the named error `model-absent` — never a fallback to another model
-  or runtime (S7, ADR 0003).
+  or runtime.
 
 ### Schema gaps (resolved and remaining)
 
@@ -139,7 +137,7 @@ human-readable note alone:
    generation family CLI as its default entry.
 2. **Declared-not-installed marker (RESOLVED through the preset).** The
    schema still has no per-model installed/ready flag, and it should not
-   carry one: which packs are installed is install-specific (S4).
+   carry one: which packs are installed is install-specific.
    Readiness is resolved instead through preset membership — a model not
    in the local preset is `model-absent` — so the tracked declaration
    needs no installed/not-installed marker at all.
@@ -149,7 +147,7 @@ human-readable note alone:
 
 ## What this adapter does NOT add
 
-No server, no proxy, no daemon, no resident process of any kind (S8):
+No server, no proxy, no daemon, no resident process of any kind:
 mflux is a one-shot CLI, never a second resident server (the registry's
 single-server rule). The runner starts a CLI child per run, bounds it
 with a wall clock, and exits. No weights are downloaded or touched by
@@ -158,7 +156,7 @@ per-family CLIs stand in on PATH, and the model list and per-model
 entries come from a temp preset — the tests never need, and never carry,
 this host's installed-pack inventory).
 
-## Anti-router (S7, ADR 0003)
+## Anti-router
 
 The runner validates, identifies and admits; it never selects,
 substitutes or rewrites a model, endpoint or parameter. A model id

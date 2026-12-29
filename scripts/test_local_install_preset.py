@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the local-only install preset manager (T5; S4, S5).
+"""Tests for the local-only install preset manager.
 
 `scripts/local-install-preset.py` is the operator script that manages the
 LOCAL-ONLY install preset artifact at
@@ -24,8 +24,8 @@ stdlib-only, hermetic HOME via a fresh temp dir per test):
 - the recorded mapping carries the shape run.py resolves (non-blank
   model_id; an entry override needs {binary, argv_template} with a
   non-absolute binary), and the artifact points at the single source of
-  host model facts `local_llm/docs/models/registry.md` instead of
-  duplicating its rows (S5);
+  host model facts — the host's model registry, external to this
+  repository — instead of duplicating its rows;
 - usage/validation errors are named and exit 2: unknown profile, an entry
   for an undeclared model, an entry for a resident-server profile
   (`resident-entry`), a repeated --entry for the same provider+model
@@ -56,7 +56,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "local-install-preset.py"
 
 # A model id used by the tests is a synthetic fixture, never this host's
-# inventory: the tests must not carry real installed model ids (S4).
+# inventory: the tests must not carry real installed model ids.
 FIXTURE_PACK_A = "fixture-org/pack-a"
 FIXTURE_PACK_B = "fixture-org/pack-b"
 FIXTURE_CLI = "fixture-generate-family"
@@ -160,10 +160,11 @@ class CreateAndIdempotencyTest(PresetTestBase):
     def test_recorded_shape_is_the_one_run_py_resolves(self):
         self.create()
         doc = self.load_artifact()
-        # S5: the artifact points at the single source of host model
-        # facts instead of duplicating its rows.
-        self.assertEqual(
-            doc["registry_source"], "local_llm/docs/models/registry.md")
+        # The artifact points at the single source of host model facts
+        # instead of duplicating its rows: the pointer field is present
+        # and non-empty.
+        self.assertIn("registry_source", doc)
+        self.assertTrue(str(doc["registry_source"]).strip())
         mflux = doc["providers"]["mflux"]
         self.assertEqual(mflux["shape"], "one-shot-cli")
         self.assertEqual(
@@ -230,8 +231,8 @@ class UninstallTest(PresetTestBase):
                         expect=2)
 
     def test_uninstall_refuses_a_file_that_is_not_a_managed_preset(self):
-        # R1-UninstallArbitraryFile: --uninstall must never unlink an
-        # arbitrary existing non-directory target selected by --out.
+        # --uninstall must never unlink an arbitrary existing
+        # non-directory target selected by --out.
         stray = self.home / "stray.json"
         stray.write_text('{"hello": "world"}\n', encoding="utf-8")
         proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
@@ -250,8 +251,8 @@ class UninstallTest(PresetTestBase):
         self.assertTrue(stray.is_file())
 
     def test_uninstall_removes_a_managed_artifact_at_a_custom_out(self):
-        # The positive half of R1-UninstallArbitraryFile: the real managed
-        # artifact is still removed, under --out as well as at the default.
+        # The positive half: the real managed artifact is still removed,
+        # under --out as well as at the default.
         custom = self.home / "custom" / "local-install.json"
         self.run_script("--out", str(custom),
                         "--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
@@ -287,8 +288,8 @@ class RepoWriteGuardTest(PresetTestBase):
         self.assertNotIn(str(REPO_ROOT), str(self.artifact))
 
     def test_out_under_a_symlinked_parent_inside_the_checkout_is_refused(self):
-        # R2-002: the path text looks external (/tmp/...), but its parent
-        # resolves inside the checkout — the real destination directory is
+        # The path text looks external (/tmp/...), but its parent resolves
+        # inside the checkout — the real destination directory is
         # in-checkout, so the write is refused and creates nothing.
         link = Path(self.tmp) / "repo-link"
         link.symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
@@ -301,8 +302,8 @@ class RepoWriteGuardTest(PresetTestBase):
                          "the refusal must create nothing inside the checkout")
 
     def test_in_checkout_symlink_pointing_outside_is_refused(self):
-        # R2-002: an --out that is itself an in-checkout symlink pointing
-        # outside the checkout must be refused — the resolved TARGET looks
+        # An --out that is itself an in-checkout symlink pointing outside
+        # the checkout must be refused — the resolved TARGET looks
         # external, but replacing the link would land a write inside the
         # checkout. The refusal leaves both the link and its target intact.
         outside = Path(self.tmp) / "outside-target.json"
@@ -347,9 +348,8 @@ class ValidationTest(PresetTestBase):
         self.assertIn("duplicate", (proc.stdout + proc.stderr).lower())
 
     def test_entry_on_a_resident_server_profile_is_a_named_error(self):
-        # R1-IgnoredResidentEntry / R2-001 / R3-001 /
-        # R4-ResidentEntrySilentlyIgnored: --entry for a resident-server
-        # profile must be rejected by name, never silently dropped.
+        # --entry for a resident-server profile must be rejected by name,
+        # never silently dropped.
         proc = self.run_script(
             "--model", "neutrino-2=fixture-served-id",
             "--entry", "neutrino-2=fixture-served-id=fixture-entry-bin",
@@ -360,8 +360,8 @@ class ValidationTest(PresetTestBase):
                          "a rejected declaration must write nothing")
 
     def test_duplicate_entry_is_a_named_error(self):
-        # R3-001: a repeated --entry for the same provider+model must be
-        # rejected by name, never silently overwrite the previous one.
+        # A repeated --entry for the same provider+model must be rejected
+        # by name, never silently overwrite the previous one.
         proc = self.run_script(
             "--model", "mflux=%s" % FIXTURE_PACK_A,
             "--entry", "mflux=%s=%s" % (FIXTURE_PACK_A, FIXTURE_CLI),
@@ -371,8 +371,8 @@ class ValidationTest(PresetTestBase):
         self.assertFalse(self.artifact.exists())
 
     def test_blank_entry_binary_is_a_named_error(self):
-        # R4-BlankEntryBinaryAccepted: a trailing '=' yields an empty entry
-        # binary; it must be rejected by name, never persisted as PRESET OK.
+        # A trailing '=' yields an empty entry binary; it must be rejected
+        # by name, never persisted as PRESET OK.
         proc = self.run_script(
             "--model", "mflux=%s" % FIXTURE_PACK_A,
             "--entry", "mflux=%s=" % FIXTURE_PACK_A, expect=2)

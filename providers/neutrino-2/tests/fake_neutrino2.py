@@ -13,8 +13,8 @@ Behaviour is driven by the `mode` passed to `start()`:
   ok                 health 200; /v1/models lists the served model id
                      `neutrino-2` (the shape the real declaration pins).
   missing-model      health 200; /v1/models lists ANOTHER model id only —
-                     the declared model is absent (S7: a named error,
-                     never a fallback).
+                     the declared model is absent (a named error, never
+                     a fallback).
   bad-health-status  /health answers 503 instead of the declared 200.
   bad-models-status  /v1/models answers 500 instead of 200.
   slow-health        /health sleeps 2 seconds before answering — for the
@@ -23,8 +23,7 @@ Behaviour is driven by the `mode` passed to `start()`:
   redirect-health    /health answers 302 with Location: /health-target
                      (which answers 200) — for the no-redirect pin: the
                      probe must report the declared path's 3xx as
-                     `unexpected-status` and never contact the target
-                     (native review R3/R4).
+                     `unexpected-status` and never contact the target.
 
 Every request path the handler serves is appended to `REQUESTED_PATHS`
 (the test process owns the fake, so tests can assert exactly which

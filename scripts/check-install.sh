@@ -55,7 +55,7 @@
 #     when it is absent, and any destination resolving inside this checkout
 #     is the named refusal `repo-write` — the real user config is never
 #     read or touched, and the fixture model ids used here are synthetic,
-#     never this host's inventory (S4);
+#     never this host's inventory;
 #   - both installers, run with --dry-run against a temporary HOME-like prefix,
 #     report what they would write, advertise only destinations inside that
 #     prefix or this checkout, and write nothing;
@@ -164,7 +164,7 @@ mkdir -p "$ISO_HOME" || exit 1
 # named by its resolved path, so the advertised destination is literally the
 # one this check hashes.
 ISO_REAL="$(cd "$ISO" && pwd -P)" || exit 1
-# The local install preset manager (T5): its managed artifact lives under the
+# The local install preset manager: its managed artifact lives under the
 # operator's HOME, so every live check below runs against the isolated
 # temporary prefix — never the real user config. The interpreter override
 # matches scripts/check.sh's resolve_python.
@@ -539,9 +539,9 @@ check_launchd_limits() {
     info "$name: the agent declares no --limits argument, so the gate alone meters it"
 }
 
-# The local install preset manager (T5): the local-only artifact at
+# The local install preset manager: the local-only artifact at
 # $HOME/.config/jai-inference/local-install.json lives OUTSIDE every
-# repository (S4), so every write here happens under $PRESET_HOME (inside the
+# repository, so every write here happens under $PRESET_HOME (inside the
 # isolated prefix) and the dry-run / repo-write checks never touch it. The
 # fixture model ids are synthetic test values, never this host's inventory.
 check_local_install_preset() {
@@ -587,7 +587,7 @@ check_local_install_preset() {
         check_reports "local install preset --dry-run" "$OUT_PRESET_DRY" \
             "would write $PRESET_HOME/.config/jai-inference/local-install.json"
         if sed -n '/^{/,$p' "$OUT_PRESET_DRY" \
-            | "$PRESET_PY" -c 'import json, sys; doc = json.load(sys.stdin); assert doc["registry_source"] == "local_llm/docs/models/registry.md"; assert [m["model_id"] for m in doc["providers"]["mflux"]["models"]] == ["fixture-org/pack-a", "fixture-org/pack-b"]; assert doc["providers"]["mflux"]["models"][1]["entry"]["binary"] == "fixture-generate-family"' 2>/dev/null; then
+            | "$PRESET_PY" -c 'import json, sys; doc = json.load(sys.stdin); assert isinstance(doc.get("registry_source"), str) and doc["registry_source"].strip(); assert [m["model_id"] for m in doc["providers"]["mflux"]["models"]] == ["fixture-org/pack-a", "fixture-org/pack-b"]; assert doc["providers"]["mflux"]["models"][1]["entry"]["binary"] == "fixture-generate-family"' 2>/dev/null; then
             ok "local install preset --dry-run: the plan is JSON carrying the declared set and the registry pointer"
         else
             fail "local install preset --dry-run: the plan is not the expected JSON shape"
@@ -664,7 +664,7 @@ check_local_install_preset() {
         sed -e 's/^/    | /' "$OUT_PRESET_REPO_UNINSTALL"
     fi
 
-    # The repo-write guard resolves the CONTAINING directory too (R2-002):
+    # The repo-write guard resolves the CONTAINING directory too:
     # an --out whose parent is a symlink into the checkout is refused even
     # when the path text looks external.
     ln -sfn "$REPO_ROOT/scripts" "$ISO/repo-link"
@@ -710,7 +710,7 @@ check_local_install_preset() {
     fi
 
     # --uninstall refuses a target that is not a managed preset artifact
-    # (R1-UninstallArbitraryFile) and leaves it byte-intact.
+    # and leaves it byte-intact.
     printf '{"hello": "world"}\n' > "$ISO/unmanaged-preset.json"
     capture "$OUT_PRESET_UNMANAGED" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
         --uninstall --out "$ISO/unmanaged-preset.json"
