@@ -10,9 +10,9 @@ the contract in its own stack; this test is the contract tripwire on the
 Python side, wired into `scripts/check.sh`'s python component.
 
 The suite validates BOTH fixture profiles (one per shape —
-`resident-server` and `one-shot-cli`) and the real Neutrino-2 adapter
-declaration (`providers/neutrino-2/local-profile.json`, T2) against the
-schema and asserts the
+`resident-server` and `one-shot-cli`) and the real adapter declarations
+(`providers/neutrino-2/local-profile.json`, T2; `providers/mflux/
+local-profile.json`, T3) against the schema and asserts the
 rejections S7 and S8 require, through the schema-validation public entry
 only (load schema, load profile, validate — no private internals):
 
@@ -46,6 +46,9 @@ ONE_SHOT_FIXTURE = CONTRACTS / "local-profile-v1-one-shot-fixture.json"
 # T2 (odd/tasks/local-provider-core.md): the real Neutrino-2 adapter
 # declaration must validate against the schema exactly like the fixtures.
 NEUTRINO2_PROFILE = REPO_ROOT / "providers" / "neutrino-2" / "local-profile.json"
+# T3 (odd/tasks/local-provider-core.md): the real mflux one-shot adapter
+# declaration must validate against the schema exactly like the fixtures.
+MFLUX_PROFILE = REPO_ROOT / "providers" / "mflux" / "local-profile.json"
 
 # The JSON Schema keywords the minimal validator below implements. The
 # guard test fails loudly if the schema ever uses a keyword outside this
@@ -267,6 +270,25 @@ class Neutrino2DeclarationValidationTest(unittest.TestCase):
         self.assertEqual(
             errors, [],
             "providers/neutrino-2/local-profile.json must validate against "
+            "local-profile/v1: %s" % "; ".join(errors))
+
+
+class MfluxDeclarationValidationTest(unittest.TestCase):
+    """T3 tripwire: the real mflux adapter declaration under providers/
+    mflux/ is contract content — it must validate against the schema
+    through the same public entry the fixtures use (load schema, load
+    profile, validate). The fixture profiles above stay untouched."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = json.loads(SCHEMA_PATH.read_text())
+        cls.mflux = json.loads(MFLUX_PROFILE.read_text())
+
+    def test_mflux_declaration_validates(self):
+        errors = validate(self.mflux, self.schema)
+        self.assertEqual(
+            errors, [],
+            "providers/mflux/local-profile.json must validate against "
             "local-profile/v1: %s" % "; ".join(errors))
 
 

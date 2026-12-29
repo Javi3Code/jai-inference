@@ -1,0 +1,376 @@
+"""Self-contained one-shot admission lease for the mflux runtime adapter.
+
+T3 of `odd/tasks/local-provider-core.md` (S7, S8): the admission
+declaration of the mflux profile (hooks `acquire`/`release`,
+`max_concurrent: 1`) is implemented here with the SAME discipline as the
+documented precedent `providers/jev-audio/jev_audio/admission.py`
+(fc638c3 durable cap, 1e2b322 flock + run-bound TTL, 140cda1 refusal
+counter):
+
+- refusal BEFORE the runtime is contacted (the lease is taken first);
+- durable state OUTSIDE the repository, no credentials, no image content;
+- atomic writes (temp file + ``os.replace``) so readers never see a
+  partial state file;
+- the whole read→check→write lease cycle serialized by an inter-process
+  ``flock`` on a sibling lock file, with a BOUNDED wait — a lock held
+  elsewhere beyond ``LOCK_WAIT_S`` refuses with reason ``lock_timeout``
+  instead of blocking forever;
+- lazy stale-lease reclaim at acquire time: a lease is stale when its age
+  exceeds ITS OWN effective TTL or (POSIX) its owner pid is dead; each
+  stored lease is judged with its own stored ``ttl_s`` (a short-bound
+  caller never reclaims a still-alive long-bound lease);
+- a durable refusal counter ``refused_total`` persisted atomically with
+  the reclaimed lease list;
+- a lease TTL DERIVED from the configured run bound when the caller
+  supplies one (``timeout_s + LEASE_GRACE_S``) — a lease is never stale
+  while its owner pid is alive and its age is within the TTL.
+
+THE SEAM: the connection to jev-audio is this DOCUMENTED PRECEDENT, never
+an import. S10 makes each runtime adapter self-contained (the contract is
+language-neutral, no shared-code library), so jev-audio internals are
+never imported here; the rules are mirrored, the code is independent.
+
+State file: ``~/.local/share/mflux-oneshot/admission.json`` (overridable
+with ``MFLUX_ADMISSION_STATE``), holding ``{"leases": [...],
+"refused_total": N}`` where each lease is
+``{pid, started_at, run_id, ttl_s}`` (``ttl_s`` is the effective TTL used
+for staleness — per-lease observability). Writes are atomic; a missing or
+corrupt file reads as ``(0 leases, 0)``.
+
+Stdlib only — no new dependencies.
+"""
+import contextlib
+import errno
+import json
+import math
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+try:
+    import fcntl  # POSIX inter-process locking (the jev-audio 1e2b322 precedent)
+except ImportError:  # non-POSIX: the state lock degrades to a no-op
+    fcntl = None
+
+# Conservative default: one local one-shot run at a time (the jev-audio
+# DEFAULT_MAX_CONCURRENT precedent; the profile declares the same cap).
+DEFAULT_MAX_CONCURRENT = 1
+
+# Default run bound for the one-shot child (seconds): image generation is
+# slow by nature (the registry's z-image-turbo job-1 took 35m22s), so the
+# bound is generous but finite — the one-shot contract is start, run, exit,
+# never an unbounded hang. The lease TTL is DERIVED from this bound plus
+# the grace below (single source, no duplicated literal — the jev-audio
+# R2-TTL-DRIFT lesson).
+DEFAULT_RUN_BOUND_S = 3600.0
+
+# Grace added to the configured run bound to derive the lease TTL: with a
+# bound of ``timeout_s``, the lease TTL is ``timeout_s + LEASE_GRACE_S``,
+# so a run inside its bound is never reclaimed while its pid is alive.
+LEASE_GRACE_S = 60.0
+DEFAULT_LEASE_TTL_S = DEFAULT_RUN_BOUND_S + LEASE_GRACE_S
+
+STATE_ENV_VAR = "MFLUX_ADMISSION_STATE"
+CAP_ENV_VAR = "MFLUX_MAX_CONCURRENT"
+
+# Upper bound on the state-lock wait: a holder that never releases must
+# not block every future run forever. After LOCK_WAIT_S the caller
+# refuses with AdmissionRefused(reason="lock_timeout") and the runtime is
+# never started.
+LOCK_WAIT_S = 10.0
+LOCK_POLL_S = 0.05
+
+# Process groups / pid liveness probes exist on POSIX only; the same
+# marker decides whether pid liveness can be probed with os.kill(pid, 0)
+# (POSIX) or leases must be reclaimed by age alone (non-POSIX).
+_POSIX = hasattr(os, "killpg")
+
+
+class AdmissionRefused(Exception):
+    """Refuse BEFORE contacting the runtime: either the concurrency cap
+    is held (reason ``"concurrency_cap"``) or the state lock could not be
+    acquired within ``LOCK_WAIT_S`` (reason ``"lock_timeout"``)."""
+
+    def __init__(self, cap, active, reason="concurrency_cap"):
+        if reason == "lock_timeout":
+            super().__init__(
+                f"admission state lock held elsewhere beyond "
+                f"{LOCK_WAIT_S:g}s")
+        elif cap is None and active is None:
+            # A refusal constructed without cap/active (e.g. an unknown
+            # reason) must never print "None" — the jev-audio
+            # R2-admission-refused-cap-optional-misleading precedent.
+            super().__init__(
+                "concurrency cap held (active lease count unknown)")
+        elif cap is None:
+            super().__init__(
+                f"concurrency cap held ({active} active lease(s))")
+        elif active is None:
+            super().__init__(
+                f"concurrency cap {cap} held "
+                f"(active lease count unknown)")
+        else:
+            super().__init__(
+                f"concurrency cap {cap} held ({active} active lease(s))")
+        self.cap = cap
+        self.active = active
+        self.reason = reason
+
+
+def state_path() -> Path:
+    """Durable admission state file (outside the repository)."""
+    env = os.environ.get(STATE_ENV_VAR)
+    if env:
+        return Path(env)
+    return (Path.home() / ".local" / "share" / "mflux-oneshot"
+            / "admission.json")
+
+
+def _pid_alive(pid: int) -> bool:
+    """POSIX liveness probe; non-POSIX platforms fall back to age-only."""
+    if not _POSIX:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return False
+    return True
+
+
+def _is_stale(lease: dict, now: float, ttl_s: float) -> bool:
+    """A lease is stale when it outlived the TTL, or (POSIX) its pid died."""
+    try:
+        age = now - float(lease.get("started_at", 0))
+    except (TypeError, ValueError):
+        return True
+    if age > ttl_s:
+        return True
+    return _POSIX and not _pid_alive(int(lease.get("pid", -1)))
+
+
+def _effective_ttl(lease: dict) -> float:
+    """The lease's OWN effective TTL for staleness: the stored ``ttl_s``
+    field; a malformed entry falls back to ``DEFAULT_LEASE_TTL_S`` — the
+    same fallback ``status()`` reports."""
+    try:
+        return float(lease.get("ttl_s", DEFAULT_LEASE_TTL_S))
+    except (TypeError, ValueError):
+        return DEFAULT_LEASE_TTL_S
+
+
+def _valid_leases(raw) -> list:
+    """Keep only well-formed lease entries; anything else is ignored."""
+    if not isinstance(raw, list):
+        return []
+    return [e for e in raw
+            if isinstance(e, dict)
+            and isinstance(e.get("pid"), int)
+            and isinstance(e.get("started_at"), (int, float))]
+
+
+def _load(path: Path) -> tuple[list, int]:
+    """Read ``(leases, refused_total)``; a missing or corrupt file reads
+    as ``(0 leases, 0)``. A non-integer or negative counter reads as 0."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], 0
+    if isinstance(doc, dict):
+        refused = doc.get("refused_total")
+        if (not isinstance(refused, int) or isinstance(refused, bool)
+                or refused < 0):
+            refused = 0
+        return _valid_leases(doc.get("leases")), refused
+    return [], 0
+
+
+def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
+    """Temp file + os.replace in the same directory: readers never see a
+    partial state file, and a failed write leaves no residue."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"leases": leases, "refused_total": refused_total},
+                      f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def _state_lock(path: Path):
+    """Inter-process lock guarding the read→check→write lease cycle.
+
+    ``os.replace`` keeps the state file from ever being read partially,
+    but it is not a transaction: without this lock two processes can both
+    read the same lease list, both pass the cap check, and both write a
+    lease. An exclusive ``flock`` on a sibling ``<state>.lock`` file
+    serializes the whole read→check→write cycle. The wait is BOUNDED
+    (LOCK_WAIT_S): a lock held elsewhere beyond the bound raises
+    AdmissionRefused(reason="lock_timeout") instead of blocking forever.
+    The lock is ADVISORY: the lock file is never cleaned up, and flock is
+    not honoured across NFS (single-host semantics). On platforms without
+    ``fcntl`` the lock degrades to a no-op (single-process semantics
+    only)."""
+    if fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                # Retry ONLY lock contention — flock LOCK_NB raises
+                # BlockingIOError / EWOULDBLOCK while the lock is held.
+                # Any other OSError is a real fault: re-raise it
+                # immediately instead of burning the bounded wait and
+                # mislabelling it a lock_timeout refusal.
+                contention = (isinstance(exc, BlockingIOError)
+                              or exc.errno in (errno.EWOULDBLOCK,
+                                               errno.EAGAIN))
+                if not contention:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise AdmissionRefused(None, None,
+                                           reason="lock_timeout")
+                time.sleep(LOCK_POLL_S)
+        yield
+    finally:
+        os.close(fd)
+
+
+def resolve_cap(explicit=None):
+    """The effective admission cap: an explicit flag value, else the
+    MFLUX_MAX_CONCURRENT env var, else the conservative default. None
+    means invalid (the caller exits 2). Shared by the runner and any
+    read-only view so the reported cap can never diverge."""
+    cap = explicit
+    if cap is None:
+        env = os.environ.get(CAP_ENV_VAR)
+        if env is not None:
+            try:
+                cap = int(env)
+            except ValueError:
+                return None
+    if cap is None:
+        cap = DEFAULT_MAX_CONCURRENT
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        return None
+    return cap
+
+
+def status() -> dict:
+    """Read-only admission observability block: the effective cap, the
+    number of live (non-stale) leases, the durable refusal counter, and
+    the live lease records with their effective ``ttl_s``. Never mutates
+    the state file. Staleness is judged with each lease's OWN effective
+    ``ttl_s`` — the same per-lease rule ``acquire()``'s reclaim filter
+    uses, so this block can never disagree with the cap check."""
+    leases, refused_total = _load(state_path())
+    now = time.time()
+    live = [l for l in leases
+            if not _is_stale(l, now, _effective_ttl(l))]
+    cap = resolve_cap()
+    if cap is None:
+        cap = DEFAULT_MAX_CONCURRENT
+    return {"cap": cap, "active": len(live), "refused_total": refused_total,
+            "leases": [{"pid": l["pid"], "started_at": l["started_at"],
+                        "run_id": l.get("run_id"),
+                        "ttl_s": l.get("ttl_s", DEFAULT_LEASE_TTL_S)}
+                       for l in live]}
+
+
+def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
+            ttl_s=DEFAULT_LEASE_TTL_S, timeout_s=None, now=None,
+            run_id=None) -> dict:
+    """Take a lease, refusing (AdmissionRefused) when the cap is held.
+
+    Normative staleness rule (single source): a lease is stale when its
+    age exceeds ``ttl_s`` OR its owner pid is dead (POSIX liveness
+    probe); lazy reclaim drops exactly those leases before the cap check.
+    The runtime must not be contacted until this returns. Every refusal
+    increments the durable ``refused_total`` counter, persisted atomically
+    with the reclaimed lease list.
+
+    The whole read→check→write cycle runs under the inter-process state
+    lock, so concurrent processes can never both pass the cap check; the
+    lock wait is bounded (LOCK_WAIT_S) and a lock held elsewhere beyond
+    the bound refuses with reason "lock_timeout".
+
+    Run-bound TTL: when ``timeout_s`` (the configured run bound, e.g.
+    ``--timeout``) is given, ``ttl_s`` is derived from it
+    (``timeout_s + LEASE_GRACE_S``) instead of the fixed default. The
+    derived ttl_s applies to the CALLER's own new lease only: lazy
+    reclaim judges each STORED lease with its own stored ``ttl_s``, so a
+    short-bound caller never reclaims a still-alive long-bound lease.
+    ``timeout_s`` must be a finite positive number."""
+    if timeout_s is not None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(
+                "timeout_s must be a finite positive number of seconds")
+        ttl_s = timeout_s + LEASE_GRACE_S
+    path = Path(state_file) if state_file is not None else state_path()
+    run_id = run_id or uuid.uuid4().hex[:12]
+    with _state_lock(path):
+        # Sample the clock INSIDE the lock: the age check must see the
+        # same instant the lease list was read under the lock.
+        now = time.time() if now is None else now
+        leases, refused_total = _load(path)
+        # Judge each stored lease's staleness with THAT lease's own
+        # effective ttl_s — the caller-derived ttl_s belongs to the
+        # caller's own new lease only.
+        kept = [l for l in leases
+                if not _is_stale(l, now, _effective_ttl(l))]
+        if len(kept) >= max_concurrent:
+            # Refusal is a durable resource decision: persist the counter
+            # with the (possibly reclaimed) lease list before raising.
+            _save_atomic(path, kept, refused_total + 1)
+            raise AdmissionRefused(max_concurrent, len(kept))
+        lease = {"pid": os.getpid(), "started_at": now,
+                 "run_id": run_id, "ttl_s": ttl_s}
+        kept.append(lease)
+        _save_atomic(path, kept, refused_total)
+    return lease
+
+
+def release(lease: dict, *, state_file=None) -> None:
+    """Drop this run's lease (called in a finally path: a crash must not
+    leak a lease beyond the TTL). Runs under the inter-process state
+    lock: the read→filter→write cycle is a transaction.
+
+    Best-effort cleanup: a lock timeout here must never raise — release()
+    runs from a finally path and must not mask the run's outcome. A lease
+    the release could not drop is reclaimed lazily by the TTL / dead-pid
+    rules at the next acquire."""
+    path = Path(state_file) if state_file is not None else state_path()
+    try:
+        with _state_lock(path):
+            leases, refused_total = _load(path)
+            kept = [l for l in leases
+                    if not (l.get("pid") == lease.get("pid")
+                            and l.get("run_id") == lease.get("run_id"))]
+            if len(kept) != len(leases):
+                _save_atomic(path, kept, refused_total)
+    except AdmissionRefused:
+        # Lock held elsewhere beyond LOCK_WAIT_S: best-effort cleanup
+        # gives up silently; the lease is reclaimed lazily at the next
+        # acquire.
+        pass
