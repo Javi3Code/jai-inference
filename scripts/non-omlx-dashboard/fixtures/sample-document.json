@@ -1,0 +1,117 @@
+{
+  "schema": "local-model-stats/v1",
+  "generated_at": "2026-12-29T12:00:00Z",
+  "records": [
+    {
+      "schema": "local-model-stats/v1",
+      "provider": "neutrino",
+      "runtime": "fermion",
+      "model_id": "neutrino-2",
+      "model_identity": "neutrino+neutrino-2",
+      "execution_kind": "resident-openai-http",
+      "endpoint": "http://127.0.0.1:8010",
+      "web_ui": "http://127.0.0.1:8010/",
+      "state": "available",
+      "last_seen": "2026-12-29T12:00:00Z",
+      "health": {
+        "source": "runtime",
+        "observed_at": "2026-12-29T12:00:00Z",
+        "reachable": true,
+        "status": "ok",
+        "version": "0.3.29",
+        "pid": 1051,
+        "port": 8010,
+        "uptime_s": 2465.7
+      },
+      "model": {
+        "source": "runtime",
+        "observed_at": "2026-12-29T12:00:00Z",
+        "model_id": "neutrino-2",
+        "context_window": 32768
+      },
+      "memory": {
+        "source": {
+          "resident_gb": "runtime",
+          "rss_bytes": "host"
+        },
+        "observed_at": "2026-12-29T12:00:00Z",
+        "resident_gb": 5.47,
+        "rss_bytes": 5701120000
+      },
+      "spec": {
+        "source": "runtime",
+        "observed_at": "2026-12-29T12:00:00Z",
+        "spec_enabled": true,
+        "spec_label": "draft-tree",
+        "spec_tau": 1.53
+      },
+      "knobs": {
+        "source": "runtime",
+        "observed_at": "2026-12-29T12:00:00Z",
+        "kv_label": "Fermion-KV (Balanced)",
+        "max_seq": 32768
+      },
+      "performance": {
+        "source": "runtime",
+        "observed_at": "2026-12-29T12:00:00Z",
+        "decode_tok_s": 61.43
+      },
+      "absent": {
+        "control": "no source: no control-layer proxy fronts neutrino on 127.0.0.1:8010",
+        "traffic": "no source: no durable per-request record for neutrino"
+      }
+    },
+    {
+      "schema": "local-model-stats/v1",
+      "provider": "nan",
+      "runtime": "nan-proxy",
+      "model_id": null,
+      "model_identity": null,
+      "execution_kind": "resident-openai-http",
+      "endpoint": "http://127.0.0.1:8083",
+      "web_ui": null,
+      "state": "unavailable",
+      "reason": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+      "last_seen": null,
+      "absent": {
+        "health": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "model": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "memory": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "spec": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "knobs": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "performance": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "control": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5",
+        "traffic": "no source: adapter seam only; the nan Prometheus /metrics adapter lands with T5"
+      }
+    },
+    {
+      "schema": "local-model-stats/v1",
+      "provider": "omlx",
+      "runtime": "omlx",
+      "model_id": null,
+      "model_identity": null,
+      "execution_kind": "resident-openai-http",
+      "endpoint": null,
+      "web_ui": null,
+      "state": "out-of-scope",
+      "reason": "out of scope: non-OMLX view; OMLX (port 8000) is auth-gated and never contacted",
+      "last_seen": null,
+      "absent": {
+        "health": "out of scope: never contacted",
+        "model": "out of scope: never contacted",
+        "memory": "out of scope: never contacted",
+        "spec": "out of scope: never contacted",
+        "knobs": "out of scope: never contacted",
+        "performance": "out of scope: never contacted",
+        "control": "out of scope: never contacted",
+        "traffic": "out of scope: never contacted"
+      }
+    }
+  ],
+  "summary": {
+    "declared": 3,
+    "available": 1,
+    "unavailable": 1,
+    "out_of_scope": 1
+  }
+}
