@@ -332,10 +332,10 @@ manifest change and re-render, in order:
 
 ## Resilience knobs
 
-All three are environment variables of the relay process; unset takes each
+All four are environment variables of the relay process; unset takes each
 knob's stated default — retries off (0, disabled by default), the 60 s header
-wait, no bound on the request deadline — and a set-but-unreadable value stops
-the process instead of falling back.
+wait, no bound on the request deadline, the 300 s stream idle bound — and a
+set-but-unreadable value stops the process instead of falling back.
 
 - `NAN_PROXY_RETRIES` (default `0`, off — retries disabled by default,
   audit-consolidation-4 D2) — bounded retries per request, only
@@ -369,6 +369,11 @@ the process instead of falling back.
   request, streaming included. Trade-off: it can kill a legitimately long
   stream mid-flight; the slot TTL already bounds how long a stalled upstream
   can hold capacity, so this knob only adds a second, stricter wall.
+- `NAN_PROXY_STREAM_IDLE_TIMEOUT` (unset → 300 s default, `0`/off disables,
+  set-but-invalid refused by name) — aborts a negotiated SSE stream that
+  produces no byte. Trade-off: too short cuts off a legitimately silent
+  stretch of a long generation; the default is what keeps a stalled stream
+  bounded without setting the knob.
 
 Recommendation for agentic use: retries are off by default
 (`NAN_PROXY_RETRIES=0`) — enabling them is an explicit operational decision,
@@ -381,6 +386,42 @@ to catch hung upstreams early without cutting off slow starts, and leave
 `NAN_PROXY_REQUEST_TIMEOUT` unset so long streams finish — the 600 s slot TTL
 is the backstop for stalled upstreams. Values are Go duration strings
 (`30s`, `2m`, ...).
+
+### What the installer forwards to the job
+
+`scripts/install-gentle-shell.sh` forwards an explicit list of names — the four
+knobs above plus `NAN_PROXY_BUDGET_STATE`, `NAN_PROXY_USAGE_LOG` and
+`NAN_PROXY_METRICS_STATE`, and the whole loop-guard family
+(`NAN_LOOP_GUARD_ENABLED`, `NAN_LOOP_GUARD_PROVIDER`,
+`NAN_LOOP_GUARD_INJECT_PROMPT`, the three repeat-signature variables, the four
+burn-rate variables and the four no-progress variables) — into the job's
+`EnvironmentVariables` when they are set in the installer's environment
+(installer help, `install-gentle-shell.sh:246`):
+
+- **Verbatim and escaped, never printed.** A set value is XML-escaped into the
+  plist and `plistlib`/`plutil` read the exact bytes back; the installer prints
+  variable names, never values — the break prompt stays out of every line the
+  installer writes.
+- **Off stays off.** Unset stays unset: the loop guard is opt-in and the job
+  behaves byte-identically to a build without it; an explicit off value
+  (`0`, `false`, `no`, `off`) is forwarded too and the guard stays off. The
+  install summary states the guard state (`loop guard: off (opt-in; …)` or
+  `loop guard: enabled (…)`).
+- **No arbitrary inheritance.** Only the listed names are forwarded: a relay
+  variable outside the list (e.g. `NAN_PROXY_IMAGES_PER_MONTH`) never reaches
+  the job, however it is set at install time.
+- **The canary validates the values.** The candidate boots with the installer's
+  environment, and the relay validates every `NAN_LOOP_GUARD_*` and
+  `NAN_PROXY_STREAM_IDLE_TIMEOUT` value before anything binds — a
+  set-but-invalid value stops the install at the canary, before the live job
+  is touched.
+
+Pinned by `scripts/tests/limits-wiring.sh` (the pass-through section): the
+family and the stream idle bound reach the job verbatim beside the two
+installer defaults, the defaults are the only entries with no knob set, off
+values forward verbatim, unlisted variables never leak, XML metacharacters
+round-trip, values are never printed, a reinstall replaces changed values, and
+the help names the families.
 
 ## Local exercise without spending a credit
 

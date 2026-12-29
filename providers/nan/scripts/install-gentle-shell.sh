@@ -128,8 +128,8 @@
 #                          candidate on its spare loopback port (default 10,
 #                          one per second)
 #     NAN_PROXY_RETRIES, NAN_PROXY_RESPONSE_HEADER_TIMEOUT,
-#     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_BUDGET_STATE,
-#     NAN_PROXY_USAGE_LOG, NAN_PROXY_METRICS_STATE
+#     NAN_PROXY_REQUEST_TIMEOUT, NAN_PROXY_STREAM_IDLE_TIMEOUT,
+#     NAN_PROXY_BUDGET_STATE, NAN_PROXY_USAGE_LOG, NAN_PROXY_METRICS_STATE
 #                          forwarded to the job when set here; NAN_PROXY_USAGE_LOG
 #                          unset takes the default
 #                          ~/Library/Logs/nan-proxy-usage.jsonl, so the installed
@@ -141,6 +141,28 @@
 #                          installed job's /metrics counters persist across
 #                          restarts; the other knobs' proxy defaults apply when
 #                          unset
+#     NAN_LOOP_GUARD_ENABLED, NAN_LOOP_GUARD_PROVIDER,
+#     NAN_LOOP_GUARD_INJECT_PROMPT, NAN_LOOP_GUARD_REPEAT_SIGNATURE,
+#     NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD,
+#     NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER, NAN_LOOP_GUARD_BURN_RATE,
+#     NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS,
+#     NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN,
+#     NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER, NAN_LOOP_GUARD_NO_PROGRESS,
+#     NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN,
+#     NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN,
+#     NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER
+#                          the loop-guard family, forwarded to the job when set
+#                          here: verbatim and XML-escaped into the job's
+#                          EnvironmentVariables, and never printed — the break
+#                          prompt value stays out of every line this installer
+#                          writes. The guard is opt-in: unset keeps it off and
+#                          the job behaves byte-identically to a build without
+#                          it; an explicit off value (0, false, no, off) is
+#                          forwarded too and the guard stays off. A value that
+#                          is set but invalid stops the candidate at the canary,
+#                          before anything is written. Only these names and the
+#                          knobs above are forwarded: no other environment
+#                          variable is inherited by the job.
 #
 # Pi wiring: the relay is only used once Pi talks to it, and a plain install
 # leaves models.json pointing at the metered upstream. --wire-pi rewrites
@@ -213,8 +235,15 @@ WIRE_PI=0
 UNWIRE_PI=0
 PI_ONLY=0
 
-# Resilience knobs forwarded to the job when set in the environment.
-PASS_THROUGH="NAN_PROXY_RETRIES NAN_PROXY_RESPONSE_HEADER_TIMEOUT NAN_PROXY_REQUEST_TIMEOUT NAN_PROXY_BUDGET_STATE NAN_PROXY_USAGE_LOG NAN_PROXY_METRICS_STATE"
+# Resilience knobs forwarded to the job when set in the environment. The
+# loop-guard family (T3, S2/S3) rides the same explicit list: the installer
+# forwards only these names — no other environment variable is inherited by the
+# job — verbatim and XML-escaped into the plist's EnvironmentVariables, and
+# never prints a value. Unset stays unset: the guard is opt-in and off stays
+# off, and the relay's own startup validation (which runs before anything binds)
+# is what the canary exercises on the candidate, so a set-but-invalid value
+# stops the install before the live job is touched.
+PASS_THROUGH="NAN_PROXY_RETRIES NAN_PROXY_RESPONSE_HEADER_TIMEOUT NAN_PROXY_REQUEST_TIMEOUT NAN_PROXY_BUDGET_STATE NAN_PROXY_USAGE_LOG NAN_PROXY_METRICS_STATE NAN_PROXY_STREAM_IDLE_TIMEOUT NAN_LOOP_GUARD_ENABLED NAN_LOOP_GUARD_PROVIDER NAN_LOOP_GUARD_INJECT_PROMPT NAN_LOOP_GUARD_REPEAT_SIGNATURE NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER NAN_LOOP_GUARD_BURN_RATE NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER NAN_LOOP_GUARD_NO_PROGRESS NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
 
 # Prints the header comment only: stop at the first non-comment line, so the
 # help can never leak source code the way a fixed line range did.
@@ -924,6 +953,27 @@ if [ -z "${NAN_PROXY_METRICS_STATE+x}" ]; then
     NAN_PROXY_METRICS_STATE="$HOME/.local/state/nan-proxy/metrics.json"
 fi
 
+# The loop guard is opt-in (T3, S2/S3): unset keeps the relay's default — the
+# guard stays off and the job behaves byte-identically to a build without it.
+# The summary judges the enabled switch the same way the relay does (1/true/yes/
+# on affirmative, case-insensitive, surrounding whitespace ignored): python3
+# str.strip() trims the same Unicode whitespace family the relay's
+# strings.TrimSpace does, and the fallback is the same ASCII trim the
+# usage-log judgement carries. The value itself is forwarded verbatim by the
+# pass-through loop below — the judgement here shapes only the summary line,
+# never what the job receives.
+LOOP_GUARD_ON=0
+if [ -n "${NAN_LOOP_GUARD_ENABLED:-}" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        LOOP_GUARD_JUDGED="$(printf '%s' "$NAN_LOOP_GUARD_ENABLED" | python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read().decode("utf-8", "replace").strip().lower())')"
+    else
+        LOOP_GUARD_JUDGED="$(printf '%s' "$NAN_LOOP_GUARD_ENABLED" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    fi
+    case "$LOOP_GUARD_JUDGED" in
+        1 | true | yes | on) LOOP_GUARD_ON=1 ;;
+    esac
+fi
+
 ENV_XML=""
 FORWARDED=""
 for name in $PASS_THROUGH; do
@@ -1513,6 +1563,11 @@ else
     say "  usage log:         $NAN_PROXY_USAGE_LOG (per-request status codes; the relay opens it 0600 and rotates it at NAN_PROXY_USAGE_LOG_MAX_BYTES, default 64 MiB)"
 fi
 say "  metrics state:     $NAN_PROXY_METRICS_STATE (the /metrics counters persist across restarts; the relay opens it 0600 and writes it only when a counter changed)"
+if [ "$LOOP_GUARD_ON" -eq 1 ]; then
+    say "  loop guard:        enabled (NAN_LOOP_GUARD_ENABLED=$NAN_LOOP_GUARD_ENABLED; detector selectors and parameters forwarded as set; the break prompt value is never printed here)"
+else
+    say "  loop guard:        off (opt-in; unset keeps the relay's default — set NAN_LOOP_GUARD_ENABLED=1 with a detector selector to enable)"
+fi
 say ""
 say "install: to rotate the limits, re-render the artifact in jai_full_agent"
 say "  node scripts/render-gates.mjs --manifest platform/agents/ai-suite-orchestrator.json --out <path>"

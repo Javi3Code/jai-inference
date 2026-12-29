@@ -269,7 +269,7 @@ test_install_dry_run_reports_the_live_paths_without_copying() {
     # restart and the health wait.
     local missing=""
     local needle
-    for needle in "would copy the binary to $dir/home/.local/bin/nan-proxy" \
+    for needle in "would replace the binary at $dir/home/.local/bin/nan-proxy atomically (stage a temp beside it, then one same-directory rename)" \
         "would write the launchd job" \
         "would restart the job with launchctl" \
         "would wait for http://$RELAY_LISTEN/healthz" \

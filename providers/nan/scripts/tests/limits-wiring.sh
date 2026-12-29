@@ -1072,6 +1072,339 @@ test_install_summary_states_off_for_a_non_ascii_padded_off_value() {
     fi
 }
 
+# --- the environment pass-through (T3, S2/S3) ------------------------------
+
+# install_with <case-dir> [extra env assignments...]: a full install like
+# install_run, with the given extra environment variables set for the installer
+# process — the operator's shell is where the pass-through knobs live.
+install_with() {
+    local dir="$1"
+    shift
+    env -i \
+        HOME="$dir/home" \
+        PATH="$STUB:$PATH" \
+        TMPDIR="$SCRATCH_TMP" \
+        FAKE_LOG="$dir/stub.log" \
+        NAN_INSTALL_PREFIX="$dir/home/.local/bin" \
+        NAN_GATES_PATH="$dir/home/configs/nan/gates.json" \
+        "$@" \
+        bash "$STAGED_INSTALLER" --no-build --gates "$GATES_FIXTURE"
+}
+
+# env_snapshot <plist> <outfile>: the job's EnvironmentVariables, one KEY=VALUE
+# per line in sorted order. plistlib is stdlib, so this reads the same bytes
+# plutil would on the platform that writes them — and a plist whose encoding is
+# not safe XML fails here as a parse error, which is the encoding assertion.
+env_snapshot() {
+    python3 - "$1" >"$2" 2>"$2.err" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    document = plistlib.load(handle)
+environment = document.get("EnvironmentVariables", {})
+for key in sorted(environment):
+    print("%s=%s" % (key, environment[key]))
+PY
+}
+
+# The two installer defaults the job always carries, under a case directory.
+installer_default_env() {
+    printf '%s\n' \
+        "NAN_PROXY_METRICS_STATE=$1/home/.local/state/nan-proxy/metrics.json" \
+        "NAN_PROXY_USAGE_LOG=$1/home/Library/Logs/nan-proxy-usage.jsonl"
+}
+
+# The full supported family, every variable set to a distinctive value: the
+# loop-guard family and the stream idle bound reach the job verbatim, beside
+# the two installer defaults and nothing else.
+test_install_forwards_the_loop_guard_and_stream_idle_knobs() {
+    local name="installer: the loop-guard family and the stream idle bound are forwarded into the job"
+    local dir plist expected
+    dir=$(case_dir forward-all)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    install_with "$dir" \
+        NAN_PROXY_STREAM_IDLE_TIMEOUT=45s \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        NAN_LOOP_GUARD_PROVIDER=nan \
+        NAN_LOOP_GUARD_INJECT_PROMPT="haz una pausa" \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE=1 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=4 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER=6 \
+        NAN_LOOP_GUARD_BURN_RATE=1 \
+        NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS=90 \
+        NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN=5000 \
+        NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER=9000 \
+        NAN_LOOP_GUARD_NO_PROGRESS=1 \
+        NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN=7 \
+        NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN=8 \
+        NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER=9 \
+        >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    expected="$dir/env-expected"
+    cat >"$expected" <<'EOF'
+NAN_LOOP_GUARD_BURN_RATE=1
+NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN=5000
+NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER=9000
+NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS=90
+NAN_LOOP_GUARD_ENABLED=1
+NAN_LOOP_GUARD_INJECT_PROMPT=haz una pausa
+NAN_LOOP_GUARD_NO_PROGRESS=1
+NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN=8
+NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN=7
+NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER=9
+NAN_LOOP_GUARD_PROVIDER=nan
+NAN_LOOP_GUARD_REPEAT_SIGNATURE=1
+NAN_LOOP_GUARD_REPEAT_SIGNATURE_STOP_AFTER=6
+NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=4
+NAN_PROXY_METRICS_STATE=
+NAN_PROXY_STREAM_IDLE_TIMEOUT=45s
+NAN_PROXY_USAGE_LOG=
+EOF
+    sed -e "s|^NAN_PROXY_METRICS_STATE=$|NAN_PROXY_METRICS_STATE=$dir/home/.local/state/nan-proxy/metrics.json|" \
+        -e "s|^NAN_PROXY_USAGE_LOG=$|NAN_PROXY_USAGE_LOG=$dir/home/Library/Logs/nan-proxy-usage.jsonl|" \
+        "$expected" >"$expected.resolved"
+    if [ ! -f "$plist" ]; then
+        fail "$name" "no plist was written at $plist"
+    elif ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+    elif ! diff -u "$expected.resolved" "$dir/env" >"$dir/env.diff" 2>&1; then
+        fail "$name" "$(cat "$dir/env.diff")"
+    elif ! grep -F "forwarding into the job:" "$dir/out" | grep -qF "NAN_LOOP_GUARD_ENABLED" \
+        || ! grep -F "forwarding into the job:" "$dir/out" | grep -qF "NAN_PROXY_STREAM_IDLE_TIMEOUT"; then
+        fail "$name" "the forwarding line does not name the new knobs: $(cat "$dir/out")"
+    else
+        pass "$name"
+    fi
+}
+
+# The default behaviour is preserved: with no knob set the job's environment
+# carries exactly the two installer defaults and nothing else.
+test_install_with_no_knobs_keeps_the_environment_to_the_defaults() {
+    local name="installer: with no knob set the job environment keeps exactly the two installer defaults"
+    local dir plist
+    dir=$(case_dir forward-none)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    install_with "$dir" >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    if [ ! -f "$plist" ]; then
+        fail "$name" "no plist was written at $plist"
+    elif ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+    elif ! diff -u <(installer_default_env "$dir") "$dir/env" >"$dir/env.diff" 2>&1; then
+        fail "$name" "$(cat "$dir/env.diff")"
+    else
+        pass "$name"
+    fi
+}
+
+# Off stays off: an explicit negative value is forwarded verbatim — the relay
+# trims and matches it and keeps the guard disabled / the bound disabled — and
+# the summary states the guard off.
+test_install_forwards_an_explicit_off_value_verbatim() {
+    local name="installer: an explicit off value is forwarded verbatim and the summary states the guard off"
+    local dir plist
+    dir=$(case_dir forward-off)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    install_with "$dir" \
+        NAN_LOOP_GUARD_ENABLED=0 \
+        NAN_PROXY_STREAM_IDLE_TIMEOUT=0 \
+        >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    if ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+        return
+    fi
+    if ! grep -qxF 'NAN_LOOP_GUARD_ENABLED=0' "$dir/env"; then
+        fail "$name" "NAN_LOOP_GUARD_ENABLED=0 is not in the job environment: $(cat "$dir/env")"
+        return
+    fi
+    if ! grep -qxF 'NAN_PROXY_STREAM_IDLE_TIMEOUT=0' "$dir/env"; then
+        fail "$name" "NAN_PROXY_STREAM_IDLE_TIMEOUT=0 is not in the job environment: $(cat "$dir/env")"
+        return
+    fi
+    if ! grep -qF "loop guard:        off (opt-in" "$dir/out"; then
+        fail "$name" "the summary does not state the guard off: $(grep -F 'loop guard:' "$dir/out")"
+    else
+        pass "$name"
+    fi
+}
+
+# No arbitrary inheritance: a relay variable that is NOT on the explicit
+# PASS_THROUGH list stays out of the job even when set at install time, while
+# the listed knobs beside it are forwarded.
+test_install_never_inherits_a_variable_outside_the_pass_through_list() {
+    local name="installer: a variable outside the pass-through list is never inherited"
+    local dir plist
+    dir=$(case_dir forward-not-listed)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    install_with "$dir" \
+        NAN_PROXY_IMAGES_PER_MONTH=999 \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    if ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+        return
+    fi
+    if grep -qxF 'NAN_PROXY_IMAGES_PER_MONTH=999' "$dir/env"; then
+        fail "$name" "NAN_PROXY_IMAGES_PER_MONTH leaked into the job environment: $(cat "$dir/env")"
+    elif ! grep -qxF 'NAN_LOOP_GUARD_ENABLED=1' "$dir/env"; then
+        fail "$name" "the listed knob beside it was not forwarded: $(cat "$dir/env")"
+    else
+        pass "$name"
+    fi
+}
+
+# Safe plist encoding: a value carrying XML metacharacters is escaped in the
+# file and plistlib reads the exact bytes back.
+test_plist_encoding_escapes_xml_metacharacters_in_forwarded_values() {
+    local name="installer: the plist encoding escapes XML metacharacters and plistlib reads the exact value back"
+    local dir plist prompt
+    dir=$(case_dir forward-escape)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    prompt='break & <resume> "now"'
+    install_with "$dir" \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        NAN_LOOP_GUARD_INJECT_PROMPT="$prompt" \
+        >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    if ! grep -qF '&amp;' "$plist" || ! grep -qF '&lt;' "$plist" || ! grep -qF '&gt;' "$plist"; then
+        fail "$name" "the raw plist does not carry the escapes: $(grep -F 'INJECT_PROMPT' "$plist")"
+        return
+    fi
+    if ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+        return
+    fi
+    if ! grep -qxF "NAN_LOOP_GUARD_INJECT_PROMPT=$prompt" "$dir/env"; then
+        fail "$name" "the value did not round-trip: $(grep -F 'INJECT_PROMPT' "$dir/env")"
+    else
+        pass "$name"
+    fi
+}
+
+# No leaking: a distinctive break-prompt value never appears in anything the
+# installer prints — the forwarding line names variables, never values.
+test_forwarded_values_are_never_printed() {
+    local name="installer: a forwarded value is never printed by the installer"
+    local dir prompt
+    dir=$(case_dir forward-no-print)
+    mkdir -p "$dir/home"
+    prompt="UNIQUE-PROMPT-VALUE-7f3a9c"
+    install_with "$dir" \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        NAN_LOOP_GUARD_INJECT_PROMPT="$prompt" \
+        NAN_PROXY_STREAM_IDLE_TIMEOUT=45s \
+        >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
+    if grep -qF "$prompt" "$dir/out" "$dir/err"; then
+        fail "$name" "the prompt value leaked into the installer output"
+    elif ! grep -qF "NAN_LOOP_GUARD_INJECT_PROMPT" "$dir/out"; then
+        fail "$name" "the forwarding line does not even name the variable: $(cat "$dir/out")"
+    else
+        pass "$name"
+    fi
+}
+
+# The reinstall contract: a second install over the first keeps forwarding the
+# knobs, and a reinstall with a changed value replaces it — the old value is
+# gone, the new one is in the job.
+test_reinstall_keeps_forwarding_the_knobs_and_replaces_changed_values() {
+    local name="installer: a reinstall keeps forwarding the knobs and replaces changed values"
+    local dir plist
+    dir=$(case_dir forward-reinstall)
+    mkdir -p "$dir/home"
+    plist="$dir/home/Library/LaunchAgents/com.javitxy.nan-proxy.plist"
+    if ! install_with "$dir" \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE=1 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=3 \
+        >"$dir/first.out" 2>"$dir/first.err"; then
+        fail "$name" "the first install failed: $(cat "$dir/first.err")"
+        return
+    fi
+    if ! install_with "$dir" \
+        NAN_LOOP_GUARD_ENABLED=1 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE=1 \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=5 \
+        >"$dir/second.out" 2>"$dir/second.err"; then
+        fail "$name" "the reinstall failed: $(cat "$dir/second.err")"
+        return
+    fi
+    if ! env_snapshot "$plist" "$dir/env"; then
+        fail "$name" "the plist does not parse as a plist: $(cat "$dir/env.err")"
+        return
+    fi
+    if ! grep -qxF 'NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=5' "$dir/env"; then
+        fail "$name" "the changed threshold is not in the job environment: $(cat "$dir/env")"
+        return
+    fi
+    if grep -qxF 'NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD=3' "$dir/env"; then
+        fail "$name" "the old threshold survived the reinstall: $(cat "$dir/env")"
+        return
+    fi
+    if ! grep -qxF 'NAN_LOOP_GUARD_ENABLED=1' "$dir/env" || ! grep -qxF 'NAN_LOOP_GUARD_REPEAT_SIGNATURE=1' "$dir/env"; then
+        fail "$name" "the unchanged knobs did not survive the reinstall: $(cat "$dir/env")"
+    else
+        pass "$name"
+    fi
+}
+
+# The summary states the guard state: enabled when the switch is affirmative,
+# off when it is unset — the operator can see the opt-in state at install time.
+test_install_summary_states_the_loop_guard_state() {
+    local name="installer summary: states the loop guard enabled/off from the switch"
+    local dir
+    dir=$(case_dir summary-state)
+    mkdir -p "$dir/home"
+    install_with "$dir" NAN_LOOP_GUARD_ENABLED=1 >"$dir/on.out" 2>"$dir/on.err" || {
+        fail "$name" "install failed: $(cat "$dir/on.err")"
+        return
+    }
+    if ! grep -qF "loop guard:        enabled (" "$dir/on.out"; then
+        fail "$name" "the enabled install does not state enabled: $(grep -F 'loop guard:' "$dir/on.out")"
+        return
+    fi
+    dir=$(case_dir summary-state-off)
+    mkdir -p "$dir/home"
+    install_with "$dir" >"$dir/off.out" 2>"$dir/off.err" || {
+        fail "$name" "install failed: $(cat "$dir/off.err")"
+        return
+    }
+    if ! grep -qF "loop guard:        off (opt-in" "$dir/off.out"; then
+        fail "$name" "the default install does not state off: $(grep -F 'loop guard:' "$dir/off.out")"
+    else
+        pass "$name"
+    fi
+}
+
+# The help documents the pass-through: the new variable families are named in
+# the installer's own help, so an operator can discover them.
+test_install_help_documents_the_pass_through() {
+    local name="installer --help: documents the loop-guard and stream-idle pass-through"
+    local out code needle missing=""
+    out=$(bash "$INSTALLER" --help 2>"$TMP/env-help.err")
+    code=$?
+    for needle in \
+        NAN_PROXY_STREAM_IDLE_TIMEOUT \
+        NAN_LOOP_GUARD_ENABLED \
+        NAN_LOOP_GUARD_INJECT_PROMPT \
+        NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD \
+        NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS \
+        NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN; do
+        if ! grep -qF -- "$needle" <<<"$out"; then
+            missing="$missing $needle"
+        fi
+    done
+    if [ "$code" -ne 0 ]; then
+        fail "$name" "exit $code: $(cat "$TMP/env-help.err")"
+    elif [ -n "$missing" ]; then
+        fail "$name" "missing:$missing"
+    else
+        pass "$name"
+    fi
+}
+
 # --- the leftovers S11 closes ----------------------------------------------
 
 # test_uninstall_dry_run_names_the_limits_rollback_backup: the dry-run plan
@@ -1254,6 +1587,15 @@ test_install_summary_states_off_for_a_non_ascii_padded_off_value
 test_uninstall_dry_run_names_the_limits_rollback_backup
 test_install_dry_run_plans_the_orphaned_limits_removal
 test_reinstall_without_limits_removes_the_orphaned_limits_copy
+test_install_forwards_the_loop_guard_and_stream_idle_knobs
+test_install_with_no_knobs_keeps_the_environment_to_the_defaults
+test_install_forwards_an_explicit_off_value_verbatim
+test_install_never_inherits_a_variable_outside_the_pass_through_list
+test_plist_encoding_escapes_xml_metacharacters_in_forwarded_values
+test_forwarded_values_are_never_printed
+test_reinstall_keeps_forwarding_the_knobs_and_replaces_changed_values
+test_install_summary_states_the_loop_guard_state
+test_install_help_documents_the_pass_through
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ -n "$FAILED" ] && printf 'failed:%s\n' "$FAILED"
