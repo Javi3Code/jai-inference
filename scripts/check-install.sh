@@ -179,6 +179,11 @@ OUT_PRESET_UNINSTALL="$ISO/preset-uninstall.log"
 OUT_PRESET_UNINSTALL2="$ISO/preset-uninstall2.log"
 OUT_PRESET_REPO="$ISO/preset-repo.log"
 OUT_PRESET_REPO_UNINSTALL="$ISO/preset-repo-uninstall.log"
+OUT_PRESET_RESIDENT="$ISO/preset-resident-entry.log"
+OUT_PRESET_DUP_ENTRY="$ISO/preset-duplicate-entry.log"
+OUT_PRESET_BLANK_ENTRY="$ISO/preset-blank-entry.log"
+OUT_PRESET_UNMANAGED="$ISO/preset-unmanaged.log"
+OUT_PRESET_SYMLINK_PARENT="$ISO/preset-symlink-parent.log"
 PI_MODELS_FIXTURE="$ISO_REAL/pi-models.json"
 OUT_OMLX="$ISO/omlx.log"
 OUT_NAN="$ISO/nan.log"
@@ -659,11 +664,72 @@ check_local_install_preset() {
         sed -e 's/^/    | /' "$OUT_PRESET_REPO_UNINSTALL"
     fi
 
+    # The repo-write guard resolves the CONTAINING directory too (R2-002):
+    # an --out whose parent is a symlink into the checkout is refused even
+    # when the path text looks external.
+    ln -sfn "$REPO_ROOT/scripts" "$ISO/repo-link"
+    capture "$OUT_PRESET_SYMLINK_PARENT" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --out "$ISO/repo-link/local-install.json" --model "mflux=fixture-org/pack-a"
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=repo-write" "$OUT_PRESET_SYMLINK_PARENT" \
+        && [ ! -e "$REPO_ROOT/scripts/local-install.json" ]; then
+        ok "local install preset: an --out under a symlinked in-checkout parent is refused (repo-write)"
+    else
+        fail "local install preset: the repo-write guard did not refuse the symlinked-parent destination"
+        sed -e 's/^/    | /' "$OUT_PRESET_SYMLINK_PARENT"
+    fi
+
+    # The declaration guards: every rejection is named, never a silent drop
+    # or a silent overwrite, and nothing is written for a rejected run.
+    capture "$OUT_PRESET_RESIDENT" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --model "neutrino-2=fixture-served-id" \
+        --entry "neutrino-2=fixture-served-id=fixture-entry-bin"
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=resident-entry" "$OUT_PRESET_RESIDENT"; then
+        ok "local install preset: --entry on a resident-server profile is the named refusal resident-entry"
+    else
+        fail "local install preset: --entry on a resident-server profile was not refused by name"
+        sed -e 's/^/    | /' "$OUT_PRESET_RESIDENT"
+    fi
+    capture "$OUT_PRESET_DUP_ENTRY" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --model "mflux=fixture-org/pack-a" \
+        --entry "mflux=fixture-org/pack-a=fixture-generate-family" \
+        --entry "mflux=fixture-org/pack-a=fixture-other-bin"
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=duplicate-entry" "$OUT_PRESET_DUP_ENTRY"; then
+        ok "local install preset: a repeated --entry is the named refusal duplicate-entry"
+    else
+        fail "local install preset: a repeated --entry was not refused by name"
+        sed -e 's/^/    | /' "$OUT_PRESET_DUP_ENTRY"
+    fi
+    capture "$OUT_PRESET_BLANK_ENTRY" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --model "mflux=fixture-org/pack-a" \
+        --entry "mflux=fixture-org/pack-a="
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=blank-entry" "$OUT_PRESET_BLANK_ENTRY"; then
+        ok "local install preset: an empty entry binary is the named refusal blank-entry"
+    else
+        fail "local install preset: an empty entry binary was not refused by name"
+        sed -e 's/^/    | /' "$OUT_PRESET_BLANK_ENTRY"
+    fi
+
+    # --uninstall refuses a target that is not a managed preset artifact
+    # (R1-UninstallArbitraryFile) and leaves it byte-intact.
+    printf '{"hello": "world"}\n' > "$ISO/unmanaged-preset.json"
+    capture "$OUT_PRESET_UNMANAGED" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --uninstall --out "$ISO/unmanaged-preset.json"
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=not-a-preset" "$OUT_PRESET_UNMANAGED" \
+        && [ -f "$ISO/unmanaged-preset.json" ] \
+        && grep -qF '{"hello": "world"}' "$ISO/unmanaged-preset.json"; then
+        ok "local install preset: --uninstall refuses a non-preset target and leaves it intact"
+    else
+        fail "local install preset: --uninstall did not refuse the non-preset target"
+        sed -e 's/^/    | /' "$OUT_PRESET_UNMANAGED"
+    fi
+
     # Output hygiene for the captured preset logs, same rule as the installers'.
     local leaked=0 out
     for out in "$OUT_PRESET_HELP" "$OUT_PRESET_DRY" "$OUT_PRESET_CREATE" \
         "$OUT_PRESET_RERUN" "$OUT_PRESET_UNINSTALL" "$OUT_PRESET_UNINSTALL2" \
-        "$OUT_PRESET_REPO" "$OUT_PRESET_REPO_UNINSTALL"; do
+        "$OUT_PRESET_REPO" "$OUT_PRESET_REPO_UNINSTALL" "$OUT_PRESET_RESIDENT" \
+        "$OUT_PRESET_DUP_ENTRY" "$OUT_PRESET_BLANK_ENTRY" "$OUT_PRESET_UNMANAGED" \
+        "$OUT_PRESET_SYMLINK_PARENT"; do
         [ -f "$out" ] || continue
         if grep -qE "$SENTINEL|sk-[A-Za-z0-9]{10,}|Bearer [A-Za-z0-9]|api[_-]?key[[:space:]]*[:=]" "$out"; then
             leaked=$((leaked + 1))

@@ -29,8 +29,9 @@ WHAT THIS SCRIPT IS AND IS NOT:
   produces a byte-identical artifact and reports `unchanged` without
   rewriting the file at all.
 - It is REVERSIBLE: `--uninstall` removes ONLY the managed artifact (never
-  a sibling file, never anything else) and is a clean no-op when the
-  artifact is absent.
+  a sibling file, never anything else), and it refuses a target that is
+  not a managed preset document (the named error `not-a-preset`, leaving
+  the file byte-intact); it is a clean no-op when the artifact is absent.
 
 The profile catalog is read from the repository at run time (every
 `providers/*/local-profile.json`): the catalog carries repo facts (provider
@@ -54,29 +55,42 @@ Usage:
                 adapters resolve); resident-server providers record it as
                 a served model id.
   --entry       declare a per-model entry override for a DECLARED
-                one-shot model (PROVIDER=MODEL_ID=BINARY, repeatable):
+                ONE-SHOT model (PROVIDER=MODEL_ID=BINARY, repeatable):
                 the entry binary plus the argv template
                 ["--model", "{model_id}"] — the per-family CLI convention
                 documented in providers/mflux/local-profile.json. A model
                 WITHOUT an entry runs through the profile's declared
-                default entry. Providers whose argv template declares no
-                {model_id} placeholder (like jev-audio) bind their
-                checkpoint through their own profile layer: declare no
-                entry for them.
+                default entry. Resident-server profiles resolve their
+                served models from their own declaration, never from the
+                one-shot preset: an --entry for one is the named error
+                `resident-entry`, never a silent drop. Providers whose
+                argv template declares no {model_id} placeholder (like
+                jev-audio) bind their checkpoint through their own profile
+                layer: declare no entry for them.
 
 Exit codes / output contract:
   success                exit 0, stdout `PRESET OK ...` (wrote / unchanged /
                          would write / uninstalled / nothing to remove)
   validation error       exit 2, stdout `PRESET FAIL reason=<name>`:
-                         `repo-write` (the destination resolves inside the
-                         repository), `unknown-profile` (the provider names
-                         no catalog declaration), `undeclared-model`
+                         `repo-write` (the destination — or its containing
+                         directory, through any symlink — resolves inside
+                         the repository), `unknown-profile` (the provider
+                         names no catalog declaration), `undeclared-model`
                          (--entry for a model --model did not declare),
-                         `absolute-entry` (an entry binary is a PATH
-                         command name, never an absolute host path),
-                         `duplicate-model` (the same provider+model id
-                         declared twice), `uninstall-flags` (--uninstall
-                         with declaration flags), `invalid-declaration`
+                         `resident-entry` (--entry for a resident-server
+                         profile, which resolves its served models from
+                         its own declaration — never a silent drop),
+                         `duplicate-entry` (the same provider+model entry
+                         declared twice — never a silent overwrite),
+                         `blank-entry` (an entry binary is empty, e.g. a
+                         trailing '='), `absolute-entry` (an entry binary
+                         is a PATH command name, never an absolute host
+                         path), `duplicate-model` (the same provider+model
+                         id declared twice), `uninstall-flags`
+                         (--uninstall with declaration flags),
+                         `not-a-preset` (--uninstall on an existing target
+                         that is not a managed preset artifact — refused,
+                         the target left intact), `invalid-declaration`
                          (a catalog declaration is unreadable or malformed)
   write failure          exit 1, stdout `PRESET FAIL reason=write-failed`
 
@@ -218,18 +232,43 @@ def render(document):
                        sort_keys=False) + "\n").encode("utf-8")
 
 
+def is_managed_preset(path):
+    """True only when `path` holds THIS script's managed document: a JSON
+    object carrying the preset's own `preset_version` and `providers`
+    keys. `--uninstall` refuses (the named error `not-a-preset`) anything
+    that is not this shape, so it can never unlink an arbitrary file that
+    merely happens to sit at the selected --out (R1-UninstallArbitraryFile).
+    """
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and "preset_version" in doc \
+        and "providers" in doc
+
+
 def check_destination(path):
     """The repo-write guard (S4): the managed artifact lives OUTSIDE every
     repository — a destination that resolves inside the checkout is the
     named refusal `repo-write`, in every mode (create, dry-run, uninstall):
-    this script never writes, and never deletes, anything in the repo."""
+    this script never writes, and never deletes, anything in the repo.
+    Both the resolved TARGET and the resolved CONTAINING DIRECTORY are
+    checked (R2-002): a symlinked parent can land the write inside the
+    checkout even when the path text looks external, and an in-checkout
+    symlink pointing outside would have its link entry replaced by a real
+    file in the checkout — either way the real destination is refused."""
     resolved = Path(os.path.realpath(path))
+    resolved_dir = Path(os.path.realpath(path.parent))
     repo = Path(os.path.realpath(REPO_ROOT))
-    if resolved == repo or repo in resolved.parents:
+
+    def inside_repo(target):
+        return target == repo or repo in target.parents
+
+    if inside_repo(resolved) or inside_repo(resolved_dir):
         _fail("repo-write",
-              "the artifact path %s resolves inside the repository %s — "
-              "the local install preset stays outside every repository "
-              "(S4)" % (path, repo))
+              "the artifact path %s (or its containing directory) resolves "
+              "inside the repository %s — the local install preset stays "
+              "outside every repository (S4)" % (path, repo))
     if path.exists() and path.is_dir():
         _fail("repo-write",
               "the artifact path %s is a directory, not a file" % path)
@@ -281,7 +320,10 @@ def main(argv=None):
     parser.add_argument("--entry", action="append", default=[],
                         metavar="PROVIDER=MODEL_ID=BINARY",
                         help="declare a per-model entry override for a "
-                             "DECLARED one-shot model (repeatable)")
+                             "DECLARED one-shot model (repeatable); "
+                             "rejected for a resident-server profile "
+                             "(resident-entry) and for a repeated "
+                             "provider+model (duplicate-entry)")
     args = parser.parse_args(argv)
 
     if args.uninstall and (args.model or args.entry or args.dry_run):
@@ -294,6 +336,15 @@ def main(argv=None):
 
     if args.uninstall:
         if out.exists():
+            # R1-UninstallArbitraryFile: remove ONLY a managed preset
+            # artifact — any other existing target is refused by name and
+            # left byte-intact.
+            if not is_managed_preset(out):
+                _fail("not-a-preset",
+                      "the artifact path %s is not a managed local-install "
+                      "preset (no preset_version/providers document); "
+                      "--uninstall removes only the managed artifact and "
+                      "leaves everything else intact" % out)
             out.unlink()  # removes ONLY the managed artifact, nothing else
             sys.stdout.write("PRESET OK uninstalled %s\n" % out)
         else:
@@ -334,10 +385,34 @@ def main(argv=None):
                   "the profile %r names no catalog declaration; known "
                   "profiles: %s" % (provider, ", ".join(sorted(catalog))
                                     or "(none)"))
+        # R1-IgnoredResidentEntry / R2-001 / R3-001 /
+        # R4-ResidentEntrySilentlyIgnored: a resident-server profile
+        # resolves its served models from its own declaration, never from
+        # the one-shot preset — an --entry for one is rejected by name,
+        # never silently dropped while exiting 0.
+        if catalog[provider]["shape"] == "resident-server":
+            _fail("resident-entry",
+                  "the entry names profile %r, a resident-server profile "
+                  "that resolves its served models from its own "
+                  "declaration — --entry only declares one-shot entries"
+                  % provider)
         if (provider, model_id) not in seen:
             _fail("undeclared-model",
                   "the entry names model %r, which --model did not "
                   "declare for profile %r" % (model_id, provider))
+        # R3-001: a repeated --entry for the same provider+model is
+        # rejected by name, never a silent overwrite of the previous one.
+        if (provider, model_id) in entries:
+            _fail("duplicate-entry",
+                  "the entry for model %r, profile %r, is declared twice"
+                  % (model_id, provider))
+        # R4-BlankEntryBinaryAccepted: a trailing '=' yields an empty
+        # entry binary — rejected by name, never persisted as PRESET OK.
+        if not binary.strip():
+            _fail("blank-entry",
+                  "the entry binary for model %r, profile %r, is empty "
+                  "(a trailing '=' in --entry declares no binary)"
+                  % (model_id, provider))
         if "/" in binary:
             _fail("absolute-entry",
                   "the entry binary %r is a PATH command name, never an "

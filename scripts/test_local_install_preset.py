@@ -27,8 +27,18 @@ stdlib-only, hermetic HOME via a fresh temp dir per test):
   host model facts `local_llm/docs/models/registry.md` instead of
   duplicating its rows (S5);
 - usage/validation errors are named and exit 2: unknown profile, an entry
-  for an undeclared model, an absolute entry binary, a duplicate model id,
-  and `--uninstall` combined with declaration flags.
+  for an undeclared model, an entry for a resident-server profile
+  (`resident-entry`), a repeated --entry for the same provider+model
+  (`duplicate-entry`), an empty entry binary (`blank-entry`), an absolute
+  entry binary, a duplicate model id, and `--uninstall` combined with
+  declaration flags;
+- `--uninstall` refuses a target that is not a managed preset artifact
+  (`not-a-preset`) and leaves it byte-intact — it removes ONLY the real
+  managed artifact, at the default path or under `--out`;
+- the repo-write guard resolves the CONTAINING directory too: an `--out`
+  whose parent resolves inside the checkout is refused even when the path
+  text looks external, and an in-checkout symlink pointing outside is
+  refused so no write can land inside the checkout.
 
 Stdlib only — no pytest, no third-party dependency, matching the repo's
 portable python suites.
@@ -219,6 +229,36 @@ class UninstallTest(PresetTestBase):
                         "mflux=%s=%s" % (FIXTURE_PACK_A, FIXTURE_CLI),
                         expect=2)
 
+    def test_uninstall_refuses_a_file_that_is_not_a_managed_preset(self):
+        # R1-UninstallArbitraryFile: --uninstall must never unlink an
+        # arbitrary existing non-directory target selected by --out.
+        stray = self.home / "stray.json"
+        stray.write_text('{"hello": "world"}\n', encoding="utf-8")
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        self.assertTrue(stray.is_file(),
+                        "the refusal must leave the unmanaged file intact")
+        self.assertEqual('{"hello": "world"}\n',
+                         stray.read_text(encoding="utf-8"),
+                         "the refusal must not modify the unmanaged file")
+
+    def test_uninstall_refuses_an_unparseable_target(self):
+        stray = self.home / "stray.txt"
+        stray.write_text("not json at all\n", encoding="utf-8")
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        self.assertTrue(stray.is_file())
+
+    def test_uninstall_removes_a_managed_artifact_at_a_custom_out(self):
+        # The positive half of R1-UninstallArbitraryFile: the real managed
+        # artifact is still removed, under --out as well as at the default.
+        custom = self.home / "custom" / "local-install.json"
+        self.run_script("--out", str(custom),
+                        "--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
+        proc = self.run_script("--uninstall", "--out", str(custom), expect=0)
+        self.assertFalse(custom.exists())
+        self.assertIn("uninstalled", proc.stdout)
+
 
 class RepoWriteGuardTest(PresetTestBase):
 
@@ -245,6 +285,38 @@ class RepoWriteGuardTest(PresetTestBase):
         self.run_script("--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
         self.assertTrue(self.artifact.is_relative_to(self.home))
         self.assertNotIn(str(REPO_ROOT), str(self.artifact))
+
+    def test_out_under_a_symlinked_parent_inside_the_checkout_is_refused(self):
+        # R2-002: the path text looks external (/tmp/...), but its parent
+        # resolves inside the checkout — the real destination directory is
+        # in-checkout, so the write is refused and creates nothing.
+        link = Path(self.tmp) / "repo-link"
+        link.symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+        target = link / "local-install.json"
+        proc = self.run_script("--out", str(target),
+                               "--model", "mflux=%s" % FIXTURE_PACK_A,
+                               expect=2)
+        self.assertIn("repo-write", proc.stdout)
+        self.assertFalse((REPO_ROOT / "scripts" / "local-install.json").exists(),
+                         "the refusal must create nothing inside the checkout")
+
+    def test_in_checkout_symlink_pointing_outside_is_refused(self):
+        # R2-002: an --out that is itself an in-checkout symlink pointing
+        # outside the checkout must be refused — the resolved TARGET looks
+        # external, but replacing the link would land a write inside the
+        # checkout. The refusal leaves both the link and its target intact.
+        outside = Path(self.tmp) / "outside-target.json"
+        link = REPO_ROOT / "scripts" / "local-install-preset-symlink-probe"
+        self.addCleanup(lambda: link.unlink(missing_ok=True))
+        link.symlink_to(outside)
+        proc = self.run_script("--out", str(link),
+                               "--model", "mflux=%s" % FIXTURE_PACK_A,
+                               expect=2)
+        self.assertIn("repo-write", proc.stdout)
+        self.assertFalse(outside.exists(),
+                         "the refusal must not write through the symlink")
+        self.assertTrue(link.is_symlink(),
+                        "the refusal must leave the in-checkout symlink intact")
 
 
 class ValidationTest(PresetTestBase):
@@ -273,6 +345,41 @@ class ValidationTest(PresetTestBase):
                                "--model", "mflux=%s" % FIXTURE_PACK_A,
                                expect=2)
         self.assertIn("duplicate", (proc.stdout + proc.stderr).lower())
+
+    def test_entry_on_a_resident_server_profile_is_a_named_error(self):
+        # R1-IgnoredResidentEntry / R2-001 / R3-001 /
+        # R4-ResidentEntrySilentlyIgnored: --entry for a resident-server
+        # profile must be rejected by name, never silently dropped.
+        proc = self.run_script(
+            "--model", "neutrino-2=fixture-served-id",
+            "--entry", "neutrino-2=fixture-served-id=fixture-entry-bin",
+            expect=2)
+        self.assertIn("resident-entry", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertFalse(self.artifact.exists(),
+                         "a rejected declaration must write nothing")
+
+    def test_duplicate_entry_is_a_named_error(self):
+        # R3-001: a repeated --entry for the same provider+model must be
+        # rejected by name, never silently overwrite the previous one.
+        proc = self.run_script(
+            "--model", "mflux=%s" % FIXTURE_PACK_A,
+            "--entry", "mflux=%s=%s" % (FIXTURE_PACK_A, FIXTURE_CLI),
+            "--entry", "mflux=%s=fixture-other-bin" % FIXTURE_PACK_A,
+            expect=2)
+        self.assertIn("duplicate-entry", proc.stdout)
+        self.assertFalse(self.artifact.exists())
+
+    def test_blank_entry_binary_is_a_named_error(self):
+        # R4-BlankEntryBinaryAccepted: a trailing '=' yields an empty entry
+        # binary; it must be rejected by name, never persisted as PRESET OK.
+        proc = self.run_script(
+            "--model", "mflux=%s" % FIXTURE_PACK_A,
+            "--entry", "mflux=%s=" % FIXTURE_PACK_A, expect=2)
+        self.assertIn("blank-entry", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertFalse(self.artifact.exists(),
+                         "a rejected declaration must write nothing")
 
     def test_malformed_model_flag_is_refused(self):
         self.run_script("--model", "mflux", expect=2)
