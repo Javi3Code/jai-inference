@@ -54,14 +54,18 @@ Usage:
                     beside this script)
 
 The installed set (model ids + per-model entries) is resolved from the
-local-only install preset (T5): env MFLUX_LOCAL_PRESET, else
-~/.config/jai-inference/mflux-local-preset.json — outside every
-repository (S4). The preset is `{"provider": "mflux", "models":
-[{"model_id": "...", "entry": {"binary": "...", "argv_template":
-["--model", "{model_id}"]}}, ...]}`; a model without an `entry` runs
-through the profile's declared default entry. A missing or malformed
-preset is the named error `invalid-profile` — never an empty set and
-never a fallback.
+local-only install preset (T5): env MFLUX_LOCAL_PRESET (the explicit
+override — it takes precedence and names any file), else the local
+install preset ARTIFACT ~/.config/jai-inference/local-install.json —
+the adapter's per-provider entry inside it — outside every repository
+(S4). The artifact is `{"preset_version": 1, "providers": {"mflux":
+{"models": [{"model_id": "...", "entry": {"binary": "...",
+"argv_template": ["--model", "{model_id}"]}}, ...]}}}`; the override
+file keeps the flat shape `{"provider": "mflux", "models": [...]}`,
+and the loader accepts either shape at either path. A model without an
+`entry` runs through the profile's declared default entry. A missing or
+malformed preset is the named error `invalid-profile` — never a silent
+empty set and never a fallback.
 
 The preset fallback applies ONLY when the declaration's `models` is
 ABSENT or an EMPTY list (R2-MalformedProfilePresetFallback): a
@@ -111,15 +115,18 @@ MODEL_ID_PLACEHOLDER = "{model_id}"
 
 # The local-only install preset (T5): the installed set (model ids +
 # per-model entries) lives OUTSIDE every repository (S4 — which packs are
-# installed stays local and unpublished). Env override first, then the
-# default location; never a path inside this repository.
+# installed stays local and unpublished). The explicit env override
+# first, then the local install preset artifact at its default location;
+# never a path inside this repository.
 PRESET_ENV_VAR = "MFLUX_LOCAL_PRESET"
 
 
 def default_preset_path():
-    """The local install preset's default location (outside the repo)."""
+    """The local install preset's default location (outside the repo):
+    the T5 artifact `local-install.json` — the adapter resolves its
+    installed set from its per-provider entry inside it."""
     return (Path.home() / ".config" / "jai-inference"
-            / "mflux-local-preset.json")
+            / "local-install.json")
 
 # ADR 0002 axis 1 wire kind for mflux: a process started per run that
 # exits at the end; no port, no server, no proxy.
@@ -234,7 +241,7 @@ def _resolve_model_id(profile, requested):
         # Absent or an empty list: the declaration carries no
         # installed-pack inventory — the installed set is resolved from
         # the local-only install preset (the ONLY fallback case).
-        declared = _load_preset_models()
+        declared = _load_preset_models(profile.get("provider"))
     else:
         # Present and non-empty: the declared set, validated entry by
         # entry — malformed is the named error `invalid-profile`, never a
@@ -264,20 +271,34 @@ def _resolve_model_id(profile, requested):
 
 
 def _preset_path():
-    """The local install preset's path: env MFLUX_LOCAL_PRESET, else the
-    default outside every repository (S4)."""
+    """The local install preset's path: the explicit env override
+    MFLUX_LOCAL_PRESET first (it names any file and takes precedence),
+    else the local install preset artifact at its default location
+    outside every repository (S4)."""
     env = os.environ.get(PRESET_ENV_VAR)
     if env:
         return Path(env)
     return default_preset_path()
 
 
-def _load_preset_models():
+def _load_preset_models(provider_id):
     """Resolve the installed set from the local-only install preset
-    (T5). A missing or malformed preset is the named error
+    (T5): the artifact at the default location, or the file
+    MFLUX_LOCAL_PRESET names (the explicit override — it takes
+    precedence). A missing or malformed preset is the named error
     `invalid-profile` — never a silent empty set and never a fallback:
     without the preset the installed set cannot be resolved at all.
-    Returns a list of `(model_id, entry_or_None)` pairs."""
+    Returns a list of `(model_id, entry_or_None)` pairs.
+
+    Two shapes are accepted at either path, detected structurally (the
+    loader never hardcodes a source per shape):
+      - the local install preset artifact (T5): a `providers` mapping
+        carrying this adapter's per-provider section
+        `{"models": [{"model_id": ..., "entry"?: {...}}, ...]}` — the
+        entry the adapter resolves;
+      - the flat override shape (the MFLUX_LOCAL_PRESET precedent):
+        `{"provider": ..., "models": [...]}`.
+    """
     path = _preset_path()
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -287,15 +308,36 @@ def _load_preset_models():
               "declaration carries no installed-pack inventory (S4), so "
               "the installed set is resolved from the local-only preset "
               "(T5, env %s)" % (path, error, PRESET_ENV_VAR))
-    if not isinstance(doc, dict) or not isinstance(doc.get("models"), list):
+    if not isinstance(doc, dict):
+        _fail("invalid-profile",
+              "the local install preset %s must be a JSON object" % path)
+    if isinstance(doc.get("providers"), dict):
+        # The T5 artifact shape: the adapter's per-provider entry.
+        section = doc["providers"].get(provider_id)
+        if not isinstance(section, dict):
+            _fail("invalid-profile",
+                  "the local install preset %s carries no %r provider "
+                  "section — the installed set cannot be resolved from "
+                  "it" % (path, provider_id))
+        models = section.get("models")
+        if not isinstance(models, list):
+            _fail("invalid-profile",
+                  "the %r provider section of the local install preset "
+                  "%s must carry a `models` list" % (provider_id, path))
+    elif isinstance(doc.get("models"), list):
+        # The flat override shape (the MFLUX_LOCAL_PRESET precedent).
+        models = doc["models"]
+    else:
         _fail("invalid-profile",
               "the local install preset %s must be a JSON object with a "
-              "`models` list" % path)
-    models = []
-    for item in doc["models"]:
-        models.append(_validated_model_entry(
+              "`models` list (the flat override shape) or a `providers` "
+              "mapping with a %r provider section (the local install "
+              "preset artifact shape)" % (path, provider_id))
+    validated = []
+    for item in models:
+        validated.append(_validated_model_entry(
             item, "the local install preset %s" % path))
-    return models
+    return validated
 
 
 def _build_argv(entry, model_id, cli_path):

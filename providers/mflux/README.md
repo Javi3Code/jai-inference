@@ -49,12 +49,16 @@ declares an **empty** `models` list, and the runner resolves the
 installed set — model ids plus each model's per-family entry — from the
 local-only install preset (T5):
 
-- path: env `MFLUX_LOCAL_PRESET`, else
-  `~/.config/jai-inference/mflux-local-preset.json` — outside every
+- path: env `MFLUX_LOCAL_PRESET` (the explicit override — it names any
+  file and takes precedence), else the local install preset artifact
+  `~/.config/jai-inference/local-install.json` — outside every
   repository;
-- shape: `{"provider": "mflux", "models": [{"model_id": "...",
+- shape: the artifact carries the adapter's per-provider entry
+  `{"providers": {"mflux": {"models": [{"model_id": "...",
   "entry": {"binary": "mflux-generate-z-image-turbo", "argv_template":
-  ["--model", "{model_id}"]}}, ...]}` — the per-model `entry` override
+  ["--model", "{model_id}"]}}, ...]}}}`; the override file keeps the
+  flat shape `{"provider": "mflux", "models": [...]}` — the loader
+  accepts either shape at either path. The per-model `entry` override
   is the schema's per-model / per-family entry mechanism; a model
   without an override runs through the profile's declared default entry;
 - a missing or malformed preset is the named error `invalid-profile`;
@@ -64,10 +68,10 @@ local-only install preset (T5):
 
 This is the local-only half of the contract made concrete: the tracked
 declaration is publishable, the operator's installed inventory is not.
-The T5 operator artifact (the idempotent installer of the local preset)
-is the producer of this file; until it exists, a run on a host without a
-preset ends in the named error `invalid-profile` — never a silent empty
-set, never a fallback.
+The T5 operator script (`scripts/local-install-preset.py`) is the
+producer of the artifact; until a resolvable artifact exists on the
+host, a run ends in the named error `invalid-profile` — never a silent
+empty set, never a fallback.
 
 ## Surface consumed
 
