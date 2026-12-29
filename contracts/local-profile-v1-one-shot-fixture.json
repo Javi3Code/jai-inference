@@ -1,0 +1,39 @@
+{
+  "provider": "mflux",
+  "shape": "one-shot-cli",
+  "capabilities": [
+    {
+      "task": "image",
+      "note": "One-shot CLI: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8). Fixture example values — install-specific pack paths and this host's ports live in the local-only preset (T5), never in the tracked profile."
+    },
+    {
+      "task": "upscale",
+      "note": "Upscale CLI declared without treating undownloaded weights as ready: the probe is the declared argv + expected exit code, and a readiness failure is a named error, never a fallback (S7).",
+      "limits": {
+        "max_concurrent": 1
+      }
+    }
+  ],
+  "entry": {
+    "binary": "mflux",
+    "argv_template": ["run", "--model", "{model_id}"]
+  },
+  "models": [
+    {
+      "model_id": "z-image-turbo"
+    },
+    {
+      "model_id": "flux2-klein-4b"
+    }
+  ],
+  "probe": {
+    "argv": ["mflux", "--help"],
+    "expected_exit_code": 0
+  },
+  "admission": {
+    "hooks": ["acquire", "release"],
+    "limits": {
+      "max_concurrent": 1
+    }
+  }
+}

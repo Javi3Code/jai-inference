@@ -136,11 +136,15 @@ run_python() {
   # pytest, no new dependencies):
   #   - providers/jev-audio unittest suite (stdlib unittest)
   #   - bench load_bench self-tests (in-process stub, no network)
+  #   - scripts/test_local_profile_contract.py (local-profile/v1 contract
+  #     tripwire: both fixture profiles validate against
+  #     contracts/local-profile-v1.schema.json and the S7/S8 rejections
+  #     hold; stdlib-only minimal JSON Schema subset validator)
   # Fast mode runs a cheap compile-only smoke of the same portable sources
   # (python -m compileall -q over every top-level source directory under
-  # providers/jev-audio plus bench): no test execution, no runtime, no MLX,
-  # no model — just proof the Python surface parses under the resolved
-  # interpreter. Full mode runs the actual suites;
+  # providers/jev-audio plus bench and scripts): no test execution, no runtime,
+  # no MLX, no model — just proof the Python surface parses under the
+  # resolved interpreter. Full mode runs the actual suites;
   # full mode is gated globally by JAI_ALLOW_HEAVY_CHECKS=1
   # (require_heavy_opt_in above).
   # The jev-audio runtime-bound tests drive the pinned MLX runtime + model
@@ -155,12 +159,15 @@ run_python() {
       "$py" -m unittest discover -s tests
     run_step "python -m unittest discover -s bench -p test_*.py" "." \
       "$py" -m unittest discover -s bench -p 'test_*.py'
+    run_step "python -m unittest discover -s scripts -p test_local_profile_contract.py" "." \
+      "$py" -m unittest discover -s scripts -p 'test_local_profile_contract.py'
   else
     # S2 (R2-check-sh-python-component-silent-on-unknown): enumerate the
     # portable source directories dynamically — every top-level directory
     # under providers/jev-audio (so a new subpackage or test dir is covered
-    # without editing this script) plus bench — instead of a fixed list that
-    # would silently skip new portable sources while full mode exercises them.
+    # without editing this script) plus bench and scripts — instead of a fixed
+    # list that would silently skip new portable sources while full mode
+    # exercises them.
     local smoke_paths=()
     local d
     for d in providers/jev-audio/*/; do
@@ -171,7 +178,7 @@ run_python() {
       esac
       smoke_paths+=("$d")
     done
-    smoke_paths+=(bench)
+    smoke_paths+=(bench scripts)
     run_step "python -m compileall -q (smoke)" "." \
       "$py" -m compileall -q "${smoke_paths[@]}"
   fi

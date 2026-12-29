@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "local-profile/v1",
+  "description": "One declared local runtime profile per local runtime (S8 of odd/tasks/local-provider-core.md, from local-inference-resource-governance S2/S5/S7): the language-neutral contract artifact (S10) each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy (S8). The cross-provider engine-scoped identity is the pair `<provider>+<model-id>` (ADR 0002 axis 3; the jev-audio receipt precedent, providers/jev-audio/jev_audio/receipt.py model_identity): `provider` is the identity provider key and each `models[].model_id` is the model-id half — never a bare model id as identity. ANTI-ROUTER (S7, ADR 0003): the core validates, identifies, probes and admits; it never selects, substitutes or rewrites a model, endpoint or parameter. This schema therefore declares NO field that expresses model selection, substitution, fallback model or routing — every object closes with additionalProperties:false, so any such field is an invalid profile, and a model absent from the profile set is a named error, never a fallback. NO secret fields and NO absolute host paths anywhere: this document is tracked, publishable content; install-specific values (absolute paths, this host's ports, which packs are installed, the local preset) live in the local-only install preset (T5), never in the tracked profile. Two shapes only: `resident-server` (a port + health path; host defaults to loopback) and `one-shot-cli` (a binary + argv template) — a one-shot runtime never becomes a resident server (S8). The optional `admission` object references the rate-limiter-adapter vocabulary (bounded concurrency, refusal before contact, guaranteed release — docs/provider-contract.md §8.2) and is a resource decision only, never a model decision.",
+  "type": "object",
+  "required": ["provider", "shape", "capabilities", "entry", "models", "probe"],
+  "additionalProperties": false,
+  "properties": {
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$",
+      "description": "The identity provider key — the `<provider>` half of the `<provider>+<model-id>` identity (e.g. omlx, neutrino-2, mflux, jev-audio). Lowercase, dot/dash/underscore safe. The core identifies by this key; it never uses it to select or substitute a model (S7)."
+    },
+    "shape": {
+      "enum": ["resident-server", "one-shot-cli"],
+      "description": "The lifecycle shape (ADR 0002 axis 1). `resident-server`: a process listening on a port with a health path. `one-shot-cli`: a process started per run that exits at the end — no port, no server, no proxy; a one-shot runtime never becomes resident (S8). The shape discriminates `entry` and `probe` below."
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The task kinds this runtime serves — at least one. A capability list is a declaration of what the runtime can do; it is never a routing table (S7): which capability serves a request stays the caller's decision.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task"],
+        "properties": {
+          "task": {
+            "enum": ["chat", "embedding", "rerank", "tts", "stt", "decision", "image", "upscale", "video", "vision"],
+            "description": "One of the closed task-kind vocabulary. An unknown task kind is an invalid profile, never a new implicit kind."
+          },
+          "note": {
+            "type": "string",
+            "description": "Optional human-readable note about this capability (bounds, caveats, official-surface citations per S6)."
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional resource limits for this capability, expressed in the rate-limiter-adapter vocabulary (Config fields: max_concurrent, max_requests_per_minute, rate_window, max_waiters — rate-limiter-adapter/src/lib.rs). Resource decisions only, never model decisions (S7). No secrets.",
+            "properties": {
+              "max_concurrent": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Bounded concurrency ceiling for this capability (rate-limiter-adapter Config.max_concurrent)."
+              },
+              "max_requests_per_minute": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Sliding-window requests-per-minute ceiling, optional in the adapter (rate-limiter-adapter Config.max_requests_per_minute)."
+              },
+              "rate_window_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The RPM window in seconds (rate-limiter-adapter Config.rate_window)."
+              },
+              "max_waiters": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Bounded parked-waiter ceiling; a full queue sheds at once, never an unbounded block (rate-limiter-adapter Config.max_waiters; §8.2 guarantee 4)."
+              }
+            }
+          }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "description": "How the runtime is reached, discriminated by `shape`: `resident-server` = {host, port, health_path}; `one-shot-cli` = {binary, argv_template}. The concrete required keys, the loopback host default and the no-absolute-path rule are enforced by the shape branches in allOf below; any other key is invalid (additionalProperties:false)."
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The model ids this runtime serves — the `<model-id>` half of the `<provider>+<model-id>` identity (ADR 0002 axis 3). At least one. The list is a declaration of what is declared ready; it is never a selection order, never a priority, never a fallback chain (S7): a model absent from this set is a named error, never a substitute.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model_id"],
+        "properties": {
+          "model_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._@/-]*$",
+            "description": "The model-id half of the `<provider>+<model-id>` identity — e.g. `neutrino-2`, `z-image-turbo`, or jev-audio's `<checkpoint repo>@<revision sha>`. No leading slash: an absolute host path is not a model id. The core never substitutes this value with another model (S7)."
+          },
+          "probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional per-model readiness override for this model id, shape-appropriate: `health_path` for a resident-server model, `expected_exit_code` for a one-shot-cli model. Absent means the top-level `probe` applies to every model.",
+            "properties": {
+              "health_path": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9._~/-]*$",
+                "description": "HTTP path checked for this model on a resident-server runtime (must start with '/'; a URL path, never a host path)."
+              },
+              "expected_exit_code": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "Exit code a one-shot-cli readiness run of this model must return (the top-level probe's argv with this expectation)."
+              }
+            }
+          }
+        }
+      }
+    },
+    "probe": {
+      "type": "object",
+      "description": "The shape-appropriate readiness check, discriminated by `shape`: `resident-server` = {path, expected_status} (HTTP path + expected status); `one-shot-cli` = {argv, expected_exit_code} (argv + expected exit code). The concrete required keys are enforced by the shape branches in allOf below; any other key is invalid."
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional admission declaration referencing the rate-limiter-adapter discipline (bounded concurrency, refusal before contact, lease lifecycle with a guaranteed release — docs/provider-contract.md §8.2; the jev-audio precedent providers/jev-audio/jev_audio/admission.py). Resource decisions only: hooks and limits never select, substitute or rewrite the model, endpoint or parameter (S7, ADR 0003). No secrets — this document is tracked, publishable content.",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "description": "Lifecycle hook names the runtime must invoke around a run — e.g. `acquire` before contact and `release` after (§8.2 guarantees 2 and 3). An unknown hook name is a named error, never silently ignored (the S7 named-error discipline).",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional resource limits in the rate-limiter-adapter vocabulary (Config fields — rate-limiter-adapter/src/lib.rs). Resource decisions only (S7). No secrets.",
+          "properties": {
+            "max_concurrent": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Bounded concurrency ceiling (rate-limiter-adapter Config.max_concurrent; the jev-audio durable lease cap precedent, default 1)."
+            },
+            "max_requests_per_minute": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Sliding-window requests-per-minute ceiling (rate-limiter-adapter Config.max_requests_per_minute)."
+            },
+            "rate_window_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The RPM window in seconds (rate-limiter-adapter Config.rate_window)."
+            },
+            "max_waiters": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Bounded parked-waiter ceiling; exceeding a bound is a named refusal, never a hang (§8.2 guarantee 4)."
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "shape": { "enum": ["resident-server"] } }
+      },
+      "then": {
+        "properties": {
+          "entry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["port", "health_path"],
+            "properties": {
+              "host": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:-]+$",
+                "default": "127.0.0.1",
+                "description": "Bare host name or IP — defaults to loopback (127.0.0.1) when absent. Never a URL with a scheme, never credentials or a secret (S4: install-specific host values stay in the local-only preset)."
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "The TCP port the resident server listens on. The value is a declaration; the core never rewrites it to another endpoint (S7)."
+              },
+              "health_path": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9._~/-]*$",
+                "description": "The HTTP health path (must start with '/'; a URL path, never a host filesystem path)."
+              }
+            }
+          },
+          "probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "expected_status"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9._~/-]*$",
+                "description": "The HTTP path the readiness check requests (must start with '/'; a URL path, never a host filesystem path)."
+              },
+              "expected_status": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 599,
+                "description": "The HTTP status the readiness check expects. A different status is a named readiness failure, never a silent retry against another endpoint (S7)."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shape": { "enum": ["one-shot-cli"] } }
+      },
+      "then": {
+        "properties": {
+          "entry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["binary", "argv_template"],
+            "properties": {
+              "binary": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]+$",
+                "description": "The command name resolved on PATH — e.g. `mflux`, `jev-decide`. NEVER an absolute host path: install-specific paths (where this host's binaries live) belong to the local-only preset (T5), never to the tracked profile (S4)."
+              },
+              "argv_template": {
+                "type": "array",
+                "minItems": 1,
+                "description": "The argv the runtime is executed with. Strings only; the only declared placeholder is `{model_id}`, filled from the model id the CALLER requested — the core never chooses, substitutes or rewrites it (S7). No entry may be an absolute host path.",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!/)",
+                  "description": "One argv token. May contain the declared placeholder `{model_id}`; must not start with '/' (no absolute host paths)."
+                }
+              }
+            }
+          },
+          "probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["argv", "expected_exit_code"],
+            "properties": {
+              "argv": {
+                "type": "array",
+                "minItems": 1,
+                "description": "The argv the readiness check runs (typically `<binary> --help` or an equivalent declared probe). No entry may be an absolute host path.",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!/)"
+                }
+              },
+              "expected_exit_code": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255,
+                "description": "The exit code the readiness run must return. A different exit code is a named readiness failure, never a fallback to another runtime (S7)."
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
