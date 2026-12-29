@@ -1,8 +1,8 @@
 # jai-inference
 
 The inference monorepo: a dependency-free Rust rate limiter, the components
-that sit in front of an inference provider and meter what reaches it, and a
-non-core one-shot audio wrapper.
+that sit in front of an inference provider and meter what reaches it, and
+non-core local runtime adapters.
 
 > **JAI** is a unified control and protection layer for local AI inference,
 > independent of the underlying model and runtime (ADR 0004). It sits between
@@ -34,7 +34,9 @@ non-core one-shot audio wrapper.
 | [`rate-limiter-adapter/`](rate-limiter-adapter/README.md) | Rust crate: slot-based concurrency with TTL reclamation, exact sliding-window RPM limiting with weighted cost per request, priority classes with reserved shares (R8), sample-driven adaptive concurrency limit (R9), FIFO-fair admission, bounded waiter queue, shadow mode + runtime kill switch + enforce fraction, admission probe (R10), rate-limit snapshot (R5) and keyed per-key limiting with a bounded, sharded key table and idle eviction (R1). Timing behavior is testable without real-clock sleeps: `test_clock::FakeClock` plus the additive constructors `RateLimiter::new_with_clock` / `KeyedRateLimiter::try_new_with_clock` (commit `8079ba9`); the default `new` / `try_new` behavior is unchanged |
 | [`providers/omlx/`](providers/omlx/README.md) | `omlx-client`: Rust CLI and rate-limited proxy for a local OMLX server; emits the IETF draft-12 `RateLimit-Policy`/`RateLimit` headers on proxied responses and refusals when an RPM policy is configured (R5) |
 | [`providers/nan/`](providers/nan/README.md) | `nan-proxy`: Go relay that enforces measured limits in front of the nan provider, and relays its native text-decisions surface ([`POST /v1/decisions`](providers/nan/README.md#the-decisions-surface)) |
-| [`providers/jev-audio/`](providers/jev-audio/README.md) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`); runtime-profile layer (`--profile` / `JEV_AUDIO_PROFILE`, operator configuration only, ADR 0003); local admission cap (default 1, refusal before the runtime, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
+| [`providers/jev-audio/`](providers/jev-audio/README.md) | Provisional Jev audio-decision provider wrapper: one-shot audio→typed decision (`choice` / `noul` / `score`) over the pinned Jev-Tiny MLX runtime; `decide` / `doctor` / `capabilities` with a per-run JSON receipt (shared envelope: `provider_kind` + engine-scoped `model_identity` + `admission`); runtime-profile layer (`--profile` / `JEV_AUDIO_PROFILE`, operator configuration only, ADR 0003), declared against the shared [local-profile/v1 contract](contracts/local-profile-v1.schema.json) (`local-profile.json` — a projection of that layer, never a second source); local admission cap (default 1, refusal before the runtime, exit 5) with durable state outside the repo. A provider wrapper, not a proxy, and never a server. Weights CC BY-NC-SA 4.0, code MIT — personal / non-commercial use only |
+| [`providers/neutrino-2/`](providers/neutrino-2/README.md) | Local runtime profile adapter for the resident Neutrino-2 endpoint: a declarative `local-profile/v1` profile (`resident-server` shape) plus a one-shot readiness probe runner (stdlib only). It validates, identifies and reports with named failures — a model absent from the declared set is `model-absent`, never a fallback — and adds no server, proxy or daemon of its own |
+| [`providers/mflux/`](providers/mflux/README.md) | Local runtime profile adapter for the mflux image runtime: `one-shot-cli` profile plus a one-shot runner with a per-run JSON receipt (engine-scoped identity) and a self-contained admission lease (durable cap, refusal before contact, exit 5); the installed model set resolves from the local-only install preset; never a resident server |
 | [`providers/omlx/integrations/pi/`](providers/omlx/integrations/pi/README.md) | Pi / Gentle adapter: keeps a provider catalog in sync, ships the `omlx-docs` subagent |
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
@@ -79,6 +81,27 @@ The Pi / Gentle integration keeps model catalogs in sync with what is served;
 [`bench/`](bench/README.md) drives the real endpoints under hard caps and
 never starts a server. `providers/jev-audio/` sits outside the core entirely
 (below).
+
+### Local runtime profiles
+
+The adapters above and below declare their runtimes against one
+language-neutral contract,
+[contracts/local-profile-v1.schema.json](contracts/local-profile-v1.schema.json),
+that each adapter implements in its own stack — no shared code, no new
+resident server, daemon or proxy. A profile carries exactly two lifecycle
+shapes: `resident-server` (a port plus a health path; the host defaults to
+loopback) and `one-shot-cli` (a binary plus an argv template — a one-shot
+runtime never becomes resident). Identity is the engine-scoped pair
+`<provider>+<model-id>` (ADR 0002), never a bare model id, and the
+anti-router rule (ADR 0003) is structural: the schema declares no field
+that selects, substitutes or rewrites a model, endpoint or parameter, so a
+model absent from the declared set is a named error, never a fallback. A
+one-shot runtime whose CLI surface is per-family declares a per-model
+`entry` override — its own binary and argv template. A tracked declaration
+may leave `models` empty — which packs are installed stays local — and the
+adapter then resolves the installed set, and each model's entry, from the
+local-only install preset managed by
+[`scripts/local-install-preset.py`](scripts/local-install-preset.py).
 
 ## Jev audio: a non-core sibling
 
@@ -133,13 +156,15 @@ The `nan` relay is a Go program with its own installer.
 `rate-limiter-adapter` and `loop-guard` are workspace libraries consumed as
 path dependencies, not installed standalone.
 
-Both installers are idempotent, preview their work with `--dry-run`, and
-reverse it with `--uninstall`. Neither writes anything into this repository.
+Both component installers are idempotent, preview their work with
+`--dry-run`, and reverse it with `--uninstall`. Neither writes anything into
+this repository.
 
 | Component | Installer | What it writes |
 | --- | --- | --- |
 | omlx-client | `providers/omlx/bash/install.sh` | the binary (default `~/.local/bin`), a sourced block in the shell rc, a client config file when absent, the `omlx-docs` subagent when a Gentle install is present; with `--launchd` a macOS launchd agent that runs `omlx-client serve` |
 | nan relay | `providers/nan/scripts/install-gentle-shell.sh <gates.json>` | `~/.local/bin/nan-proxy`, a copy of the gates artifact; only with `--limits` / `--wire-pi`, a limits override copy and a model-refresh job; on macOS the relay runs as a launchd job |
+| local install preset (operator artifact) | `scripts/local-install-preset.py` | the managed artifact `~/.config/jai-inference/local-install.json`, outside every repository and never committed: which local runtime profiles are installed on this host plus the one-shot model→entry mapping the adapters resolve; idempotent, previews with `--dry-run`, reverses with `--uninstall`, and refuses any destination resolving inside the checkout |
 
 Flags and every destination: [providers/omlx](providers/omlx/README.md#install)
 and [providers/nan](providers/nan/README.md#install-into-gentle-shell).
@@ -171,7 +196,10 @@ installers are `bash -n` clean and advertise `--dry-run` and `--uninstall`,
 and that every write an installer makes targets a documented destination. It
 then runs both installers with `--dry-run` against a temporary HOME-like
 prefix: each must report what it would write, name only destinations inside
-that prefix or this checkout, and write nothing. It exits non-zero on any
+that prefix or this checkout, and write nothing. It also exercises the local
+install preset manager under the same isolated prefix: parse-clean, flags
+advertised, the create / idempotent re-run / `--uninstall` lifecycle, and
+the refusal of any destination inside the checkout. It exits non-zero on any
 failed check.
 
 ## Validation
@@ -202,6 +230,22 @@ Full mode refuses to run unless `JAI_ALLOW_HEAVY_CHECKS=1` is exported, and
 caps every Rust test invocation at two threads. The install paths have their
 own verifier: `scripts/check-install.sh`, above.
 
+The portable Python suites run under `--full`: the jev-audio suite, the bench
+self-tests and the local-profile/v1 contract tripwire — `scripts/check.sh
+--full` runs `python -m unittest discover -s scripts -p
+test_local_profile_contract.py`, which validates both fixture profiles
+against `contracts/local-profile-v1.schema.json` and holds the anti-router
+and shape rejections. The adapter and preset suites are standalone,
+stdlib-only and hermetic (stub CLIs, temp presets, isolated state — no real
+runtime, no host inventory):
+
+```bash
+python3 -m unittest discover -s scripts -p test_local_profile_contract.py  # contract tripwire; wired into check.sh --full
+python3 -m unittest discover -s scripts -p test_local_install_preset.py   # the local install preset manager
+cd providers/neutrino-2 && python3 -m unittest discover -s tests          # probe suite (fake in-process server)
+cd providers/mflux && python3 -m unittest discover -s tests                # runner suite (stub per-family CLIs)
+```
+
 ## Dependencies
 
 The Rust components keep their dependency surface minimal:
@@ -223,10 +267,13 @@ The Rust components keep their dependency surface minimal:
 | [LICENSE.md](LICENSE.md) | the MITNC-1.0 license text |
 | [contracts/loop-guard.json](contracts/loop-guard.json) | the loop-guard wire contract shared by both proxies: thresholds, header names, actions, break prompt |
 | [contracts/usage-v1.schema.json](contracts/usage-v1.schema.json) | the shared per-request usage record (usage/v1), emitted by both proxies |
+| [contracts/local-profile-v1.schema.json](contracts/local-profile-v1.schema.json) | the local-profile/v1 contract: the language-neutral runtime-profile declaration — lifecycle shapes, engine-scoped identity, the anti-router rule, per-model entry overrides |
 | [providers/omlx/README.md](providers/omlx/README.md) | omlx-client: commands, the serve proxy, limits, adaptive control, loop guard, admin endpoints, configuration |
 | [providers/nan/README.md](providers/nan/README.md) | nan-proxy: the gates artifact, limits, routes, usage log, metrics, loop guard, install |
 | [providers/nan/docs/gates-settings.md](providers/nan/docs/gates-settings.md) | the gates settings reference |
 | [providers/jev-audio/README.md](providers/jev-audio/README.md) | the Jev wrapper: usage, runtime profiles, admission, receipts |
+| [providers/neutrino-2/README.md](providers/neutrino-2/README.md) | the Neutrino-2 adapter: profile declaration, readiness probe, named failures |
+| [providers/mflux/README.md](providers/mflux/README.md) | the mflux adapter: profile declaration, one-shot runner, admission lease, preset resolution |
 | [providers/omlx/integrations/pi/README.md](providers/omlx/integrations/pi/README.md) | the Pi / Gentle catalog sync and the `omlx-docs` subagent |
 | [rate-limiter-adapter/README.md](rate-limiter-adapter/README.md) | the crate's public surface and behaviors |
 | [bench/README.md](bench/README.md) | reproducing load benchmarks |

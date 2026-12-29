@@ -8,7 +8,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | No pending changes. |
+| [Unreleased](#unreleased) | — | The local runtime profile wave: the language-neutral local-profile/v1 contract, the Neutrino-2 resident-server and mflux one-shot adapters, the jev-audio contract declaration, and the local-only install preset manager. |
 | [0.5.0](#050---2026-12-29) | 2026-12-29 | Text decisions through NaN, safer loop detection, exact admission and durable proxy metrics. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
@@ -20,7 +20,34 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
-No pending changes.
+The local runtime profile wave: every local runtime declares itself against one language-neutral contract, two new adapters join it — the Neutrino-2 resident-endpoint probe and the mflux one-shot runner — and the host's installed inventory moves into a local-only preset that never touches a tracked file.
+
+> **Highlight** — `contracts/local-profile-v1.schema.json` is the first contract artifact that declares a local runtime without shared code: provider key, lifecycle shape, the engine-scoped `<provider>+<model-id>` identity and the anti-router rule are one tracked, publishable document, and each adapter implements it in its own stack.
+
+### Added
+
+- **local runtime profile contract v1** — `contracts/local-profile-v1.schema.json`, with two fixture profiles and the tripwire `scripts/test_local_profile_contract.py` wired into `scripts/check.sh --full`: the language-neutral contract artifact each runtime's adapter implements in its own stack — no shared code, no new resident server, daemon or proxy. Two shapes only, `resident-server` and `one-shot-cli`; the engine-scoped identity `<provider>+<model-id>` (ADR 0002 axis 3); the anti-router rule (ADR 0003) made structural — the schema declares no field that selects, substitutes or rewrites a model, endpoint or parameter, and a model absent from the declared set is a named error, never a fallback; no secrets and no absolute host paths anywhere (`35fcbd1`).
+- **Neutrino-2 resident-server adapter** — `providers/neutrino-2/`: the declarative `local-profile/v1` profile for the resident Neutrino-2 endpoint (shape `resident-server`, capability `chat`) plus a one-shot readiness probe runner (stdlib only) that exits 0 only when the runtime answers the declared health status AND the models list contains the declared model id; named failures (`unreachable`, `unexpected-status`, `model-absent`, `invalid-payload`, `invalid-profile`), never a fallback — and no server, proxy or daemon of its own (`9b98b09`).
+- **mflux one-shot adapter** — `providers/mflux/`: the `one-shot-cli` profile for the mflux image runtime plus a one-shot runner with a per-run JSON receipt carrying the engine-scoped identity, and a self-contained admission lease that mirrors the documented jev-audio precedent (durable cap, refusal before contact, flock-serialized lease cycle, exit-5 refusal receipt) without importing any jev-audio code; admission state lives outside the repository (`4f88819`). The contract gained a per-model `entry` override for per-family CLI surfaces, and the mflux declaration keeps its installed inventory local with an empty `models` list (`67cbac8`).
+- **jev-audio profile declaration** — `providers/jev-audio/local-profile.json`: a contract-conforming projection of the wrapper's runtime-profile layer — `profiles.py` / `pins.py` remain the source of truth and the receipt identity `jev-audio+<checkpoint repo>@<revision sha>` is unchanged — with an empty `models` list so no checkpoint inventory lands in a tracked file (`b099c2f`).
+- **local-only install preset manager** — `scripts/local-install-preset.py`: manages the artifact `$HOME/.config/jai-inference/local-install.json`, outside every repository and never committed — which local runtime profiles are installed on this host plus the one-shot model→entry mapping the adapters resolve. It reads the profile catalog from `providers/*/local-profile.json` (repo facts, never host inventory), points at the model registry without duplicating it, is idempotent (a same-declaration re-run is byte-identical and reports `unchanged`), previews with `--dry-run`, and reverses with `--uninstall`; `scripts/check-install.sh` verifies the full lifecycle under an isolated prefix (`f3aefe2`).
+
+### Changed
+
+- **mflux model set resolves from the local install preset** — the tracked mflux declaration carries an empty `models` list; the runner resolves the installed set — model ids plus each model's per-family entry — from the local preset (the `MFLUX_LOCAL_PRESET` override, else `~/.config/jai-inference/local-install.json`), and a model absent from the resolved set is the named error `model-absent`, checked before any admission state is touched and before the CLI is contacted (`aa1cde2`).
+
+### Fixed
+
+- **mflux: a malformed model list is refused, not fallen back on** — a present, non-empty `models` list with a malformed entry, or a malformed per-model `entry` override, is the named error `invalid-profile` — never a silent skip and never a fallback to the preset (`8d1d77d`).
+- **mflux: lease release is best-effort** — `release()` runs from the runner's finally path, so a lock or state-write failure during release now emits one bounded stderr warning instead of raising (the run's outcome stands), and the lease the release could not drop is reclaimed lazily by the TTL / dead-pid rules at the next acquire (`65e4f57`).
+- **neutrino-2: the probe never follows redirects** — a 3xx answer on a declared path is reported as the named failure `unexpected-status`; the redirect chain's final status is never presented as the declared path's answer and the redirect target is never contacted (`92341f0`).
+- **preset manager: malformed and unmanaged operations are refused by name** — `--uninstall` on a target that is not a managed preset document is the named error `not-a-preset` (the file stays byte-intact), an `--entry` for a resident-server profile is `resident-entry`, an undeclared model is `undeclared-model`, a repeated provider+model is `duplicate-entry`, and any destination resolving inside the checkout — through any symlink — is `repo-write` (exit 2, nothing created) (`fc9bda4`).
+
+### Tests
+
+- **local-profile/v1 contract tripwire** — 22 tests (green at `fc9bda4`): both fixture profiles validate against the schema and the anti-router / shape rejections hold, under a stdlib-only minimal JSON Schema subset validator; the tripwire grew with each declaration it validates (`35fcbd1`, `9b98b09`, `4f88819`, `67cbac8`, `b099c2f`).
+- **local install preset manager suite** — 27 tests (green at `fc9bda4`): create, byte-identical idempotent re-run, `--dry-run` plan, `--uninstall` and its clean no-op, the named refusals and the in-checkout write guard, all under a temp prefix (`f3aefe2`, `fc9bda4`).
+- **adapter suites** — the Neutrino-2 probe suite (10 tests; fake in-process server, ephemeral loopback port, and the standalone fake binds the requested port so the probe tests pin the declared endpoint, `746cf13`) and the mflux suite (36 tests; stub per-family CLIs on PATH, a temp local preset, hermetic admission state — the real mflux CLI is never invoked), all green at `fc9bda4`.
 
 ---
 
