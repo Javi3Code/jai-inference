@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import unittest
+import urllib.request
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -117,6 +118,77 @@ class ProbeAgainstFakeServerTest(unittest.TestCase):
         result = run_probe(base_url, timeout="0.5")
         self.assertEqual(result.returncode, 1)
         self.assertIn("PROBE FAIL reason=unreachable", result.stdout)
+
+
+class StandaloneEntryPortTest(unittest.TestCase):
+    """Pin the standalone entry's port contract (R2-FakeStandalonePortIgnored).
+
+    `fake_neutrino2.py [port] [mode]` must bind — and report — exactly the
+    port requested on the command line, never an ephemeral port the helper
+    picked for itself: a caller that asks for a fixed port and silently
+    targets a different listener is the defect this class pins. The fixed
+    port is an OS-assigned ephemeral port reserved and released first (the
+    same pattern as the unreachable test above), so no test ever binds a
+    well-known port.
+    """
+
+    FAKE = TESTS_DIR / "fake_neutrino2.py"
+
+    def _reserve_ephemeral_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def _run_standalone(self, *args):
+        """Run the standalone entry; return (proc, first stdout line)."""
+        proc = subprocess.Popen(
+            [sys.executable, str(self.FAKE)] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self._reap, proc)
+        return proc, proc.stdout.readline().strip()
+
+    @staticmethod
+    def _reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        for stream in (proc.stdout, proc.stderr):
+            stream.close()
+
+    def test_standalone_binds_and_reports_the_requested_fixed_port(self):
+        fixed_port = self._reserve_ephemeral_port()
+        proc, reported = self._run_standalone(str(fixed_port))
+        if not reported.isdigit():
+            self.fail("standalone entry must print the bound port as its "
+                      "first stdout line; got %r (stderr: %s)"
+                      % (reported, proc.stderr.read()))
+        self.assertEqual(int(reported), fixed_port,
+            "the standalone entry must bind the requested fixed port, not "
+            "an ephemeral port it chose itself "
+            "(R2-FakeStandalonePortIgnored)")
+        # The requested port must not merely be printed: it must actually
+        # be the listener answering on that port.
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/health" % fixed_port, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(resp.read()), {"status": "ok"})
+
+    def test_standalone_without_a_port_keeps_the_ephemeral_default(self):
+        # PRESERVE: with no port argument the entry keeps binding an
+        # ephemeral port and reporting it — the previous behaviour.
+        proc, reported = self._run_standalone()
+        if not reported.isdigit():
+            self.fail("standalone entry must print the bound port as its "
+                      "first stdout line; got %r (stderr: %s)"
+                      % (reported, proc.stderr.read()))
+        port = int(reported)
+        self.assertNotEqual(port, 0,
+            "the no-port run must report a real bound (ephemeral) port")
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/health" % port, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
 
 
 class DeclarationPinsTest(unittest.TestCase):

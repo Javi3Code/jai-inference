@@ -22,8 +22,9 @@ Behaviour is driven by the `mode` passed to `start()`:
                      first and the run must end with a named reason).
 
 No third-party dependency, no resident process beyond this module's own
-thread: `start()` binds an ephemeral loopback port and returns the server
-plus its port; tests shut it down in teardown.
+thread: `start()` binds a loopback port (ephemeral by default, or the exact
+port the caller requests) and returns the server plus its port; tests shut
+it down in teardown.
 """
 
 import json
@@ -89,15 +90,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
 
-def start(mode="ok"):
-    """Start the fake endpoint in-process on an ephemeral loopback port.
+def start(mode="ok", port=0):
+    """Start the fake endpoint in-process on a loopback port.
 
-    Returns (server, port). The caller owns teardown:
-    `server.shutdown()` then `server.server_close()`.
+    `port` 0 (the default) binds an ephemeral port; a nonzero `port`
+    binds exactly that port. Returns (server, port). The caller owns
+    teardown: `server.shutdown()` then `server.server_close()`.
     """
     global _MODE
     _MODE = mode
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, server.server_address[1]
@@ -110,7 +112,7 @@ if __name__ == "__main__":
 
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
-    server, bound = start(mode)
+    server, bound = start(mode, port)
     sys.stdout.write("%d\n" % bound)
     sys.stdout.flush()
     try:
