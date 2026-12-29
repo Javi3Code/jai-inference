@@ -87,6 +87,30 @@ SLOW_STUB_BODY = (
     "sys.exit(0)\n"
 )
 
+# R3-001 sabotage stubs: the stub runs BETWEEN acquire and the runner's
+# finally-path release, so it can force the release-path I/O failures the
+# finding names. Both exit with MFLUX_TEST_EXIT (default 0): whatever the
+# release failure is, the run's own outcome must stand.
+SABOTAGE_LOCK_BODY = (
+    "import os, sys\n"
+    "# Replace the admission lock file with a DIRECTORY: the release\n"
+    "# path's os.open on the lock then fails with an OSError — a lock\n"
+    "# I/O failure during lease release.\n"
+    "lock = os.environ['MFLUX_ADMISSION_STATE'] + '.lock'\n"
+    "os.unlink(lock)\n"
+    "os.mkdir(lock)\n"
+    "sys.exit(int(os.environ.get('MFLUX_TEST_EXIT', '0')))\n"
+)
+SABOTAGE_SAVE_BODY = (
+    "import os, sys\n"
+    "# Make the state directory unwritable AFTER acquire created it: the\n"
+    "# release path's atomic save (temp file in that directory) then\n"
+    "# fails with a PermissionError — a state-write I/O failure.\n"
+    "state = os.environ['MFLUX_ADMISSION_STATE']\n"
+    "os.chmod(os.path.dirname(state), 0o500)\n"
+    "sys.exit(int(os.environ.get('MFLUX_TEST_EXIT', '0')))\n"
+)
+
 
 def _dead_pid():
     """A pid that os.kill(pid, 0) reports as not alive (POSIX probe)."""
@@ -379,6 +403,80 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(doc["exit_status"])
         self.assertEqual(doc["timeout"]["limit_s"], 0.3)
         self.assertEqual(self._leases(), [])
+
+    # --- R3-001: best-effort lease release (the finally-path contract) -----
+    #
+    # release() runs from the runner's finally path: an OSError there
+    # (lock I/O or state-write failure) must NEVER change the run's
+    # outcome — no replaced result, no uncaught exception — and must not
+    # be silent either: it surfaces only as a bounded stderr warning.
+
+    def test_release_lock_io_failure_keeps_the_run_outcome(self):
+        # A lock I/O failure during release (the lock file replaced by a
+        # directory while the run holds its lease): the run still exits 0
+        # with RUN OK and its receipt; the failure is only a bounded
+        # stderr warning, never an uncaught OSError.
+        _write_stub(self.bin, "mflux-generate-z-image-turbo",
+                    SABOTAGE_LOCK_BODY)
+        code, out, err = self._run("--model", MODEL_A,
+                                   "--receipt", str(self.receipt))
+        self.assertEqual(code, 0, err)
+        self.assertIn("RUN OK identity=mflux+%s" % MODEL_A, out)
+        doc = json.loads(self.receipt.read_text())
+        self.assertEqual(doc["exit_status"], 0)
+        self.assertFalse(doc["admission"]["refused"])
+        # Surfaced, never silent, never a traceback.
+        self.assertIn("lease release failed", err)
+        self.assertNotIn("Traceback", err)
+        # Best-effort gave up: the lease is still on disk and is
+        # reclaimed lazily by the TTL / dead-pid rules at the next
+        # acquire — the release failure must not corrupt the state.
+        self.assertEqual([l["run_id"] for l in self._leases()],
+                         [doc["admission"]["run_id"]])
+
+    def test_release_state_write_failure_does_not_replace_a_named_failure(self):
+        # A state-write I/O failure during release (the state directory
+        # made unwritable while the run holds its lease) must not replace
+        # the named-failure result: the run still exits 1 with
+        # RUN FAIL runtime-failed and its receipt carries the real child
+        # exit status — the failure is only a bounded stderr warning.
+        state_dir = self.dir / "state"
+        state = state_dir / "admission.json"
+        self.addCleanup(
+            lambda: os.chmod(str(state_dir), 0o755)
+            if state_dir.exists() else None)
+        _write_stub(self.bin, "mflux-generate-z-image-turbo",
+                    SABOTAGE_SAVE_BODY)
+        with mock.patch.dict(os.environ, {admission.STATE_ENV_VAR: str(state)}):
+            with mock.patch.dict(os.environ, {"MFLUX_TEST_EXIT": "3"}):
+                code, out, err = self._run("--model", MODEL_A,
+                                           "--receipt", str(self.receipt))
+        self.assertEqual(code, 1, out)
+        self.assertIn("RUN FAIL reason=runtime-failed", out)
+        doc = json.loads(self.receipt.read_text())
+        self.assertEqual(doc["exit_status"], 3)
+        self.assertFalse(doc["admission"]["refused"])
+        self.assertIn("lease release failed", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_release_failure_warning_is_bounded_and_release_never_raises(self):
+        # Direct unit pin: a release-path OSError of any size (even a
+        # pathological long message) never raises out of release() and
+        # the stderr warning it writes is BOUNDED (truncated, like the
+        # runner's receipt excerpts).
+        self._seed_lease(run_id="rel-bound")
+        huge = OSError("x" * 500)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+                mock.patch.object(admission, "_save_atomic",
+                                  side_effect=huge):
+            admission.release({"pid": os.getpid(), "run_id": "rel-bound"},
+                              state_file=str(self.state))
+        text = err.getvalue()
+        self.assertIn("lease release failed", text)
+        self.assertIn("[truncated", text)
+        self.assertNotIn("x" * 250, text)
+        self.assertLess(len(text), 400)
 
 
 if __name__ == "__main__":

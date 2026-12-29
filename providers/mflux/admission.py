@@ -44,6 +44,7 @@ import errno
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -81,6 +82,11 @@ CAP_ENV_VAR = "MFLUX_MAX_CONCURRENT"
 # never started.
 LOCK_WAIT_S = 10.0
 LOCK_POLL_S = 0.05
+
+# Bound on the release-failure warning text (R3-001): a pathological
+# OSError message must not flood stderr — the same bounded-excerpt
+# discipline the runner applies to CLI output in its receipt.
+RELEASE_WARNING_LIMIT = 200
 
 # Process groups / pid liveness probes exist on POSIX only; the same
 # marker decides whether pid liveness can be probed with os.kill(pid, 0)
@@ -351,15 +357,35 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     return lease
 
 
+def _warn_release_failure(exc: BaseException) -> None:
+    """Surface a release I/O failure as a BOUNDED stderr warning
+    (R3-001): release() runs from the runner's finally path, so a lock
+    or state-write failure must neither raise nor be silent — the run's
+    outcome stands, and the lease the release could not drop is
+    reclaimed lazily by the TTL / dead-pid rules at the next acquire.
+    The warning text is bounded like the runner's receipt excerpts: a
+    pathological OSError message must not flood stderr."""
+    text = str(exc) or type(exc).__name__
+    if len(text) > RELEASE_WARNING_LIMIT:
+        text = (text[:RELEASE_WARNING_LIMIT]
+                + "... [truncated %d chars]"
+                % (len(text) - RELEASE_WARNING_LIMIT))
+    sys.stderr.write(
+        "mflux: warning: admission lease release failed (best-effort; "
+        "the lease is reclaimed lazily at the next acquire): %s\n" % text)
+
+
 def release(lease: dict, *, state_file=None) -> None:
     """Drop this run's lease (called in a finally path: a crash must not
     leak a lease beyond the TTL). Runs under the inter-process state
     lock: the read→filter→write cycle is a transaction.
 
-    Best-effort cleanup: a lock timeout here must never raise — release()
-    runs from a finally path and must not mask the run's outcome. A lease
-    the release could not drop is reclaimed lazily by the TTL / dead-pid
-    rules at the next acquire."""
+    Best-effort cleanup (R3-001): NO failure here may ever change the
+    run's outcome or propagate out of the finally path — a lock timeout
+    gives up silently, and an OSError (a lock I/O or state-write failure)
+    surfaces only as a bounded stderr warning via
+    ``_warn_release_failure``. A lease the release could not drop is
+    reclaimed lazily by the TTL / dead-pid rules at the next acquire."""
     path = Path(state_file) if state_file is not None else state_path()
     try:
         with _state_lock(path):
@@ -374,3 +400,8 @@ def release(lease: dict, *, state_file=None) -> None:
         # gives up silently; the lease is reclaimed lazily at the next
         # acquire.
         pass
+    except OSError as exc:
+        # R3-001: a lock or state-write I/O failure here must never turn
+        # a completed run into an uncaught exception nor replace a named
+        # failure: best-effort gives up and warns (bounded) on stderr.
+        _warn_release_failure(exc)
