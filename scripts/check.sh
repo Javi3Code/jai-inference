@@ -136,13 +136,11 @@ run_python() {
   # pytest, no new dependencies):
   #   - providers/jev-audio unittest suite (stdlib unittest)
   #   - bench load_bench self-tests (in-process stub, no network)
-  #   - scripts/non-omlx-dashboard non-OMLX stats collector suite
-  #     (in-process http.server stub, no live server)
   # Fast mode runs a cheap compile-only smoke of the same portable sources
   # (python -m compileall -q over every top-level source directory under
-  # providers/jev-audio plus bench and scripts/non-omlx-dashboard): no test
-  # execution, no runtime, no MLX, no model — just proof the Python surface
-  # parses under the resolved interpreter. Full mode runs the actual suites;
+  # providers/jev-audio plus bench): no test execution, no runtime, no MLX,
+  # no model — just proof the Python surface parses under the resolved
+  # interpreter. Full mode runs the actual suites;
   # full mode is gated globally by JAI_ALLOW_HEAVY_CHECKS=1
   # (require_heavy_opt_in above).
   # The jev-audio runtime-bound tests drive the pinned MLX runtime + model
@@ -157,15 +155,12 @@ run_python() {
       "$py" -m unittest discover -s tests
     run_step "python -m unittest discover -s bench -p test_*.py" "." \
       "$py" -m unittest discover -s bench -p 'test_*.py'
-    run_step "python -m unittest discover -s scripts/non-omlx-dashboard -p test_*.py" "." \
-      "$py" -m unittest discover -s scripts/non-omlx-dashboard -p 'test_*.py'
   else
     # S2 (R2-check-sh-python-component-silent-on-unknown): enumerate the
     # portable source directories dynamically — every top-level directory
     # under providers/jev-audio (so a new subpackage or test dir is covered
-    # without editing this script) plus bench and scripts/non-omlx-dashboard
-    # — instead of a fixed list that would silently skip new portable sources
-    # while full mode exercises them.
+    # without editing this script) plus bench — instead of a fixed list that
+    # would silently skip new portable sources while full mode exercises them.
     local smoke_paths=()
     local d
     for d in providers/jev-audio/*/; do
@@ -176,7 +171,7 @@ run_python() {
       esac
       smoke_paths+=("$d")
     done
-    smoke_paths+=(bench scripts/non-omlx-dashboard)
+    smoke_paths+=(bench)
     run_step "python -m compileall -q (smoke)" "." \
       "$py" -m compileall -q "${smoke_paths[@]}"
   fi

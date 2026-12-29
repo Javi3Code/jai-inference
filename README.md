@@ -39,7 +39,6 @@ non-core one-shot audio wrapper.
 | [`scripts/check.sh`](scripts/check.sh) | the local validation gate |
 | [`scripts/model-registry.sh`](scripts/model-registry.sh) | read-only view of the models omlx and nan expose |
 | [`scripts/check-install.sh`](scripts/check-install.sh) | dry-run verifier for both install paths |
-| [`scripts/non-omlx-dashboard/`](scripts/non-omlx-dashboard/README.md) | read-only dashboard collector for non-OMLX local models (Neutrino-2 on `:8010`): normalized `local-model-stats/v1` JSON + self-contained static HTML page; stdlib-only, never contacts OMLX `:8000`, never reads keys, no service or port |
 | [`bench/`](bench/README.md) | reproducible load harness for the real provider endpoints (python3 stdlib only): named profiles low/mid/high, p50/p95/p99, JSON results with host facts and a provenance field, hard caps (concurrency ≤ 8, 60 s deadline, ≤ 1000 requests per level); never starts a server. [`scripts/bench-load.py`](scripts/bench-load.py) is the earlier single-level predecessor |
 
 ## Maturity labels
@@ -199,10 +198,6 @@ scripts/check.sh --full   # fast checks plus the test suites
 | Rust | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | plus `cargo test --all -- --test-threads=1` |
 | `providers/nan` | `gofmt -l .` (must be empty), `go vet ./...`, `go build ./...` | plus `go test -race ./...` |
 
-The `python` component (`scripts/check.sh python [--full]`) covers the
-portable stdlib-only Python sources: fast mode compiles them, `--full` runs
-the `unittest` suites (jev-audio, `bench`, `scripts/non-omlx-dashboard`).
-
 Full mode refuses to run unless `JAI_ALLOW_HEAVY_CHECKS=1` is exported, and
 caps every Rust test invocation at two threads. The install paths have their
 own verifier: `scripts/check-install.sh`, above.
@@ -235,7 +230,6 @@ The Rust components keep their dependency surface minimal:
 | [providers/omlx/integrations/pi/README.md](providers/omlx/integrations/pi/README.md) | the Pi / Gentle catalog sync and the `omlx-docs` subagent |
 | [rate-limiter-adapter/README.md](rate-limiter-adapter/README.md) | the crate's public surface and behaviors |
 | [bench/README.md](bench/README.md) | reproducing load benchmarks |
-| [scripts/non-omlx-dashboard/README.md](scripts/non-omlx-dashboard/README.md) | the non-OMLX local-model dashboard: `local-model-stats/v1` record, provider adapters, usage, exit codes |
 
 ## License
 
