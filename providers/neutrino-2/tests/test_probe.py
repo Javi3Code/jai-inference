@@ -96,6 +96,30 @@ class ProbeAgainstFakeServerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("PROBE FAIL reason=unexpected-status", result.stdout)
 
+    def test_redirect_on_declared_health_path_is_unexpected_status_not_followed(self):
+        # Native review R3-RedirectFollowedAsHealthy / R4-
+        # RedirectBypassesDeclaredHealthStatus: the declared health path
+        # answers 302 with Location to /health-target, which answers 200.
+        # A runner that transparently follows redirects would report the
+        # target's final 200 as the declared path's answer (PROBE OK).
+        # The probe must instead report the declared path's 3xx with the
+        # named reason `unexpected-status` and never contact the redirect
+        # target at all.
+        fake_neutrino2.REQUESTED_PATHS.clear()
+        base_url = self._start("redirect-health")
+        result = run_probe(base_url)
+        self.assertEqual(result.returncode, 1,
+                         "a 3xx on the declared health path must fail the "
+                         "probe, never PROBE OK; got:\n%s" % result.stdout)
+        self.assertIn("PROBE FAIL reason=unexpected-status", result.stdout)
+        self.assertNotIn("PROBE OK", result.stdout)
+        self.assertEqual(
+            fake_neutrino2.REQUESTED_PATHS, ["/health"],
+            "the probe must request only the declared path: the redirect "
+            "target must never be contacted "
+            "(R3-RedirectFollowedAsHealthy / "
+            "R4-RedirectBypassesDeclaredHealthStatus)")
+
     def test_missing_model_id_is_a_named_error_never_a_fallback(self):
         # S7 (ADR 0003): the fake serves a DIFFERENT model id; the runner
         # must fail with the named reason `model-absent` — it may not fall

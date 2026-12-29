@@ -20,6 +20,15 @@ Behaviour is driven by the `mode` passed to `start()`:
   slow-health        /health sleeps 2 seconds before answering — for the
                      bounded-timeout test (the probe's timeout must fire
                      first and the run must end with a named reason).
+  redirect-health    /health answers 302 with Location: /health-target
+                     (which answers 200) — for the no-redirect pin: the
+                     probe must report the declared path's 3xx as
+                     `unexpected-status` and never contact the target
+                     (native review R3/R4).
+
+Every request path the handler serves is appended to `REQUESTED_PATHS`
+(the test process owns the fake, so tests can assert exactly which
+paths a probe run contacted).
 
 No third-party dependency, no resident process beyond this module's own
 thread: `start()` binds a loopback port (ephemeral by default, or the exact
@@ -40,6 +49,11 @@ SERVED_MODEL_ID = "neutrino-2"
 _MODE = "ok"
 
 _HEALTH_BODY = {"status": "ok"}
+
+# Every path this handler has served, in order; tests read it to prove
+# which paths a probe run contacted (the probe must never contact a
+# redirect target it was told to ignore).
+REQUESTED_PATHS = []
 
 
 def _models_payload(mode):
@@ -70,8 +84,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
+    def _send_redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self.close_connection = True
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        REQUESTED_PATHS.append(path)
         mode = _MODE
         if path == "/health":
             if mode == "slow-health":
@@ -79,6 +101,15 @@ class Handler(BaseHTTPRequestHandler):
             if mode == "bad-health-status":
                 self._send_json(503, {"error": "degraded"})
                 return
+            if mode == "redirect-health":
+                # The declared health path answers a redirect to a path
+                # that WOULD answer 200: a runner that follows redirects
+                # sees a healthy runtime; the probe must not (R3/R4).
+                self._send_redirect("/health-target")
+                return
+            self._send_json(200, _HEALTH_BODY)
+            return
+        if path == "/health-target" and mode == "redirect-health":
             self._send_json(200, _HEALTH_BODY)
             return
         if path == "/v1/models":

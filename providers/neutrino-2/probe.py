@@ -36,7 +36,8 @@ Output contract (pinned by tests/test_probe.py):
 
 Named failure reasons: `unreachable` (connect refused, timeout, or any
 transport error), `unexpected-status` (a probed path answered a status
-other than the declared one), `model-absent` (a declared model id is not
+other than the declared one — including a 3xx redirect, which is never
+followed), `model-absent` (a declared model id is not
 listed — S7 named error, never a fallback), `invalid-payload` (the models
 list is not the documented `{"object": "list", "data": [...]}` shape),
 `invalid-profile` (the declaration is missing, unreadable or not a
@@ -99,13 +100,33 @@ def _base_url(profile, override):
     return "http://%s:%d" % (host, port)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects (native review R3-RedirectFollowedAsHealthy /
+    R4-RedirectBypassesDeclaredHealthStatus): the probe validates the
+    declared path itself, so a 3xx answer on a declared path is reported
+    to the caller as the named failure `unexpected-status` — the final
+    status of a redirect chain is never presented as the declared path's
+    answer, and the redirect target is never contacted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Single opener for every probe request: default handlers minus redirect
+# following (the _NoRedirectHandler subclass replaces the default
+# HTTPRedirectHandler in build_opener).
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _get(url, timeout):
     """GET `url` with a bounded timeout; return (status, body). Transport
     failures end the run with the named reason `unreachable` — the probe
-    never retries against another endpoint (S7)."""
+    never retries against another endpoint (S7). Redirects are never
+    followed: a 3xx answer surfaces as a real HTTP answer with status 3xx,
+    which the caller reports as `unexpected-status` (R3/R4)."""
     request = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         # A real HTTP answer with an unexpected status: the caller
