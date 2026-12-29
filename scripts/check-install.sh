@@ -46,6 +46,16 @@
 #     RunAtLoad key existed is an info line rather than a failure: a re-run of
 #     the installer keeps a plist it already owns, so a stale key is reported
 #     with the command that replaces it;
+#   - the local install preset manager (scripts/local-install-preset.py) is
+#     parse-clean and advertises --dry-run, --uninstall, --out, --model and
+#     --entry; under a temporary HOME it reports its plan with --dry-run
+#     without writing anything (not even the config directory), a create
+#     re-run reports `unchanged` and leaves the artifact byte-identical,
+#     --uninstall removes ONLY the managed artifact and is a clean no-op
+#     when it is absent, and any destination resolving inside this checkout
+#     is the named refusal `repo-write` — the real user config is never
+#     read or touched, and the fixture model ids used here are synthetic,
+#     never this host's inventory (S4);
 #   - both installers, run with --dry-run against a temporary HOME-like prefix,
 #     report what they would write, advertise only destinations inside that
 #     prefix or this checkout, and write nothing;
@@ -61,8 +71,10 @@
 #     hashed before and after and the hashes must match.
 #
 # It mutates nothing: the installers are only ever invoked with --dry-run (the
-# wrappers below hardcode it), and the machine-local configs are never read, so
-# nothing they hold can be printed. The launchd agents are parsed, never echoed.
+# wrappers below hardcode it), the preset manager is only ever invoked with
+# --dry-run or against the isolated temporary prefix (its real-write and
+# idempotency checks stay under $ISO), and the machine-local configs are never
+# read, so nothing they hold can be printed. The launchd agents are parsed, never echoed.
 #
 # Usage:
 #     scripts/check-install.sh [--home DIR] [--keep] [-h|--help]
@@ -152,6 +164,21 @@ mkdir -p "$ISO_HOME" || exit 1
 # named by its resolved path, so the advertised destination is literally the
 # one this check hashes.
 ISO_REAL="$(cd "$ISO" && pwd -P)" || exit 1
+# The local install preset manager (T5): its managed artifact lives under the
+# operator's HOME, so every live check below runs against the isolated
+# temporary prefix — never the real user config. The interpreter override
+# matches scripts/check.sh's resolve_python.
+PRESET_SCRIPT="$REPO_ROOT/scripts/local-install-preset.py"
+PRESET_PY="${JAI_PYTHON:-python3}"
+PRESET_HOME="$ISO/preset-home"
+OUT_PRESET_HELP="$ISO/preset-help.log"
+OUT_PRESET_DRY="$ISO/preset-dry.log"
+OUT_PRESET_CREATE="$ISO/preset-create.log"
+OUT_PRESET_RERUN="$ISO/preset-rerun.log"
+OUT_PRESET_UNINSTALL="$ISO/preset-uninstall.log"
+OUT_PRESET_UNINSTALL2="$ISO/preset-uninstall2.log"
+OUT_PRESET_REPO="$ISO/preset-repo.log"
+OUT_PRESET_REPO_UNINSTALL="$ISO/preset-repo-uninstall.log"
 PI_MODELS_FIXTURE="$ISO_REAL/pi-models.json"
 OUT_OMLX="$ISO/omlx.log"
 OUT_NAN="$ISO/nan.log"
@@ -507,6 +534,149 @@ check_launchd_limits() {
     info "$name: the agent declares no --limits argument, so the gate alone meters it"
 }
 
+# The local install preset manager (T5): the local-only artifact at
+# $HOME/.config/jai-inference/local-install.json lives OUTSIDE every
+# repository (S4), so every write here happens under $PRESET_HOME (inside the
+# isolated prefix) and the dry-run / repo-write checks never touch it. The
+# fixture model ids are synthetic test values, never this host's inventory.
+check_local_install_preset() {
+    local err flag missing="" artifact guard_target
+    if ! command -v "$PRESET_PY" >/dev/null 2>&1; then
+        skip "local install preset: no usable interpreter (tried: $PRESET_PY)"
+        return 0
+    fi
+    if [ ! -f "$PRESET_SCRIPT" ]; then
+        fail "local install preset: missing at $PRESET_SCRIPT"
+        return 0
+    fi
+    # Parse-clean without writing bytecode anywhere: ast.parse reads only.
+    if err="$("$PRESET_PY" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$PRESET_SCRIPT" 2>&1)"; then
+        ok "local install preset: python parse clean"
+    else
+        fail "local install preset: parse failed: $(printf '%s' "$err" | head -1)"
+        return 0
+    fi
+    capture "$OUT_PRESET_HELP" "$PRESET_PY" "$PRESET_SCRIPT" --help
+    if [ "$CAPTURE_STATUS" -ne 0 ]; then
+        fail "local install preset: --help exit $CAPTURE_STATUS"
+        return 0
+    fi
+    for flag in --dry-run --uninstall --out --model --entry; do
+        grep -qF -- "$flag" "$OUT_PRESET_HELP" || missing="$missing $flag"
+    done
+    if [ -n "$missing" ]; then
+        fail "local install preset: --help does not advertise$missing"
+    else
+        ok "local install preset: --help advertises --dry-run, --uninstall, --out, --model, --entry"
+    fi
+
+    # The dry-run plan: reported, parsed, and written nowhere.
+    mkdir -p "$PRESET_HOME" || return 1
+    capture "$OUT_PRESET_DRY" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --dry-run \
+        --model "mflux=fixture-org/pack-a" \
+        --model "mflux=fixture-org/pack-b" \
+        --entry "mflux=fixture-org/pack-b=fixture-generate-family" \
+        --model "neutrino-2=fixture-served-id"
+    if check_isolated_run "local install preset --dry-run" "$OUT_PRESET_DRY" "$CAPTURE_STATUS"; then
+        check_reports "local install preset --dry-run" "$OUT_PRESET_DRY" \
+            "would write $PRESET_HOME/.config/jai-inference/local-install.json"
+        if sed -n '/^{/,$p' "$OUT_PRESET_DRY" \
+            | "$PRESET_PY" -c 'import json, sys; doc = json.load(sys.stdin); assert doc["registry_source"] == "local_llm/docs/models/registry.md"; assert [m["model_id"] for m in doc["providers"]["mflux"]["models"]] == ["fixture-org/pack-a", "fixture-org/pack-b"]; assert doc["providers"]["mflux"]["models"][1]["entry"]["binary"] == "fixture-generate-family"' 2>/dev/null; then
+            ok "local install preset --dry-run: the plan is JSON carrying the declared set and the registry pointer"
+        else
+            fail "local install preset --dry-run: the plan is not the expected JSON shape"
+        fi
+        check_destination_scope "local install preset --dry-run" "$OUT_PRESET_DRY"
+        local extra
+        extra="$(find "$PRESET_HOME" -mindepth 1 | sort)"
+        if [ -z "$extra" ]; then
+            ok "local install preset --dry-run: wrote nothing under the isolated prefix"
+        else
+            fail "local install preset --dry-run: wrote under the isolated prefix"
+            printf '%s\n' "$extra" | sed -e 's/^/     /'
+        fi
+    fi
+
+    # Create + idempotent re-run + uninstall, all under the isolated prefix.
+    capture "$OUT_PRESET_CREATE" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --model "mflux=fixture-org/pack-a" \
+        --model "neutrino-2=fixture-served-id"
+    if [ "$CAPTURE_STATUS" -ne 0 ] || ! grep -qF "wrote $PRESET_HOME/.config/jai-inference/local-install.json" "$OUT_PRESET_CREATE"; then
+        fail "local install preset: the create run did not report writing the artifact"
+        sed -e 's/^/    | /' "$OUT_PRESET_CREATE"
+        return 0
+    fi
+    ok "local install preset: the create run wrote the artifact under the isolated prefix"
+    artifact="$PRESET_HOME/.config/jai-inference/local-install.json"
+    local before after
+    before="$(hash_of "$artifact")"
+    capture "$OUT_PRESET_RERUN" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --model "mflux=fixture-org/pack-a" \
+        --model "neutrino-2=fixture-served-id"
+    after="$(hash_of "$artifact")"
+    if [ "$CAPTURE_STATUS" -eq 0 ] && grep -qF "unchanged $artifact" "$OUT_PRESET_RERUN" \
+        && [ "$before" = "$after" ]; then
+        ok "local install preset: the re-run reported unchanged and left the artifact byte-identical ($before)"
+    else
+        fail "local install preset: the re-run was not an idempotent no-change"
+        sed -e 's/^/    | /' "$OUT_PRESET_RERUN"
+    fi
+    capture "$OUT_PRESET_UNINSTALL" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" --uninstall
+    if [ "$CAPTURE_STATUS" -eq 0 ] && grep -qF "uninstalled $artifact" "$OUT_PRESET_UNINSTALL" \
+        && [ ! -e "$artifact" ]; then
+        ok "local install preset: --uninstall removed the managed artifact and nothing else"
+    else
+        fail "local install preset: --uninstall did not remove the managed artifact"
+        sed -e 's/^/    | /' "$OUT_PRESET_UNINSTALL"
+    fi
+    capture "$OUT_PRESET_UNINSTALL2" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" --uninstall
+    if [ "$CAPTURE_STATUS" -eq 0 ] && grep -qF "nothing to remove" "$OUT_PRESET_UNINSTALL2"; then
+        ok "local install preset: --uninstall is a clean no-op when the artifact is absent"
+    else
+        fail "local install preset: --uninstall on an absent artifact was not a clean no-op"
+    fi
+
+    # The repo-write guard: a destination inside this checkout is refused in
+    # every mode, and the refusal creates nothing.
+    guard_target="$REPO_ROOT/scripts/local-install-preset-check-must-not-exist.json"
+    capture "$OUT_PRESET_REPO" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --out "$guard_target" --model "mflux=fixture-org/pack-a"
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=repo-write" "$OUT_PRESET_REPO" \
+        && [ ! -e "$guard_target" ]; then
+        ok "local install preset: a destination inside the checkout is the named refusal repo-write and creates nothing"
+    else
+        fail "local install preset: the repo-write guard did not refuse the in-checkout destination"
+        sed -e 's/^/    | /' "$OUT_PRESET_REPO"
+    fi
+    capture "$OUT_PRESET_REPO_UNINSTALL" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+        --out "$guard_target" --uninstall
+    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=repo-write" "$OUT_PRESET_REPO_UNINSTALL" \
+        && [ ! -e "$guard_target" ]; then
+        ok "local install preset: --uninstall cannot target the checkout either"
+    else
+        fail "local install preset: --uninstall did not refuse the in-checkout destination"
+        sed -e 's/^/    | /' "$OUT_PRESET_REPO_UNINSTALL"
+    fi
+
+    # Output hygiene for the captured preset logs, same rule as the installers'.
+    local leaked=0 out
+    for out in "$OUT_PRESET_HELP" "$OUT_PRESET_DRY" "$OUT_PRESET_CREATE" \
+        "$OUT_PRESET_RERUN" "$OUT_PRESET_UNINSTALL" "$OUT_PRESET_UNINSTALL2" \
+        "$OUT_PRESET_REPO" "$OUT_PRESET_REPO_UNINSTALL"; do
+        [ -f "$out" ] || continue
+        if grep -qE "$SENTINEL|sk-[A-Za-z0-9]{10,}|Bearer [A-Za-z0-9]|api[_-]?key[[:space:]]*[:=]" "$out"; then
+            leaked=$((leaked + 1))
+            printf '     %s\n' "$out"
+        fi
+    done
+    if [ "$leaked" -eq 0 ]; then
+        ok "local install preset: no credential-shaped string in any captured output"
+    else
+        fail "local install preset: $leaked captured output(s) carry a credential-shaped string"
+    fi
+}
+
 check_component() {
     local name="$1" binary="$2" plist="$3" program declared expected
     if [ ! -e "$binary" ] && [ ! -e "$plist" ]; then
@@ -783,6 +953,9 @@ if [ -f "$REAL_HOME/ai_suite/configs/omlx/env.json" ]; then
 else
     info "client config: not present at ~/ai_suite/configs/omlx/env.json"
 fi
+
+section "local install preset (local-only artifact)"
+check_local_install_preset
 
 if [ "$(uname -s)" = "Darwin" ]; then
     section "isolated dry runs (no live target)"
