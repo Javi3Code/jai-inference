@@ -1629,10 +1629,76 @@ class TestSoakAgainstStub(unittest.TestCase):
         # fails, the finalisation pass must recompute the trend from the
         # levels actually in the document and best-effort write once more,
         # so the persisted verdict matches the shipped levels.
+        #
+        # The window runner is replaced with a deterministic synthetic
+        # window: the real runner's window count is wall-clock dependent
+        # (CI 51780925130, Ubuntu Python 3.12: a slow runner fit only 2
+        # windows in the 0.3 s budget, so the third patched write call
+        # hit the best-effort finalisation write — whose failure never
+        # sets the exit status — and the run exited 0 instead of 2).
+        # The synthetic window keeps the loop, the third incremental
+        # write failure, the finalisation recompute and the exit-status
+        # decision deterministic; real window execution against the stub
+        # stays covered by TestSoakRunWindow. A fake monotonic clock
+        # swapped into load_bench's module-level `time` name makes the
+        # window budget purely logical, so no host stall — even 300 ms —
+        # can shrink the budget or skip the third incremental write.
         out_dir = tempfile.mkdtemp(prefix="bench_soak_final_")
         self.addCleanup(shutil.rmtree, out_dir, True)
         real_write = load_bench.write_results_atomic
         calls = {"n": 0}
+        windows = {"n": 0}
+
+        class _ClockShim:
+            """load_bench-local time shim: a fake monotonic clock for the
+            soak loop's window budget; every other attribute (strftime,
+            gmtime, perf_counter, sleep) delegates to the real time
+            module, and the stub server keeps the real clock."""
+
+            def __init__(self):
+                self.t = 1000.0
+
+            def monotonic(self):
+                return self.t
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+        clock = _ClockShim()
+
+        def synthetic_window(*args, **kwargs):
+            # Level-shaped aggregate with a deterministic rising error
+            # rate and p95 (0 -> 2 -> 4 non-2xx answers of 10), so the
+            # finalisation recompute is non-vacuous: the persisted trend
+            # flag must flip from the document's initial False.
+            i = windows["n"]
+            windows["n"] += 1
+            completed = 10
+            errors = 2 * i
+            ok = completed - errors
+            wall_s = 0.05
+            # Advance the fake clock by one window so the loop budget is
+            # consumed logically, never by wall-clock time.
+            clock.t += load_bench.SOAK_WINDOW_SECONDS
+            return {
+                "window": None,  # stamped by the caller
+                "concurrency": load_bench.SOAK_CONCURRENCY,
+                "wall_s": wall_s,
+                "attempted": completed,
+                "completed": completed,
+                "deadline_skipped": 0,
+                "deadline_overrun": 0,
+                "transport_errors": 0,
+                "status_counts": ({"200": ok, "500": errors} if errors
+                                  else {"200": ok}),
+                "latency_ms": {"p50": float(i + 1), "p95": 10.0 * (i + 1),
+                               "p99": 12.0 * (i + 1)},
+                "response_rps": round(completed / wall_s, 2),
+                "successful_rps": round(ok / wall_s, 2),
+                "error_rate": round(errors / completed, 4),
+                "retry_after_seen": [],
+                "error_samples": [],
+            }
 
         def flaky_write(path, doc):
             calls["n"] += 1
@@ -1643,6 +1709,9 @@ class TestSoakAgainstStub(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.object(load_bench, "SOAK_SECONDS_PER_MINUTE", 0.3), \
                 mock.patch.object(load_bench, "SOAK_WINDOW_SECONDS", 0.05), \
+                mock.patch.object(load_bench, "run_soak_window",
+                                  side_effect=synthetic_window), \
+                mock.patch.object(load_bench, "time", clock), \
                 mock.patch.object(load_bench, "write_results_atomic",
                                   side_effect=flaky_write):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1662,6 +1731,11 @@ class TestSoakAgainstStub(unittest.TestCase):
         trend, reasons = load_bench.compute_degradation_trend(doc["levels"])
         self.assertEqual(doc["soak"]["degradation_trend"], trend)
         self.assertEqual(doc["soak"]["trend_reasons"], reasons)
+        # The synthetic windows carry a deterministic rising trend
+        # (error_rate 0.0 -> 0.4, p95 10 -> 30 ms), so the finalised
+        # verdict must be flagged True — a stale or unrecomputed verdict
+        # (the document's initial False) fails here.
+        self.assertTrue(doc["soak"]["degradation_trend"])
 
     def test_soak_all_requests_failed_exits_four(self):
         out_dir = tempfile.mkdtemp(prefix="bench_soak_fail_")
