@@ -8,7 +8,8 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The audit-hardening wave, the nan failure-observability wave, the nan rate-gate exactness and metrics-persistence wave, and the bench soak-mode wave: deterministic timing and poisoned-lock recovery, TTL reclaim that cancels the in-flight upstream request, cross-language admission parity, honest usage records, exact rolling-window rate admission, counters that survive restarts, and prolonged stability runs with per-window aggregates. |
+| [Unreleased](#unreleased) | — | No pending changes. |
+| [0.5.0](#050---2026-12-29) | 2026-12-29 | Text decisions through NaN, safer loop detection, exact admission and durable proxy metrics. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
 | [0.2.3](#023---2026-12-22) | 2026-12-22 | The post-0.2.2 formatting fix: the omlx serve-proxy test tuples are reformatted so the fast gate passes end to end; no behavior changed. |
@@ -19,13 +20,21 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
-Four waves merged since v0.4.0: the audit-hardening wave (an injectable monotonic clock with poisoned-lock recovery tests, TTL reclaim that cancels the in-flight upstream request, kill-during-write recovery tests, a shared cross-language admission-parity fixture, the pre-existing fmt/clippy/gofmt gate fixes and README maturity labels), the nan failure-observability wave (honest usage records, one structured failure log line per failure, invalid-UTF-8 and usage-log failure metrics, omlx failure rows, atomic installer swap and rollback), the nan rate-gate exactness and metrics-persistence wave (exact rolling-window admission, exact refunds, counters that survive restarts), and the bench soak-mode wave (prolonged stability runs with per-window aggregates and a degradation trend).
+No pending changes.
 
-> **Highlight** — the audit-hardening wave closed the external audit's genuine gaps: every timing decision now runs through an injectable monotonic clock so it is testable deterministically, a TTL-reclaimed lease cancels its in-flight upstream request instead of only freeing logical capacity, and both stacks prove admission semantics against one shared cross-language fixture.
+---
 
-> **Highlight** — the nan per-credential rate gate became exact: it admitted up to ~2x the budget in one rolling minute (burst = full budget plus continuous refill), outrunning the upstream key bound it mirrors; it now admits at most requestsPerMinute in any rolling 60 s window, and refunds remove the most recent admission.
+## [0.5.0] - 2026-12-29
+
+NaN now serves structured text decisions through the same admission controls as chat. Both proxies can distinguish repeated tool calls from ordinary traffic on a shared endpoint.
+
+> **Highlight** — Set a repeat threshold and `stop_after` with declared signatures to stop repeated tool calls without blocking unrelated requests to the same URL. Clients supply `X-Omlx-Tool-Signature`; unsigned requests break the run.
 
 ### Added
+
+- **NaN text decisions** — Send `choice`, `predicate` or `score` questions to `POST /v1/decisions`. The relay preserves the request and records input, cached and zero output tokens without changing chat accounting (`c8a0a2e`).
+- **Declared tool signatures** — Both proxies can treat missing or blank signatures as unknown instead of comparing request paths. The original fallback remains the default (`c90f6ae`).
+- **NaN installation settings** — The launchd installer forwards explicit loop guard and stream idle timeout settings. Restate them on reinstall to keep them (`8fb6857`, `c90f6ae`).
 
 - **nan: /metrics counters survive restarts** — cumulative `nan_proxy_*_total` lines persist behind `NAN_PROXY_METRICS_STATE` with a tolerant load (missing = zero start, damaged = one warning and zero start, never blocking startup) and an atomic 0600 snapshot saved every 5 s only when a counter changed; new lines `nan_proxy_counters_since_seconds` and `nan_proxy_metrics_state_write_failures_total`; the installer defaults `~/.local/state/nan-proxy/metrics.json` (`7388da4`).
 - **bench: bounded soak mode** — `--soak --soak-minutes` (1..720 hard cap) runs continuous low-concurrency load split into 60 s windows, each with p50/p95/p99, response/successful rps, error rate and status counts, plus a documented first-vs-last degradation trend flag; every existing hard constraint and exit status is preserved (`da89791`).
@@ -33,7 +42,9 @@ Four waves merged since v0.4.0: the audit-hardening wave (an injectable monotoni
 
 ### Fixed
 
-- **nan: exact rolling-window requestsPerMinute gate** — the per-credential rate gate admitted up to ~2x the budget in one rolling minute; it now admits at most requestsPerMinute in any rolling 60 s window, refunds remove the most recent admission, memory stays bounded by the budget, and queueing, concurrency and refusal shapes are unchanged (`d5db708`).
+- **Queued requests after an RPM change** — If a new or reduced rate limit cannot fit a waiting request, it now returns `CostTooLarge` without spending budget or waiting for the lease to expire. Requests that still fit keep their place (`712751b`).
+- **Reserved capacity** — The admission probe now reports `Busy` when the remaining slots are reserved for other classes, matching the actual admission decision (`712751b`).
+- **NaN rolling rate limit** — A credential could spend nearly twice its budget in a minute. Each rolling 60-second window now admits at most `requestsPerMinute`, with bounded memory and unchanged queueing, concurrency and refusal shapes (`d5db708`).
 - **nan: exact rate-admission refund and metrics-state env** — AllowID/RefundID refund the admission the request actually took (prune before splice), so out-of-order refunds cannot delete a live admission and over-admit; the installer only defaults `NAN_PROXY_METRICS_STATE` when it is truly unset, so a set-but-empty value travels verbatim (`bb33b3c`).
 - **nan: non-regular metrics-state path refused at startup** — startup stats the configured path and refuses an existing directory or any other non-regular target, degrading to per-process counters with the single documented warning instead of a pump that fails and warns every 5 s (`9435aa4`).
 - **nan: one answered-status policy** — `writeUpstreamFailureError` derives its status and code from `relayAnsweredStatus` (one classification site); `Config.Usage` normalizes unset and typed-nil to a no-op log through a single accessor so `main.go` needs no per-site guard (`9349839`).
@@ -54,6 +65,7 @@ Four waves merged since v0.4.0: the audit-hardening wave (an injectable monotoni
 
 ### Docs
 
+- **Provider setup** — The [README](README.md) and provider guides now distinguish live counters from request history and explain signature requirements, reinstall settings and input billing for NaN decisions (`099ab3a`).
 - **nan: rolling-window gate documented** — the rolling-window rate gate and the concurrency headroom recommendation are documented for operators (`72ef84e`).
 - **READMEs simplified and decorated** — the root README is rebuilt as a scannable front door (TOC, components table, port table, docs map), the component READMEs get consistent TOCs, the gitignored local-only citations are dropped and two LICENSE links now point at the tracked LICENSE.md (`8867766`).
 - **usage schema description** — the local-only `docs/provider-contract.md` citation is dropped from the schema's top-level `description`; the `status` null rule is unchanged (`1cc4ce8`).
@@ -61,6 +73,8 @@ Four waves merged since v0.4.0: the audit-hardening wave (an injectable monotoni
 
 ### Tests
 
+- **Soak write failures** — A deterministic clock keeps the simulated disk error on the third incremental write even on slow runners. The test also checks that the saved trend reflects the final windows (`60f05f5`).
+- **Release checks** — Fixed a Clippy warning in the parity fixture loader and applied Rust formatting to the signature policy. Both proxy tests now describe their identical unsigned requests accurately (`548634f`, `4fb468a`).
 - **bench soak coverage** — 37 tests across the soak mode and its hardening (suite 77 → 114), including the mutation-verified handler-wiring proof, the mid-window skipped accounting and the known-outcome error-rate pins (`da89791`..`fa768fe`).
 - **nan failure-path coverage** — six client-departure and model-fallback tests through the public relay path (`a033405`), the failure-log suite and its escaping cases (`8f36d15`, `1abe425`), and the invalid-UTF-8 and usage-failure suites (`8f98084`, `7863f6d`).
 - **omlx request-log coverage** — eight tests through the public route path, with the full suite green at 289 + 32 (`040f4da`).
