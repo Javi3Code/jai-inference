@@ -161,8 +161,10 @@ func TestUpstreamReceivesTheCallersPathWithoutADoubledPrefix(t *testing.T) {
 	// decision, and this literal is where the decision is recorded.
 	// GET /v1/models/{id} is deliberately absent: the API does not serve it.
 	// /v2/rerank is served as the alias of /v1/rerank and reaches the upstream
-	// as the base-relative /v1/rerank, never as /v1/v2/rerank.
-	want := []string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v1/rerank", "/v1/images/generations", "/v1/images/edits"}
+	// as the base-relative /v1/rerank, never as /v1/v2/rerank. /v1/decisions
+	// is the decisions surface (ODD local-inference-decisions T2, S4),
+	// forwarded exactly as the caller sent it.
+	want := []string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v1/rerank", "/v1/decisions", "/v1/images/generations", "/v1/images/edits"}
 	if len(seen) != len(want) {
 		t.Fatalf("the relay serves %d routes, want %d: %v", len(seen), len(want), seen)
 	}
@@ -1281,5 +1283,133 @@ func TestEmptyLimitsServeUnlimitedConcurrency(t *testing.T) {
 	barrier.unblock()
 	if peak := barrier.heldPeak(); peak != 3 {
 		t.Fatalf("empty limits must admit every request at once, peak in flight %d", peak)
+	}
+}
+
+// TestDecisionsRequestIsForwardedAndItsUsageCaptured pins the decisions
+// surface end to end (ODD local-inference-decisions T2, S4): POST
+// /v1/decisions is served, forwarded byte for byte with the caller's own
+// headers, the answer passes through untouched, and the usage record carries
+// the decisions counts — input_tokens as prompt_tokens, output_tokens 0
+// recorded as 0 (never absent), and input_tokens_details.cached_tokens as
+// cached_tokens. The model the caller names travels as-is (ADR 0003): the
+// relay never rewrites it.
+func TestDecisionsRequestIsForwardedAndItsUsageCaptured(t *testing.T) {
+	var seenBody []byte
+	var seenPath string
+	var seenAuth string
+	answer := `{"answers":[{"choice":"yes","score":0.97}],"usage":{"input_tokens":120,"output_tokens":0,"input_tokens_details":{"cached_tokens":64}}}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenBody, _ = io.ReadAll(r.Body)
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	logger, err := telemetry.Open(path, telemetry.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer logger.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("bad upstream url: %v", err)
+	}
+	server, err := New(Config{Gate: enforcing(gates.Limits{}), Upstream: target, Transport: upstream.Client().Transport, Usage: logger, Budget: testGuard(t)})
+	if err != nil {
+		t.Fatalf("relay refused a valid configuration: %v", err)
+	}
+
+	body := []byte(`{"model":"qwen4-35b-a3b-decide","input":"Is this a legal question?","questions":[{"type":"predicate","instructions":"Answer yes or no."}]}`)
+	request := httptest.NewRequest(http.MethodPost, "/v1/decisions", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer TEST-KEY")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/v1/decisions must be served, got status %d and body %q", recorder.Code, recorder.Body.String())
+	}
+	if seenPath != "/v1/decisions" {
+		t.Fatalf("the upstream must receive /v1/decisions, got %q", seenPath)
+	}
+	if !bytes.Equal(seenBody, body) {
+		t.Fatalf("the body must reach the upstream byte for byte:\n got %s\nwant %s", seenBody, body)
+	}
+	if seenAuth != "Bearer TEST-KEY" {
+		t.Fatalf("the caller's own credential must travel, got %q", seenAuth)
+	}
+	if recorder.Body.String() != answer {
+		t.Fatalf("the answer must pass through untouched, got %q", recorder.Body.String())
+	}
+
+	records := readLog(t, path)
+	if len(records) != 1 {
+		t.Fatalf("want exactly one usage record, got %d", len(records))
+	}
+	record := records[0]
+	if record.Model != "qwen4-35b-a3b-decide" {
+		t.Fatalf("the record must carry the model the caller named, got %q", record.Model)
+	}
+	if record.PromptTokens == nil || *record.PromptTokens != 120 {
+		t.Fatalf("prompt tokens = %v, want 120 (the decisions input_tokens count)", record.PromptTokens)
+	}
+	if record.CompletionTokens == nil || *record.CompletionTokens != 0 {
+		t.Fatalf("completion tokens = %v, want 0 recorded, never absent (the decisions output_tokens contract)", record.CompletionTokens)
+	}
+	if record.CachedTokens == nil || *record.CachedTokens != 64 {
+		t.Fatalf("cached tokens = %v, want 64 (input_tokens_details.cached_tokens)", record.CachedTokens)
+	}
+	if !record.UsageSeen {
+		t.Fatal("usage_seen must be true when the answer carried a usage object")
+	}
+	if status := answeredStatus(t, record); status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+
+	// The zero is pinned through the persisted record itself, not only through
+	// the decoded struct: the raw JSONL line must carry "completion_tokens":0
+	// — present, never omitted — because the decisions API states output_tokens
+	// 0 as a fact.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("usage log is unreadable: %v", err)
+	}
+	if !strings.Contains(string(raw), `"completion_tokens":0`) {
+		t.Fatalf("the persisted record must carry the zero completion count, got %s", strings.TrimSpace(string(raw)))
+	}
+}
+
+// TestDecisionsRouteKeepsTheExistingMethodContract pins that the relay adds no
+// method policy to the decisions route, exactly as it adds none to any other:
+// the route allowlist is method-agnostic and the caller's method travels as-is
+// (the same contract every served route carries — GET /v1/models is served the
+// same way). POST-only is the upstream's own contract to answer: a non-POST
+// answer is the upstream's, and the relay forwards it like every other
+// upstream answer.
+func TestDecisionsRouteKeepsTheExistingMethodContract(t *testing.T) {
+	var seenMethod string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"answers":[]}`)
+	}))
+	defer upstream.Close()
+
+	server := mustServer(t, upstream, enforcing(gates.Limits{}))
+	request := httptest.NewRequest(http.MethodGet, "/v1/decisions", nil)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the route must be served like every other, got status %d", recorder.Code)
+	}
+	if seenMethod != http.MethodGet {
+		t.Fatalf("the caller's method must travel as-is, got %q", seenMethod)
 	}
 }

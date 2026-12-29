@@ -113,6 +113,7 @@ force rather than applying unlimited concurrency.
 | --- | --- |
 | `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/usage` | gated like every other route; `/v1/usage` carries its own 30 rpm budget upstream |
 | `/v1/rerank`, `/v2/rerank` | the rerank surface; the official API serves the same endpoint on both |
+| `/v1/decisions` | the decisions surface (below); gated like every other route |
 | `/v1/images/generations`, `/v1/images/edits` | served with the image budget guard in front |
 | `GET /v1/models/{id}` | deliberately not served: the provider's API exposes no single-model retrieval |
 | anything else | `404` with code `unknown_path` |
@@ -120,6 +121,41 @@ force rather than applying unlimited concurrency.
 The request body is forwarded byte for byte and the response streams as it
 arrives; nothing is read from the environment for the upstream and no key is
 written.
+
+### The decisions surface
+
+`POST /v1/decisions` is the provider's native text-decisions endpoint
+([documented: https://nan.builders/es/docs/api#tag/decisions]): the caller
+posts a model, an input (a string or text messages) and 1..64 typed questions,
+and the upstream answers with the JSON answers in order plus a usage object.
+The relay serves it like every other route — the body is forwarded byte for
+byte, the answer passes through untouched, and the caller selects the model
+(`qwen4-35b-a3b-decide` today); the relay never rewrites a model or a
+parameter (ADR 0003). Question validation (the 1..64 bound, the question
+shape) is the upstream's: the relay parses nothing but the model name for its
+own bucket selection.
+
+The usage record reads the decisions usage shape into the same keys every
+other surface uses: `input_tokens` lands as `prompt_tokens`, `output_tokens`
+lands as `completion_tokens` — and the decisions API states `output_tokens` 0
+by contract, so a zero is recorded as `0`, never read as absence — and
+`input_tokens_details.cached_tokens` lands as `cached_tokens`, still a subset
+of the input count. The decisions shape is read on that route only, through
+the capture the relay builds for it: a `/v1/usage` metering row or a
+`/v1/responses` answer carrying an `input_tokens` or `output_tokens` field is
+never accounted as a generation count, and every other surface keeps reading
+exactly the keys it read before.
+
+The relay carries no method policy on the route, exactly as on every other:
+the caller's method travels as-is, and POST-only is the upstream's own
+contract to answer — a non-POST answer is forwarded and classified like any
+other upstream answer.
+
+The upstream bounds a decisions request body at 4 MiB and allows 5 in-flight
+requests per member; those are upstream facts the relay does not restate. The
+local bounds stay the artifact's: the uniform per-model cap in force today is
+4, below the upstream's 5, and no quota is hardcoded in the relay — changing
+either number is a limits edit, never a code change.
 
 ## Per-model concurrency
 
@@ -421,7 +457,12 @@ addition to it, and absent — never zero — when the answer did not report it.
 `reasoning_tokens` is the upstream's reasoning-token count
 (`completion_tokens_details.reasoning_tokens`), a **subset** of
 `completion_tokens`, and absent — never zero — when the answer did not report
-it; nan's upstream may not emit it, so its absence is the normal case.
+it; nan's upstream may not emit it, so its absence is the normal case. A
+decisions answer (`/v1/decisions`) reports the same keys under different
+upstream names — `input_tokens`, `output_tokens` (0 by contract, recorded as
+0), `input_tokens_details.cached_tokens` — and the capture reads them into
+exactly these fields on that route only, so one consumer reads every surface
+without any other surface's accounting ever seeing the decisions keys.
 Nothing is cached by this proxy.
 
 ## Failure log lines

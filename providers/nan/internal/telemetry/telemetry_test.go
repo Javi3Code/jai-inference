@@ -1315,3 +1315,153 @@ func TestResponseInvalidUTF8MarkIsAnOptionalAdditiveSchemaProperty(t *testing.T)
 	validateUsageV1Row(t, markedRow, schema)
 	validateUsageV1Row(t, cleanRow, schema)
 }
+
+// TestDecisionsUsageReadsInputAndOutputTokens is the decisions surface
+// (ODD local-inference-decisions T2, S4): the official API answers
+// POST /v1/decisions with a usage object that names its counts input_tokens
+// and output_tokens — and output_tokens is 0 by contract, so a zero must be
+// recorded, never read as absent. The cached read travels in
+// input_tokens_details.cached_tokens, the input-side mirror of the chat shape's
+// prompt_tokens_details, and it stays a subset of the input count. The shape
+// is read on the decisions surface only: the capture is built with
+// NewDecisionsCapture, exactly the capture the relay builds for that route.
+func TestDecisionsUsageReadsInputAndOutputTokens(t *testing.T) {
+	bodies := map[string]string{
+		"compact": `{"answers":[{"choice":"yes","score":0.97}],` +
+			`"usage":{"input_tokens":120,"output_tokens":0,"input_tokens_details":{"cached_tokens":64}}}`,
+		"spaced": `{"answers": [], "usage": {"input_tokens": 120, "output_tokens": 0, ` +
+			`"input_tokens_details": {"cached_tokens": 32}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewDecisionsCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			prompt, completion, seen := capture.Usage()
+			if !seen {
+				t.Fatal("usage was present but not seen")
+			}
+			if prompt == nil || *prompt != 120 {
+				t.Fatalf("prompt tokens = %v, want 120 (the decisions input_tokens count)", prompt)
+			}
+			if completion == nil || *completion != 0 {
+				t.Fatalf("completion tokens = %v, want 0 recorded, never absent (the decisions output_tokens contract)", completion)
+			}
+			want := 64
+			if name == "spaced" {
+				want = 32
+			}
+			cached := capture.CachedTokens()
+			if cached == nil || *cached != want {
+				t.Fatalf("cached tokens = %v, want %d (input_tokens_details.cached_tokens, a subset of the 120 input tokens)", cached, want)
+			}
+		})
+	}
+}
+
+// TestDecisionsCachedTokensStayAbsentWithoutDetails keeps the absence rule on
+// the decisions shape: a usage object without input_tokens_details records the
+// cache read as absent, never zero-invented — while the counts it does carry
+// are still read, including the contracted zero output count.
+func TestDecisionsCachedTokensStayAbsentWithoutDetails(t *testing.T) {
+	capture := NewDecisionsCapture(0)
+	reader := capture.ResponseBody(strings.NewReader(`{"answers":[],"usage":{"input_tokens":10,"output_tokens":0}}`))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	prompt, completion, seen := capture.Usage()
+	if !seen || prompt == nil || *prompt != 10 {
+		t.Fatalf("usage = seen %v prompt %v, want seen true prompt 10", seen, prompt)
+	}
+	if completion == nil || *completion != 0 {
+		t.Fatalf("completion tokens = %v, want 0 recorded", completion)
+	}
+	if cached := capture.CachedTokens(); cached != nil {
+		t.Fatalf("cached tokens = %v, want absent when the answer did not report them", *cached)
+	}
+}
+
+// TestZeroCompletionTokensIsEmittedNotOmitted pins the record side of the
+// decisions zero contract: a completion count of 0 travels as
+// "completion_tokens":0 on the emitted row — present, never omitted — because
+// the decisions API states output_tokens 0 as a fact, while an absent usage
+// still omits the key entirely (the nil rule above).
+func TestZeroCompletionTokensIsEmittedNotOmitted(t *testing.T) {
+	zero := 0
+	line, err := json.Marshal(Record{Timestamp: time.Now().UTC(), CompletionTokens: &zero, UsageSeen: true})
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(line), `"completion_tokens":0`) {
+		t.Fatalf("a zero completion count must be emitted, got %s", line)
+	}
+}
+
+// TestLegacySurfacesNeverReadTheDecisionsUsageShape is the sibling pin: a
+// capture built for any other surface — chat, responses, usage — keeps its
+// chat-shape accounting exactly as before the decisions surface existed. A
+// document carrying the decisions keys (a /v1/usage metering row, a responses
+// answer, a stray field) is never accounted as a generation count: the usage
+// object is seen, but the counts stay absent, because the decisions patterns
+// are read on the decisions surface alone.
+func TestLegacySurfacesNeverReadTheDecisionsUsageShape(t *testing.T) {
+	bodies := map[string]string{
+		"metering-row": `{"data":[{"input_tokens":999,"output_tokens":0,"cached_tokens":7}],"usage":{"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":9}}}`,
+		"stray-fields": `{"choices":[],"max_input_tokens":128,"max_output_tokens":64,"usage":{"input_tokens":5}}`,
+		"chat-shape":   `{"usage":{"prompt_tokens":120,"completion_tokens":64,"prompt_tokens_details":{"cached_tokens":64}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			capture := NewCapture(0)
+			reader := capture.ResponseBody(strings.NewReader(body))
+			if _, err := io.ReadAll(reader); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			prompt, completion, seen := capture.Usage()
+			if name == "chat-shape" {
+				// The control: the chat shape still reads on a legacy capture.
+				if !seen || prompt == nil || *prompt != 120 || completion == nil || *completion != 64 {
+					t.Fatalf("chat shape must still read on a legacy capture: seen=%v prompt=%v completion=%v", seen, prompt, completion)
+				}
+				if cached := capture.CachedTokens(); cached == nil || *cached != 64 {
+					t.Fatalf("chat cached read = %v, want 64", cached)
+				}
+				return
+			}
+			if !seen {
+				t.Fatal("the usage object is present and must be seen")
+			}
+			if prompt != nil || completion != nil {
+				t.Fatalf("decisions keys must never account on a legacy surface: prompt=%v completion=%v", prompt, completion)
+			}
+			if cached := capture.CachedTokens(); cached != nil {
+				t.Fatalf("decisions cached read must never account on a legacy surface: %v", *cached)
+			}
+		})
+	}
+}
+
+// TestDecisionsSurfaceIgnoresTheChatUsageShape is the mirror pin: a
+// decisions-surface capture reads the decisions shape alone — a chat-shaped
+// usage object on that surface records no counts rather than borrowing the
+// legacy keys, so one capture reads exactly one surface's accounting.
+func TestDecisionsSurfaceIgnoresTheChatUsageShape(t *testing.T) {
+	capture := NewDecisionsCapture(0)
+	reader := capture.ResponseBody(strings.NewReader(`{"usage":{"prompt_tokens":120,"completion_tokens":64,"prompt_tokens_details":{"cached_tokens":64}}}`))
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	prompt, completion, seen := capture.Usage()
+	if !seen {
+		t.Fatal("the usage object is present and must be seen")
+	}
+	if prompt != nil || completion != nil {
+		t.Fatalf("chat keys must never account on the decisions surface: prompt=%v completion=%v", prompt, completion)
+	}
+	if cached := capture.CachedTokens(); cached != nil {
+		t.Fatalf("chat cached read must never account on the decisions surface: %v", *cached)
+	}
+}

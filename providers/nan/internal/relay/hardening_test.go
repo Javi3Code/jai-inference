@@ -636,7 +636,7 @@ func TestResponsesAndUsageRoutesPassThroughAndStayGated(t *testing.T) {
 	one := 1
 	server := serverWith(t, upstream, enforcing(gates.Limits{MaxConcurrent: &one, QueueWaitMs: ptr(0)}), nil)
 
-	for _, path := range []string{"/v1/responses", "/v1/usage"} {
+	for _, path := range []string{"/v1/responses", "/v1/usage", "/v1/decisions"} {
 		body := []byte(`{"model":"glm5.3","reasoning":{"effort":"high"}}`)
 		request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 		recorder := httptest.NewRecorder()

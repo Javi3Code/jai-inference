@@ -47,6 +47,15 @@ import (
 // configuration forwards an image call unmetered.
 var imagePaths = []string{"/v1/images/generations", "/v1/images/edits"}
 
+// decisionsPath is the decisions surface route (ODD local-inference-decisions
+// T2, S4): the provider's native text-decisions endpoint. It is served like
+// every other route — byte for byte, the caller's method as-is (the route
+// allowlist carries no method policy, and POST-only is the upstream's own
+// contract to answer) — and its usage shape is read by a decisions-surface
+// capture alone (telemetry.NewDecisionsCapture), so no other surface's
+// accounting ever sees the decisions keys.
+const decisionsPath = "/v1/decisions"
+
 // Paths are the OpenAI-compatible routes this relay serves. Anything else is a
 // 404: it proxies a known surface, not an arbitrary tunnel.
 //
@@ -61,10 +70,18 @@ var imagePaths = []string{"/v1/images/generations", "/v1/images/edits"}
 // accepts both paths; see upstreamPath for how /v2/rerank reaches the
 // upstream.
 //
+// /v1/decisions is the decisions surface (ODD local-inference-decisions T2,
+// S4): the official API answers POST /v1/decisions with typed questions over
+// text and a usage object naming its counts input_tokens and output_tokens
+// (output 0 by contract). The relay forwards it byte for byte like every
+// other route — the caller selects the model, never the relay (ADR 0003) —
+// and the telemetry capture reads the decisions usage shape
+// (internal/telemetry).
+//
 // GET /v1/models/{id} is deliberately NOT served: the provider's API does not
 // expose single-model retrieval, so proxying it would tunnel a route that
 // always answers 404 upstream.
-var Paths = append([]string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v2/rerank"}, imagePaths...)
+var Paths = append([]string{"/v1/models", "/v1/chat/completions", "/v1/embeddings", "/v1/responses", "/v1/usage", "/v1/rerank", "/v2/rerank", decisionsPath}, imagePaths...)
 
 // RoutePrefixes returns the distinct mux dispatch patterns the served paths
 // live under ("/v1/", "/v2/" today), in the order Paths first names them.
@@ -1365,9 +1382,16 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, caller string, 
 	var capture *telemetry.Capture
 	// Capture exists only for a real usage log: the no-op that stands in for an
 	// unset Config.Usage enables no capture, so telemetry off captures nothing
-	// exactly as before.
+	// exactly as before. The decisions surface reads its own usage shape
+	// (input_tokens/output_tokens/input_tokens_details) through a
+	// decisions-surface capture; every other surface keeps the chat-shape
+	// capture and its accounting untouched.
 	if s.usageEnabled {
-		capture = telemetry.NewCapture(0)
+		if r.URL.Path == decisionsPath {
+			capture = telemetry.NewDecisionsCapture(0)
+		} else {
+			capture = telemetry.NewCapture(0)
+		}
 	}
 	// An images answer carries its images inline, so the count comes from a
 	// bounded scan of the stream instead of from the tail kept for tokens.

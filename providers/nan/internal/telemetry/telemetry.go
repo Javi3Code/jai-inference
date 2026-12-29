@@ -267,6 +267,23 @@ var (
 	// details object's own members; a provider that nests another object there
 	// before the count records the count as absent, which is the honest reading.
 	cachedTokensPattern = regexp.MustCompile(`"prompt_tokens_details"\s*:\s*\{[^{}]{0,256}"cached_tokens"\s*:\s*(\d{1,18})`)
+	// The decisions patterns (ODD local-inference-decisions T2, S4) are read on
+	// the decisions surface ONLY — a capture built with NewDecisionsCapture —
+	// and never on any other route: the chat, responses and usage surfaces keep
+	// reading exactly the patterns above, so a /v1/usage metering row or a
+	// responses answer carrying an input_tokens or output_tokens field is never
+	// accounted as a generation count. The decisions answer's usage object is
+	// top-level, so the same authoritative-usage region the chat shape reads
+	// carries it; the patterns are anchored on their own keys with the same
+	// narrowness: "input_tokens_details" carries an underscore where the closing
+	// quote must land, so the input pattern never matches the details key, and
+	// a quoted "max_input_tokens" never matches the input pattern either.
+	decisionsInputPattern  = regexp.MustCompile(`"input_tokens"\s*:\s*(\d{1,18})`)
+	decisionsOutputPattern = regexp.MustCompile(`"output_tokens"\s*:\s*(\d{1,18})`)
+	// decisionsCachedPattern is the input-side mirror of cachedTokensPattern:
+	// "input_tokens_details":{"cached_tokens":N} — the cache read of the
+	// decisions input count, a subset of it, read on the decisions surface only.
+	decisionsCachedPattern = regexp.MustCompile(`"input_tokens_details"\s*:\s*\{[^{}]{0,256}"cached_tokens"\s*:\s*(\d{1,18})`)
 	// reasoningTokensPattern is the completion-side mirror of
 	// cachedTokensPattern: "completion_tokens_details":{"reasoning_tokens":N}.
 	// The same two-directional narrowness applies: a bare "reasoning_tokens" is
@@ -285,6 +302,12 @@ type Capture struct {
 	limit  int
 	prefix []byte
 	tail   []byte
+	// decisions marks a capture built for the decisions surface
+	// (NewDecisionsCapture): its usage counts are read from the decisions
+	// shape (input_tokens/output_tokens/input_tokens_details) instead of the
+	// chat shape. It is set at construction and never changes, so one capture
+	// reads exactly one surface's accounting.
+	decisions bool
 }
 
 // NewCapture builds a capture with the given bound; a non-positive limit picks
@@ -295,6 +318,18 @@ func NewCapture(limit int) *Capture {
 		limit = effectiveCaptureLimit()
 	}
 	return &Capture{limit: limit}
+}
+
+// NewDecisionsCapture builds a capture for the decisions surface
+// (ODD local-inference-decisions T2, S4): the usage counts are read from the
+// decisions shape — input_tokens, output_tokens (0 by contract, recorded as
+// 0) and input_tokens_details.cached_tokens — from the answer's top-level
+// usage object. Every other surface keeps NewCapture and its chat-shape
+// accounting untouched.
+func NewDecisionsCapture(limit int) *Capture {
+	capture := NewCapture(limit)
+	capture.decisions = true
+	return capture
 }
 
 // defaultCaptureLimit is the historical capture bound: the tail kept for the
@@ -378,10 +413,16 @@ func ModelFromPrefix(prefix []byte) string {
 // at all — a caller that streamed without one is distinguishable from a caller
 // whose counts were lost. Both counts are read from the authoritative usage
 // object (see authoritativeUsage), never from different chunks of the stream.
+// A decisions-surface capture reads the decisions shape from that same
+// top-level usage object; every other capture reads the chat shape and is
+// untouched by the decisions patterns.
 func (c *Capture) Usage() (prompt, completion *int, seen bool) {
 	usage := c.authoritativeUsage()
 	if usage == nil {
 		return nil, nil, false
+	}
+	if c.decisions {
+		return lastInt(decisionsInputPattern, usage), lastInt(decisionsOutputPattern, usage), true
 	}
 	return lastInt(promptPattern, usage), lastInt(completionPattern, usage), true
 }
@@ -394,11 +435,16 @@ func (c *Capture) Usage() (prompt, completion *int, seen bool) {
 // never be borrowed from a chunk whose prompt count was superseded: a final
 // chunk that omits the details records the cache read as absent, so the
 // documented subset relation holds of every single record: the cache read is
-// part of the prompt count, never more than it.
+// part of the prompt count, never more than it. A decisions-surface capture
+// reads the input-side mirror, input_tokens_details.cached_tokens, from the
+// same authoritative usage object; every other capture keeps the chat shape.
 func (c *Capture) CachedTokens() *int {
 	usage := c.authoritativeUsage()
 	if usage == nil {
 		return nil
+	}
+	if c.decisions {
+		return lastInt(decisionsCachedPattern, usage)
 	}
 	return lastInt(cachedTokensPattern, usage)
 }
