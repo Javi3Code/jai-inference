@@ -2685,11 +2685,12 @@ func TestLoopGuardCycleEnvValidation(t *testing.T) {
 // TestLoopGuardCycleBoundRefusals pins the T5 bounds (advisories R2-001/
 // R4-1/R4-2, S3/S8): max_period above the crate's bound (32) is refused
 // naming the variable and the bound; the cycle prerequisite
-// max_period × min_repetitions must fit the 64-entry history bound, else
-// refused naming both variables; the product exactly at the bound (16 × 4 =
-// 64) and the defaults (2 × 4) resolve; a huge min_repetitions is refused
-// without overflowing the arithmetic (the refusal compares against the
-// bound's quotient, never the product itself).
+// max_period × min_repetitions − 1 must fit the 64-entry history bound
+// (product at most 65), else refused naming both variables; the product at
+// the bound (16 × 4 = 64, prerequisite 63), the prerequisite exactly at the
+// bound (13 × 5 = 65, min_history 64) and the defaults (2 × 4) resolve; a
+// huge min_repetitions is refused without overflowing the arithmetic (the
+// refusal compares against the bound's quotient, never the product itself).
 func TestLoopGuardCycleBoundRefusals(t *testing.T) {
 	cases := []struct {
 		name string
@@ -2705,6 +2706,11 @@ func TestLoopGuardCycleBoundRefusals(t *testing.T) {
 			"product above the history bound",
 			map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "32"},
 			[]string{"NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=32", "64"},
+		},
+		{
+			"one product past the prerequisite bound",
+			map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "22"},
+			[]string{"NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=22", "64"},
 		},
 		{
 			"huge min repetitions",
@@ -2731,9 +2737,11 @@ func TestLoopGuardCycleBoundRefusals(t *testing.T) {
 		})
 	}
 
-	// The bound's edges and the defaults resolve: the product exactly at
-	// the bound (16 × 4 = 64) fits the history, and the crate's defaults
-	// (2 × 4) keep composing the cycle detector.
+	// The bound's edges and the defaults resolve: the product at the bound
+	// (16 × 4 = 64, prerequisite 63) fits the history, the prerequisite
+	// exactly at the bound (13 × 5 = 65, min_history 64) fits in either
+	// factor order, and the crate's defaults (2 × 4) keep composing the
+	// cycle detector.
 	accepted := []struct {
 		name string
 		env  map[string]string
@@ -2741,6 +2749,14 @@ func TestLoopGuardCycleBoundRefusals(t *testing.T) {
 		{
 			"product exactly at the bound",
 			map[string]string{"NAN_LOOP_GUARD_ENABLED": "1", "NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "4", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "16"},
+		},
+		{
+			"prerequisite exactly at the bound",
+			map[string]string{"NAN_LOOP_GUARD_ENABLED": "1", "NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "5", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "13"},
+		},
+		{
+			"prerequisite exactly at the bound, factors swapped",
+			map[string]string{"NAN_LOOP_GUARD_ENABLED": "1", "NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "13", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "5"},
 		},
 		{
 			"defaults",

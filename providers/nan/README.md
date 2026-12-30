@@ -707,10 +707,11 @@ no-progress, and only once the history can hold its worst-case pattern
 (`max_period × min_repetitions − 1` entries): until then the detector is
 skipped and nothing fires — the existing detectors carry no such prerequisite.
 `max_period` is capped at 32 (the same bound the crate's cycle detector
-carries), and `max_period × min_repetitions` must fit the
-64-entry history bound: a configuration whose prerequisite cannot fit stops
-the process naming the variables (otherwise the detector would be gated out
-forever while the metrics listed it active).
+carries), and the prerequisite `max_period × min_repetitions − 1` must fit
+the 64-entry history bound (product at most 65): a configuration whose
+prerequisite cannot fit stops the process naming the variables (otherwise
+the detector would be gated out forever while the metrics listed it
+active).
 
 The action contract is the one omlx speaks:
 
@@ -748,8 +749,8 @@ carries) and the client adapter carries its own copy.
 | `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN` | `100` | tool calls without a signature change that trigger `Inject` (> 0) |
 | `NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER` | unset (never stops) | span that triggers `Stop` (>= either span limit) |
 | `NAN_LOOP_GUARD_CYCLE` | unset (not selected) | selects the cycle detector: a block of tool signatures repeating at the end of the sequence (A-B-A-B and longer cycles) |
-| `NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS` | `2` | repetitions of the cycle that trigger `Inject` (>= 2; `max_period × min_repetitions` must fit the 64-entry history bound, else the process stops naming the variable) |
-| `NAN_LOOP_GUARD_CYCLE_MAX_PERIOD` | `4` | the longest cycle period inspected (>= 2, <= 32 — the same bound the crate carries; `max_period × min_repetitions` must fit the 64-entry history bound, else the process stops naming the variables) |
+| `NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS` | `2` | repetitions of the cycle that trigger `Inject` (>= 2; the prerequisite `max_period × min_repetitions − 1` must fit the 64-entry history bound, product at most 65, else the process stops naming the variable) |
+| `NAN_LOOP_GUARD_CYCLE_MAX_PERIOD` | `4` | the longest cycle period inspected (>= 2, <= 32 — the same bound the crate carries; the prerequisite `max_period × min_repetitions − 1` must fit the 64-entry history bound, product at most 65, else the process stops naming the variables) |
 | `NAN_LOOP_GUARD_CYCLE_STOP_AFTER` | unset (never stops) | repetitions that trigger `Stop` (>= min repetitions) |
 
 A documented opt-in setup — the guard on, the declared-signature policy on,
