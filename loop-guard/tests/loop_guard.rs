@@ -887,6 +887,24 @@ fn cycle_max_period_above_the_cap_is_refused() {
 }
 
 #[test]
+fn cycle_max_period_refusal_message_tracks_the_public_cap() {
+    // R2-001: the Display formats the bound from the public constant, so
+    // the message tracks CycleDetector::MAX_PERIOD instead of a hardcoded
+    // literal that a constant change would leave stale.
+    let err = ConfigError::CycleMaxPeriodTooHigh { max_period: 33 };
+    let cap = CycleDetector::MAX_PERIOD.to_string();
+    assert!(
+        err.to_string().contains(&cap),
+        "the refusal must name the public cap {cap}, got {err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("cycle max period must be <= {cap}, got 33"),
+        "the refusal message must be derived from the public cap"
+    );
+}
+
+#[test]
 fn cycle_prerequisite_arithmetic_is_overflow_safe() {
     // min_repetitions is unbounded: the prerequisite saturates instead of
     // overflowing (a debug panic or a release wrap on the product).

@@ -740,25 +740,44 @@ impl LoopGuardConfig {
         let policy = builder
             .try_build()
             .map_err(|err| format!("invalid loop_guard configuration: {err}"))?;
-        // ODD loop-guard-adapter T5 (S3/S8): the cycle detector's
-        // prerequisite (max_period * min_repetitions - 1 history entries,
-        // the current signal excluded) must fit the bounded signal history
-        // — otherwise the selected detector would be gated out forever
-        // while /stats listed it active (advisory R3-001/R4-1). The
-        // saturating arithmetic keeps the prerequisite finite for any
-        // min_repetitions (R2-001). The constructors' own bounds (>= 2,
-        // <= MAX_PERIOD, stop_after >= min_repetitions) were refused above,
-        // so the crate's max_period <= 32 error surfaces first and cleanly.
+        // ODD loop-guard-adapter T5 (S3/S8): the proxy retains
+        // LOOP_GUARD_HISTORY (64) signal entries BEFORE the current
+        // signal, and the cycle detector's prerequisite — its
+        // min_history — is max_period * min_repetitions - 1 (the current
+        // signal is the one entry beyond the history). The block is
+        // refused when the prerequisite exceeds the retained history:
+        // prerequisite > 64, i.e. product at most 65 == prerequisite
+        // <= 64 — otherwise the selected detector would be gated out
+        // forever while /stats listed it active (advisory R3-001/R4-1).
+        // checked_mul keeps the detail honest for any min_repetitions
+        // (R2-001/R2-004): an overflowing product is refused with a
+        // saturation statement, never a false equality. The
+        // constructors' own bounds (>= 2, <= MAX_PERIOD, stop_after >=
+        // min_repetitions) were refused above, so the crate's
+        // max_period <= MAX_PERIOD error surfaces first and cleanly.
         if let Some(config) = &self.detectors.cycle {
-            let prerequisite = config
-                .max_period
-                .saturating_mul(config.min_repetitions)
-                .saturating_sub(1);
-            if prerequisite > LOOP_GUARD_HISTORY {
-                return Err(format!(
-                    "invalid loop_guard configuration: cycle: min_repetitions * max_period - 1 must fit the {LOOP_GUARD_HISTORY}-entry loop-guard history (max_period * min_repetitions at most 65) (got {} * {} = {prerequisite})",
-                    config.min_repetitions, config.max_period
-                ));
+            match config.max_period.checked_mul(config.min_repetitions) {
+                Some(product) => {
+                    // Both factors are >= 2 (the constructor bounds were
+                    // refused above), so the product is >= 4 and the
+                    // prerequisite never underflows.
+                    let prerequisite = product - 1;
+                    if prerequisite > LOOP_GUARD_HISTORY {
+                        return Err(format!(
+                            "invalid loop_guard configuration: cycle: min_repetitions * max_period - 1 must fit the {LOOP_GUARD_HISTORY}-entry loop-guard history (max_period * min_repetitions at most 65) (got {} * {} = {}, prerequisite {prerequisite})",
+                            config.min_repetitions, config.max_period, product
+                        ));
+                    }
+                }
+                None => {
+                    // The product itself overflows: the prerequisite
+                    // exceeds every finite history bound. Refuse with a
+                    // saturation statement — never a false equality.
+                    return Err(format!(
+                        "invalid loop_guard configuration: cycle: min_repetitions * max_period - 1 must fit the {LOOP_GUARD_HISTORY}-entry loop-guard history (max_period * min_repetitions at most 65) (got {} * {} (overflows))",
+                        config.min_repetitions, config.max_period
+                    ));
+                }
             }
         }
         Ok(policy)
@@ -3758,15 +3777,17 @@ mod tests {
         decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
     }
 
-    /// ODD loop-guard-adapter T5 (S3/S8): the cycle detector's
-    /// prerequisite (`max_period * min_repetitions - 1`, the current
-    /// signal excluded) must fit the bounded 64-entry signal history —
-    /// product at most 65 — and a block whose prerequisite cannot fit is
-    /// refused at startup naming the offending keys and the bound,
-    /// because otherwise the selected detector would be gated out forever
-    /// while `/stats` listed it active (advisory R3-001/R4-1). The
-    /// crate's own `max_period <= 32` bound (`CycleDetector::MAX_PERIOD`)
-    /// surfaces cleanly as a config error naming the key.
+    /// ODD loop-guard-adapter T5 (S3/S8): the proxy retains
+    /// `LOOP_GUARD_HISTORY` (64) signal entries BEFORE the current signal,
+    /// and the cycle detector's prerequisite (`min_history`) is
+    /// `max_period * min_repetitions - 1` — the block is refused when the
+    /// prerequisite exceeds the retained history: product at most 65 ==
+    /// prerequisite <= 64 (prerequisite > 64). A refused block names the
+    /// offending keys and the bound, because otherwise the selected
+    /// detector would be gated out forever while `/stats` listed it
+    /// active (advisory R3-001/R4-1). The crate's own `max_period <= 32`
+    /// bound (`CycleDetector::MAX_PERIOD`) surfaces cleanly as a config
+    /// error naming the key.
     #[test]
     fn loop_guard_cycle_refuses_a_prerequisite_that_cannot_fit_the_history() {
         // The crate's max_period bound (32) refuses cleanly: 33 is refused
@@ -3847,6 +3868,38 @@ mod tests {
             "cycle": {"min_repetitions": 3, "max_period": 32}
         }}});
         decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
+    }
+
+    /// ODD loop-guard-adapter T5 polish (advisory R2-004): the reachability
+    /// refusal stays honest at every magnitude — the exact equality only
+    /// when the product fits, an overflow statement when it does not, and
+    /// never a false equality (a saturated product printed as `A * B = C`).
+    #[test]
+    fn loop_guard_cycle_refusal_details_never_carry_a_false_equality() {
+        // A huge min_repetitions: the product overflows, so the refusal
+        // states the saturation and carries no equality at all.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 18446744073709551615u64}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains("64"), "{err}");
+        assert!(err.contains("overflows"), "{err}");
+        assert!(
+            !err.contains('='),
+            "an overflowing product must never be printed as an equality, got {err}"
+        );
+
+        // A fitting-but-unreachable product: the equality is the true
+        // product, and the prerequisite is the value the bound compares.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 3, "max_period": 32}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("3 * 32 = 96"), "{err}");
+        assert!(err.contains("prerequisite 95"), "{err}");
     }
 
     /// S1/S3 (ODD omlx-per-model-limits T1): the per-model limits map

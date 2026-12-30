@@ -373,11 +373,15 @@ impl CycleDetector {
     pub const NAME: &'static str = "cycle";
 
     /// The upper bound on `max_period` (advisory R2-001/R4-2, ODD
-    /// loop-guard-adapter T5): the evaluated period range stays bounded,
-    /// the prerequisite arithmetic (`max_period * min_repetitions`) cannot
-    /// overflow the consumers' bounded histories (64 entries in both
-    /// proxies), and the per-evaluation work stays finite. A larger value
-    /// is refused with [`ConfigError::CycleMaxPeriodTooHigh`].
+    /// loop-guard-adapter T5): the invariants the crate itself enforces
+    /// are that the evaluated period range stays bounded and the
+    /// per-evaluation work stays finite; [`Self::min_history`] is
+    /// saturating, so it can never overflow for any `min_repetitions`.
+    /// Fitting `min_history` inside a consumer's retained history is the
+    /// consumer's own check — the crate fixes no history size (both
+    /// proxies retain 64 entries and refuse at startup a cycle config
+    /// whose prerequisite cannot fit). A larger value is refused with
+    /// [`ConfigError::CycleMaxPeriodTooHigh`].
     pub const MAX_PERIOD: usize = 32;
 
     /// Build a detector.

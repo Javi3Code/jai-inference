@@ -1289,8 +1289,9 @@ const loopGuardHistoryBound = 64
 // loopGuardCycleMaxPeriodBound is the upper bound on the cycle detector's
 // max period — the same bound the crate's CycleDetector::MAX_PERIOD carries
 // (ODD loop-guard-adapter T5, advisories R2-001/R4-2): the evaluated period
-// range and the prerequisite arithmetic stay finite, and the cycle config's
-// prerequisite (max_period × min_repetitions) can fit the bounded history.
+// range and the per-evaluation work stay bounded. Whether the cycle config's
+// prerequisite (max_period × min_repetitions − 1) fits the bounded 64-entry
+// history is the startup reachability check's job, not this bound's.
 const loopGuardCycleMaxPeriodBound = 32
 
 // The action names a verdict carries, as the metric label and the wire header

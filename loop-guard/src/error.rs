@@ -55,9 +55,10 @@ pub enum ConfigError {
         max_period: usize,
     },
     /// A cycle max period above the crate's bound (CycleDetector's
-    /// MAX_PERIOD) would grow the evaluated period range without bound and
-    /// push the prerequisite arithmetic past what the consumers' bounded
-    /// histories can hold.
+    /// MAX_PERIOD) would grow the evaluated period range and the
+    /// per-evaluation work without bound. Whether the resulting
+    /// `min_history` fits a consumer's retained history is the consumer's
+    /// own check — the crate fixes no history size.
     CycleMaxPeriodTooHigh {
         /// The rejected max period.
         max_period: usize,
@@ -102,7 +103,11 @@ impl fmt::Display for ConfigError {
                 write!(f, "cycle max period must be >= 2, got {max_period}")
             }
             ConfigError::CycleMaxPeriodTooHigh { max_period } => {
-                write!(f, "cycle max period must be <= 32, got {max_period}")
+                write!(
+                    f,
+                    "cycle max period must be <= {}, got {max_period}",
+                    crate::detectors::CycleDetector::MAX_PERIOD
+                )
             }
             ConfigError::StopThresholdBelowCycle { stop, threshold } => write!(
                 f,
