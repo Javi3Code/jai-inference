@@ -1286,6 +1286,13 @@ const defaultLoopGuardInjectPrompt = "Detecté un bucle: repites la misma herram
 // flat regardless of how long the relay runs (the same bound omlx carries).
 const loopGuardHistoryBound = 64
 
+// loopGuardCycleMaxPeriodBound is the upper bound on the cycle detector's
+// max period — the same bound the crate's CycleDetector::MAX_PERIOD carries
+// (ODD loop-guard-adapter T5, advisories R2-001/R4-2): the evaluated period
+// range and the prerequisite arithmetic stay finite, and the cycle config's
+// prerequisite (max_period × min_repetitions) can fit the bounded history.
+const loopGuardCycleMaxPeriodBound = 32
+
 // The action names a verdict carries, as the metric label and the wire header
 // value spell them.
 const (
@@ -1960,6 +1967,21 @@ func loopGuardFromEnv() (*loopGuardState, error) {
 		}
 		if resolvedMaxPeriod < 2 {
 			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= 2: a period below 2 is a single signature, which is repeat-signature's job", loopGuardCycleMaxPeriodEnv, resolvedMaxPeriod)
+		}
+		// T5 bounds (advisories R2-001/R4-1/R4-2, S3/S8): the period stays at
+		// the crate's bound so the evaluated period range and the
+		// prerequisite arithmetic stay finite, and the prerequisite must fit
+		// the bounded history — a config whose max_period × min_repetitions
+		// exceeds the 64-entry history would be gated out forever while the
+		// metrics list it active. The product comparison is overflow-safe:
+		// it divides the bound by the period (resolvedMaxPeriod >= 2 above)
+		// instead of multiplying the unbounded min_repetitions, so a huge
+		// value is refused without wrapping.
+		if resolvedMaxPeriod > loopGuardCycleMaxPeriodBound {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be <= %d: a period above the bound grows the evaluated period range and the prerequisite arithmetic without bound", loopGuardCycleMaxPeriodEnv, resolvedMaxPeriod, loopGuardCycleMaxPeriodBound)
+		}
+		if resolvedMinReps > loopGuardHistoryBound/resolvedMaxPeriod {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d and %s=%d need more history than the proxy retains: the cycle config must fit the %d-entry loop-guard history bound, else the detector is gated out forever while diagnostics list it active", loopGuardCycleMinRepsEnv, resolvedMinReps, loopGuardCycleMaxPeriodEnv, resolvedMaxPeriod, loopGuardHistoryBound)
 		}
 		var stopAfter *uint64
 		if cycleStopSet {

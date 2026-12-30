@@ -62,7 +62,7 @@ mod adaptive;
 mod admin;
 mod admission;
 mod forward;
-mod loop_guard;
+pub(crate) mod loop_guard;
 mod request_log;
 mod server;
 mod streaming;

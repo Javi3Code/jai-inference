@@ -54,6 +54,14 @@ pub enum ConfigError {
         /// The rejected max period.
         max_period: usize,
     },
+    /// A cycle max period above the crate's bound (CycleDetector's
+    /// MAX_PERIOD) would grow the evaluated period range without bound and
+    /// push the prerequisite arithmetic past what the consumers' bounded
+    /// histories can hold.
+    CycleMaxPeriodTooHigh {
+        /// The rejected max period.
+        max_period: usize,
+    },
     /// A cycle stop threshold below min repetitions can never be reached first.
     StopThresholdBelowCycle {
         /// The rejected stop threshold.
@@ -92,6 +100,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::CycleMaxPeriodTooLow { max_period } => {
                 write!(f, "cycle max period must be >= 2, got {max_period}")
+            }
+            ConfigError::CycleMaxPeriodTooHigh { max_period } => {
+                write!(f, "cycle max period must be <= 32, got {max_period}")
             }
             ConfigError::StopThresholdBelowCycle { stop, threshold } => write!(
                 f,

@@ -372,12 +372,22 @@ impl CycleDetector {
     /// Stable detector name.
     pub const NAME: &'static str = "cycle";
 
+    /// The upper bound on `max_period` (advisory R2-001/R4-2, ODD
+    /// loop-guard-adapter T5): the evaluated period range stays bounded,
+    /// the prerequisite arithmetic (`max_period * min_repetitions`) cannot
+    /// overflow the consumers' bounded histories (64 entries in both
+    /// proxies), and the per-evaluation work stays finite. A larger value
+    /// is refused with [`ConfigError::CycleMaxPeriodTooHigh`].
+    pub const MAX_PERIOD: usize = 32;
+
     /// Build a detector.
     ///
     /// # Errors
     ///
     /// [`ConfigError::CycleMinRepetitionsTooLow`] if `min_repetitions < 2`,
     /// [`ConfigError::CycleMaxPeriodTooLow`] if `max_period < 2`,
+    /// [`ConfigError::CycleMaxPeriodTooHigh`] if `max_period >
+    /// Self::MAX_PERIOD`,
     /// [`ConfigError::EmptyBreakPrompt`] if the prompt is empty,
     /// [`ConfigError::StopThresholdBelowCycle`] if `stop_after` is below
     /// `min_repetitions`.
@@ -392,6 +402,9 @@ impl CycleDetector {
         }
         if max_period < 2 {
             return Err(ConfigError::CycleMaxPeriodTooLow { max_period });
+        }
+        if max_period > Self::MAX_PERIOD {
+            return Err(ConfigError::CycleMaxPeriodTooHigh { max_period });
         }
         if break_prompt.is_empty() {
             return Err(ConfigError::EmptyBreakPrompt);
@@ -420,10 +433,16 @@ impl LoopDetector for CycleDetector {
 
     fn min_history(&self) -> usize {
         // The worst-case period needs max_period entries per repetition; the
-        // current signal is the one entry beyond the history. Both parameters
-        // are >= 2, so the product is >= 4 and the subtraction never
-        // underflows.
-        self.max_period * self.min_repetitions - 1
+        // current signal is the one entry beyond the history. The
+        // saturating arithmetic keeps the prerequisite finite for any
+        // min_repetitions (advisory R2-001): an out-of-reach prerequisite
+        // simply gates the detector out instead of overflowing (a debug
+        // panic or a release wrap). max_period is validated <= MAX_PERIOD
+        // and min_repetitions >= 2, so the product is >= 4 and the
+        // subtraction never underflows.
+        self.max_period
+            .saturating_mul(self.min_repetitions)
+            .saturating_sub(1)
     }
 
     fn evaluate(&self, signal: &Signal, history: &[Signal]) -> LoopVerdict {
@@ -442,7 +461,11 @@ impl LoopDetector for CycleDetector {
 
         for period in 2..=self.max_period {
             // A repeat needs at least two period-p blocks in the sequence.
-            if seq_len < 2 * period {
+            // The division form keeps the comparison overflow-safe for any
+            // seq_len (advisory R2-001): `seq_len < 2 * period` can never
+            // wrap. The loop itself is bounded by the validated max_period
+            // (<= MAX_PERIOD).
+            if period > seq_len / 2 {
                 continue;
             }
             // Count the trailing consecutive blocks of length `period` that

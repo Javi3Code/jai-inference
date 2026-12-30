@@ -853,6 +853,79 @@ fn cycle_invalid_config_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// T5 hardening (advisories R2-001/R4-1/R4-2, S3/S8): the max_period cap and
+// the overflow-safe prerequisite arithmetic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cycle_max_period_above_the_cap_is_refused() {
+    // The cap is a public bound: 32 is the largest accepted period.
+    assert_eq!(CycleDetector::MAX_PERIOD, 32);
+    // One above the cap is refused with the named variant.
+    match CycleDetector::new(2, CycleDetector::MAX_PERIOD + 1, "p".into(), None) {
+        Err(ConfigError::CycleMaxPeriodTooHigh { max_period: 33 }) => {}
+        Ok(_) => panic!("the constructor must refuse a max_period above the cap"),
+        Err(other) => panic!("expected CycleMaxPeriodTooHigh, got {other:?}"),
+    }
+    // The refusal message names the bound, like the existing error style.
+    let err =
+        CycleDetector::new(2, 33, "p".into(), None).expect_err("max_period 33 must be refused");
+    assert!(err.to_string().contains("32"), "{err}");
+    // The cap itself is accepted, with the same prerequisite shape.
+    let at_cap = CycleDetector::new(2, CycleDetector::MAX_PERIOD, "p".into(), None)
+        .expect("max_period 32 must be accepted");
+    assert_eq!(at_cap.min_history(), 32 * 2 - 1);
+    // The policy builder surfaces the same named refusal.
+    match LoopPolicy::builder("omlx")
+        .cycle(2, 33, "p".into(), None)
+        .try_build()
+    {
+        Err(ConfigError::CycleMaxPeriodTooHigh { max_period: 33 }) => {}
+        Ok(_) => panic!("the builder must refuse a cycle max_period above the cap"),
+        Err(other) => panic!("expected CycleMaxPeriodTooHigh, got {other:?}"),
+    }
+}
+
+#[test]
+fn cycle_prerequisite_arithmetic_is_overflow_safe() {
+    // min_repetitions is unbounded: the prerequisite saturates instead of
+    // overflowing (a debug panic or a release wrap on the product).
+    let huge = CycleDetector::new(usize::MAX, 4, "p".into(), None)
+        .expect("an unbounded min_repetitions must still construct");
+    assert_eq!(huge.min_history(), usize::MAX - 1);
+
+    // The policy over a bounded history: the saturated prerequisite exceeds
+    // the history, so the detector is gated out — Observe, no panic.
+    let policy = LoopPolicy::builder("omlx")
+        .cycle(usize::MAX, 4, "p".into(), None)
+        .try_build()
+        .unwrap();
+    let varied: Vec<Signal> = (0..64)
+        .map(|i| repeated(i + 1, (i + 1) * 10, i, None))
+        .collect();
+    let verdict = policy.evaluate(&repeated(65, 650, 65, None), &varied);
+    assert!(
+        verdict.is_observe(),
+        "a saturated prerequisite must gate the detector out, got {:?}",
+        verdict.action
+    );
+
+    // The evaluation walk itself is bounded by the validated cap: max_period
+    // 32 over the same bounded history evaluates every candidate period
+    // without overflowing and stays observe on a sequence with no cycle.
+    let bounded = LoopPolicy::builder("omlx")
+        .cycle(2, CycleDetector::MAX_PERIOD, "p".into(), None)
+        .try_build()
+        .unwrap();
+    let verdict = bounded.evaluate(&repeated(65, 650, 65, None), &varied);
+    assert!(
+        verdict.is_observe(),
+        "a varied all-distinct sequence must stay observe at the cap, got {:?}",
+        verdict.action
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Prerequisite-gated evaluation (S4): min_history
 // ---------------------------------------------------------------------------
 

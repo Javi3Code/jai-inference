@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::serve::loop_guard::LOOP_GUARD_HISTORY;
+
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8000;
 
@@ -735,9 +737,28 @@ impl LoopGuardConfig {
                 config.stop_after,
             );
         }
-        builder
+        let policy = builder
             .try_build()
-            .map_err(|err| format!("invalid loop_guard configuration: {err}"))
+            .map_err(|err| format!("invalid loop_guard configuration: {err}"))?;
+        // ODD loop-guard-adapter T5 (S3/S8): the cycle detector's
+        // prerequisite (max_period * min_repetitions history entries, the
+        // current signal excluded) must fit the bounded signal history —
+        // otherwise the selected detector would be gated out forever while
+        // /stats listed it active (advisory R3-001/R4-1). The saturating
+        // arithmetic keeps the product finite for any min_repetitions
+        // (R2-001). The constructors' own bounds (>= 2, <= MAX_PERIOD,
+        // stop_after >= min_repetitions) were refused above, so the
+        // crate's max_period <= 32 error surfaces first and cleanly.
+        if let Some(config) = &self.detectors.cycle {
+            let prerequisite = config.max_period.saturating_mul(config.min_repetitions);
+            if prerequisite > LOOP_GUARD_HISTORY {
+                return Err(format!(
+                    "invalid loop_guard configuration: cycle: min_repetitions * max_period must fit the {LOOP_GUARD_HISTORY}-entry loop-guard history (got {} * {} = {prerequisite})",
+                    config.min_repetitions, config.max_period
+                ));
+            }
+        }
+        Ok(policy)
     }
 }
 
@@ -3730,6 +3751,64 @@ mod tests {
         // startup (byte-identical behavior until opted in).
         let file = json!({"limits": {"loop_guard": {
             "cycle": {"min_repetitions": 1}
+        }}});
+        decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
+    }
+
+    /// ODD loop-guard-adapter T5 (S3/S8): the cycle detector's
+    /// prerequisite (`min_repetitions * max_period`) must fit the bounded
+    /// 64-entry signal history — a block that cannot fit is refused at
+    /// startup naming the offending keys and the bound, because otherwise
+    /// the selected detector would be gated out forever while `/stats`
+    /// listed it active (advisory R3-001/R4-1). The crate's own
+    /// `max_period <= 32` bound (`CycleDetector::MAX_PERIOD`) surfaces
+    /// cleanly as a config error naming the key.
+    #[test]
+    fn loop_guard_cycle_refuses_a_prerequisite_that_cannot_fit_the_history() {
+        // The crate's max_period bound (32) refuses cleanly: 33 is refused
+        // naming the cycle detector and the bound.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"max_period": 33}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains("32"), "{err}");
+        assert!(err.contains("33"), "{err}");
+
+        // The product must fit the 64-entry history: 32 * 3 = 96 is
+        // refused naming the offending keys and the bound.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 3, "max_period": 32}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains("min_repetitions"), "{err}");
+        assert!(err.contains("max_period"), "{err}");
+        assert!(err.contains("64"), "{err}");
+
+        // The boundary fits: 16 * 4 = 64 is accepted.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 4, "max_period": 16}
+        }}});
+        let limits = decide_limits(None, Some(&file)).expect("the product fits the history");
+        let cycle = limits.loop_guard.detectors.cycle.expect("selected");
+        assert_eq!(cycle.min_repetitions, 4);
+        assert_eq!(cycle.max_period, 16);
+
+        // The defaults (2 * 4 = 8) are accepted.
+        let file = json!({"limits": {"loop_guard": {"enabled": true, "cycle": {}}}});
+        let limits = decide_limits(None, Some(&file)).expect("the defaults fit the history");
+        let cycle = limits.loop_guard.detectors.cycle.expect("selected");
+        assert_eq!(cycle.min_repetitions, 2);
+        assert_eq!(cycle.max_period, 4);
+
+        // A disabled guard is never validated: an inert block that cannot
+        // fit cannot break startup (byte-identical behavior until opted in).
+        let file = json!({"limits": {"loop_guard": {
+            "cycle": {"min_repetitions": 3, "max_period": 32}
         }}});
         decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
     }

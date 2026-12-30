@@ -510,6 +510,11 @@ contents; unknown fields stay unknown, never zero.
   the defaults, 3 with `max_period: 2`), so a gated detector is skipped,
   not called — cycle evaluation starts only once the history can hold the
   configured worst-case pattern.
+  Bounds (ODD loop-guard-adapter T5): `max_period` is capped at 32 (the
+  crate's `CycleDetector::MAX_PERIOD`), and `max_period × min_repetitions`
+  must fit the 64-entry proxy history — a cycle block whose prerequisite
+  cannot fit is refused at startup naming the key (otherwise the selected
+  detector would be gated out forever while `/stats` listed it active).
 - **`/stats`** gains an additive `loop_guard` section when enabled:
   `enabled`, `provider`, `last_action` (`observe` / `inject` / `stop`),
   `last_reason` (the stop reason, `null` otherwise) and `evaluations` —
@@ -534,8 +539,8 @@ contents; unknown fields stay unknown, never zero.
 | `no_progress.max_tool_span` | `100` | tool calls without a signature change that trigger `Inject` |
 | `no_progress.stop_after` | none | span that triggers `Stop` (≥ either span limit) |
 | `cycle` | — | a present block selects the additive cycle detector (A-B-A-B and longer cycles), appended after no-progress; absent = not selected |
-| `cycle.min_repetitions` | `2` | consecutive repetitions of the cycle that trigger `Inject` (≥ 2) |
-| `cycle.max_period` | `4` | the longest cycle period detected (≥ 2) |
+| `cycle.min_repetitions` | `2` | consecutive repetitions of the cycle that trigger `Inject` (≥ 2; `max_period × min_repetitions` must fit the 64-entry history, else refused) |
+| `cycle.max_period` | `4` | the longest cycle period detected (≥ 2, ≤ 32 — the crate's bound; `max_period × min_repetitions` must fit the 64-entry history, else refused) |
 | `cycle.stop_after` | none | repetitions that trigger `Stop` (≥ `min_repetitions`) |
 
 A documented opt-in setup — the declared-signature policy on, the

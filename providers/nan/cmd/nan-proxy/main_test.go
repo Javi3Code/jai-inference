@@ -2681,3 +2681,85 @@ func TestLoopGuardCycleEnvValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestLoopGuardCycleBoundRefusals pins the T5 bounds (advisories R2-001/
+// R4-1/R4-2, S3/S8): max_period above the crate's bound (32) is refused
+// naming the variable and the bound; the cycle prerequisite
+// max_period × min_repetitions must fit the 64-entry history bound, else
+// refused naming both variables; the product exactly at the bound (16 × 4 =
+// 64) and the defaults (2 × 4) resolve; a huge min_repetitions is refused
+// without overflowing the arithmetic (the refusal compares against the
+// bound's quotient, never the product itself).
+func TestLoopGuardCycleBoundRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want []string
+	}{
+		{
+			"max period above the bound",
+			map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "33"},
+			[]string{"NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=33", "32"},
+		},
+		{
+			"product above the history bound",
+			map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "32"},
+			[]string{"NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=3", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=32", "64"},
+		},
+		{
+			"huge min repetitions",
+			map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "18446744073709551615"},
+			[]string{"NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=18446744073709551615", "64"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateState(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			var out bytes.Buffer
+			err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil {
+				t.Fatalf("%v must be refused, got no error", tc.env)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("%v must be refused naming %q, got %v", tc.env, want, err)
+				}
+			}
+		})
+	}
+
+	// The bound's edges and the defaults resolve: the product exactly at
+	// the bound (16 × 4 = 64) fits the history, and the crate's defaults
+	// (2 × 4) keep composing the cycle detector.
+	accepted := []struct {
+		name string
+		env  map[string]string
+	}{
+		{
+			"product exactly at the bound",
+			map[string]string{"NAN_LOOP_GUARD_ENABLED": "1", "NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "4", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "16"},
+		},
+		{
+			"defaults",
+			map[string]string{"NAN_LOOP_GUARD_ENABLED": "1", "NAN_LOOP_GUARD_CYCLE": "1"},
+		},
+	}
+	for _, tc := range accepted {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			isolateState(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			guard, err := loopGuardFromEnv()
+			if err != nil {
+				t.Fatalf("%v must resolve: %v", tc.env, err)
+			}
+			if guard == nil || len(guard.detectors) != 1 || guard.detectors[0].name() != "cycle" {
+				t.Fatalf("%v must compose exactly one cycle detector, got %+v", tc.env, guard)
+			}
+		})
+	}
+}

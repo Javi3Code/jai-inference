@@ -16,8 +16,11 @@ use super::telemetry::heuristic_tokens;
 /// The bounded signal history the loop guard evaluates against: the most
 /// recent signals, oldest first. The repeat-signature and burn-rate
 /// detectors only look back a few entries; the bound keeps the memory flat
-/// regardless of how long the proxy runs.
-pub(super) const LOOP_GUARD_HISTORY: usize = 64;
+/// regardless of how long the proxy runs. Crate-visible (ODD
+/// loop-guard-adapter T5): the config layer references this bound to refuse
+/// a cycle block whose prerequisite cannot fit the history — the single
+/// source of truth for the bound, never a duplicated constant.
+pub(crate) const LOOP_GUARD_HISTORY: usize = 64;
 
 /// The loop-guard runtime state: the configured policy, the bounded signal
 /// history, and the /stats observability counters. Opt-in — `ProxyStats`
