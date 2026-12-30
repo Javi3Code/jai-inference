@@ -8,7 +8,8 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The local runtime profile wave: the language-neutral local-profile/v1 contract, the Neutrino-2 resident-server and mflux one-shot adapters, the jev-audio contract declaration, and the local-only install preset manager — plus the loop-guard cycle adapter wave: the structural cycle detector in the crate, its omlx config and per-detector `/stats` diagnostics, and its nan Go mirror with counter and installer pass-through. |
+| [Unreleased](#unreleased) | — | No pending changes. |
+| [0.6.0](#060---2026-12-30) | 2026-12-30 | The local runtime profile wave: the language-neutral local-profile/v1 contract, the Neutrino-2 resident-server and mflux one-shot adapters, the jev-audio contract declaration, and the local-only install preset manager — plus the loop-guard cycle adapter wave: the structural cycle detector in the crate, its omlx config and per-detector `/stats` diagnostics, and its nan Go mirror with counter and installer pass-through. |
 | [0.5.0](#050---2026-12-29) | 2026-12-29 | Text decisions through NaN, safer loop detection, exact admission and durable proxy metrics. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
 | [0.3.0](#030---2026-12-22) | 2026-12-22 | The jev-audio infrastructure release: the first non-HTTP local execution under the shared admission discipline (durable cap, refuse-before-contact, observability, shared run-record envelope) and a runtime-profile layer that lets new runtimes join without modifying the core. |
@@ -19,6 +20,12 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The full merged history from the repository's start: rate-limiter core, OMLX and NaN providers, loop guard, gateway surfaces, tools, scripts, docs, tests and benchmarks. |
 
 ## [Unreleased]
+
+No pending changes.
+
+---
+
+## [0.6.0] - 2026-12-30
 
 The local runtime profile wave: every local runtime declares itself against one language-neutral contract, two new adapters join it — the Neutrino-2 resident-endpoint probe and the mflux one-shot runner — and the host's installed inventory moves into a local-only preset that never touches a tracked file. The loop-guard cycle adapter wave adds the structural cycle detector (A-B-A-B and longer cycles) to the crate, exposes it through omlx config with per-detector `/stats` diagnostics, and mirrors it in the nan Go relay with its own detection counter, env family and installer pass-through.
 
