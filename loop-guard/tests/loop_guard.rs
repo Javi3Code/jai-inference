@@ -5,8 +5,8 @@
 //! injected via `Signal` — no wall clock is read anywhere.
 
 use loop_guard::{
-    BurnRateDetector, ConfigError, LoopAction, LoopDetector, LoopPolicy, LoopPolicyRegistry,
-    LoopVerdict, NoProgressDetector, RepeatSignatureDetector, Signal,
+    BurnRateDetector, ConfigError, CycleDetector, LoopAction, LoopDetector, LoopPolicy,
+    LoopPolicyRegistry, LoopVerdict, NoProgressDetector, RepeatSignatureDetector, Signal,
 };
 use std::time::Duration;
 
@@ -599,5 +599,424 @@ fn break_prompt_flows_verbatim_into_inject_verdicts() {
         matches!(&v.action, LoopAction::Inject { prompt: p } if *p == prompt),
         "no-progress must inject the fixture's break prompt verbatim, got {:?}",
         v.action
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CycleDetector (S2): A-B-A-B and longer cycles over the signature history
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cycle_fires_on_alternating_abab() {
+    let d = CycleDetector::new(2, 4, "cycle-break".into(), None).unwrap();
+    // Sequence A-B-A-B: the 2-step block [A, B] repeats twice at the tail.
+    let history = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+    ];
+    let v = d.evaluate(&repeated(4, 40, 0xBB, None), &history);
+    assert!(
+        matches!(&v.action, LoopAction::Inject { prompt } if prompt == "cycle-break"),
+        "expected Inject on A-B-A-B, got {:?}",
+        v.action
+    );
+    assert_eq!(v.detector, "cycle");
+    assert_eq!(
+        v.evidence.len(),
+        1,
+        "the verdict must carry exactly the cycle evidence"
+    );
+    assert_eq!(v.evidence[0].metric, "cycle_repetitions");
+    assert_eq!(v.evidence[0].observed, 2);
+    assert_eq!(v.evidence[0].threshold, 2);
+}
+
+#[test]
+fn cycle_fires_on_period3_when_max_period_allows() {
+    let d = CycleDetector::new(2, 4, "p".into(), None).unwrap();
+    // A-B-C-A-B-C: the 3-step block repeats twice; period 3 <= max_period 4.
+    let history = vec![
+        repeated(1, 10, 0xA1, None),
+        repeated(2, 20, 0xB2, None),
+        repeated(3, 30, 0xC3, None),
+        repeated(4, 40, 0xA1, None),
+        repeated(5, 50, 0xB2, None),
+    ];
+    let v = d.evaluate(&repeated(6, 60, 0xC3, None), &history);
+    assert!(
+        matches!(&v.action, LoopAction::Inject { .. }),
+        "expected Inject on A-B-C-A-B-C, got {:?}",
+        v.action
+    );
+    assert_eq!(v.detector, "cycle");
+    assert_eq!(v.evidence[0].metric, "cycle_repetitions");
+    assert_eq!(v.evidence[0].observed, 2);
+    assert_eq!(v.evidence[0].threshold, 2);
+}
+
+#[test]
+fn cycle_does_not_fire_on_a_single_repeated_signature() {
+    let d = CycleDetector::new(2, 4, "p".into(), None).unwrap();
+    // A-A-A-A: the 2-step block [A, A] repeats, but it holds one distinct
+    // value — an all-identical block is repeat-signature's job, never cycle's.
+    let history: Vec<Signal> = (1..=3).map(|t| repeated(t, t * 10, 0xAA, None)).collect();
+    let v = d.evaluate(&repeated(4, 40, 0xAA, None), &history);
+    assert!(
+        v.is_observe(),
+        "an all-identical block must not fire cycle, got {:?}",
+        v.action
+    );
+}
+
+#[test]
+fn cycle_unknown_signature_in_the_window_breaks_detection() {
+    let d = CycleDetector::new(2, 4, "p".into(), None).unwrap();
+    // A None inside the inspected trailing window disqualifies the period:
+    // unknown is never a confirmed repeat.
+    let history = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+        sig(4, 4, 40, None, None),
+    ];
+    let v = d.evaluate(&repeated(5, 50, 0xBB, None), &history);
+    assert!(
+        v.is_observe(),
+        "a None inside the trailing window must break detection, got {:?}",
+        v.action
+    );
+
+    // A None deeper in the run breaks the consecutive blocks: only one
+    // certified trailing block pair remains, below min_repetitions.
+    let history2 = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+        repeated(4, 40, 0xBB, None),
+        sig(5, 5, 50, None, None),
+        repeated(6, 60, 0xAA, None),
+    ];
+    let v2 = d.evaluate(&repeated(7, 70, 0xBB, None), &history2);
+    assert!(
+        v2.is_observe(),
+        "a None breaking the consecutive blocks must stay observe, got {:?}",
+        v2.action
+    );
+}
+
+#[test]
+fn cycle_stays_observe_on_a_varied_productive_sequence() {
+    let d = CycleDetector::new(2, 4, "p".into(), None).unwrap();
+    // A productive sequence with similar-but-varying signatures: no trailing
+    // block repeats.
+    let hashes = [
+        0x11u64, 0x22, 0x33, 0x44, 0x11, 0x55, 0x22, 0x66, 0x77, 0x88,
+    ];
+    let history: Vec<Signal> = hashes[..hashes.len() - 1]
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| repeated(i as u64 + 1, (i as u64 + 1) * 10, h, None))
+        .collect();
+    let current = repeated(10, 100, hashes[hashes.len() - 1], None);
+    let v = d.evaluate(&current, &history);
+    assert!(
+        v.is_observe(),
+        "a varied productive sequence must yield no cycle detection, got {:?}",
+        v.action
+    );
+
+    // The same sequence through the full composition (baseline + cycle):
+    // no detector fires.
+    let policy = LoopPolicy::builder("omlx")
+        .add_detector(RepeatSignatureDetector::new(3, "p".into(), None).unwrap())
+        .add_detector(
+            BurnRateDetector::new(Duration::from_secs(60), 1_000, "p".into(), None).unwrap(),
+        )
+        .add_detector(NoProgressDetector::new(50, 100, "p".into(), None).unwrap())
+        .cycle(2, 4, "p".into(), None)
+        .try_build()
+        .unwrap();
+    let pv = policy.evaluate(&current, &history);
+    assert!(
+        pv.is_observe(),
+        "the composed policy must stay observe on a productive sequence, got {:?}",
+        pv.action
+    );
+}
+
+#[test]
+fn cycle_stop_action_at_stop_threshold() {
+    let d = CycleDetector::new(2, 4, "p".into(), Some(3)).unwrap();
+    // A-B-A-B-A-B: three repetitions of the 2-step block reach stop_after 3.
+    let hashes = [0xAAu64, 0xBB, 0xAA, 0xBB, 0xAA];
+    let history: Vec<Signal> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| repeated(i as u64 + 1, (i as u64 + 1) * 10, h, None))
+        .collect();
+    let v = d.evaluate(&repeated(6, 60, 0xBB, None), &history);
+    assert!(
+        matches!(&v.action, LoopAction::Stop { reason } if !reason.is_empty()),
+        "expected Stop at the stop threshold, got {:?}",
+        v.action
+    );
+    assert_eq!(v.detector, "cycle");
+
+    // Two repetitions inject — below stop_after 3.
+    let short = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+    ];
+    let v2 = d.evaluate(&repeated(4, 40, 0xBB, None), &short);
+    assert!(
+        matches!(&v2.action, LoopAction::Inject { .. }),
+        "below stop_after the verdict must inject, got {:?}",
+        v2.action
+    );
+}
+
+#[test]
+fn cycle_stays_observe_below_min_repetitions() {
+    let d = CycleDetector::new(3, 4, "p".into(), None).unwrap();
+    // A-B-A-B: two repetitions are below min_repetitions 3.
+    let short = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+    ];
+    let v = d.evaluate(&repeated(4, 40, 0xBB, None), &short);
+    assert!(
+        v.is_observe(),
+        "below min_repetitions the detector must stay observe, got {:?}",
+        v.action
+    );
+    // A-B-A-B-A-B: three repetitions fire.
+    let hashes = [0xAAu64, 0xBB, 0xAA, 0xBB, 0xAA];
+    let history: Vec<Signal> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| repeated(i as u64 + 1, (i as u64 + 1) * 10, h, None))
+        .collect();
+    let v2 = d.evaluate(&repeated(6, 60, 0xBB, None), &history);
+    assert!(
+        matches!(&v2.action, LoopAction::Inject { .. }),
+        "at min_repetitions the detector must inject, got {:?}",
+        v2.action
+    );
+    assert_eq!(v2.evidence[0].observed, 3);
+}
+
+#[test]
+fn cycle_invalid_config_is_rejected() {
+    fn expect_err(result: Result<CycleDetector, ConfigError>, expected: ConfigError) {
+        match result {
+            Err(err) => assert_eq!(err, expected),
+            Ok(_) => panic!("expected error {expected:?}, got Ok"),
+        }
+    }
+    expect_err(
+        CycleDetector::new(1, 4, "p".into(), None),
+        ConfigError::CycleMinRepetitionsTooLow { min_repetitions: 1 },
+    );
+    expect_err(
+        CycleDetector::new(2, 1, "p".into(), None),
+        ConfigError::CycleMaxPeriodTooLow { max_period: 1 },
+    );
+    expect_err(
+        CycleDetector::new(2, 4, String::new(), None),
+        ConfigError::EmptyBreakPrompt,
+    );
+    expect_err(
+        CycleDetector::new(3, 4, "p".into(), Some(2)),
+        ConfigError::StopThresholdBelowCycle {
+            stop: 2,
+            threshold: 3,
+        },
+    );
+    // The policy builder surfaces the same named refusals at build time.
+    match LoopPolicy::builder("omlx")
+        .cycle(1, 4, "p".into(), None)
+        .try_build()
+    {
+        Err(ConfigError::CycleMinRepetitionsTooLow { min_repetitions: 1 }) => {}
+        Ok(_) => panic!("the builder must refuse a cycle min_repetitions below 2"),
+        Err(other) => panic!("expected CycleMinRepetitionsTooLow, got {other:?}"),
+    }
+    // A valid cycle block composes through the builder.
+    let policy = LoopPolicy::builder("omlx")
+        .cycle(2, 4, "p".into(), None)
+        .try_build()
+        .unwrap();
+    assert_eq!(policy.detector_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Prerequisite-gated evaluation (S4): min_history
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cycle_min_history_is_max_period_times_min_repetitions_minus_one() {
+    let cycle = CycleDetector::new(2, 4, "p".into(), None).unwrap();
+    assert_eq!(cycle.min_history(), 4 * 2 - 1);
+    let tight = CycleDetector::new(2, 2, "p".into(), None).unwrap();
+    assert_eq!(tight.min_history(), 2 * 2 - 1);
+
+    // PRESERVE: the existing detectors keep the trait default — no history
+    // prerequisite, unchanged evaluation at any history length.
+    let repeat = RepeatSignatureDetector::new(3, "p".into(), None).unwrap();
+    assert_eq!(repeat.min_history(), 0);
+    let burn = BurnRateDetector::new(Duration::from_secs(60), 1_000, "p".into(), None).unwrap();
+    assert_eq!(burn.min_history(), 0);
+    let no_progress = NoProgressDetector::new(50, 100, "p".into(), None).unwrap();
+    assert_eq!(no_progress.min_history(), 0);
+}
+
+#[test]
+fn gated_evaluation_returns_observe_before_min_history_is_met() {
+    // period-2 x 2 requirement: min_history = 3 history entries before the
+    // current signal.
+    let policy = LoopPolicy::builder("omlx")
+        .cycle(2, 2, "cycle-break".into(), None)
+        .try_build()
+        .unwrap();
+    // Only 3 signals (2 history entries): the detector is gated out, the
+    // policy stays observe.
+    let short = vec![repeated(1, 10, 0xAA, None), repeated(2, 20, 0xBB, None)];
+    let v = policy.evaluate(&repeated(3, 30, 0xAA, None), &short);
+    assert!(
+        v.is_observe(),
+        "gated evaluation must stay observe before min_history is met, got {:?}",
+        v.action
+    );
+    // min_history met (3 history entries): the same pattern now fires.
+    let enough = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+    ];
+    let fired = policy.evaluate(&repeated(4, 40, 0xBB, None), &enough);
+    assert!(
+        matches!(&fired.action, LoopAction::Inject { prompt } if prompt == "cycle-break"),
+        "expected Inject once min_history is met, got {:?}",
+        fired.action
+    );
+    assert_eq!(fired.detector, "cycle");
+}
+
+#[test]
+fn gated_detector_is_not_called_at_all() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingDetector {
+        min_history: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LoopDetector for CountingDetector {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn min_history(&self) -> usize {
+            self.min_history
+        }
+        fn evaluate(&self, _signal: &Signal, _history: &[Signal]) -> LoopVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            LoopVerdict::observe()
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let policy = LoopPolicy::builder("omlx")
+        .add_boxed_detector(Box::new(CountingDetector {
+            min_history: 5,
+            calls: calls.clone(),
+        }))
+        .try_build()
+        .unwrap();
+
+    let sig = |turn: u64| repeated(turn, turn * 10, 7, None);
+    // History shorter than the prerequisite: the detector must not be called.
+    let short: Vec<Signal> = (1..=4).map(&sig).collect();
+    assert!(policy.evaluate(&sig(5), &short).is_observe());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a gated detector must not be called"
+    );
+
+    // Prerequisite met (history.len() == min_history): the detector is called.
+    let enough: Vec<Signal> = (1..=5).map(&sig).collect();
+    assert!(policy.evaluate(&sig(6), &enough).is_observe());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the detector must be called once the prerequisite is met"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Cycle fixture parity: the shared fixture carries the cycle defaults
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cycle_defaults_match_the_shared_fixture() {
+    let text = fixture_text();
+    let min_repetitions = fixture_number(&text, "cycle_min_repetitions");
+    let max_period = fixture_number(&text, "cycle_max_period");
+
+    // The crate accepts the fixture's cycle defaults under its own rules.
+    let detector = CycleDetector::new(
+        min_repetitions as usize,
+        max_period as usize,
+        "p".into(),
+        None,
+    )
+    .unwrap();
+
+    // At the fixture's defaults, A-B-A-B injects...
+    let history = vec![
+        repeated(1, 10, 0xAA, None),
+        repeated(2, 20, 0xBB, None),
+        repeated(3, 30, 0xAA, None),
+    ];
+    let fired = detector.evaluate(&repeated(4, 40, 0xBB, None), &history);
+    assert!(
+        matches!(&fired.action, LoopAction::Inject { .. }),
+        "cycle must inject on A-B-A-B at the fixture's defaults, got {:?}",
+        fired.action
+    );
+
+    // ...an all-identical block stays observe (repeat-signature's job)...
+    let same: Vec<Signal> = (1..=3).map(|t| repeated(t, t * 10, 0xAA, None)).collect();
+    let quiet = detector.evaluate(&repeated(4, 40, 0xAA, None), &same);
+    assert!(
+        quiet.is_observe(),
+        "cycle must not fire on an all-identical block, got {:?}",
+        quiet.action
+    );
+
+    // ...and the fixture's max_period bounds detection: a longer cycle stays
+    // observe.
+    let period = max_period + 1;
+    let base: Vec<u64> = (1..=period).collect();
+    let mut sequence = base.clone();
+    sequence.extend_from_slice(&base);
+    let n = sequence.len();
+    let history: Vec<Signal> = sequence[..n - 1]
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| repeated(i as u64 + 1, (i as u64 + 1) * 10, h, None))
+        .collect();
+    let current = repeated(n as u64, (n as u64) * 10, sequence[n - 1], None);
+    let longer = detector.evaluate(&current, &history);
+    assert!(
+        longer.is_observe(),
+        "a cycle with period {} above the fixture's max_period {} must stay observe, got {:?}",
+        period,
+        max_period,
+        longer.action
     );
 }

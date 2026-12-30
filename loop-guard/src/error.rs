@@ -43,6 +43,24 @@ pub enum ConfigError {
         /// The largest span limit it must be at least.
         span: u64,
     },
+    /// A cycle min-repetitions count below 2 can never distinguish a
+    /// repeated cycle from a single pass.
+    CycleMinRepetitionsTooLow {
+        /// The rejected min repetitions.
+        min_repetitions: usize,
+    },
+    /// A cycle max period below 2 has no period to detect.
+    CycleMaxPeriodTooLow {
+        /// The rejected max period.
+        max_period: usize,
+    },
+    /// A cycle stop threshold below min repetitions can never be reached first.
+    StopThresholdBelowCycle {
+        /// The rejected stop threshold.
+        stop: usize,
+        /// The firing threshold it must be at least.
+        threshold: usize,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -66,6 +84,19 @@ impl fmt::Display for ConfigError {
             ConfigError::StopThresholdBelowSpan { stop, span } => {
                 write!(f, "stop threshold {stop} must be >= span limit {span}")
             }
+            ConfigError::CycleMinRepetitionsTooLow { min_repetitions } => {
+                write!(
+                    f,
+                    "cycle min repetitions must be >= 2, got {min_repetitions}"
+                )
+            }
+            ConfigError::CycleMaxPeriodTooLow { max_period } => {
+                write!(f, "cycle max period must be >= 2, got {max_period}")
+            }
+            ConfigError::StopThresholdBelowCycle { stop, threshold } => write!(
+                f,
+                "stop threshold {stop} must be >= cycle min repetitions {threshold}"
+            ),
         }
     }
 }

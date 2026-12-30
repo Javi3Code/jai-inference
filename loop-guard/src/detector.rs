@@ -17,4 +17,14 @@ pub trait LoopDetector: Send + Sync {
     /// Evaluate the current `signal` against the chronological `history` of
     /// earlier signals (which does NOT include `signal` itself).
     fn evaluate(&self, signal: &Signal, history: &[Signal]) -> LoopVerdict;
+
+    /// The number of history entries this detector needs before it can
+    /// evaluate meaningfully (prerequisite gating). Default `0`: the
+    /// detector participates in every evaluation. A [`crate::LoopPolicy`]
+    /// skips a detector whose `min_history` exceeds the supplied history
+    /// length — the detector is not called. Keeping this a default method
+    /// (no type parameters) preserves the trait's object safety.
+    fn min_history(&self) -> usize {
+        0
+    }
 }

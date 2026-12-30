@@ -4,6 +4,8 @@
   "burn_rate_max_tokens_in": 100000,
   "no_progress_max_turn_span": 50,
   "no_progress_max_tool_span": 100,
+  "cycle_min_repetitions": 2,
+  "cycle_max_period": 4,
   "tool_signature_header": "X-Omlx-Tool-Signature",
   "loop_guard_header": "X-Omlx-Loop-Guard",
   "actions": ["observe", "inject", "stop"],

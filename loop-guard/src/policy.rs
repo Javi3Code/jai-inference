@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::detector::LoopDetector;
+use crate::detectors::CycleDetector;
 use crate::error::ConfigError;
 use crate::signal::Signal;
 use crate::verdict::LoopVerdict;
@@ -26,6 +27,7 @@ impl LoopPolicy {
         LoopPolicyBuilder {
             provider: provider.to_string(),
             detectors: Vec::new(),
+            pending_error: None,
         }
     }
 
@@ -50,8 +52,17 @@ impl LoopPolicy {
 
     /// Evaluate `signal` against `history` (chronological, excluding
     /// `signal`); returns the first non-Observe verdict, or Observe.
+    ///
+    /// Prerequisite gating (ODD loop-guard-adapter S4): a detector whose
+    /// [`LoopDetector::min_history`] exceeds `history.len()` is skipped —
+    /// the detector is not called and contributes nothing. The original
+    /// detectors declare no prerequisite (`min_history` 0) and evaluate
+    /// exactly as before.
     pub fn evaluate(&self, signal: &Signal, history: &[Signal]) -> LoopVerdict {
         for detector in &self.detectors {
+            if detector.min_history() > history.len() {
+                continue;
+            }
             let verdict = detector.evaluate(signal, history);
             if !verdict.is_observe() {
                 return verdict;
@@ -65,6 +76,7 @@ impl LoopPolicy {
 pub struct LoopPolicyBuilder {
     provider: String,
     detectors: Vec<Box<dyn LoopDetector>>,
+    pending_error: Option<ConfigError>,
 }
 
 impl LoopPolicyBuilder {
@@ -80,12 +92,41 @@ impl LoopPolicyBuilder {
         self
     }
 
+    /// Append a [`CycleDetector`] with explicit configuration — the additive
+    /// cycle detector (A-B-A-B and longer cycles), evaluated after the
+    /// detectors already composed. Invalid configuration is recorded and
+    /// surfaced at [`Self::try_build`] as the same named [`ConfigError`] the
+    /// detector constructor returns; the builder keeps its chain style, like
+    /// the existing detector-adding methods.
+    pub fn cycle(
+        mut self,
+        min_repetitions: usize,
+        max_period: usize,
+        break_prompt: String,
+        stop_after: Option<usize>,
+    ) -> Self {
+        match CycleDetector::new(min_repetitions, max_period, break_prompt, stop_after) {
+            Ok(detector) => self.detectors.push(Box::new(detector)),
+            Err(err) => {
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(err);
+                }
+            }
+        }
+        self
+    }
+
     /// Build the policy.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::EmptyProviderName`] if the provider name is empty.
+    /// The recorded [`CycleDetector`] configuration error from [`Self::cycle`]
+    /// if one was recorded, else [`ConfigError::EmptyProviderName`] if the
+    /// provider name is empty.
     pub fn try_build(self) -> Result<LoopPolicy, ConfigError> {
+        if let Some(err) = self.pending_error {
+            return Err(err);
+        }
         if self.provider.is_empty() {
             return Err(ConfigError::EmptyProviderName);
         }

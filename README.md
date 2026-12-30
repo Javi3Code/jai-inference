@@ -265,7 +265,7 @@ The Rust components keep their dependency surface minimal:
 | --- | --- |
 | [CHANGELOG.md](CHANGELOG.md) | release history |
 | [LICENSE.md](LICENSE.md) | the MITNC-1.0 license text |
-| [contracts/loop-guard.json](contracts/loop-guard.json) | the loop-guard wire contract shared by both proxies: thresholds, header names, actions, break prompt |
+| [contracts/loop-guard.json](contracts/loop-guard.json) | the loop-guard wire contract shared by both proxies: detector thresholds (repeat-signature, burn-rate, no-progress, cycle), header names, actions, break prompt |
 | [contracts/usage-v1.schema.json](contracts/usage-v1.schema.json) | the shared per-request usage record (usage/v1), emitted by both proxies |
 | [contracts/local-profile-v1.schema.json](contracts/local-profile-v1.schema.json) | the local-profile/v1 contract: the language-neutral runtime-profile declaration — lifecycle shapes, engine-scoped identity, the anti-router rule, per-model entry overrides |
 | [providers/omlx/README.md](providers/omlx/README.md) | omlx-client: commands, the serve proxy, limits, adaptive control, loop guard, admin endpoints, configuration |

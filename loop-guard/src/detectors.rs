@@ -1,4 +1,4 @@
-//! The three concrete detectors. Each is a standalone struct implementing
+//! The concrete detectors. Each is a standalone struct implementing
 //! [`LoopDetector`] — composition, not inheritance. All of them are pure:
 //! they read only the supplied signals and the caller-injected timestamps.
 
@@ -328,6 +328,195 @@ impl LoopDetector for NoProgressDetector {
                     action: LoopAction::Stop {
                         reason: format!(
                             "no signature change across {turn_span} turns / {tool_span} tool calls (stop threshold {stop})"
+                        ),
+                    },
+                    detector: Self::NAME,
+                    evidence,
+                };
+            }
+        }
+        LoopVerdict {
+            action: LoopAction::Inject {
+                prompt: self.break_prompt.clone(),
+            },
+            detector: Self::NAME,
+            evidence,
+        }
+    }
+}
+
+/// Fires when a block of tool signatures repeats at the end of the signal
+/// sequence — the A-B-A-B pattern and longer cycles.
+///
+/// The inspected sequence is the caller-supplied `history` (oldest → newest)
+/// followed by the current signal. For each candidate period `p` in
+/// `2..=max_period` the detector counts the trailing consecutive blocks of
+/// length `p` that are element-wise identical, ending at the current signal;
+/// every signature in the inspected window must be `Some(_)` — an unknown
+/// never counts as a confirmed repeat — and the period-p block must hold at
+/// least two distinct signature values (an all-identical block is
+/// [`RepeatSignatureDetector`]'s job and never fires `cycle`). The valid
+/// period with the most repetitions wins (ties → smallest period) and fires
+/// when repetitions reach `min_repetitions`: `Stop { reason }` when
+/// `stop_after` is set and the repetitions reach it, otherwise `Inject`.
+/// Evaluation allocates nothing beyond the verdict and reads no clock.
+#[derive(Debug, Clone)]
+pub struct CycleDetector {
+    min_repetitions: usize,
+    max_period: usize,
+    stop_after: Option<usize>,
+    break_prompt: String,
+}
+
+impl CycleDetector {
+    /// Stable detector name.
+    pub const NAME: &'static str = "cycle";
+
+    /// Build a detector.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::CycleMinRepetitionsTooLow`] if `min_repetitions < 2`,
+    /// [`ConfigError::CycleMaxPeriodTooLow`] if `max_period < 2`,
+    /// [`ConfigError::EmptyBreakPrompt`] if the prompt is empty,
+    /// [`ConfigError::StopThresholdBelowCycle`] if `stop_after` is below
+    /// `min_repetitions`.
+    pub fn new(
+        min_repetitions: usize,
+        max_period: usize,
+        break_prompt: String,
+        stop_after: Option<usize>,
+    ) -> Result<Self, ConfigError> {
+        if min_repetitions < 2 {
+            return Err(ConfigError::CycleMinRepetitionsTooLow { min_repetitions });
+        }
+        if max_period < 2 {
+            return Err(ConfigError::CycleMaxPeriodTooLow { max_period });
+        }
+        if break_prompt.is_empty() {
+            return Err(ConfigError::EmptyBreakPrompt);
+        }
+        if let Some(stop) = stop_after {
+            if stop < min_repetitions {
+                return Err(ConfigError::StopThresholdBelowCycle {
+                    stop,
+                    threshold: min_repetitions,
+                });
+            }
+        }
+        Ok(Self {
+            min_repetitions,
+            max_period,
+            stop_after,
+            break_prompt,
+        })
+    }
+}
+
+impl LoopDetector for CycleDetector {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn min_history(&self) -> usize {
+        // The worst-case period needs max_period entries per repetition; the
+        // current signal is the one entry beyond the history. Both parameters
+        // are >= 2, so the product is >= 4 and the subtraction never
+        // underflows.
+        self.max_period * self.min_repetitions - 1
+    }
+
+    fn evaluate(&self, signal: &Signal, history: &[Signal]) -> LoopVerdict {
+        // The sequence is history (oldest → newest) + current signal, as a
+        // view — no allocation. Index history.len() is the current signal.
+        let seq_len = history.len() + 1;
+        let seq = |i: usize| -> Option<u64> {
+            if i < history.len() {
+                history[i].tool_signature_hash
+            } else {
+                signal.tool_signature_hash
+            }
+        };
+
+        let mut best: Option<(usize, usize)> = None; // (repetitions, period)
+
+        for period in 2..=self.max_period {
+            // A repeat needs at least two period-p blocks in the sequence.
+            if seq_len < 2 * period {
+                continue;
+            }
+            // Count the trailing consecutive blocks of length `period` that
+            // are element-wise identical, walking back from the current
+            // signal. A None signature never matches (unknown != identical)
+            // and stops the walk.
+            let mut repetitions = 1usize;
+            let mut start = seq_len - period; // start of the trailing block
+            while start >= period {
+                let mut identical = true;
+                for j in 0..period {
+                    match (seq(start - period + j), seq(start + j)) {
+                        (Some(a), Some(b)) if a == b => {}
+                        _ => {
+                            identical = false;
+                            break;
+                        }
+                    }
+                }
+                if !identical {
+                    break;
+                }
+                repetitions += 1;
+                start -= period;
+            }
+            // Every signature in the inspected window (the trailing run of
+            // blocks) must be Some: a None anywhere disqualifies the period
+            // (unknown is never a confirmed repeat).
+            if (start..seq_len).any(|i| seq(i).is_none()) {
+                continue;
+            }
+            // The period-p block must hold at least two distinct signature
+            // values: an all-identical block is repeat-signature's job. Every
+            // block in the run is element-wise identical to the last, so
+            // inspecting the last block decides it.
+            let first = seq(seq_len - period);
+            let mut distinct = false;
+            for i in (seq_len - period + 1)..seq_len {
+                if seq(i) != first {
+                    distinct = true;
+                    break;
+                }
+            }
+            if !distinct {
+                continue;
+            }
+            // The period with the most repetitions wins; ties keep the
+            // smallest period (iteration is ascending, replacement strict).
+            match best {
+                None => best = Some((repetitions, period)),
+                Some((best_reps, _)) if repetitions > best_reps => {
+                    best = Some((repetitions, period));
+                }
+                Some(_) => {}
+            }
+        }
+
+        let Some((repetitions, period)) = best else {
+            return LoopVerdict::observe();
+        };
+        if repetitions < self.min_repetitions {
+            return LoopVerdict::observe();
+        }
+        let evidence = vec![Evidence {
+            metric: "cycle_repetitions",
+            observed: repetitions as u64,
+            threshold: self.min_repetitions as u64,
+        }];
+        if let Some(stop) = self.stop_after {
+            if repetitions >= stop {
+                return LoopVerdict {
+                    action: LoopAction::Stop {
+                        reason: format!(
+                            "{repetitions} repetitions of a {period}-step tool-signature cycle (stop threshold {stop})"
                         ),
                     },
                     detector: Self::NAME,

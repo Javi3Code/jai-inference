@@ -51,6 +51,10 @@
 //!   new signature; missing token counts never count as burn.
 //! - [`NoProgressDetector`] — turn/tool counts grow past a limit while the
 //!   signature stays unchanged; a signature change resets the spans.
+//! - [`CycleDetector`] — a block of signatures repeating at the end of the
+//!   sequence (A-B-A-B and longer cycles); the block must hold at least two
+//!   distinct signature values and every signature in the inspected window
+//!   must be `Some`.
 //!
 //! # Composition
 //!
@@ -58,6 +62,17 @@
 //! no inheritance chains), evaluates them in order, and stops at the first
 //! non-Observe verdict. Invalid thresholds are rejected at construction with
 //! a named [`ConfigError`].
+//!
+//! # Prerequisite-gated evaluation
+//!
+//! [`LoopDetector::min_history`] states how many history entries a detector
+//! needs before it can evaluate meaningfully (default `0`; [`CycleDetector`]
+//! requires `max_period * min_repetitions - 1`). A [`LoopPolicy`] skips a
+//! detector whose prerequisite exceeds the history length — the detector is
+//! not called. This is the whole staging: no expensive (semantic/embedding/
+//! text) stage exists in this repository — there is no embedding
+//! infrastructure to reuse, and the guard observes request metadata only —
+//! so no further stage is built.
 
 mod detector;
 mod detectors;
@@ -67,7 +82,7 @@ mod signal;
 mod verdict;
 
 pub use detector::LoopDetector;
-pub use detectors::{BurnRateDetector, NoProgressDetector, RepeatSignatureDetector};
+pub use detectors::{BurnRateDetector, CycleDetector, NoProgressDetector, RepeatSignatureDetector};
 pub use error::ConfigError;
 pub use policy::{LoopPolicy, LoopPolicyBuilder, LoopPolicyRegistry, LoopPolicyRegistryBuilder};
 pub use signal::Signal;
