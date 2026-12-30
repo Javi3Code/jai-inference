@@ -544,8 +544,8 @@ pub struct LoopGuardConfig {
     pub require_tool_signature: bool,
     /// The selected detectors: a present block selects the detector, an
     /// absent one leaves it out. Evaluation order is fixed —
-    /// repeat-signature, burn-rate, no-progress — and the first non-Observe
-    /// verdict wins.
+    /// repeat-signature, burn-rate, no-progress, cycle — and the first
+    /// non-Observe verdict wins.
     pub detectors: LoopGuardDetectors,
 }
 
@@ -571,6 +571,10 @@ pub struct LoopGuardDetectors {
     pub burn_rate: Option<BurnRateConfig>,
     /// The no-progress detector block, when selected.
     pub no_progress: Option<NoProgressConfig>,
+    /// The cycle detector block, when selected (ODD loop-guard-adapter T2):
+    /// the additive structural cycle detector (A-B-A-B and longer cycles),
+    /// appended after no-progress in the evaluation order.
+    pub cycle: Option<CycleConfig>,
 }
 
 /// The repeat-signature detector's configuration: N consecutive identical
@@ -644,10 +648,37 @@ impl Default for NoProgressConfig {
     }
 }
 
+/// The cycle detector's configuration: structural cycles (A-B-A-B and
+/// longer) over the signature history. Defaults: min repetitions 2, max
+/// period 4, no stop threshold (ODD loop-guard-adapter T2, S3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CycleConfig {
+    /// Consecutive repetitions of the cycle that trigger `Inject`. Default
+    /// 2; the loop-guard constructor refuses a value below 2.
+    pub min_repetitions: usize,
+    /// The longest cycle period detected. Default 4; the loop-guard
+    /// constructor refuses a value below 2.
+    pub max_period: usize,
+    /// Repetitions that trigger `Stop`. `None` (the default) never stops;
+    /// the constructor refuses a value below `min_repetitions`.
+    pub stop_after: Option<usize>,
+}
+
+impl Default for CycleConfig {
+    fn default() -> Self {
+        Self {
+            min_repetitions: 2,
+            max_period: 4,
+            stop_after: None,
+        }
+    }
+}
+
 impl LoopGuardConfig {
     /// Build the loop-guard policy from this configuration: one detector per
     /// selected block, in the fixed evaluation order (repeat-signature,
-    /// burn-rate, no-progress), each carrying [`Self::inject_prompt`].
+    /// burn-rate, no-progress, cycle — ODD loop-guard-adapter T2 appends
+    /// cycle after no-progress), each carrying [`Self::inject_prompt`].
     ///
     /// The loop-guard constructors validate the thresholds; a degenerate
     /// value is refused with an error naming the config key and the
@@ -691,6 +722,19 @@ impl LoopGuardConfig {
                 .map_err(|err| format!("invalid loop_guard configuration: no_progress: {err}"))?,
             );
         }
+        // The cycle detector is appended AFTER the existing detectors, so the
+        // evaluation order ends with cycle (S1: the existing detectors' order
+        // is unchanged). The builder records the constructor's configuration
+        // error and [`LoopPolicyBuilder::try_build`] surfaces it — the same
+        // named startup refusal as the other detectors.
+        if let Some(config) = &self.detectors.cycle {
+            builder = builder.cycle(
+                config.min_repetitions,
+                config.max_period,
+                prompt,
+                config.stop_after,
+            );
+        }
         builder
             .try_build()
             .map_err(|err| format!("invalid loop_guard configuration: {err}"))
@@ -723,9 +767,10 @@ fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), St
                 | "repeat_signature"
                 | "burn_rate"
                 | "no_progress"
+                | "cycle"
         ) {
             return Err(format!(
-                "invalid loop_guard configuration: unknown key {key:?} (accepted: enabled, provider, inject_prompt, require_tool_signature, repeat_signature, burn_rate, no_progress)"
+                "invalid loop_guard configuration: unknown key {key:?} (accepted: enabled, provider, inject_prompt, require_tool_signature, repeat_signature, burn_rate, no_progress, cycle)"
             ));
         }
     }
@@ -763,6 +808,9 @@ fn apply_loop_guard(guard: &mut LoopGuardConfig, value: &Value) -> Result<(), St
     }
     if let Some(detector) = value.get("no_progress") {
         guard.detectors.no_progress = Some(apply_no_progress(detector)?);
+    }
+    if let Some(detector) = value.get("cycle") {
+        guard.detectors.cycle = Some(apply_cycle(detector)?);
     }
     Ok(())
 }
@@ -854,6 +902,32 @@ fn apply_no_progress(value: &Value) -> Result<NoProgressConfig, String> {
     }
     if let Some(stop) = loop_guard_optional_u64(object, "stop_after")? {
         config.stop_after = Some(stop);
+    }
+    Ok(config)
+}
+
+/// Apply the `cycle` block (ODD loop-guard-adapter T2, S3): a present block
+/// selects the detector; the keys keep their documented defaults when absent
+/// (`min_repetitions` 2, `max_period` 4, `stop_after` unset). The shape
+/// rules refuse a set-but-invalid value naming the key; the cross-field
+/// rules (`min_repetitions >= 2`, `max_period >= 2`, `stop_after >=
+/// min_repetitions`) belong to the loop-guard constructor and are refused by
+/// [`LoopGuardConfig::try_policy`] with the config key named.
+fn apply_cycle(value: &Value) -> Result<CycleConfig, String> {
+    let object = loop_guard_detector_block(
+        value,
+        "cycle",
+        &["min_repetitions", "max_period", "stop_after"],
+    )?;
+    let mut config = CycleConfig::default();
+    if let Some(min) = loop_guard_optional_u64(object, "min_repetitions")? {
+        config.min_repetitions = min as usize;
+    }
+    if let Some(period) = loop_guard_optional_u64(object, "max_period")? {
+        config.max_period = period as usize;
+    }
+    if let Some(stop) = loop_guard_optional_u64(object, "stop_after")? {
+        config.stop_after = Some(stop as usize);
     }
     Ok(config)
 }
@@ -3451,12 +3525,213 @@ mod tests {
                 repeat_signature: Some(RepeatSignatureConfig::default()),
                 burn_rate: Some(BurnRateConfig::default()),
                 no_progress: Some(NoProgressConfig::default()),
+                ..Default::default()
             },
             ..Default::default()
         };
         let policy = guard.try_policy().expect("the defaults are valid");
         assert_eq!(policy.detector_count(), 3);
         assert_eq!(policy.provider(), "omlx");
+    }
+
+    /// ODD loop-guard-adapter T2 (S3): the `cycle` block layers like every
+    /// loop-guard key (env > file > defaults): a present block selects the
+    /// detector, an absent one leaves it out; the block keeps its documented
+    /// defaults (`min_repetitions` 2, `max_period` 4, `stop_after` unset).
+    /// The policy appends cycle AFTER the existing detectors — the fixed
+    /// evaluation order ends with cycle.
+    #[test]
+    fn loop_guard_cycle_block_parses_with_defaults_and_selects() {
+        // The default config selects no detector.
+        let guard = LoopGuardConfig::default();
+        assert!(guard.detectors.cycle.is_none());
+
+        // A present block selects the detector and keeps the defaults.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {}
+        }}});
+        let limits = decide_limits(None, Some(&file)).expect("the file values are valid");
+        let cycle = limits.loop_guard.detectors.cycle.expect("selected");
+        assert_eq!(cycle.min_repetitions, 2);
+        assert_eq!(cycle.max_period, 4);
+        assert_eq!(cycle.stop_after, None);
+
+        // Explicit keys override the defaults.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 3, "max_period": 5, "stop_after": 6}
+        }}});
+        let limits = decide_limits(None, Some(&file)).unwrap();
+        let cycle = limits.loop_guard.detectors.cycle.unwrap();
+        assert_eq!(cycle.min_repetitions, 3);
+        assert_eq!(cycle.max_period, 5);
+        assert_eq!(cycle.stop_after, Some(6));
+
+        // The policy appends cycle after the existing detectors: the
+        // evaluation order ends with cycle.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                repeat_signature: Some(RepeatSignatureConfig::default()),
+                burn_rate: Some(BurnRateConfig::default()),
+                no_progress: Some(NoProgressConfig::default()),
+                cycle: Some(CycleConfig::default()),
+            },
+            ..Default::default()
+        };
+        let policy = guard.try_policy().expect("the defaults are valid");
+        assert_eq!(policy.detector_count(), 4);
+        assert_eq!(
+            policy.detector_names(),
+            vec!["repeat-signature", "burn-rate", "no-progress", "cycle"]
+        );
+
+        // A cycle-only selection builds the cycle detector alone.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                cycle: Some(CycleConfig::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let policy = guard.try_policy().expect("valid");
+        assert_eq!(policy.detector_count(), 1);
+        assert_eq!(policy.detector_names(), vec!["cycle"]);
+    }
+
+    /// ODD loop-guard-adapter T2 (S3): `OMLX_LIMITS_JSON` layers the cycle
+    /// block like every other loop-guard key — a detector block is replaced
+    /// whole by the higher layer (keys absent from it keep their documented
+    /// defaults), while the top-level loop-guard keys keep field-level
+    /// layering.
+    #[test]
+    fn loop_guard_cycle_layers_through_the_environment() {
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 3}
+        }}});
+        // The env's block replaces the file's block.
+        let env = json!({"loop_guard": {"cycle": {"max_period": 6}}});
+        let limits = decide_limits(Some(&env), Some(&file)).unwrap();
+        let cycle = limits.loop_guard.detectors.cycle.unwrap();
+        assert_eq!(cycle.max_period, 6, "the env's block replaces the file's");
+        assert_eq!(
+            cycle.min_repetitions, 2,
+            "keys absent from the env block keep their defaults"
+        );
+        assert!(
+            limits.loop_guard.enabled,
+            "an absent env key keeps the file value"
+        );
+
+        // The environment alone can select the detector.
+        let env = json!({"loop_guard": {"enabled": true, "cycle": {"stop_after": 4}}});
+        let limits = decide_limits(Some(&env), None).unwrap();
+        assert!(limits.loop_guard.enabled);
+        let cycle = limits.loop_guard.detectors.cycle.unwrap();
+        assert_eq!(cycle.min_repetitions, 2);
+        assert_eq!(cycle.max_period, 4);
+        assert_eq!(cycle.stop_after, Some(4));
+    }
+
+    /// ODD loop-guard-adapter T2 (S3): a set-but-invalid cycle value is
+    /// refused naming the key — the shape rules at the parser layer, the
+    /// cross-field rules (`min_repetitions >= 2`, `max_period >= 2`,
+    /// `stop_after >= min_repetitions`) at the constructor — and an unknown
+    /// key inside the block is refused too: a typo'd detector key must not
+    /// silently do nothing.
+    #[test]
+    fn loop_guard_cycle_refuses_a_set_but_invalid_value_with_a_named_error() {
+        // Shape refusals at the parser layer — the existing loop-guard key
+        // refusal pattern: the error names the key within the loop_guard
+        // configuration message.
+        for (cycle_block, key) in [
+            (json!("two"), "cycle"),
+            (json!({"min_repetitions": 0}), "min_repetitions"),
+            (json!({"max_period": 0}), "max_period"),
+            (json!({"stop_after": -1}), "stop_after"),
+            (json!({"min_repetitions": "two"}), "min_repetitions"),
+        ] {
+            let file = json!({"limits": {"loop_guard": {"enabled": true, "cycle": cycle_block}}});
+            let err = decide_limits(None, Some(&file)).unwrap_err();
+            assert!(err.contains(key), "{cycle_block}: {err}");
+            assert!(err.contains("loop_guard"), "{cycle_block}: {err}");
+        }
+
+        // An unknown key inside the block is refused naming it and the
+        // block: a typo'd detector key must not silently do nothing.
+        let file =
+            json!({"limits": {"loop_guard": {"enabled": true, "cycle": {"min_repititions": 2}}}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("min_repititions"), "{err}");
+        assert!(err.contains("cycle"), "{err}");
+
+        // The cross-field rules refuse with the cycle key named.
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                cycle: Some(CycleConfig {
+                    min_repetitions: 1,
+                    max_period: 4,
+                    stop_after: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains(">= 2"), "{err}");
+
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                cycle: Some(CycleConfig {
+                    min_repetitions: 2,
+                    max_period: 1,
+                    stop_after: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains(">= 2"), "{err}");
+
+        let guard = LoopGuardConfig {
+            enabled: true,
+            detectors: LoopGuardDetectors {
+                cycle: Some(CycleConfig {
+                    min_repetitions: 3,
+                    max_period: 4,
+                    stop_after: Some(2),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = policy_err(guard.try_policy());
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains("stop threshold"), "{err}");
+
+        // decide_limits refuses an enabled guard with a degenerate cycle up
+        // front — the error names the key.
+        let file = json!({"limits": {"loop_guard": {
+            "enabled": true,
+            "cycle": {"min_repetitions": 1}
+        }}});
+        let err = decide_limits(None, Some(&file)).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        // A disabled guard is never validated: an inert block cannot break
+        // startup (byte-identical behavior until opted in).
+        let file = json!({"limits": {"loop_guard": {
+            "cycle": {"min_repetitions": 1}
+        }}});
+        decide_limits(None, Some(&file)).expect("a disabled guard is not validated");
     }
 
     /// S1/S3 (ODD omlx-per-model-limits T1): the per-model limits map

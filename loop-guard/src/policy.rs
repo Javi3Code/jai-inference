@@ -50,6 +50,17 @@ impl LoopPolicy {
         self.detectors.len()
     }
 
+    /// The names of the composed detectors in evaluation order (ODD
+    /// loop-guard-adapter T2): the order source of truth for consumer
+    /// diagnostics (the `/stats` `detectors` report) — a consumer reads the
+    /// policy instead of duplicating the configured order.
+    pub fn detector_names(&self) -> Vec<&'static str> {
+        self.detectors
+            .iter()
+            .map(|detector| detector.name())
+            .collect()
+    }
+
     /// Evaluate `signal` against `history` (chronological, excluding
     /// `signal`); returns the first non-Observe verdict, or Observe.
     ///

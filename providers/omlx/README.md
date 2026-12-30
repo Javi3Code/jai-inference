@@ -298,7 +298,7 @@ as it was, so a huge announced body never turns a refusal into a read bomb.
 | `tokens.reserved` / `tokens.max_tokens_per_minute` | the token reservation |
 | `tokens.prompt_tokens_total` / `tokens.completion_tokens_total` / `tokens.reasoning_tokens_total` / `tokens.cached_tokens_total` | what was actually served, accumulated from the settled per-request usage block — never the reserved budget; a request whose upstream sent no usage block counts nothing |
 | `adaptive.*` | present only when the controller is enabled: `enabled`, `pressure_score` (the EWMA-smoothed score, `null` before the first scored sample), `raw_score`, `effective_max_concurrent`, `effective_max_requests_per_minute`, `paused`, `consecutive_extreme`, `ticks`, plus the sampler health fields `sampler_bin` (the resolved pathname, `null` when unconfigured), `sampler_status` (`ok` — the most recent sample was fresh; `stale` — the most recent call failed and the cached last good reading served; `unavailable` — no fresh reading carrying host evidence has ever been produced), `sampler_readings` (fresh readings carrying host evidence; 0 = never) and `sampler_stale` (the most recent sample was a cached replay) |
-| `loop_guard.*` | present only when the loop guard is enabled: `enabled`, `provider` (the policy's provider key), `last_action` (`observe` / `inject` / `stop` — the most recent verdict), `last_reason` (the stop reason, `null` unless the last action was a stop) and `evaluations` (how many requests the guard has evaluated) — see [Loop guard](#loop-guard) |
+| `loop_guard.*` | present only when the loop guard is enabled: `enabled`, `provider` (the policy's provider key), `last_action` (`observe` / `inject` / `stop` — the most recent verdict), `last_reason` (the stop reason, `null` unless the last action was a stop), `evaluations` (how many requests the guard has evaluated), `detectors` (the active detector names in evaluation order) and `fired` (each active detector's count of non-`Observe` verdicts, 0 before any fire) — see [Loop guard](#loop-guard) |
 
 Additive: every pre-existing field keeps its own value — the reservation
 fields, the `common` names and the `adaptive` section are all additive.
@@ -491,7 +491,7 @@ contents; unknown fields stay unknown, never zero.
   a caller-injected monotonic timestamp. A bounded history of recent signals
   is what the detectors compare against.
 - **Actions** (the first non-Observe verdict in the fixed order
-  repeat-signature → burn-rate → no-progress wins):
+  repeat-signature → burn-rate → no-progress → cycle wins):
   - `Observe` — record only; the request proceeds unchanged.
   - `Inject { prompt }` — the proxied answer carries the additive header
     `X-Omlx-Loop-Guard: inject`. The body is **never rewritten**: the client
@@ -502,9 +502,22 @@ contents; unknown fields stay unknown, never zero.
     shape `{"error": {"message": <reason>}}` and the header
     `X-Omlx-Loop-Guard: stop`. No lease is taken and the request never reaches
     the upstream. The guard never fires unless `enabled`.
+- **Cycle detector** (opt-in, additive — ODD loop-guard-adapter): the
+  `cycle` block selects the structural cycle detector (A-B-A-B and longer
+  cycles) appended AFTER no-progress in the evaluation order. Prerequisite
+  gating: each detector declares a `min_history` (default 0); the cycle
+  detector needs `max_period * min_repetitions - 1` history entries (7 at
+  the defaults, 3 with `max_period: 2`), so a gated detector is skipped,
+  not called — cycle evaluation starts only once the history can hold the
+  configured worst-case pattern.
 - **`/stats`** gains an additive `loop_guard` section when enabled:
   `enabled`, `provider`, `last_action` (`observe` / `inject` / `stop`),
-  `last_reason` (the stop reason, `null` otherwise) and `evaluations`.
+  `last_reason` (the stop reason, `null` otherwise) and `evaluations` —
+  plus the additive `detectors` array (the active detector names in
+  evaluation order, e.g. `["repeat-signature", "cycle"]`) and `fired` object
+  (each active detector's count of non-`Observe` verdicts — every active
+  detector present, 0 before any fire; names and counts only, never
+  payload content).
 
 | Key (under `limits.loop_guard`) | Default | Meaning |
 | --- | --- | --- |
@@ -520,6 +533,10 @@ contents; unknown fields stay unknown, never zero.
 | `no_progress.max_turn_span` | `50` | turns without a signature change that trigger `Inject` |
 | `no_progress.max_tool_span` | `100` | tool calls without a signature change that trigger `Inject` |
 | `no_progress.stop_after` | none | span that triggers `Stop` (≥ either span limit) |
+| `cycle` | — | a present block selects the additive cycle detector (A-B-A-B and longer cycles), appended after no-progress; absent = not selected |
+| `cycle.min_repetitions` | `2` | consecutive repetitions of the cycle that trigger `Inject` (≥ 2) |
+| `cycle.max_period` | `4` | the longest cycle period detected (≥ 2) |
+| `cycle.stop_after` | none | repetitions that trigger `Stop` (≥ `min_repetitions`) |
 
 A documented opt-in setup — the declared-signature policy on, the
 repeat-signature detector selected:

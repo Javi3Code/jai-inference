@@ -1020,3 +1020,50 @@ fn cycle_defaults_match_the_shared_fixture() {
         longer.action
     );
 }
+
+// ---------------------------------------------------------------------------
+// Detector names (ODD loop-guard-adapter T2): the policy reports the active
+// detector names in evaluation order — the order source of truth for the
+// consumer diagnostics (the /stats `detectors` report).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detector_names_follow_the_evaluation_order() {
+    // All four detectors: the names in evaluation order, cycle appended
+    // after no-progress.
+    let policy = LoopPolicy::builder("omlx")
+        .add_detector(RepeatSignatureDetector::new(3, "p".into(), None).unwrap())
+        .add_detector(
+            BurnRateDetector::new(Duration::from_secs(60), 100_000, "p".into(), None).unwrap(),
+        )
+        .add_detector(NoProgressDetector::new(50, 100, "p".into(), None).unwrap())
+        .cycle(2, 4, "p".into(), None)
+        .try_build()
+        .unwrap();
+    assert_eq!(policy.detector_count(), 4);
+    assert_eq!(
+        policy.detector_names(),
+        vec!["repeat-signature", "burn-rate", "no-progress", "cycle"],
+        "the names follow the evaluation order"
+    );
+
+    // The existing three-detector policy's names are unchanged.
+    let three = LoopPolicy::builder("omlx")
+        .add_detector(RepeatSignatureDetector::new(3, "p".into(), None).unwrap())
+        .add_detector(
+            BurnRateDetector::new(Duration::from_secs(60), 100_000, "p".into(), None).unwrap(),
+        )
+        .add_detector(NoProgressDetector::new(50, 100, "p".into(), None).unwrap())
+        .try_build()
+        .unwrap();
+    assert_eq!(
+        three.detector_names(),
+        vec!["repeat-signature", "burn-rate", "no-progress"]
+    );
+
+    // The observe-only default carries no names.
+    assert!(
+        LoopPolicy::observe_only("omlx").detector_names().is_empty(),
+        "an empty policy has no detector names"
+    );
+}

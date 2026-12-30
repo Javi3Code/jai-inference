@@ -5319,6 +5319,206 @@ fn the_loop_guard_unsigned_request_line_fallback_is_the_default() {
     );
 }
 
+/// ODD loop-guard-adapter T2 (S3): a `LoopGuardConfig` with the cycle
+/// detector selected at the given parameters — the shape the behavior
+/// tests below drive. `max_period` 2 keeps the prerequisite
+/// (`max_period * min_repetitions - 1` = 3) met by the fourth request, so
+/// the A-B-A-B tests fire where they are meant to.
+fn cycle_guard(
+    min_repetitions: usize,
+    max_period: usize,
+    stop_after: Option<usize>,
+) -> crate::config::LoopGuardConfig {
+    crate::config::LoopGuardConfig {
+        enabled: true,
+        provider: "omlx".to_string(),
+        inject_prompt: crate::config::DEFAULT_LOOP_GUARD_INJECT_PROMPT.to_string(),
+        require_tool_signature: false,
+        detectors: crate::config::LoopGuardDetectors {
+            cycle: Some(crate::config::CycleConfig {
+                min_repetitions,
+                max_period,
+                stop_after,
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+/// ODD loop-guard-adapter T2 (S3/S7): the cycle detector injects on an
+/// A-B-A-B cycle of declared signatures — the fourth request closes the
+/// second repetition (prerequisite 3 with `max_period` 2): the additive
+/// `X-Omlx-Loop-Guard: inject` header rides the proxied answer, the body is
+/// never rewritten, and /stats reports the verdict additively.
+#[test]
+fn the_cycle_detector_injects_on_an_abab_cycle() {
+    let stub_port = start_stub_upstream();
+    let guard_config = cycle_guard(2, 2, None);
+    let config = loop_guard_test_config(stub_port, guard_config.clone());
+    let limiter = Arc::new(limiter(2));
+    let guard = loop_guard_state(&guard_config);
+    let stats = Arc::new(
+        ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+    );
+    let body = r#"{"model":"m","messages":[]}"#;
+    // Declared signatures A and B; requests 1-3 (A, B, A) observe — the
+    // prerequisite (3 history entries) is met only at the fourth request.
+    let sigs = ["grep -a", "grep -b", "grep -a"];
+    for (i, sig) in sigs.iter().copied().enumerate() {
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            Some(sig),
+        );
+        assert_eq!(
+            status,
+            200,
+            "request {} must be proxied: {body_text}",
+            i + 1
+        );
+        result.expect("the route succeeds");
+        assert_eq!(
+            header_of(&headers, "x-omlx-loop-guard"),
+            None,
+            "request {} is below the firing point",
+            i + 1
+        );
+    }
+    // Request 4 (B) closes the second repetition of the 2-step block: the
+    // additive header rides the proxied answer, the body passes through
+    // untouched.
+    let (status, headers, body_text, result) =
+        route_post(config, limiter, stats.clone(), body, Some("grep -b"));
+    assert_eq!(
+        status, 200,
+        "the stub answers through the proxy: {body_text}"
+    );
+    result.expect("the route succeeds");
+    assert_eq!(
+        header_of(&headers, "x-omlx-loop-guard"),
+        Some("inject"),
+        "the fourth request closes 2 repetitions of the A-B-A-B cycle"
+    );
+    assert!(
+        body_text.contains("{\"ok\":true}"),
+        "the body is never rewritten"
+    );
+    // /stats reports the verdict additively.
+    let snap = stats.snapshot();
+    let section = &snap["loop_guard"];
+    assert_eq!(section["enabled"], true);
+    assert_eq!(section["last_action"], "inject");
+    assert!(section["last_reason"].is_null());
+    assert_eq!(section["evaluations"], 4);
+    assert_eq!(section["detectors"], json!(["cycle"]));
+    assert_eq!(section["fired"]["cycle"], 1);
+    // The legacy fields keep their own values.
+    assert_eq!(snap["requests_served"], 4);
+    assert_eq!(snap["common"]["requests_total"], 4);
+}
+
+/// ODD loop-guard-adapter T2 (S3/S7): the cycle detector stops with
+/// `stop_after` — the fourth request closes the second repetition and the
+/// stop threshold is reached: 409 + the proxy's error shape + the stop
+/// marker, no lease and no upstream contact.
+#[test]
+fn the_cycle_detector_stops_at_stop_after_without_contacting_the_upstream() {
+    let (stub_port, received) = start_counting_stub_upstream();
+    let guard_config = cycle_guard(2, 2, Some(2));
+    let config = loop_guard_test_config(stub_port, guard_config.clone());
+    let limiter = Arc::new(limiter(2));
+    let guard = loop_guard_state(&guard_config);
+    let stats = Arc::new(
+        ProxyStats::new(None, Arc::clone(&limiter)).with_loop_guard(Some(Arc::clone(&guard))),
+    );
+    let body = r#"{"model":"m","messages":[]}"#;
+    // Requests 1-3 (A, B, A) observe, upstream reached.
+    let sigs = ["grep -a", "grep -b", "grep -a"];
+    for (i, sig) in sigs.iter().copied().enumerate() {
+        let (status, headers, body_text, result) = route_post(
+            config.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&stats),
+            body,
+            Some(sig),
+        );
+        assert_eq!(
+            status,
+            200,
+            "request {} must be proxied: {body_text}",
+            i + 1
+        );
+        result.expect("the route succeeds");
+        assert!(header_of(&headers, "x-omlx-loop-guard").is_none());
+    }
+    // Request 4 (B): the repetitions reach stop_after 2 → stop.
+    let (status, headers, body_text, result) =
+        route_post(config, limiter, stats.clone(), body, Some("grep -b"));
+    assert_eq!(
+        status, 409,
+        "the stop action refuses the admission: {body_text}"
+    );
+    assert_eq!(header_of(&headers, "x-omlx-loop-guard"), Some("stop"));
+    let response: serde_json::Value = serde_json::from_str(&body_text).expect("a JSON refusal");
+    let reason = response["error"]["message"].as_str().expect("the reason");
+    assert!(reason.contains("repetitions"), "{reason}");
+    assert!(reason.contains("stop threshold 2"), "{reason}");
+    assert!(result.is_err(), "the route reports the refusal");
+    // The refusal never reached the upstream: only the first three did.
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        3,
+        "the stop refused before the upstream"
+    );
+    // /stats reports the stop additively.
+    let snap = stats.snapshot();
+    let section = &snap["loop_guard"];
+    assert_eq!(section["last_action"], "stop");
+    assert_eq!(section["last_reason"], reason);
+    assert_eq!(section["evaluations"], 4);
+    assert_eq!(section["detectors"], json!(["cycle"]));
+    assert_eq!(section["fired"]["cycle"], 1);
+}
+
+/// ODD loop-guard-adapter T2 (S6): the /stats `loop_guard` section gains
+/// the additive `detectors` array (the active detector names in evaluation
+/// order) and `fired` object (each active detector's non-Observe verdict
+/// count, 0 before any fire); every existing key keeps its own value.
+#[test]
+fn the_stats_loop_guard_section_carries_detectors_and_fired() {
+    // A guard with two selected detectors: the names follow the fixed
+    // evaluation order — cycle after the detectors selected before it.
+    let mut guard_config = repeat_guard(3, None);
+    guard_config.detectors.cycle = Some(crate::config::CycleConfig {
+        min_repetitions: 2,
+        max_period: 2,
+        stop_after: None,
+    });
+    let guard = loop_guard_state(&guard_config);
+    let stats = ProxyStats::new(None, Arc::new(limiter(2))).with_loop_guard(Some(guard));
+    let snap = stats.snapshot();
+    let section = &snap["loop_guard"];
+    // Before any fire: every active detector present, 0.
+    assert_eq!(
+        section["detectors"],
+        json!(["repeat-signature", "cycle"]),
+        "the detectors follow the evaluation order"
+    );
+    assert_eq!(section["fired"]["repeat-signature"], 0);
+    assert_eq!(section["fired"]["cycle"], 0);
+    // The existing keys keep their own values.
+    assert_eq!(section["enabled"], true);
+    assert_eq!(section["provider"], "omlx");
+    assert_eq!(section["last_action"], "observe");
+    assert!(section["last_reason"].is_null());
+    assert_eq!(section["evaluations"], 0);
+    // The legacy fields keep their own values.
+    assert_eq!(snap["requests_served"], 0);
+    assert!(snap["common"]["requests_total"].is_number());
+}
+
 /// S9 (F3): the proxy applies the finite waiter bound at startup — the
 /// config layer's `None` means "unconfigured", never "unbounded" in
 /// effect: a flood or a disconnect can never park unbounded threads,

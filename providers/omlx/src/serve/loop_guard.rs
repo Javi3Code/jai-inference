@@ -1,7 +1,7 @@
 //! The opt-in loop guard: the bounded signal history, the policy
 //! evaluation runtime and the signal construction.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -49,11 +49,28 @@ pub(super) struct LoopGuardState {
     /// The last verdict's stop reason, as the /stats `last_reason` (`None`
     /// unless the last action was a stop).
     last_reason: Mutex<Option<String>>,
+    /// The active detector names in evaluation order, read from the policy
+    /// (ODD loop-guard-adapter T2, S6): the /stats `detectors` report — the
+    /// policy is the order source of truth, never a duplicated configured
+    /// order.
+    detectors: Vec<&'static str>,
+    /// Per-detector counts of non-`Observe` verdicts (S6): one entry per
+    /// active detector, initialized to 0, bounded by the fixed detector set
+    /// (≤ 4 keys). No payload or conversation content — names and counts
+    /// only.
+    fired: Mutex<BTreeMap<String, u64>>,
 }
 
 impl LoopGuardState {
     pub(super) fn new(policy: LoopPolicy, require_tool_signature: bool) -> Self {
         let provider = policy.provider().to_string();
+        // The active detector names in evaluation order, read from the policy
+        // (S6); every active detector starts at 0 fired.
+        let detectors = policy.detector_names();
+        let mut fired = BTreeMap::new();
+        for name in &detectors {
+            fired.insert((*name).to_string(), 0);
+        }
         Self {
             policy,
             require_tool_signature,
@@ -65,6 +82,8 @@ impl LoopGuardState {
             evaluations: AtomicU64::new(0),
             last_action: Mutex::new(None),
             last_reason: Mutex::new(None),
+            detectors,
+            fired: Mutex::new(fired),
         }
     }
 
@@ -103,10 +122,39 @@ impl LoopGuardState {
         if let Ok(mut last) = self.last_reason.lock() {
             *last = reason;
         }
+        // Per-detector diagnostics (S6): a non-Observe verdict counts for
+        // the detector that produced it — names and counts only, never
+        // payload content. The map stays bounded: verdicts only come from
+        // the composed detectors, so every key is an active detector name.
+        if !verdict.is_observe() {
+            if let Ok(mut fired) = self.fired.lock() {
+                *fired.entry(verdict.detector.to_string()).or_insert(0) += 1;
+            }
+        }
     }
 
-    /// The /stats `loop_guard` section (additive): the guard's state.
+    /// The /stats `loop_guard` section (additive): the guard's state. The
+    /// `detectors` array and `fired` object are additive (ODD
+    /// loop-guard-adapter T2, S6): the active detector names in evaluation
+    /// order and each active detector's count of non-Observe verdicts (0
+    /// before any fire); every existing key keeps its own value.
     pub(super) fn snapshot_section(&self) -> serde_json::Value {
+        let detectors = self
+            .detectors
+            .iter()
+            .map(|name| serde_json::Value::from(*name))
+            .collect::<Vec<_>>();
+        let fired = self
+            .fired
+            .lock()
+            .ok()
+            .map(|fired| {
+                fired
+                    .iter()
+                    .map(|(name, count)| (name.clone(), serde_json::Value::from(*count)))
+                    .collect::<serde_json::Map<String, serde_json::Value>>()
+            })
+            .unwrap_or_default();
         json!({
             "enabled": true,
             "provider": self.provider,
@@ -118,6 +166,8 @@ impl LoopGuardState {
                 .unwrap_or_else(|| "observe".to_string()),
             "last_reason": self.last_reason.lock().ok().and_then(|reason| reason.clone()),
             "evaluations": self.evaluations.load(Ordering::Relaxed),
+            "detectors": detectors,
+            "fired": fired,
         })
     }
 }
