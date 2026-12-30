@@ -8,7 +8,8 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The loop-guard advisory polish wave: the cycle cap refusal message derives from the public constant, a saturated cycle product is refused with an honest overflow detail instead of a false equality, and the crate invariant and the proxies' boundary wording state the real prerequisite against the bounded history. |
+| [Unreleased](#unreleased) | — | No pending changes. |
+| [0.6.1](#061---2026-12-30) | 2026-12-30 | The loop-guard advisory polish wave: the cycle cap refusal message derives from the public constant, a saturated cycle product is refused with an honest overflow detail instead of a false equality, and the crate invariant and the proxies' boundary wording state the real prerequisite against the bounded history. |
 | [0.6.0](#060---2026-12-30) | 2026-12-30 | The local runtime profile wave: the language-neutral local-profile/v1 contract, the Neutrino-2 resident-server and mflux one-shot adapters, the jev-audio contract declaration, and the local-only install preset manager — plus the loop-guard cycle adapter wave: the structural cycle detector in the crate, its omlx config and per-detector `/stats` diagnostics, and its nan Go mirror with counter and installer pass-through. |
 | [0.5.0](#050---2026-12-29) | 2026-12-29 | Text decisions through NaN, safer loop detection, exact admission and durable proxy metrics. |
 | [0.4.0](#040---2026-12-24) | 2026-12-24 | The per-model limits and rate-queueing wave (omlx dedicated pools, nan bounded-queue parking), the jev-audio admission hardening with real-concurrent-process validation and real-hardware MLX lifecycle proof, and the README accuracy fixes. |
@@ -21,7 +22,15 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 
 ## [Unreleased]
 
+No pending changes.
+
+---
+
+## [0.6.1] - 2026-12-30
+
 The advisory polish of the loop-guard cycle adapter: the crate states its own invariant honestly, the omlx and nan boundary wording matches the shipped reachability check, and a saturated cycle product is refused with an honest detail instead of a false equality.
+
+> **Highlight** — a saturated cycle product is now refused with an honest overflow detail instead of a false equality, and the CycleMaxPeriodTooHigh message derives from the public cap constant.
 
 ### Fixed
 
