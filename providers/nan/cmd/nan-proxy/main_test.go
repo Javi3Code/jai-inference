@@ -2133,6 +2133,8 @@ type loopGuardFixture struct {
 	BurnRateMaxTokensIn      int      `json:"burn_rate_max_tokens_in"`
 	NoProgressMaxTurnSpan    int      `json:"no_progress_max_turn_span"`
 	NoProgressMaxToolSpan    int      `json:"no_progress_max_tool_span"`
+	CycleMinRepetitions      int      `json:"cycle_min_repetitions"`
+	CycleMaxPeriod           int      `json:"cycle_max_period"`
 	ToolSignatureHeader      string   `json:"tool_signature_header"`
 	LoopGuardHeader          string   `json:"loop_guard_header"`
 	Actions                  []string `json:"actions"`
@@ -2157,11 +2159,12 @@ func loadLoopGuardFixture(t *testing.T) loopGuardFixture {
 
 // TestLoopGuardDefaultsMatchOmlx pins the resolved defaults against the shared
 // fixture (contracts/loop-guard.json): provider "nan", the Spanish break
-// prompt, the three detectors at the fixture's defaults, in the fixed
-// evaluation order, with no stop threshold — plus the wire contract's header
-// names and action spellings. The expectations come from the one fixture the
-// Rust crate tests read too, so the hand-written Go mirror is checked against
-// a single source of truth instead of hard-coded copies.
+// prompt, the four detectors at the fixture's defaults, in the fixed
+// evaluation order — cycle last, after no-progress — with no stop threshold
+// — plus the wire contract's header names and action spellings. The
+// expectations come from the one fixture the Rust crate tests read too, so the
+// hand-written Go mirror is checked against a single source of truth instead
+// of hard-coded copies.
 func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	fixture := loadLoopGuardFixture(t)
 	isolateState(t)
@@ -2169,6 +2172,7 @@ func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	t.Setenv("NAN_LOOP_GUARD_REPEAT_SIGNATURE", "1")
 	t.Setenv("NAN_LOOP_GUARD_BURN_RATE", "1")
 	t.Setenv("NAN_LOOP_GUARD_NO_PROGRESS", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
 	guard, err := loopGuardFromEnv()
 	if err != nil {
 		t.Fatalf("the defaults must resolve: %v", err)
@@ -2185,8 +2189,8 @@ func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	if guard.injectPrompt != fixture.BreakPrompt {
 		t.Fatalf("the break prompt must default to the shared fixture text %q, got %q", fixture.BreakPrompt, guard.injectPrompt)
 	}
-	if len(guard.detectors) != 3 {
-		t.Fatalf("three selected detectors must compose, got %d", len(guard.detectors))
+	if len(guard.detectors) != 4 {
+		t.Fatalf("four selected detectors must compose, got %d", len(guard.detectors))
 	}
 	repeat, ok := guard.detectors[0].(repeatSignatureDetector)
 	if !ok || repeat.threshold != uint64(fixture.RepeatSignatureThreshold) || repeat.stopAfter != nil {
@@ -2199,6 +2203,13 @@ func TestLoopGuardDefaultsMatchOmlx(t *testing.T) {
 	noProgress, ok := guard.detectors[2].(noProgressDetector)
 	if !ok || noProgress.maxTurnSpan != uint64(fixture.NoProgressMaxTurnSpan) || noProgress.maxToolSpan != uint64(fixture.NoProgressMaxToolSpan) || noProgress.stopAfter != nil {
 		t.Fatalf("no-progress must default to spans %d/%d with no stop, got %+v", fixture.NoProgressMaxTurnSpan, fixture.NoProgressMaxToolSpan, guard.detectors[2])
+	}
+	// The cycle detector (ODD loop-guard-adapter T3) composes last, after
+	// no-progress, at the fixture's defaults — min_repetitions 2, max_period
+	// 4, no stop.
+	cycle, ok := guard.detectors[3].(cycleDetector)
+	if !ok || cycle.minRepetitions != uint64(fixture.CycleMinRepetitions) || cycle.maxPeriod != uint64(fixture.CycleMaxPeriod) || cycle.stopAfter != nil {
+		t.Fatalf("cycle must default to min_repetitions %d / max_period %d with no stop, evaluated after no-progress, got %+v", fixture.CycleMinRepetitions, fixture.CycleMaxPeriod, guard.detectors[3])
 	}
 	// The wire contract: the mirror's header constants and action spellings
 	// must equal the fixture's.
@@ -2285,5 +2296,388 @@ func TestLoopGuardStartupLineStatesThePolicy(t *testing.T) {
 	_ = run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
 	if !strings.Contains(out.String(), "loop guard enabled (provider nan, 1 detector(s))") {
 		t.Fatalf("the startup line must state the enabled guard, got %q", out.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The cycle detector (ODD loop-guard-adapter T3, S2/S3/S4/S6): the additive Go
+// mirror of the crate's CycleDetector over the NAN_LOOP_GUARD_CYCLE* family,
+// evaluated after no-progress in the fixed order.
+// ---------------------------------------------------------------------------
+
+// TestLoopGuardCycleInjectsOnAlternatingSignatures pins the cycle detector's
+// core case (S2): the A-B-A-B pattern — a 2-step block repeated twice at the
+// tail — fires Inject on the 4th request. max_period is 2 here so the
+// prerequisite (min_history = max_period * min_repetitions - 1 = 3) lets the
+// detector evaluate at the 4th request, exactly like the crate's gated
+// cycle(2, 2) test; with the default max_period 4 the same pattern only fires
+// once the history can hold the worst-case pattern (pinned by
+// TestLoopGuardCycleGatedEvaluationSkipsBeforeMinHistory).
+func TestLoopGuardCycleInjectsOnAlternatingSignatures(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "2")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+	)
+	for i, signature := range []string{sigA, sigB, sigA} {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be proxied, got %d %q", i+1, recorder.Code, recorder.Body.String())
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("request %d is below the cycle threshold, must carry no loop-guard header, got %q", i+1, header)
+		}
+	}
+	recorder := sendSignature(mux, sigB)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("the 4th request must still be proxied, got %d %q", recorder.Code, recorder.Body.String())
+	}
+	if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "inject" {
+		t.Fatalf("the 4th request completes the A-B-A-B cycle and must carry X-Omlx-Loop-Guard: inject, got %q", header)
+	}
+	if recorder.Body.String() != `{"ok":true}` {
+		t.Fatalf("the inject marker must never rewrite the body, got %q", recorder.Body.String())
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("all four requests must reach the upstream, got %d", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleStopRefusesAtStopAfter pins the Stop verdict (S2): with
+// stop_after 3, the third repetition of the 2-step cycle refuses with 409,
+// the reason in the OpenAI error shape and the X-Omlx-Loop-Guard: stop header,
+// and the upstream is never called for the refused request. The second
+// repetition (request 4) injects first — at min_repetitions, below stop_after
+// — and request 5, which still sees the trailing block pair ([B, A] matching
+// [B, A]), injects again at the same 2 repetitions; request 6 completes the
+// third repetition and stops.
+func TestLoopGuardCycleStopRefusesAtStopAfter(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS", "2")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "2")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_STOP_AFTER", "3")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+	)
+	for i, signature := range []string{sigA, sigB, sigA} {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("request %d must pass unmarked, got %d header %q", i+1, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+	fourth := sendSignature(mux, sigB)
+	if fourth.Code != http.StatusOK || fourth.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("the 4th request reaches min_repetitions 2 below stop_after 3, must inject, got %d header %q", fourth.Code, fourth.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	fifth := sendSignature(mux, sigA)
+	if fifth.Code != http.StatusOK || fifth.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("the 5th request still sees the trailing 2-block pair — 2 repetitions, below stop_after 3, must inject, got %d header %q", fifth.Code, fifth.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	refused := sendSignature(mux, sigB)
+	if refused.Code != http.StatusConflict {
+		t.Fatalf("the stop threshold must refuse with 409, got %d %q", refused.Code, refused.Body.String())
+	}
+	if header := refused.Header().Get("X-Omlx-Loop-Guard"); header != "stop" {
+		t.Fatalf("the refusal must carry X-Omlx-Loop-Guard: stop, got %q", header)
+	}
+	_, message := openAIError(t, refused.Body.Bytes())
+	if message != "3 repetitions of a 2-step tool-signature cycle (stop threshold 3)" {
+		t.Fatalf("the refusal must state the reason, got %q", message)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("a stop refusal must never reach the upstream, got %d upstream calls", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleInjectsOnPeriodThreeCycle pins the longer cycle (S2): the
+// A-B-C-A-B-C pattern fires Inject on the 6th request once max_period 3 lets
+// period 3 evaluate (min_history = 3 * 2 - 1 = 5).
+func TestLoopGuardCycleInjectsOnPeriodThreeCycle(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "3")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+		sigC = "tool write-file"
+	)
+	for i, signature := range []string{sigA, sigB, sigC, sigA, sigB} {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("request %d is below the cycle threshold, must pass unmarked, got %d header %q", i+1, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+	recorder := sendSignature(mux, sigC)
+	if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "inject" {
+		t.Fatalf("the 6th request completes the A-B-C-A-B-C cycle and must inject, got %d header %q", recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+	}
+}
+
+// TestLoopGuardCycleStaysObserveOnRepeatedSignature pins the boundary the
+// crate draws (S2): an all-identical block never fires cycle — that is
+// repeat-signature's job — so six identical requests stay Observe even with
+// the cycle detector selected and evaluated (max_period 2, min_history 3).
+func TestLoopGuardCycleStaysObserveOnRepeatedSignature(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "2")
+	mux := loopGuardMux(t, upstream)
+
+	const signature = "tool read-file"
+	for i := 1; i <= 6; i++ {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be proxied, got %d %q", i, recorder.Code, recorder.Body.String())
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("request %d: an all-identical block must never fire cycle, got header %q", i, header)
+		}
+	}
+	if calls.Load() != 6 {
+		t.Fatalf("all six requests must reach the upstream, got %d", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleUnknownSignatureBreaksTheWindow pins the unknown handling
+// (S2): a nil signature inside the inspected trailing window disqualifies the
+// period — unknown is never a confirmed repeat — and a nil deeper in the run
+// breaks the consecutive blocks below min_repetitions. The declared-signature
+// policy keeps the unsigned request unknown (nil) instead of signing with the
+// request line.
+func TestLoopGuardCycleUnknownSignatureBreaksTheWindow(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "2")
+	t.Setenv("NAN_LOOP_GUARD_REQUIRE_TOOL_SIGNATURE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+	)
+	// A nil inside the inspected window: A-B-A-<unknown>-B stays Observe.
+	for i, signature := range []string{sigA, sigB, sigA} {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("request %d must pass unmarked, got %d header %q", i+1, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+	unknown := sendUnsigned(mux)
+	if unknown.Code != http.StatusOK || unknown.Header().Get("X-Omlx-Loop-Guard") != "" {
+		t.Fatalf("the unknown request must pass unmarked, got %d header %q", unknown.Code, unknown.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	recorder := sendSignature(mux, sigB)
+	if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+		t.Fatalf("the nil inside the inspected window must break detection, got %d header %q", recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+	}
+
+	// A nil deeper in the run breaks the consecutive blocks: the crate's
+	// second case over A-B-A-B-<unknown>-A. max_period 3 here puts the
+	// prerequisite at 5 history entries: requests 1-5 stay below the gate, and
+	// from request 6 the unknown at request 5 disqualifies the window and
+	// breaks the walk, so the requests that follow stay Observe.
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "3")
+	mux2 := loopGuardMux(t, upstream)
+	for i, signature := range []string{sigA, sigB, sigA, sigB} {
+		recorder := sendSignature(mux2, signature)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Omlx-Loop-Guard") != "" {
+			t.Fatalf("request %d must pass unmarked, got %d header %q", i+1, recorder.Code, recorder.Header().Get("X-Omlx-Loop-Guard"))
+		}
+	}
+	unknown2 := sendUnsigned(mux2)
+	if unknown2.Code != http.StatusOK || unknown2.Header().Get("X-Omlx-Loop-Guard") != "" {
+		t.Fatalf("the unknown request must pass unmarked, got %d header %q", unknown2.Code, unknown2.Header().Get("X-Omlx-Loop-Guard"))
+	}
+	for _, signature := range []string{sigA, sigB} {
+		recorder := sendSignature(mux2, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("the request after the unknown must be proxied, got %d", recorder.Code)
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("a nil breaking the consecutive blocks must stay observe, got header %q", header)
+		}
+	}
+	if calls.Load() != 12 {
+		t.Fatalf("every request must reach the upstream, got %d of 12", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleStaysObserveOnVariedProductiveSequence pins the
+// false-positive boundary (S10): a productive sequence with similar-but-
+// varying signatures (the crate's fixture pattern — values repeat at distance,
+// but no trailing block repeats) yields no cycle detection, and every request
+// reaches the upstream.
+func TestLoopGuardCycleStaysObserveOnVariedProductiveSequence(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	// The crate's varied-sequence pattern: the 1st and 5th signature, the 2nd
+	// and 7th match, but no trailing block of any period repeats.
+	signatures := []string{
+		"task evaluate-hypothesis", "task reconsider-validity", "task examine-correctness",
+		"task verify-evidence", "task evaluate-hypothesis", "task weigh-new-angle",
+		"task reconsider-validity", "task trace-path", "task branch-explore", "task conclude",
+	}
+	for i, signature := range signatures {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be proxied, got %d %q", i+1, recorder.Code, recorder.Body.String())
+		}
+		if header := recorder.Header().Get("X-Omlx-Loop-Guard"); header != "" {
+			t.Fatalf("a varied productive sequence must yield no cycle detection, request %d got header %q", i+1, header)
+		}
+	}
+	if calls.Load() != 10 {
+		t.Fatalf("all ten requests must reach the upstream, got %d", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleGatedEvaluationSkipsBeforeMinHistory pins the prerequisite
+// gating (S4): with the defaults (min_repetitions 2, max_period 4) the cycle
+// detector's prerequisite is max_period * min_repetitions - 1 = 7 history
+// entries, so the A-B-A-B pattern that would fire at the 4th request is gated
+// out — the detector is not called — until the 8th request, where the same
+// pattern (4 repetitions) fires. The existing detectors carry no prerequisite
+// and evaluate exactly as before.
+func TestLoopGuardCycleGatedEvaluationSkipsBeforeMinHistory(t *testing.T) {
+	upstream, calls := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+	)
+	sequence := []string{sigA, sigB, sigA, sigB, sigA, sigB, sigA, sigB}
+	for i, signature := range sequence {
+		recorder := sendSignature(mux, signature)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d must be proxied, got %d %q", i+1, recorder.Code, recorder.Body.String())
+		}
+		header := recorder.Header().Get("X-Omlx-Loop-Guard")
+		if i == 7 {
+			if header != "inject" {
+				t.Fatalf("the 8th request meets min_history 7 and must inject, got header %q", header)
+			}
+			continue
+		}
+		if header != "" {
+			t.Fatalf("request %d is below min_history 7 (gated) or below the threshold, must carry no loop-guard header, got %q", i+1, header)
+		}
+	}
+	if calls.Load() != 8 {
+		t.Fatalf("all eight requests must reach the upstream, got %d", calls.Load())
+	}
+}
+
+// TestLoopGuardCycleDetectionsMetric pins the additive per-detector counter
+// (S6): nan_proxy_loop_guard_detections_total{detector=...} counts the
+// non-Observe verdicts per detector over the fixed label set — every value
+// present, 0 when its detector never fired — while the existing loop-guard
+// series keep their own names and values.
+func TestLoopGuardCycleDetectionsMetric(t *testing.T) {
+	upstream, _ := countingUpstream(t)
+	t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+	t.Setenv("NAN_LOOP_GUARD_CYCLE_MAX_PERIOD", "2")
+	mux := loopGuardMux(t, upstream)
+
+	const (
+		sigA = "tool read-file"
+		sigB = "tool grep-pattern"
+	)
+	for _, signature := range []string{sigA, sigB, sigA, sigB} {
+		sendSignature(mux, signature)
+	}
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recorder.Body.String()
+	for _, want := range []struct{ name, value string }{
+		{`nan_proxy_loop_guard_detections_total{detector="cycle"}`, "1"},
+		{`nan_proxy_loop_guard_detections_total{detector="repeat-signature"}`, "0"},
+		{`nan_proxy_loop_guard_detections_total{detector="burn-rate"}`, "0"},
+		{`nan_proxy_loop_guard_detections_total{detector="no-progress"}`, "0"},
+		// The existing series keep their own names and values.
+		{"nan_proxy_loop_guard_enabled", "1"},
+		{"nan_proxy_loop_guard_evaluations_total", "4"},
+		{`nan_proxy_loop_guard_actions_total{action="observe"}`, "3"},
+		{`nan_proxy_loop_guard_actions_total{action="inject"}`, "1"},
+		{`nan_proxy_loop_guard_actions_total{action="stop"}`, "0"},
+	} {
+		if got := metricValue(t, body, want.name); got != want.value {
+			t.Fatalf("%s must be %q, got %q", want.name, want.value, got)
+		}
+	}
+}
+
+// TestLoopGuardCycleEnvValidation pins the cycle env family's contract (S3):
+// the selector resolves the detector at the crate's defaults, a cycle
+// parameter set while NAN_LOOP_GUARD_CYCLE is not enabled is refused like the
+// existing orphan-parameter refusal, and every set-but-invalid value stops the
+// process naming the variable.
+func TestLoopGuardCycleEnvValidation(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		isolateState(t)
+		t.Setenv("NAN_LOOP_GUARD_ENABLED", "1")
+		t.Setenv("NAN_LOOP_GUARD_CYCLE", "1")
+		guard, err := loopGuardFromEnv()
+		if err != nil {
+			t.Fatalf("the cycle defaults must resolve: %v", err)
+		}
+		if guard == nil || len(guard.detectors) != 1 {
+			t.Fatalf("the cycle selector must compose exactly one detector, got %+v", guard)
+		}
+		if guard.detectors[0].name() != "cycle" {
+			t.Fatalf("the selected detector must be cycle, got %q", guard.detectors[0].name())
+		}
+	})
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"selector typo", map[string]string{"NAN_LOOP_GUARD_CYCLE": "maybe"}, "NAN_LOOP_GUARD_CYCLE="},
+		{"min repetitions without selector", map[string]string{"NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "5"}, "does not select its detector"},
+		{"max period without selector", map[string]string{"NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "5"}, "does not select its detector"},
+		{"stop after without selector", map[string]string{"NAN_LOOP_GUARD_CYCLE_STOP_AFTER": "5"}, "does not select its detector"},
+		{"min repetitions below 2", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "1"}, "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=1"},
+		{"max period below 2", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "1"}, "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=1"},
+		{"stop after below min repetitions", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "3", "NAN_LOOP_GUARD_CYCLE_STOP_AFTER": "2"}, "NAN_LOOP_GUARD_CYCLE_STOP_AFTER=2"},
+		{"min repetitions unreadable", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS": "abc"}, `NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS="abc"`},
+		{"max period unreadable", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD": "xyz"}, `NAN_LOOP_GUARD_CYCLE_MAX_PERIOD="xyz"`},
+		{"stop after unreadable", map[string]string{"NAN_LOOP_GUARD_CYCLE": "1", "NAN_LOOP_GUARD_CYCLE_STOP_AFTER": "two"}, `NAN_LOOP_GUARD_CYCLE_STOP_AFTER="two"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateState(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			var out bytes.Buffer
+			err := run([]string{"--gates", artifact(t, true), "--listen", "127.0.0.1:99999"}, &out)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%v must be refused by naming %s, got %v", tc.env, tc.want, err)
+			}
+		})
 	}
 }

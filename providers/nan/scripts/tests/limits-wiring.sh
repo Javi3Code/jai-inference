@@ -1141,6 +1141,10 @@ test_install_forwards_the_loop_guard_and_stream_idle_knobs() {
         NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN=7 \
         NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN=8 \
         NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER=9 \
+        NAN_LOOP_GUARD_CYCLE=1 \
+        NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=3 \
+        NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=5 \
+        NAN_LOOP_GUARD_CYCLE_STOP_AFTER=4 \
         >"$dir/out" 2>"$dir/err" || { fail "$name" "install failed: $(cat "$dir/err")"; return; }
     expected="$dir/env-expected"
     cat >"$expected" <<'EOF'
@@ -1148,6 +1152,10 @@ NAN_LOOP_GUARD_BURN_RATE=1
 NAN_LOOP_GUARD_BURN_RATE_MAX_TOKENS_IN=5000
 NAN_LOOP_GUARD_BURN_RATE_STOP_AFTER=9000
 NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS=90
+NAN_LOOP_GUARD_CYCLE=1
+NAN_LOOP_GUARD_CYCLE_MAX_PERIOD=5
+NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS=3
+NAN_LOOP_GUARD_CYCLE_STOP_AFTER=4
 NAN_LOOP_GUARD_ENABLED=1
 NAN_LOOP_GUARD_INJECT_PROMPT=haz una pausa
 NAN_LOOP_GUARD_NO_PROGRESS=1
@@ -1393,7 +1401,11 @@ test_install_help_documents_the_pass_through() {
         NAN_LOOP_GUARD_INJECT_PROMPT \
         NAN_LOOP_GUARD_REPEAT_SIGNATURE_THRESHOLD \
         NAN_LOOP_GUARD_BURN_RATE_WINDOW_SECS \
-        NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN; do
+        NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN \
+        NAN_LOOP_GUARD_CYCLE \
+        NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS \
+        NAN_LOOP_GUARD_CYCLE_MAX_PERIOD \
+        NAN_LOOP_GUARD_CYCLE_STOP_AFTER; do
         if ! grep -qF -- "$needle" <<<"$out"; then
             missing="$missing $needle"
         fi

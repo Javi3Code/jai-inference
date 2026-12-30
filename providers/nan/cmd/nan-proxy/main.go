@@ -102,6 +102,14 @@ const (
 	loopGuardNoProgTurnEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN"
 	loopGuardNoProgToolEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN"
 	loopGuardNoProgStopEnv       = "NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER"
+	// The cycle detector family (ODD loop-guard-adapter T3, S2/S3):
+	// NAN_LOOP_GUARD_CYCLE selects the additive cycle detector — A-B-A-B and
+	// longer cycles over the signature history — and its parameters default to
+	// the crate's values (min_repetitions 2, max_period 4, stop_after unset).
+	loopGuardCycleEnv          = "NAN_LOOP_GUARD_CYCLE"
+	loopGuardCycleMinRepsEnv   = "NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS"
+	loopGuardCycleMaxPeriodEnv = "NAN_LOOP_GUARD_CYCLE_MAX_PERIOD"
+	loopGuardCycleStopEnv      = "NAN_LOOP_GUARD_CYCLE_STOP_AFTER"
 	// metricsStateEnv is the explicit file path the relay's counters are
 	// persisted to (T3): unset keeps today's per-process counters, and a value
 	// that is set but empty or whitespace stops the process naming the variable
@@ -572,6 +580,14 @@ func metricsHandler(service *relay.Server, op operatorContext) http.HandlerFunc 
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"observe\"} %d\n", observe)
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"inject\"} %d\n", inject)
 			fmt.Fprintf(w, "nan_proxy_loop_guard_actions_total{action=\"stop\"} %d\n", stop)
+			// The per-detector detections (S6, ODD loop-guard-adapter T3): the
+			// fixed label set, every value present — 0 when its detector is not
+			// selected or never fired — counting the non-Observe verdicts.
+			// Additive: the series above keep their own lines.
+			detections := op.loopGuard.detectionsSnapshot()
+			for _, label := range loopGuardDetectionLabels {
+				fmt.Fprintf(w, "nan_proxy_loop_guard_detections_total{detector=\"%s\"} %d\n", label, detections[label])
+			}
 		}
 	}
 }
@@ -1278,6 +1294,14 @@ const (
 	loopActionStop    = "stop"
 )
 
+// loopGuardDetectionLabels is the fixed /metrics label set the per-detector
+// detections counter publishes (S6, ODD loop-guard-adapter T3): one value per
+// detector, in evaluation order, every one present while the guard is enabled
+// — 0 when its detector is not selected or never fired. The labels are the
+// detectors' machine names verbatim — the crate's name() values, the same
+// names omlx's /stats detectors/fired report.
+var loopGuardDetectionLabels = []string{"repeat-signature", "burn-rate", "no-progress", "cycle"}
+
 // loopSignal is one observation of agent/tool activity, the mirror of the
 // loop-guard crate's Signal: every field the proxy cannot know is nil
 // (unknown ≠ 0), and the timestamp is the caller-injected monotonic elapsed
@@ -1303,6 +1327,12 @@ type loopVerdict struct {
 // detector reads anything but the signals it is given.
 type loopDetector interface {
 	name() string
+	// minHistory is the detector's prerequisite (S4, the mirror of the crate's
+	// LoopDetector::min_history): the history entries it needs before the
+	// policy evaluates it. The policy skips a detector whose prerequisite
+	// exceeds the history length — the detector is not called and contributes
+	// nothing. The original detectors declare no prerequisite (0).
+	minHistory() uint64
 	evaluate(signal loopSignal, history []loopSignal) loopVerdict
 }
 
@@ -1315,6 +1345,10 @@ type repeatSignatureDetector struct {
 }
 
 func (d repeatSignatureDetector) name() string { return "repeat-signature" }
+
+// minHistory declares no prerequisite (S4): the detector evaluates exactly as
+// it always has, at any history length.
+func (d repeatSignatureDetector) minHistory() uint64 { return 0 }
 
 func (d repeatSignatureDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
 	if signal.signature == nil {
@@ -1350,6 +1384,10 @@ type burnRateDetector struct {
 }
 
 func (d burnRateDetector) name() string { return "burn-rate" }
+
+// minHistory declares no prerequisite (S4): the detector evaluates exactly as
+// it always has, at any history length.
+func (d burnRateDetector) minHistory() uint64 { return 0 }
 
 func (d burnRateDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
 	if signal.signature == nil {
@@ -1397,6 +1435,10 @@ type noProgressDetector struct {
 
 func (d noProgressDetector) name() string { return "no-progress" }
 
+// minHistory declares no prerequisite (S4): the detector evaluates exactly as
+// it always has, at any history length.
+func (d noProgressDetector) minHistory() uint64 { return 0 }
+
 func (d noProgressDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
 	if signal.signature == nil || len(history) == 0 {
 		return loopVerdict{action: loopActionObserve}
@@ -1423,6 +1465,128 @@ func (d noProgressDetector) evaluate(signal loopSignal, history []loopSignal) lo
 		return loopVerdict{
 			action:   loopActionStop,
 			reason:   fmt.Sprintf("no signature change across %d turns / %d tool calls (stop threshold %d)", turnSpan, toolSpan, *d.stopAfter),
+			detector: d.name(),
+		}
+	}
+	return loopVerdict{action: loopActionInject, detector: d.name()}
+}
+
+// cycleDetector fires when a block of tool signatures repeats at the end of
+// the signal sequence — the A-B-A-B pattern and longer cycles (ODD
+// loop-guard-adapter T3, S2). The inspected sequence is the caller-supplied
+// history (oldest first) followed by the current signal: for each candidate
+// period p in 2..=maxPeriod it counts the trailing consecutive blocks of
+// length p that are element-wise identical, ending at the current signal;
+// every signature in the inspected window must be known — a nil signature
+// disqualifies that period (unknown is never a confirmed repeat) — and the
+// period-p block must hold at least two distinct signature values (an
+// all-identical block is repeat-signature's job and never fires cycle). The
+// valid period with the most repetitions wins (ties keep the smallest period)
+// and fires when repetitions reach minRepetitions: Stop when stopAfter is set
+// and the repetitions reach it, otherwise Inject with the configured break
+// prompt. Evaluation allocates nothing beyond the verdict and reads no clock.
+type cycleDetector struct {
+	minRepetitions uint64
+	maxPeriod      uint64
+	stopAfter      *uint64
+}
+
+func (d cycleDetector) name() string { return "cycle" }
+
+// minHistory is the detector's prerequisite (S4): the worst-case period needs
+// maxPeriod entries per repetition and the current signal is the one entry
+// beyond the history. Both parameters are validated >= 2, so the product is
+// >= 4 and the subtraction never underflows.
+func (d cycleDetector) minHistory() uint64 {
+	return d.maxPeriod*d.minRepetitions - 1
+}
+
+func (d cycleDetector) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
+	// The sequence is the history (oldest first) followed by the current
+	// signal, read through an index — no allocation. Index len(history) is the
+	// current signal.
+	seqLen := len(history) + 1
+	seq := func(i int) *uint64 {
+		if i < len(history) {
+			return history[i].signature
+		}
+		return signal.signature
+	}
+
+	bestRepetitions := uint64(0)
+	bestPeriod := uint64(0)
+	bestSet := false
+
+	for period := uint64(2); period <= d.maxPeriod; period++ {
+		// A repeat needs at least two period-p blocks in the sequence. The
+		// crate writes this seqLen < 2*period; the division form is the same
+		// condition (period > seqLen/2) without the multiplication overflow.
+		if period > uint64(seqLen)/2 {
+			continue
+		}
+		// Count the trailing consecutive blocks of length period that are
+		// element-wise identical, walking back from the current signal. A nil
+		// signature never matches (unknown != identical) and stops the walk.
+		repetitions := uint64(1)
+		start := seqLen - int(period)
+		for start >= int(period) {
+			identical := true
+			for j := 0; j < int(period); j++ {
+				a, b := seq(start-int(period)+j), seq(start+j)
+				if a == nil || b == nil || *a != *b {
+					identical = false
+					break
+				}
+			}
+			if !identical {
+				break
+			}
+			repetitions++
+			start -= int(period)
+		}
+		// Every signature in the inspected window (the trailing run of blocks)
+		// must be known: a nil anywhere disqualifies the period (unknown is
+		// never a confirmed repeat).
+		nilInWindow := false
+		for i := start; i < seqLen; i++ {
+			if seq(i) == nil {
+				nilInWindow = true
+				break
+			}
+		}
+		if nilInWindow {
+			continue
+		}
+		// The period-p block must hold at least two distinct signature values:
+		// an all-identical block is repeat-signature's job. Every block in the
+		// run is element-wise identical to the last, so inspecting the last
+		// block decides it.
+		first := seq(seqLen - int(period))
+		distinct := false
+		for i := seqLen - int(period) + 1; i < seqLen; i++ {
+			other := seq(i)
+			if other == nil || *other != *first {
+				distinct = true
+				break
+			}
+		}
+		if !distinct {
+			continue
+		}
+		// The period with the most repetitions wins; ties keep the smallest
+		// period (the iteration ascends and the replacement is strict).
+		if !bestSet || repetitions > bestRepetitions {
+			bestRepetitions, bestPeriod, bestSet = repetitions, period, true
+		}
+	}
+
+	if !bestSet || bestRepetitions < d.minRepetitions {
+		return loopVerdict{action: loopActionObserve}
+	}
+	if d.stopAfter != nil && bestRepetitions >= *d.stopAfter {
+		return loopVerdict{
+			action:   loopActionStop,
+			reason:   fmt.Sprintf("%d repetitions of a %d-step tool-signature cycle (stop threshold %d)", bestRepetitions, bestPeriod, *d.stopAfter),
 			detector: d.name(),
 		}
 	}
@@ -1456,6 +1620,9 @@ type loopGuardState struct {
 	observes    uint64
 	injects     uint64
 	stops       uint64
+	// detections counts the non-Observe verdicts per detector, keyed by the
+	// /metrics label value (the fixed set loopGuardDetectionLabels names).
+	detections map[string]uint64
 }
 
 // buildSignal builds the signal for one served request from data the proxy
@@ -1515,8 +1682,15 @@ func (g *loopGuardState) historySnapshot() []loopSignal {
 
 // evaluate runs the composed policy: the detectors in fixed order, the first
 // non-Observe verdict wins, and with none firing the verdict is Observe.
+// Prerequisite gating (S4, the mirror of LoopPolicy::evaluate): a detector
+// whose minHistory exceeds the history length is skipped — it is not called
+// and contributes nothing. The original detectors declare no prerequisite
+// (minHistory 0) and evaluate exactly as before.
 func (g *loopGuardState) evaluate(signal loopSignal, history []loopSignal) loopVerdict {
 	for _, detector := range g.detectors {
+		if detector.minHistory() > uint64(len(history)) {
+			continue
+		}
 		if verdict := detector.evaluate(signal, history); verdict.action != loopActionObserve {
 			return verdict
 		}
@@ -1544,6 +1718,12 @@ func (g *loopGuardState) record(signal loopSignal, verdict loopVerdict) {
 	default:
 		g.observes++
 	}
+	if verdict.action != loopActionObserve {
+		// The per-detector counter (S6): the /metrics label is the detector's
+		// machine name verbatim — the crate's name() value, the same name
+		// omlx's /stats detectors/fired report.
+		g.detections[verdict.detector]++
+	}
 }
 
 // metrics reports the /metrics family: the evaluation count and the one
@@ -1552,6 +1732,19 @@ func (g *loopGuardState) metrics() (evaluations, observe, inject, stop uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.evaluations, g.observes, g.injects, g.stops
+}
+
+// detectionsSnapshot reports the per-detector non-Observe verdict counts keyed
+// by the /metrics label value (the fixed set loopGuardDetectionLabels names),
+// for the /metrics family.
+func (g *loopGuardState) detectionsSnapshot() map[string]uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make(map[string]uint64, len(g.detections))
+	for label, count := range g.detections {
+		out[label] = count
+	}
+	return out
 }
 
 // loopGuardFromEnv resolves the NAN_LOOP_GUARD_* configuration and builds the
@@ -1724,6 +1917,60 @@ func loopGuardFromEnv() (*loopGuardState, error) {
 		detectors = append(detectors, noProgressDetector{maxTurnSpan: resolvedTurn, maxToolSpan: resolvedTool, stopAfter: stopAfter})
 	}
 
+	// The cycle detector (ODD loop-guard-adapter T3, S2/S3): the selector
+	// selects it, the parameters carry min_repetitions and max_period at the
+	// crate's defaults (2 and 4), stop_after unset — the additive extension,
+	// composed after no-progress in the fixed evaluation order.
+	cycleSelected, err := loopGuardBoolEnv(loopGuardCycleEnv)
+	if err != nil {
+		return nil, err
+	}
+	cycleMinReps, cycleMinRepsSet, err := loopGuardUintEnv(loopGuardCycleMinRepsEnv)
+	if err != nil {
+		return nil, err
+	}
+	cycleMaxPeriod, cycleMaxPeriodSet, err := loopGuardUintEnv(loopGuardCycleMaxPeriodEnv)
+	if err != nil {
+		return nil, err
+	}
+	cycleStop, cycleStopSet, err := loopGuardUintEnv(loopGuardCycleStopEnv)
+	if err != nil {
+		return nil, err
+	}
+	if cycleMinRepsSet && !cycleSelected {
+		return nil, loopGuardOrphanParam(loopGuardCycleMinRepsEnv, loopGuardCycleEnv)
+	}
+	if cycleMaxPeriodSet && !cycleSelected {
+		return nil, loopGuardOrphanParam(loopGuardCycleMaxPeriodEnv, loopGuardCycleEnv)
+	}
+	if cycleStopSet && !cycleSelected {
+		return nil, loopGuardOrphanParam(loopGuardCycleStopEnv, loopGuardCycleEnv)
+	}
+	if cycleSelected {
+		resolvedMinReps := uint64(2)
+		if cycleMinRepsSet {
+			resolvedMinReps = cycleMinReps
+		}
+		if resolvedMinReps < 2 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= 2: a cycle of fewer than two repetitions is a single block, never a cycle", loopGuardCycleMinRepsEnv, resolvedMinReps)
+		}
+		resolvedMaxPeriod := uint64(4)
+		if cycleMaxPeriodSet {
+			resolvedMaxPeriod = cycleMaxPeriod
+		}
+		if resolvedMaxPeriod < 2 {
+			return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= 2: a period below 2 is a single signature, which is repeat-signature's job", loopGuardCycleMaxPeriodEnv, resolvedMaxPeriod)
+		}
+		var stopAfter *uint64
+		if cycleStopSet {
+			if cycleStop < resolvedMinReps {
+				return nil, fmt.Errorf("invalid loop_guard configuration: %s=%d must be >= %s=%d: a stop threshold below the firing threshold can never be reached first", loopGuardCycleStopEnv, cycleStop, loopGuardCycleMinRepsEnv, resolvedMinReps)
+			}
+			stopAfter = &cycleStop
+		}
+		detectors = append(detectors, cycleDetector{minRepetitions: resolvedMinReps, maxPeriod: resolvedMaxPeriod, stopAfter: stopAfter})
+	}
+
 	if !enabled {
 		return nil, nil
 	}
@@ -1732,6 +1979,7 @@ func loopGuardFromEnv() (*loopGuardState, error) {
 		detectors:            detectors,
 		injectPrompt:         injectPrompt,
 		requireToolSignature: requireToolSignature,
+		detections:           map[string]uint64{},
 		start:                time.Now(),
 	}, nil
 }

@@ -665,8 +665,9 @@ token or duration counter — per-request values live in the usage log.
 
 The loop-guard family (below) is additive and appears only when the guard is
 enabled: `nan_proxy_loop_guard_enabled`,
-`nan_proxy_loop_guard_evaluations_total` and
-`nan_proxy_loop_guard_actions_total{action="observe"|"inject"|"stop"}`.
+`nan_proxy_loop_guard_evaluations_total`,
+`nan_proxy_loop_guard_actions_total{action="observe"|"inject"|"stop"}` and
+`nan_proxy_loop_guard_detections_total{detector="repeat-signature"|"burn-rate"|"no-progress"|"cycle"}`.
 
 ## Loop guard
 
@@ -685,7 +686,7 @@ the proxy-observed turn and tool counters, and the documented body-size/4
 token estimate taken from the request's `Content-Length` — the body is never
 read or rewritten, and conversation contents are never parsed. The signal
 history is bounded (64 entries). Detectors are pure and compose in a fixed
-order — repeat-signature, burn-rate, no-progress — and the first non-Observe
+order — repeat-signature, burn-rate, no-progress, cycle — and the first non-Observe
 verdict wins. Evaluation runs before the relay's admission, so a stop refuses
 without a slot and without the upstream.
 
@@ -694,6 +695,17 @@ unsigned request stays unknown instead of signing with the request line — the
 detectors' unknown handling breaks the run, so ordinary unsigned traffic
 cannot false-repeat into inject/stop. Declared signatures keep the full
 contract; the default (unset) behavior is unchanged.
+
+The cycle detector (`NAN_LOOP_GUARD_CYCLE`, the additive extension of ODD
+loop-guard-adapter) fires when a block of tool signatures repeats at the end of
+the signal sequence — the A-B-A-B pattern and longer cycles. For each
+candidate period up to `NAN_LOOP_GUARD_CYCLE_MAX_PERIOD` it counts the
+trailing consecutive blocks of that length that are element-wise identical;
+an unknown signature disqualifies the period, and an all-identical block never
+fires cycle (that is repeat-signature's job). It composes last, after
+no-progress, and only once the history can hold its worst-case pattern
+(`max_period × min_repetitions − 1` entries): until then the detector is
+skipped and nothing fires — the existing detectors carry no such prerequisite.
 
 The action contract is the one omlx speaks:
 
@@ -730,6 +742,10 @@ carries) and the client adapter carries its own copy.
 | `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TURN_SPAN` | `50` | turns without a signature change that trigger `Inject` (> 0) |
 | `NAN_LOOP_GUARD_NO_PROGRESS_MAX_TOOL_SPAN` | `100` | tool calls without a signature change that trigger `Inject` (> 0) |
 | `NAN_LOOP_GUARD_NO_PROGRESS_STOP_AFTER` | unset (never stops) | span that triggers `Stop` (>= either span limit) |
+| `NAN_LOOP_GUARD_CYCLE` | unset (not selected) | selects the cycle detector: a block of tool signatures repeating at the end of the sequence (A-B-A-B and longer cycles) |
+| `NAN_LOOP_GUARD_CYCLE_MIN_REPETITIONS` | `2` | repetitions of the cycle that trigger `Inject` (>= 2) |
+| `NAN_LOOP_GUARD_CYCLE_MAX_PERIOD` | `4` | the longest cycle period inspected (>= 2) |
+| `NAN_LOOP_GUARD_CYCLE_STOP_AFTER` | unset (never stops) | repetitions that trigger `Stop` (>= min repetitions) |
 
 A documented opt-in setup — the guard on, the declared-signature policy on,
 the repeat-signature detector selected:
