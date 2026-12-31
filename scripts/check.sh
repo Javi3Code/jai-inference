@@ -140,6 +140,11 @@ run_python() {
   #     tripwire: both fixture profiles validate against
   #     contracts/local-profile-v1.schema.json and the S7/S8 rejections
   #     hold; stdlib-only minimal JSON Schema subset validator)
+  #   - scripts/test_provider_guarantees.py (provider-guarantees/v1
+  #     tripwire: the cross-cutting guarantee vocabulary of
+  #     contracts/provider-guarantees-v1.json stays coherent across the
+  #     three provider kinds and every declared evidence anchor still
+  #     exists — file present, cited identifier present)
   # Fast mode runs a cheap compile-only smoke of the same portable sources
   # (python -m compileall -q over every top-level source directory under
   # providers/jev-audio plus bench and scripts): no test execution, no runtime,
@@ -161,6 +166,8 @@ run_python() {
       "$py" -m unittest discover -s bench -p 'test_*.py'
     run_step "python -m unittest discover -s scripts -p test_local_profile_contract.py" "." \
       "$py" -m unittest discover -s scripts -p 'test_local_profile_contract.py'
+    run_step "python -m unittest discover -s scripts -p test_provider_guarantees.py" "." \
+      "$py" -m unittest discover -s scripts -p 'test_provider_guarantees.py'
   else
     # S2 (R2-check-sh-python-component-silent-on-unknown): enumerate the
     # portable source directories dynamically — every top-level directory

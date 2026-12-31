@@ -1,0 +1,430 @@
+{
+  "contract": "provider-guarantees",
+  "version": "v1",
+  "notes": "Machine-readable declaration of the cross-cutting guarantee vocabulary JAI offers across the three provider kinds — omlx (HTTP proxy), nan (HTTP relay) and jev-audio (one-shot-cli wrapper) — documented in docs/provider-contract.md §8 (verification backlog V2, S4 of odd/tasks/pending-improvements-wave.md). The contract uniform the guarantees JAI offers, never the engines: each kind declares, per guarantee category, what it provides today, and every entry carries concrete evidence anchors (repo-relative file paths plus the test/function identifier cited in that file). scripts/test_provider_guarantees.py is the drift tripwire: it validates this shape/vocabulary and that every anchor exists, so a renamed function, moved file or deleted test fails the suite instead of silently rotting the contract. Additive-only rule per the provider contract §9: existing fields keep their meaning; new kinds, categories, refusals or anchors may be added in later versions, never removed or redefined. Anchors cite code and tests as they are today; a guarantee claim that an anchor no longer supports is a contract defect, fixed in the same work unit.",
+  "guarantee_vocabulary": [
+    "limits_admission",
+    "named_refusals",
+    "lifecycle",
+    "observability"
+  ],
+  "provider_kinds": {
+    "omlx": {
+      "label": "omlx-client serve — HTTP proxy (openai-http resident)",
+      "shape": "resident-server",
+      "usage_record": "usage/v1",
+      "guarantees": {
+        "limits_admission": {
+          "claim": "Bounded slot pool (limits.max_concurrent, default 16) through the Rust crate rate-limiter-adapter; optional sliding-window RPM, off by default; a bounded parked waiter queue sheds when full; an optional token-budget admission reserves completion tokens before the forward.",
+          "evidence": [
+            {
+              "path": "providers/omlx/src/config.rs",
+              "identifier": "max_concurrent",
+              "note": "the slot-pool ceiling and its default live in the Limits config (default 16)."
+            },
+            {
+              "path": "rate-limiter-adapter/src/lib.rs",
+              "identifier": "pub fn acquire",
+              "note": "the bounded admission entry every lease is granted through."
+            },
+            {
+              "path": "providers/omlx/src/serve/admission.rs",
+              "identifier": "TokenBudget",
+              "note": "the optional token-budget reservation gate (reserve/settle)."
+            }
+          ]
+        },
+        "named_refusals": {
+          "claim": "Proxy refusals are {\"error\": {\"message\"}} — no type/code field — named on the wire by HTTP status: the lease shed answers 503 (Retry-After: 1 on the Overloaded shed), the loop-guard Stop verdict answers 409 without a slot or the upstream, and an upstream 429 passes through with the upstream's own Retry-After.",
+          "refusals": [
+            {
+              "name": "lease_shed",
+              "status": 503,
+              "note": "the bounded queue full / admission refusal rendered by lease_refusal; the Overloaded variant adds Retry-After: 1."
+            },
+            {
+              "name": "loop_guard_stop",
+              "status": 409,
+              "note": "the loop-guard Stop verdict: 409 + {\"error\": {\"message\": reason}} + X-Omlx-Loop-Guard: stop, without a slot or the upstream."
+            },
+            {
+              "name": "upstream_rate_limited_passthrough",
+              "status": 429,
+              "note": "not a proxy refusal: the upstream's 429 passes through with its own Retry-After (passthrough_headers)."
+            }
+          ],
+          "evidence": [
+            {
+              "path": "providers/omlx/src/serve/forward.rs",
+              "identifier": "lease_refusal",
+              "note": "the lease-refusal rendering: the 503 body message plus the optional Retry-After."
+            },
+            {
+              "path": "providers/omlx/src/serve/forward.rs",
+              "identifier": "passthrough_headers",
+              "note": "the upstream Retry-After pass-through on a 429."
+            },
+            {
+              "path": "providers/omlx/src/serve/server.rs",
+              "identifier": "LoopAction::Stop",
+              "note": "the Stop branch answering 409 with the reason and the stop marker, before any lease or upstream call."
+            },
+            {
+              "path": "providers/omlx/src/serve/tests.rs",
+              "identifier": "the_lease_refusal_maps_the_error_contract",
+              "note": "the test pinning the refusal-to-error-contract mapping."
+            },
+            {
+              "path": "providers/omlx/src/serve/tests.rs",
+              "identifier": "acquire_lease_sheds_with_retry_after_when_the_bounded_queue_is_full",
+              "note": "the test pinning the bounded-queue shed with Retry-After."
+            }
+          ]
+        },
+        "lifecycle": {
+          "claim": "Every held slot is bounded by a TTL (limits slot_ttl) and returned exactly once — by the request's own release, by TTL expiry, or by lazy reclaim of zombie leases; a crash never leaks a slot beyond the TTL.",
+          "evidence": [
+            {
+              "path": "rate-limiter-adapter/src/lib.rs",
+              "identifier": "pub fn reclaim",
+              "note": "lazy zombie-lease reclamation: frees capacity held past the slot TTL."
+            },
+            {
+              "path": "rate-limiter-adapter/src/semaphore.rs",
+              "identifier": "Slot",
+              "note": "the slot handle whose Drop returns the lease exactly once."
+            },
+            {
+              "path": "providers/omlx/src/config.rs",
+              "identifier": "slot_ttl",
+              "note": "the slot-TTL bound in the Limits config."
+            }
+          ]
+        },
+        "observability": {
+          "claim": "GET /stats answers JSON aggregates (served/error counters, in_use/max_concurrent, limiter snapshot, token-budget reserved) unthrottled and unleased; a durable usage/v1 JSONL request log — one line per forwarded request, interrupted streams included — appends with rotation; draft-12 RateLimit headers and X-Omlx-Queue-Wait-Ms / X-Omlx-Limiter-In-Use ride the responses.",
+          "evidence": [
+            {
+              "path": "providers/omlx/src/serve/request_log.rs",
+              "identifier": "RequestLog",
+              "note": "the durable usage/v1 request log with size-capped rotation."
+            },
+            {
+              "path": "providers/omlx/src/serve/tests.rs",
+              "identifier": "the_stats_snapshot_carries_the_limiter_counters",
+              "note": "the test pinning the /stats limiter-snapshot shape."
+            },
+            {
+              "path": "providers/omlx/src/serve/tests.rs",
+              "identifier": "the_emitted_usage_v1_rows_validate_against_the_shared_contract_schema",
+              "note": "the emitted usage/v1 rows validate against contracts/usage-v1.schema.json."
+            },
+            {
+              "path": "contracts/usage-v1.schema.json",
+              "identifier": "usage/v1",
+              "note": "the normative schema artifact of the record identity."
+            }
+          ]
+        }
+      }
+    },
+    "nan": {
+      "label": "nan-proxy — HTTP relay (openai-http resident)",
+      "shape": "resident-server",
+      "usage_record": "usage/v1",
+      "guarantees": {
+        "limits_admission": {
+          "claim": "Global plus optional uniform per-model concurrency caps (never a reservation), a per-caller token-bucket RPM meter keyed by a short SHA-256 fingerprint of the Authorization header, a bounded slot queue (queueWaitMs default 30000, maxQueued default 32), and the image/credit budget guard decided before the forward.",
+          "evidence": [
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "admitSlot",
+              "note": "the bounded slot-queue admission: global + per-model caps, FIFO arrival order."
+            },
+            {
+              "path": "providers/nan/internal/ratelimit/bucket.go",
+              "identifier": "func (l *Limiter) Allow",
+              "note": "the per-caller token bucket: continuous refill, one token per request."
+            },
+            {
+              "path": "providers/nan/internal/budget/guard.go",
+              "identifier": "type Guard struct",
+              "note": "the durable image/credit budget guard admitted before the forward."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "queueWaitMsInForce",
+              "note": "the bounded queue-wait window in force (stated default 30000)."
+            }
+          ]
+        },
+        "named_refusals": {
+          "claim": "Every refusal answers one JSON envelope {\"error\": {\"message\", \"type\", \"code\"}} with the code naming the exact failure: rate_limit_exceeded and concurrency_limit are 429, the budget refusals are 429, a broken budget state is 503, an unserved path is 404, an unrebuildable request is 400, and a dead upstream is 502 upstream_unavailable.",
+          "refusals": [
+            {
+              "name": "rate_limit_exceeded",
+              "status": 429,
+              "note": "the caller's per-minute token budget is spent; carries an honest Retry-After."
+            },
+            {
+              "name": "concurrency_limit",
+              "status": 429,
+              "note": "the global or per-model cap refused the request."
+            },
+            {
+              "name": "credit_budget_exhausted",
+              "status": 429,
+              "note": "the credit budget guard refused the request (refusalCode)."
+            },
+            {
+              "name": "image_budget_exhausted",
+              "status": 429,
+              "note": "the image budget guard refused the request (refusalCode)."
+            },
+            {
+              "name": "budget_state_unavailable",
+              "status": 503,
+              "note": "the budget cannot be recorded, so nothing was forwarded."
+            },
+            {
+              "name": "unknown_path",
+              "status": 404,
+              "note": "the path is not in the served-route table."
+            },
+            {
+              "name": "invalid_request",
+              "status": 400,
+              "note": "the request could not be rebuilt for the upstream."
+            },
+            {
+              "name": "upstream_unavailable",
+              "status": 502,
+              "note": "every attempt died at the transport level; names the attempt count."
+            }
+          ],
+          "evidence": [
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "func writeOpenAIError",
+              "note": "the single refusal envelope writer: status + code + message."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "\"rate_limit_exceeded\"",
+              "note": "the 429 rate refusal at the admission decision."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "\"concurrency_limit\"",
+              "note": "the 429 concurrency refusal at the admission decision."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "func refusalCode",
+              "note": "the budget-refusal code naming (credit/image)."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "\"budget_state_unavailable\"",
+              "note": "the 503 refusal when the budget cannot be recorded."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "\"unknown_path\"",
+              "note": "the 404 for an unserved path."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "\"upstream_unavailable\"",
+              "note": "the 502 for a dead upstream, naming the attempt count."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "func (s *Server) recordRefusal",
+              "note": "every refusal leaves a durable telemetry record."
+            }
+          ]
+        },
+        "lifecycle": {
+          "claim": "Every held slot is bounded by a TTL that guarantees the token comes back even if the upstream never finishes; release is idempotent, and a lease-abort cancels the in-flight attempt so a crashed or abandoned request never leaks a slot beyond the TTL.",
+          "evidence": [
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "countAdmissionLocked",
+              "note": "the slot accounting with its TTL-backed release path."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "defaultAfterTTL",
+              "note": "the TTL-bounded release schedule for a held slot."
+            },
+            {
+              "path": "providers/nan/internal/ratelimit/bucket.go",
+              "identifier": "func (l *Limiter) Refund",
+              "note": "a refusal path returns the token so a turned-away request never spends the caller's budget."
+            }
+          ]
+        },
+        "observability": {
+          "claim": "GET /metrics answers Prometheus text with the nan_proxy_* counters (requests, rejections by concurrency/rate/budget, queued, transport failures vs error responses, stream interrupted vs client left); a durable usage/v1 telemetry log with 64 MiB rotation carries one line per proxied request, refusals included, with queue_wait_ms and the classified upstream_failure; every response carries X-Request-Id correlation.",
+          "evidence": [
+            {
+              "path": "providers/nan/cmd/nan-proxy/main.go",
+              "identifier": "metricsHandler",
+              "note": "the /metrics Prometheus surface on the loopback-only admin table."
+            },
+            {
+              "path": "providers/nan/internal/telemetry/telemetry.go",
+              "identifier": "const DefaultMaxBytes",
+              "note": "the 64 MiB rotation bound of the durable telemetry log."
+            },
+            {
+              "path": "providers/nan/internal/telemetry/telemetry_test.go",
+              "identifier": "TestEmittedRecordsValidateAgainstTheSharedUsageSchema",
+              "note": "nan's real emitted records validate against contracts/usage-v1.schema.json."
+            },
+            {
+              "path": "providers/nan/internal/relay/relay.go",
+              "identifier": "X-Request-Id",
+              "note": "the correlation header on every response, reused or generated."
+            }
+          ]
+        }
+      }
+    },
+    "jev-audio": {
+      "label": "jev-audio decide — one-shot CLI wrapper",
+      "shape": "one-shot-cli",
+      "usage_record": "receipt",
+      "guarantees": {
+        "limits_admission": {
+          "claim": "A durable lease cap, default 1 concurrent decide run (JEV_AUDIO_MAX_CONCURRENT / --max-concurrent, integer >= 1), resolved by one shared function so decide and the read-only views never diverge; the whole read-check-write cycle is serialized by an inter-process flock; a durable refused_total counter persists refusals atomically outside the repo.",
+          "evidence": [
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "DEFAULT_MAX_CONCURRENT",
+              "note": "the conservative local ceiling: default cap 1."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "def resolve_cap",
+              "note": "the single shared cap resolution (flag/env/default)."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "def _state_lock",
+              "note": "the inter-process flock serializing the state cycle, with a bounded wait."
+            },
+            {
+              "path": "providers/jev-audio/tests/test_admission.py",
+              "identifier": "test_default_cap_is_one",
+              "note": "the test pinning the default cap of 1."
+            }
+          ]
+        },
+        "named_refusals": {
+          "claim": "Refusals are named kinds with exit codes, never tracebacks: an admission refusal exits 5 with a refusal receipt (reason concurrency_cap or lock_timeout), a runtime timeout exits 4, malformed runtime output exits 3, and validation failures exit 2 — all before the runtime is contacted where the kind applies.",
+          "refusals": [
+            {
+              "name": "concurrency_cap",
+              "exit_code": 5,
+              "note": "the cap is held: refuse before the engine is spawned; refusal receipt + durable refused_total increment."
+            },
+            {
+              "name": "lock_timeout",
+              "exit_code": 5,
+              "note": "the state lock could not be acquired within LOCK_WAIT_S; the runtime is never contacted."
+            },
+            {
+              "name": "runtime_timeout",
+              "exit_code": 4,
+              "note": "the wall-clock run bound expired; the child process group is killed (TERM then KILL)."
+            },
+            {
+              "name": "malformed_output",
+              "exit_code": 3,
+              "note": "the runtime output is not a parseable decision."
+            },
+            {
+              "name": "validation",
+              "exit_code": 2,
+              "note": "invalid input, profile or cap value: a clean exit-2 validation error, never a traceback."
+            }
+          ],
+          "evidence": [
+            {
+              "path": "providers/jev-audio/jev_audio/cli.py",
+              "identifier": "EXIT_ADMISSION_REFUSED",
+              "note": "the exit-5 admission-refusal constant (with EXIT_VALIDATION/EXIT_MALFORMED_OUTPUT/EXIT_TIMEOUT beside it)."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "class AdmissionRefused",
+              "note": "the typed refusal carrying the named reason (concurrency_cap / lock_timeout)."
+            },
+            {
+              "path": "providers/jev-audio/tests/test_admission.py",
+              "identifier": "test_refusal_exits_5_and_writes_admission_receipt",
+              "note": "the test pinning the exit-5 refusal receipt."
+            },
+            {
+              "path": "providers/jev-audio/tests/test_cli.py",
+              "identifier": "test_runtime_timeout_exits_4_with_receipt",
+              "note": "the test pinning the exit-4 runtime timeout."
+            }
+          ]
+        },
+        "lifecycle": {
+          "claim": "Each lease carries a TTL derived from the configured run bound plus a grace; stale leases (dead pid on POSIX, or age beyond the TTL) are reclaimed lazily at acquire time; state writes are atomic (temp file + os.replace) and the lease is released in a finally path, so a crash never leaks a lease beyond the TTL.",
+          "evidence": [
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "def _effective_ttl",
+              "note": "the per-lease TTL derived from the run bound + grace."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "def release",
+              "note": "the guaranteed release path (finally-wrapped by the caller)."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/profiles.py",
+              "identifier": "default_timeout_s",
+              "note": "the wall-clock run bound the TTL is derived from (default 120 s)."
+            },
+            {
+              "path": "providers/jev-audio/tests/test_admission.py",
+              "identifier": "test_dead_pid_lease_is_reclaimed_and_does_not_refuse",
+              "note": "the test pinning lazy stale-lease reclamation."
+            }
+          ]
+        },
+        "observability": {
+          "claim": "The read-only doctor/capabilities surface carries an admission block (cap, active, refused_total) without mutating the state file; every run — success AND refusal — leaves a durable JSON receipt with the shared envelope (provider_kind, model_identity) and the per-kind payload including the admission field; usage/v1 is not extended and stays token-only for this kind.",
+          "evidence": [
+            {
+              "path": "providers/jev-audio/jev_audio/doctor.py",
+              "identifier": "admission.status",
+              "note": "the read-only admission view on doctor and capabilities."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/receipt.py",
+              "identifier": "def model_identity",
+              "note": "the cross-provider engine-scoped identity on every receipt."
+            },
+            {
+              "path": "providers/jev-audio/jev_audio/admission.py",
+              "identifier": "refused_total",
+              "note": "the durable refusal counter persisted with the leases."
+            },
+            {
+              "path": "providers/jev-audio/tests/test_doctor.py",
+              "identifier": "test_doctor_reports_admission_block",
+              "note": "the test pinning the additive admission observability block."
+            }
+          ]
+        }
+      }
+    }
+  }
+}
