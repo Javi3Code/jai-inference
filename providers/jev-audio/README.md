@@ -100,6 +100,14 @@ content (audio format, schema, question text). The profile layer unifies
 resource and lifecycle facts (identity, format requirements, timeout bounds);
 it never homogenizes inference semantics across providers.
 
+**No second runtime is declared.** The profile layer is a join boundary proven
+end to end by a test-only fixture profile; `PROFILES` holds only the default
+runtime. The only other audio runtime installed on this host (TinyASR, a
+one-shot STT transcriber) does not speak the Jev protocol — incompatible argv,
+transcript output, no typed-decision JSON or receipt contract — so it is not
+and must not be declared as a Jev profile (V1 determination,
+`odd/tasks/verification-backlog-2026-12-24.md` L2).
+
 **Shared profile contract:** `local-profile.json` declares this
 runtime against `contracts/local-profile-v1.schema.json` — provider
 `jev-audio`, shape `one-shot-cli`, capability `decision` (the
