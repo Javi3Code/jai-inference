@@ -9,6 +9,7 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 | Release | Date | One-liner |
 | --- | --- | --- |
 | [Unreleased](#unreleased) | — | No pending changes. |
+| [0.7.0](#070---2026-12-31) | 2026-12-31 | The pending-improvements wave: the loop-guard comment honesty fix, the mflux admission-hardening advisories, the local-install preset ownership marker with bounded reads, and the provider guarantee matrix with its drift tripwire. |
 | [0.6.1](#061---2026-12-30) | 2026-12-30 | The loop-guard advisory polish wave: the cycle cap refusal message derives from the public constant, a saturated cycle product is refused with an honest overflow detail instead of a false equality, and the crate invariant and the proxies' boundary wording state the real prerequisite against the bounded history. |
 | [0.6.0](#060---2026-12-30) | 2026-12-30 | The local runtime profile wave: the language-neutral local-profile/v1 contract, the Neutrino-2 resident-server and mflux one-shot adapters, the jev-audio contract declaration, and the local-only install preset manager — plus the loop-guard cycle adapter wave: the structural cycle detector in the crate, its omlx config and per-detector `/stats` diagnostics, and its nan Go mirror with counter and installer pass-through. |
 | [0.5.0](#050---2026-12-29) | 2026-12-29 | Text decisions through NaN, safer loop detection, exact admission and durable proxy metrics. |
@@ -23,6 +24,37 @@ A monorepo holding the rate-limiter core, the OMLX local-server proxy and the Na
 ## [Unreleased]
 
 No pending changes.
+
+---
+
+## [0.7.0] - 2026-12-31
+
+The pending-improvements wave: every advisory recorded after 0.6.1 is dispositioned — the loop-guard reachability comment states acceptance and refusal correctly, the mflux admission hardening closes its five recorded advisories plus two review rounds, the local install preset requires real ownership with bounded reads and names legacy artifacts, and the provider guarantee matrix becomes a tracked contract with a drift tripwire.
+
+> **Highlight** — the mflux lock-timeout refusal accounting never touches the admission state: refusals are counted in a dedicated bounded counter file with a race-free, fail-closed loader, and every guard keeps the existing named-error and exit-code conventions.
+
+### Added
+
+- **provider guarantee matrix** — `contracts/provider-guarantees-v1.json` declares the shared guarantees (limits/admission, named refusals, lifecycle, observability) per provider kind — omlx HTTP proxy, nan HTTP relay, jev one-shot wrapper — with their concrete surfaces; the stdlib tripwire `scripts/test_provider_guarantees.py` validates the contract shape and that every declared anchor exists in the repository, wired into `scripts/check.sh` full mode (`dd7f5fa`).
+
+### Fixed
+
+- **loop-guard: the cycle reachability comment states acceptance and refusal correctly** — the omlx config comments that inverted the reachability rule now state it as shipped: refused when the prerequisite exceeds 64, accepted when it fits (`848ab28`). Comment-only; no behavior, message or test changed.
+- **mflux: timeouts and argv tokens are guarded** — `--timeout` accepts only finite numbers (NaN and infinity refused as a named validation error, exit 2), and non-string argv tokens in a profile or model entry are a named declaration error, never a Python `TypeError` (`c79cfc4`).
+- **mflux: OS errors in admission acquire and subprocess exec are named failures** — an `OSError` while creating or opening the admission state lock surfaces as a named admission error leaving no stale lease, and a `subprocess.run` exec failure goes through the existing runtime-failure exit/receipt path, never an uncaught traceback (`c79cfc4`).
+- **mflux: lock-timeout refusals are counted without touching admission state** — a `lock_timeout` refusal is recorded in the durable refusals counter through a separate counter file that never carries leases, so the accounting can never clobber the lease list the lock holder wrote (`2355468`).
+- **mflux: the lock-timeout counter is bounded and race-free** — the dedicated counter is a bounded JSON document with atomic complete writes under its own lock, short-write and torn-record handling, and a bounded fail-closed loader (size cap before parse, total error handling); the refusal-accounting docs now state exactly which refusals the durable counters include (`15089ae`, `4cb87de`).
+- **mflux: the refusal tests are deterministic** — the `state_error` refusal test injects its `OSError` instead of relying on a chmod that a privileged process ignores (`15089ae`).
+- **preset: ownership is proven by an explicit managed marker with strict schema** — `--uninstall` accepts only a preset this script wrote: marker plus validated version and providers list; a foreign JSON that merely contains `preset_version` + `providers` is refused, and only the exact 4-key baseline shape counts as legacy (`8412941`, `b73eb8d`).
+- **preset: reads are bounded and total** — target and catalog reads are size-capped with decode/OS error handling before JSON parse; no unbounded `read_text` of an arbitrary target (`8412941`).
+- **preset: legacy markerless artifacts are named with their migration step** — `--uninstall` on a legacy preset keeps the strict refusal (exit 2, file byte-intact, never deleted) and now states the exact non-destructive migration; foreign 2-key JSON keeps the generic refusal (`148b43f`, `b73eb8d`).
+- **check-install: the symlink probe is isolated** — the probe no longer relies on a fixed pre-existing path; it uses a unique mktemp directory under the isolated prefix and cleans it up (`8412941`).
+- **contracts: guarantee anchors and pass-through classification are honest** — the drift tripwire requires every declared identifier to appear as code (comments and docstrings stripped), the upstream 429 pass-through is an annotated `upstream_passthrough` field rather than a JAI-issued refusal, and the bounded-read docstring states the exact cap+1 probe (`b73eb8d`).
+
+### Changed
+
+- **mflux: the error-text bound is renamed to cover both uses** — `RELEASE_WARNING_LIMIT` becomes `BOUNDED_ERROR_TEXT_LIMIT`, named for bounding both the refusal detail and the `state_error` detail (`15089ae`).
+- **jev-audio: no second runtime profile is declared** — the README states the determination: the only other installed audio runtime (TinyASR STT) is incompatible with the Jev protocol, so `PROFILES` stays default-only — no second engine, no fake profile; the real `decide` run against the installed MLX runtime was validated as host evidence with no code change (`342d562`).
 
 ---
 
