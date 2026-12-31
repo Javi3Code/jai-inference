@@ -55,8 +55,12 @@ recorded in a SEPARATE, DEDICATED bounded counter file
 ``{"lock_timeout_refused_total": N}`` replaced atomically under its
 own separate lock — bounded size and read cost, NEVER carrying leases,
 NEVER touching the state file) so the lock holder's lease list is never
-rewritten unlocked; ``status()`` folds it into the reported
-``refused_total``.
+rewritten unlocked; its loader reads the document under a BOUNDED read
+cap enforced BEFORE parsing — an oversized, corrupt, deeply-nested or
+unreadable counter artifact fails CLOSED deterministically (count 0, a
+bounded stderr warning, no uncaught exception) and the next recorded
+refusal's atomic replace heals it; ``status()`` folds it into the
+reported ``refused_total``.
 
 Stdlib only — no new dependencies.
 """
@@ -120,6 +124,14 @@ BOUNDED_ERROR_TEXT_LIMIT = 200
 # replaces the named lock_timeout refusal.
 COUNTER_LOCK_WAIT_S = 1.0
 COUNTER_LOCK_POLL_S = 0.02
+
+# Bound on the DEDICATED lock-timeout-counter document READ (the R3-001
+# / S14 load discipline): the counter is ONE small JSON document, so a
+# generous small cap bounds the read BEFORE parsing — an oversized or
+# corrupt external artifact fails CLOSED deterministically (count 0, a
+# bounded warning) instead of an unbounded whole-file read, and a deeply
+# nested document's RecursionError is caught, never propagated.
+LOCK_TIMEOUT_COUNTER_MAX_BYTES = 4096
 
 # Process groups / pid liveness probes exist on POSIX only; the same
 # marker decides whether pid liveness can be probed with os.kill(pid, 0)
@@ -515,21 +527,68 @@ def _counter_lock(counter: Path):
         os.close(fd)
 
 
+def _read_counter_bounded(path: Path) -> str:
+    """Read AT MOST ``LOCK_TIMEOUT_COUNTER_MAX_BYTES`` BYTES (plus a
+    one-byte probe) from ``path`` and decode it as UTF-8: the size cap
+    is enforced BEFORE parsing, mirroring the local preset's bounded-read
+    discipline (``scripts/local-install-preset.py`` ``read_bounded``,
+    R3-001) — an oversized external artifact never grows the read past
+    the cap (bounded memory AND time). Total: an oversized or unreadable
+    path raises OSError (and undecodable content ValueError); the caller
+    fails CLOSED — the read itself never propagates an uncaught
+    exception."""
+    with open(str(path), "rb") as handle:
+        data = handle.read(LOCK_TIMEOUT_COUNTER_MAX_BYTES + 1)
+    if len(data) > LOCK_TIMEOUT_COUNTER_MAX_BYTES:
+        raise OSError("counter document exceeds the %d-byte read cap"
+                      % LOCK_TIMEOUT_COUNTER_MAX_BYTES)
+    return data.decode("utf-8")
+
+
+def _warn_counter_untrusted(counter: Path, exc: BaseException) -> None:
+    """Surface an untrusted lock-timeout counter document (oversized,
+    unreadable, undecodable, malformed, or too deeply nested to parse)
+    as a bounded stderr warning: the count FAILS CLOSED to 0 — never an
+    unbounded whole-file read, never an uncaught exception — and the
+    next recorded refusal's COMPLETE atomic replace heals the document
+    (bounded storage restored)."""
+    sys.stderr.write(
+        "mflux: warning: the lock-timeout refusal counter could not be "
+        "trusted (the count fails closed to 0; the next recorded refusal "
+        "rewrites the document): %s\n"
+        % _bounded_error_text(exc))
+
+
 def _load_lock_timeout_count(counter: Path) -> int:
-    """Read the bounded counter document; a missing, unreadable or
-    malformed file reads as 0. Because every write is a COMPLETE atomic
-    replace (``_write_json_atomic``), a torn record can never occur and
-    never accumulate: the next refusal rewrites the document
-    completely."""
+    """Read the bounded counter document; a MISSING file reads as 0.
+    An EXISTING document that is oversized, unreadable, undecodable,
+    malformed, or too deeply nested to parse FAILS CLOSED
+    deterministically (R3-001 / S14): the count is 0 — the read cap is
+    enforced BEFORE parsing (never an unbounded whole-file read) and a
+    RecursionError from the parser is caught (never an uncaught
+    exception) — with a bounded stderr warning (never silent). Because
+    every write is a COMPLETE atomic replace (``_write_json_atomic``),
+    the next recorded refusal rewrites the document completely: an
+    oversized or corrupt artifact is healed (bounded storage restored)
+    and a torn record can never occur or accumulate."""
     try:
-        doc = json.loads(counter.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = _read_counter_bounded(counter)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        _warn_counter_untrusted(counter, exc)
+        return 0
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError) as exc:
+        _warn_counter_untrusted(counter, exc)
         return 0
     if isinstance(doc, dict):
         count = doc.get("lock_timeout_refused_total")
         if (isinstance(count, int) and not isinstance(count, bool)
                 and count >= 0):
             return count
+    _warn_counter_untrusted(counter, ValueError("not a counter document"))
     return 0
 
 
@@ -566,8 +625,12 @@ def _lock_timeout_refusal_count(path: Path) -> int:
     """The durable lock-timeout refusal count folded into ``status()``'s
     reported ``refused_total``: the counter document is a SINGLE small
     JSON object, so the read is bounded no matter how many refusals
-    were recorded (R3-002 / R4-LockTimeoutCounterLoad). A missing,
-    unreadable or malformed document counts 0."""
+    were recorded (R3-002 / R4-LockTimeoutCounterLoad) — and the read
+    itself is capped BEFORE parsing (the R3-001 / S14 load discipline):
+    an oversized, unreadable, malformed or too-deeply-nested document
+    fails CLOSED to 0 with a bounded stderr warning, never an unbounded
+    whole-file read and never an uncaught exception. A missing document
+    counts 0."""
     return _load_lock_timeout_count(_lock_timeout_counter_path(path))
 
 

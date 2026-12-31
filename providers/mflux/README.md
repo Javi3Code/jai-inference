@@ -58,7 +58,12 @@ stays local and unpublished.
   small JSON document, atomically replaced under its OWN separate lock,
   bounded in size and read cost, NEVER the leases list and NEVER
   touching the state file), and the reported `refused_total` folds both
-  counters. A `state_error` refusal is surfaced (stderr + refusal
+  counters. The counter's loader reads the document under a bounded read
+  cap enforced BEFORE parsing: an oversized, corrupt, deeply-nested or
+  unreadable counter artifact fails CLOSED deterministically (count 0,
+  a bounded stderr warning, no uncaught exception), and the next
+  recorded refusal's atomic replace heals it — the state file and the
+  leases are never touched. A `state_error` refusal is surfaced (stderr + refusal
   receipt) but NOT durably counted: the OS failure that caused the
   refusal is precisely why the state surface — and any counter in it —
   is unavailable, so no count is pretended. A failed acquire leaves no

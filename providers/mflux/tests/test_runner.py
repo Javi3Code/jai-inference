@@ -1244,6 +1244,112 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_text()),
                          {"leases": [], "refused_total": 0})
 
+    def test_oversized_counter_file_fails_closed_before_parse(self):
+        # R3-001 / S14: the counter loader must NEVER read the whole
+        # file unbounded — the read cap is enforced BEFORE parsing, so
+        # an oversized external artifact fails CLOSED deterministically
+        # (count 0: a valid padded counter INSIDE the oversized
+        # document is not trusted, which proves the cap fires before the
+        # parse), with a bounded warning and no uncaught exception. The
+        # state file and leases are never touched, and the next recorded
+        # refusal's COMPLETE atomic replace HEALS the artifact (bounded
+        # storage restored).
+        counter = Path(str(self.state) + ".locktimeouts")
+        # A fixed pad far beyond any sane read cap: a whole-file read
+        # would parse the padded counter 5; the bounded loader must NOT.
+        oversized = json.dumps(
+            {"lock_timeout_refused_total": 5,
+             "pad": "x" * 16384})
+        counter.write_text(oversized)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                admission._lock_timeout_refusal_count(self.state), 0)
+        self.assertIn("could not be trusted", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        # status() folds the fail-closed 0 — the padded 5 inside the
+        # oversized document was never parsed (cap before parse).
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(admission.status()["refused_total"], 0)
+        self.assertFalse(self.state.exists())
+        # The next recorded refusal HEALS the oversized artifact: one
+        # small document, bounded storage restored, state untouched.
+        with contextlib.redirect_stderr(io.StringIO()):
+            admission._record_lock_timeout_refusal(self.state)
+        doc = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(doc, {"lock_timeout_refused_total": 1})
+        self.assertLess(counter.stat().st_size, 512)
+        self.assertFalse(self.state.exists())
+
+    def test_corrupt_counter_file_fails_closed_with_warning(self):
+        # R3-001 / S14: a corrupt (non-JSON) counter document fails
+        # CLOSED deterministically — count 0, a bounded stderr warning,
+        # no uncaught exception — and the state file is never touched.
+        counter = Path(str(self.state) + ".locktimeouts")
+        counter.write_text("not json at all {{{")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                admission._lock_timeout_refusal_count(self.state), 0)
+        self.assertIn("could not be trusted", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(admission.status()["refused_total"], 0)
+        self.assertFalse(self.state.exists())
+
+    def test_deeply_nested_counter_document_fails_closed_not_recursionerror(self):
+        # R3-001 / S14: the parser of a deeply nested document can raise
+        # RecursionError — the loader must catch it and fail CLOSED
+        # (count 0, bounded warning), never propagate an uncaught
+        # RecursionError through status()/accounting. This host's C
+        # scanner tolerates nesting within the read cap, so the parser
+        # fault is injected deterministically (the R3-003 precedent: a
+        # failure branch never depends on privilege/environment).
+        counter = Path(str(self.state) + ".locktimeouts")
+        counter.write_text(json.dumps({"lock_timeout_refused_total": 0}))
+        err = io.StringIO()
+        with mock.patch.object(admission.json, "loads",
+                               side_effect=RecursionError("too deep")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(
+                admission._lock_timeout_refusal_count(self.state), 0)
+        self.assertIn("could not be trusted", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        # status() folds the fail-closed 0 — no uncaught RecursionError.
+        with mock.patch.object(admission.json, "loads",
+                               side_effect=RecursionError("too deep")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(admission.status()["refused_total"], 0)
+        self.assertFalse(self.state.exists())
+
+    def test_unreadable_counter_file_fails_closed_with_warning(self):
+        # R3-001 / S14 + the R3-003 discipline: the unreadable case is
+        # deterministic regardless of privilege — the counter path IS a
+        # DIRECTORY, so opening it is an OSError on every platform (a
+        # chmod-based denial would NOT fail in a root-like environment).
+        # The loader fails CLOSED (count 0, bounded warning, no uncaught
+        # exception), the accounting path never propagates, and neither
+        # the state file nor leases are touched.
+        counter = Path(str(self.state) + ".locktimeouts")
+        counter.mkdir()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                admission._lock_timeout_refusal_count(self.state), 0)
+        self.assertIn("could not be trusted", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(admission.status()["refused_total"], 0)
+        self.assertFalse(self.state.exists())
+        # The accounting path over an unreadable counter warns (bounded)
+        # and never raises an uncaught exception.
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2):
+            admission._record_lock_timeout_refusal(self.state)
+        self.assertIn("could not be trusted", err2.getvalue())
+        self.assertNotIn("Traceback", err2.getvalue())
+        self.assertFalse(self.state.exists())
+
     def test_subprocess_oserror_is_a_named_runtime_failure(self):
         # An OSError from the exec itself (the resolved binary vanished
         # or became non-executable, or the OS refused the fork) is the
