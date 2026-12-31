@@ -42,6 +42,13 @@ stdlib-only, hermetic HOME via a fresh temp dir per test):
   JSON that merely carries `preset_version` + `providers`, a document
   without the marker, a wrong version or an invalid providers schema is
   the same `not-a-preset` refusal, file intact;
+- the legacy refusal (R4-UninstallOldArtifactRefusal) is actionable:
+  a legacy markerless preset written by the baseline version of this
+  script is still refused (`not-a-preset`, byte-intact, never
+  auto-deleted) but with a distinct detail naming the legacy shape and
+  the exact non-destructive migration step, while foreign JSON —
+  including a `preset_version` + `providers` document with invalid or
+  missing sections — keeps the existing generic refusal;
 - every artifact the script writes carries the managed marker (R2), in
   the create run and the `--dry-run` plan alike, without breaking the
   idempotent re-run;
@@ -529,6 +536,140 @@ class UninstallOwnershipTest(PresetTestBase):
         proc = self.run_script("--uninstall", "--out", str(custom), expect=0)
         self.assertFalse(custom.exists())
         self.assertIn("uninstalled", proc.stdout)
+
+
+class LegacyBaselineRefusalTest(PresetTestBase):
+    """R4-UninstallOldArtifactRefusal (S12): --uninstall still refuses a
+    legacy markerless preset written by the baseline version of this
+    script — the strict ownership refusal (R1-001) is unchanged — but the
+    refusal is actionable: a distinct detail names the legacy shape and
+    the exact non-destructive migration step. Foreign JSON — including a
+    `preset_version` + `providers` document with invalid/missing
+    sections — keeps the existing generic refusal. Neither case ever
+    deletes the target."""
+
+    # Markers that ONLY the actionable legacy refusal carries — the
+    # generic detail already names the managed marker field and the
+    # script path, so the distinctness pins avoid them.
+    LEGACY_MARKERS = ("legacy", "baseline version of this script",
+                      "re-run", "migration")
+
+    def baseline_document(self):
+        """The exact shape the baseline versions of this script rendered:
+        `preset_version` + `registry_source` + `note` + `providers` (the
+        baseline's informational fields), structurally valid sections,
+        NO managed marker — a legacy artifact, never written by the
+        current write path."""
+        return {
+            "preset_version": 1,
+            "registry_source": "the host's model registry (external"
+                               " to this repository)",
+            "note": "a fixture note — the baseline's informational field",
+            "providers": {
+                "mflux": {
+                    "provider": "mflux",
+                    "shape": "one-shot-cli",
+                    "declaration": "providers/mflux/local-profile.json",
+                    "models": [{"model_id": FIXTURE_PACK_A}],
+                },
+            },
+        }
+
+    def assert_actionable_legacy_refusal(self, blob):
+        """The legacy refusal: named `not-a-preset` (ownership unchanged),
+        actionable detail, target byte-intact, never auto-deleted."""
+        stray = self.home / "legacy-preset.json"
+        stray.write_bytes(blob)
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout,
+                      "the ownership refusal (R1-001) is unchanged")
+        for marker in self.LEGACY_MARKERS:
+            self.assertIn(
+                marker, proc.stdout,
+                "the legacy refusal must be actionable — missing the "
+                "marker %r in:\n%s" % (marker, proc.stdout))
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertTrue(stray.is_file(),
+                        "a legacy markerless artifact is never auto-deleted")
+        self.assertEqual(blob, stray.read_bytes(),
+                         "the refusal must leave the target byte-intact")
+
+    def assert_generic_refusal(self, blob):
+        """The generic refusal: named `not-a-preset`, WITHOUT any of the
+        actionable legacy markers, target byte-intact."""
+        stray = self.home / "foreign-preset.json"
+        stray.write_bytes(blob)
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        for marker in self.LEGACY_MARKERS:
+            self.assertNotIn(
+                marker, proc.stdout,
+                "the generic refusal must stay distinct from the actionable "
+                "legacy refusal — unexpected marker %r in:\n%s"
+                % (marker, proc.stdout))
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertTrue(stray.is_file())
+        self.assertEqual(blob, stray.read_bytes(),
+                         "the refusal must leave the target byte-intact")
+
+    def test_uninstall_refuses_a_legacy_baseline_preset_with_an_actionable_message(self):
+        # The baseline shape verbatim (the keys the baseline versions of
+        # the script rendered), structurally valid, no marker: the
+        # actionable legacy refusal, file byte-intact.
+        doc = self.baseline_document()
+        self.assertNotIn(MANAGED_MARKER_FIELD, doc)
+        self.assert_actionable_legacy_refusal(
+            (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+
+    def test_uninstall_refuses_a_two_key_legacy_shape_with_the_actionable_message(self):
+        # The two identifying keys alone (`preset_version` +
+        # `providers`), structurally valid sections, no marker: the same
+        # actionable legacy refusal.
+        doc = {"preset_version": 1,
+               "providers": {"mflux": {
+                   "provider": "mflux",
+                   "shape": "one-shot-cli",
+                   "declaration": "providers/mflux/local-profile.json",
+                   "models": [{"model_id": FIXTURE_PACK_A}]}}}
+        self.assert_actionable_legacy_refusal(
+            (json.dumps(doc) + "\n").encode("utf-8"))
+
+    def test_uninstall_refuses_foreign_json_with_invalid_sections_generically(self):
+        # Foreign JSON that is NOT the baseline shape — a
+        # `preset_version` + `providers` document with invalid/missing
+        # sections, an arbitrary key set beyond the baseline, or a marker
+        # that is not the documented value — keeps the existing generic
+        # not-a-preset refusal, file byte-intact, never the actionable
+        # legacy message.
+        head = {"preset_version": 1}
+        valid_section = {
+            "provider": "mflux",
+            "shape": "one-shot-cli",
+            "declaration": "providers/mflux/local-profile.json",
+            "models": [{"model_id": FIXTURE_PACK_A}],
+        }
+        foreign = [
+            dict(head, providers=[]),  # providers is not a mapping
+            dict(head, providers={"mflux": {"provider": "mflux"}}),
+            # section missing shape/declaration/models
+            dict(head, providers={"mflux": dict(
+                provider="mflux", shape="bogus", declaration="x",
+                models=[])}),
+            dict(head, providers={"mflux": dict(
+                valid_section, provider="other")}),  # key mismatch
+            dict(head, providers={"mflux": dict(
+                valid_section, models=[{"model_id": "  "}])}),
+            # blank model_id
+            # foreign key set: the baseline shape plus an arbitrary key
+            dict(self.baseline_document(), extra="not a baseline key"),
+            # a marker that is NOT the documented value is not the
+            # baseline shape either
+            dict(self.baseline_document(),
+                 **{MANAGED_MARKER_FIELD: "some-other-tool"}),
+        ]
+        for doc in foreign:
+            self.assert_generic_refusal(
+                (json.dumps(doc) + "\n").encode("utf-8"))
 
 
 class ManagedMarkerTest(PresetTestBase):
