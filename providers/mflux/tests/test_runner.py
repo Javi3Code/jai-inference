@@ -990,12 +990,15 @@ class RunnerTest(unittest.TestCase):
     def test_lock_timeout_refusal_increments_the_durable_counter(self):
         # The state lock held elsewhere beyond the bounded wait refuses
         # with `lock_timeout` — and, like every other admission refusal,
-        # the refusal is recorded in the durable counter. The lock is
-        # held through a second open file description (flock locks are
-        # per description, so the contention is real in-process); the
-        # bounded wait is shrunk for the test.
+        # the refusal is durably COUNTED: in the SEPARATE append-only
+        # lock-timeout counter (one JSON record per refusal, NEVER the
+        # state file's leases list), folded into the reported
+        # refused_total. The lock is held through a second open file
+        # description (flock locks are per description, so the contention
+        # is real in-process); the bounded wait is shrunk for the test.
         self.state.write_text(json.dumps(
             {"leases": [], "refused_total": 0}))
+        before = self.state.read_bytes()
         holder = os.open(str(self.state) + ".lock",
                          os.O_CREAT | os.O_RDWR, 0o644)
         fcntl.flock(holder, fcntl.LOCK_EX)
@@ -1006,18 +1009,29 @@ class RunnerTest(unittest.TestCase):
             with self.assertRaises(admission.AdmissionRefused) as ctx:
                 admission.acquire(1, state_file=str(self.state))
         self.assertEqual(ctx.exception.reason, "lock_timeout")
-        doc = json.loads(self.state.read_text())
-        self.assertEqual(doc["refused_total"], 1)
-        self.assertEqual(doc["leases"], [])
+        # The refusal is counted — durably — in the separate append-only
+        # counter file and folded into the reported refused_total.
+        counter = Path(str(self.state) + ".locktimeouts")
+        records = [json.loads(line)
+                   for line in counter.read_text(encoding="utf-8")
+                   .splitlines() if line.strip()]
+        self.assertEqual(len(records), 1)
+        self.assertIn("ts", records[0])
+        self.assertEqual(admission.status()["refused_total"], 1)
+        # The state file itself was NEVER rewritten by the refusal
+        # accounting (the reviewed race): byte-identical, the leases
+        # list untouched.
+        self.assertEqual(self.state.read_bytes(), before)
 
     @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
     def test_lock_timeout_refusal_at_runner_level_is_named_and_counted(self):
         # End to end through run.main: the held lock makes the runner's
         # acquire refuse with `lock_timeout` — exit 5, refusal receipt
         # naming the reason, the runtime never contacted — and the
-        # durable counter records the refusal.
+        # separate append-only counter records the refusal.
         self.state.write_text(json.dumps(
             {"leases": [], "refused_total": 0}))
+        before = self.state.read_bytes()
         holder = os.open(str(self.state) + ".lock",
                          os.O_CREAT | os.O_RDWR, 0o644)
         fcntl.flock(holder, fcntl.LOCK_EX)
@@ -1036,8 +1050,91 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(doc["admission"]["refused"])
         self.assertEqual(doc["admission"]["reason"], "lock_timeout")
         self.assertFalse(self.marker.exists())
+        # The refusal is durably counted in the separate append-only
+        # counter and folded into the reported refused_total; the state
+        # file itself was NEVER rewritten by the accounting.
+        self.assertEqual(admission.status()["refused_total"], 1)
+        counter = Path(str(self.state) + ".locktimeouts")
+        self.assertTrue(counter.exists())
+        self.assertEqual(self.state.read_bytes(), before)
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_recording_never_reads_or_writes_the_state_file(self):
+        # The reviewed race (R2-001 / R4-LockTimeoutCounterRace): the
+        # old unlocked whole-state read-modify-write could clobber the
+        # lock holder's saved lease list under contention. Pin the fix
+        # at the mechanism level: the lock-timeout refusal accounting
+        # must NEVER read or write the state file — it counts in the
+        # separate append-only counter instead — so the holder's leases
+        # survive by construction and the refusal is still counted.
+        self.state.write_text(json.dumps({"leases": [], "refused_total": 0}))
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        state_accesses = []
+        real_load, real_save = admission._load, admission._save_atomic
+
+        def instrumented_load(path):
+            state_accesses.append(("load", str(path)))
+            return real_load(path)
+
+        def instrumented_save(path, leases, refused_total):
+            state_accesses.append(("save", str(path)))
+            return real_save(path, leases, refused_total)
+
+        with mock.patch.object(admission, "_load", instrumented_load), \
+                mock.patch.object(admission, "_save_atomic",
+                                  instrumented_save), \
+                mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.01):
+            with self.assertRaises(admission.AdmissionRefused) as ctx:
+                admission.acquire(1, state_file=str(self.state))
+        self.assertEqual(ctx.exception.reason, "lock_timeout")
+        # The state file was never touched: no unlocked read-modify-
+        # write, no lease rewrite.
+        self.assertEqual(state_accesses, [])
+        self.assertEqual(
+            json.loads(self.state.read_text()),
+            {"leases": [], "refused_total": 0})
+        # The refusal is still durably counted (separate counter).
+        self.assertEqual(admission.status()["refused_total"], 1)
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_counting_preserves_the_holders_lease(self):
+        # Concurrent scenario (deterministic): the lock holder saves its
+        # active lease UNDER the lock, then a timed-out waiter counts
+        # its refusal while the holder still holds the lock. The
+        # holder's lease must SURVIVE, the state file's own fields must
+        # be untouched by the waiter's accounting, and the refusal must
+        # still be durably counted.
+        self.state.write_text(json.dumps({"leases": [], "refused_total": 0}))
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        holder_lease = {"pid": os.getpid(), "started_at": time.time(),
+                        "run_id": "holder-lease", "ttl_s": 3600.0}
+        # The holder's lease cycle completes UNDER the lock (the
+        # realistic writer) before the waiter's accounting runs.
+        admission._save_atomic(self.state, [holder_lease], 0)
+        with mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.01):
+            with self.assertRaises(admission.AdmissionRefused) as ctx:
+                admission.acquire(1, state_file=str(self.state))
+        self.assertEqual(ctx.exception.reason, "lock_timeout")
         state = json.loads(self.state.read_text())
-        self.assertEqual(state["refused_total"], 1)
+        # The holder's lease SURVIVES the waiter's refusal accounting.
+        self.assertEqual([l["run_id"] for l in state["leases"]],
+                         ["holder-lease"])
+        # The state file's own counter field is untouched by the
+        # accounting (the old unlocked read-modify-write rewrote the
+        # whole state here, clobbering the lease list under contention).
+        self.assertEqual(state["refused_total"], 0)
+        # The waiter's refusal is still durably counted.
+        self.assertEqual(admission.status()["refused_total"], 1)
 
     def test_subprocess_oserror_is_a_named_runtime_failure(self):
         # An OSError from the exec itself (the resolved binary vanished

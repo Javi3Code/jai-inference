@@ -19,9 +19,14 @@ counter):
   stored lease is judged with its own stored ``ttl_s`` (a short-bound
   caller never reclaims a still-alive long-bound lease);
 - a durable refusal counter ``refused_total`` persisted atomically with
-  the reclaimed lease list — EVERY refusal counts, including a
-  lock-timeout refusal (its increment recorded best-effort without the
-  held lock);
+  the reclaimed lease list — EVERY refusal counts: concurrency-cap
+  refusals increment the state file's counter UNDER the lock; a
+  lock-timeout refusal (which by definition runs WITHOUT the state
+  lock) appends to a SEPARATE append-only counter file
+  (``<state>.locktimeouts``) that carries ONLY refusal records — never
+  leases — so a timed-out waiter can never rewrite the lock holder's
+  lease list; ``status()`` folds both counters into the reported
+  ``refused_total``;
 - OS failures creating/opening the state lock or writing the state
   surface as the named refusal ``state_error`` (``AdmissionRefused``),
   never a bare traceback, leaving no stale lease or state behind;
@@ -39,7 +44,11 @@ with ``MFLUX_ADMISSION_STATE``), holding ``{"leases": [...],
 "refused_total": N}`` where each lease is
 ``{pid, started_at, run_id, ttl_s}`` (``ttl_s`` is the effective TTL used
 for staleness — per-lease observability). Writes are atomic; a missing or
-corrupt file reads as ``(0 leases, 0)``.
+corrupt file reads as ``(0 leases, 0)``. A lock-timeout refusal is
+recorded in a SEPARATE append-only counter file (``<state>.locktimeouts``,
+one JSON record per line, NEVER carrying leases) so the lock holder's
+lease list is never rewritten unlocked; ``status()`` folds it into the
+reported ``refused_total``.
 
 Stdlib only — no new dependencies.
 """
@@ -311,15 +320,21 @@ def status() -> dict:
     the live lease records with their effective ``ttl_s``. Never mutates
     the state file. Staleness is judged with each lease's OWN effective
     ``ttl_s`` — the same per-lease rule ``acquire()``'s reclaim filter
-    uses, so this block can never disagree with the cap check."""
-    leases, refused_total = _load(state_path())
+    uses, so this block can never disagree with the cap check. The
+    reported ``refused_total`` FOLDS both durable counters: the state
+    file's (concurrency-cap refusals, written under the lock) plus the
+    separate append-only lock-timeout counter (never carrying leases)."""
+    path = state_path()
+    leases, refused_total = _load(path)
     now = time.time()
     live = [l for l in leases
             if not _is_stale(l, now, _effective_ttl(l))]
     cap = resolve_cap()
     if cap is None:
         cap = DEFAULT_MAX_CONCURRENT
-    return {"cap": cap, "active": len(live), "refused_total": refused_total,
+    return {"cap": cap, "active": len(live),
+            "refused_total": (refused_total
+                              + _lock_timeout_refusal_count(path)),
             "leases": [{"pid": l["pid"], "started_at": l["started_at"],
                         "run_id": l.get("run_id"),
                         "ttl_s": l.get("ttl_s", DEFAULT_LEASE_TTL_S)}
@@ -355,8 +370,9 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     opening the state lock (or writing the state) surfaces as
     ``AdmissionRefused(reason="state_error")``, leaving no stale lease or
     state behind (every state write is atomic); a ``lock_timeout``
-    refusal is recorded in the durable ``refused_total`` counter like
-    every other admission refusal."""
+    refusal is durably counted like every other admission refusal — in
+    the SEPARATE append-only lock-timeout counter (never the state file,
+    never the leases list), folded into the reported ``refused_total``."""
     if timeout_s is not None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(
@@ -386,9 +402,11 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
             _save_atomic(path, kept, refused_total)
     except AdmissionRefused as exc:
         if exc.reason == "lock_timeout":
-            # A lock-timeout refusal is recorded in the durable counter
-            # like every other admission refusal — best-effort, WITHOUT
-            # the state lock (it could not be acquired).
+            # A lock-timeout refusal is counted like every other
+            # admission refusal — appended to the SEPARATE lock-timeout
+            # counter (best-effort, WITHOUT the state lock: it could not
+            # be acquired). The state file and its leases list are NEVER
+            # touched unlocked — the reviewed race.
             _record_lock_timeout_refusal(path)
         raise
     except OSError as exc:
@@ -402,23 +420,63 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     return lease
 
 
+def _lock_timeout_counter_path(path: Path) -> Path:
+    """The durable lock-timeout refusal counter: a SEPARATE append-only
+    file (``<state>.locktimeouts``) carrying ONLY refusal records —
+    NEVER leases — so a timed-out waiter can never rewrite the lock
+    holder's lease list (the reviewed race, R2-001 /
+    R4-LockTimeoutCounterRace)."""
+    return path.with_name(path.name + ".locktimeouts")
+
+
 def _record_lock_timeout_refusal(path: Path) -> None:
     """Record a ``lock_timeout`` refusal in the durable counter WITHOUT
-    the state lock — it could not be acquired, which is why the run
-    refused. The increment is an atomic read-modify-write (``_load``
-    never sees a partial state, ``_save_atomic`` leaves no residue),
-    best-effort like the release path: an I/O failure here must never
-    replace the named refusal and surfaces as a bounded stderr warning.
-    Under sustained lock contention the increment can race the lock
-    holder's own read→check→write cycle; the refusal stands regardless —
-    ``refused_total`` is durable observability, never a cap decision."""
+    the state lock and WITHOUT ever rewriting the state file: the
+    increment is a single atomic append (``O_APPEND`` + one ``write``)
+    to the SEPARATE append-only counter file, which carries ONLY refusal
+    records — never leases — so a timed-out waiter can never clobber the
+    lock holder's saved lease list, and concurrent appenders each land
+    their own record (no lost updates, no read-modify-write). Best-effort
+    like the release path: an I/O failure here must never replace the
+    named refusal and surfaces as a bounded stderr warning."""
+    counter = _lock_timeout_counter_path(path)
+    record = json.dumps({"ts": time.time()}) + "\n"
     try:
-        leases, refused_total = _load(path)
-        _save_atomic(path, leases, refused_total + 1)
+        fd = os.open(str(counter), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                     0o644)
+        try:
+            os.write(fd, record.encode("utf-8"))
+        finally:
+            os.close(fd)
     except OSError as exc:
         sys.stderr.write(
             "mflux: warning: could not record the admission refusal "
             "(best-effort): %s\n" % _bounded_error_text(exc))
+
+
+def _lock_timeout_refusal_count(path: Path) -> int:
+    """Count the durable lock-timeout refusal records in the separate
+    append-only counter file — folded into ``status()``'s reported
+    ``refused_total``. A missing, unreadable or corrupt file counts 0;
+    only COMPLETE JSON-object records count — a torn (partial) final
+    record from a crashed write is never counted, and the append-only
+    file is never rewritten or truncated."""
+    try:
+        raw = _lock_timeout_counter_path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return 0
+    count = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            count += 1
+    return count
 
 
 def _warn_release_failure(exc: BaseException) -> None:

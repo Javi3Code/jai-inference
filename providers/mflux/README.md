@@ -50,11 +50,14 @@ stays local and unpublished.
   wait (`lock_timeout`), or an OS failure creating/opening the state
   lock or writing the state (`state_error`) — surfaces as the named
   admission refusal (exit 5, refusal receipt, the runtime never
-  contacted), never a bare traceback; `concurrency_cap` and
-  `lock_timeout` refusals both increment `refused_total` (the
-  lock-timeout increment is recorded best-effort, without the held
-  lock), and a failed acquire leaves no stale lease or state behind
-  (every state write is atomic).
+  contacted), never a bare traceback; `concurrency_cap` refusals
+  increment the state file's counter under the lock, while a
+  `lock_timeout` refusal — which by definition runs without the held
+  lock — appends to a SEPARATE append-only counter file
+  (`<state>.locktimeouts`, one record per refusal, NEVER the leases
+  list — the lease list is never rewritten unlocked), and the reported
+  `refused_total` folds both counters; a failed acquire leaves no
+  stale lease or state behind (every state write is atomic).
 
 ## The installed set lives in the local preset
 
