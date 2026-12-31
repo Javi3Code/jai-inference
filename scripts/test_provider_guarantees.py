@@ -20,16 +20,20 @@ This suite is the drift tripwire (S4 of
   refusal vocabulary (every named refusal carries either an HTTP status
   or an exit code, names unique per kind);
 - every declared evidence anchor exists: the file is present under the
-  repo root and the cited identifier actually occurs in that file, so a
-  renamed function, moved file or deleted test fails the suite instead
-  of silently rotting the contract.
+  repo root and the cited identifier actually occurs in that file AS
+  CODE — comment and docstring mentions do not count — so a renamed
+  function, moved file or deleted test fails the suite instead of
+  silently rotting the contract.
 
 Style follows `scripts/test_local_profile_contract.py`: stdlib-only
 unittest, no pytest, no dependencies, wired into `scripts/check.sh`'s
 `run_python` full-mode steps.
 """
 
+import io
 import json
+import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -71,6 +75,104 @@ def _collect_anchors(contract):
         for category, guarantee in sorted(kind["guarantees"].items()):
             for anchor in guarantee["evidence"]:
                 yield kind_id, category, anchor
+
+
+def _strip_python_non_code(text):
+    """Blank out Python comments and standalone string statements
+    (docstrings), keeping every code token in place — the result keeps
+    line/column positions, so substring checks see code only. String
+    literals that are part of an expression (a dict key, a call
+    argument) stay: anchors may cite them. Unparseable source falls
+    back to the raw text (the weaker guarantee of the two — never a
+    silent pass for a missing anchor)."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return text
+    lines = text.splitlines(keepends=True)
+
+    def blank(start, end):
+        row0, col0 = start
+        row1, col1 = end
+        for row in range(row0 - 1, row1):
+            line = lines[row]
+            lo = col0 if row == row0 - 1 else 0
+            hi = col1 if row == row1 - 1 else len(line.rstrip("\r\n"))
+            hi = max(hi, lo)
+            lines[row] = line[:lo] + " " * (hi - lo) + line[hi:]
+
+    for token in tokens:
+        if token.type == tokenize.COMMENT:
+            blank(token.start, token.end)
+        elif token.type == tokenize.STRING:
+            row0, col0 = token.start
+            row1, col1 = token.end
+            before = lines[row0 - 1][:col0]
+            after = lines[row1 - 1][col1:]
+            if not before.strip() and not after.strip():
+                # A standalone string statement — a docstring — is not
+                # code for anchor purposes.
+                blank(token.start, token.end)
+    return "".join(lines)
+
+
+def _strip_c_style_comments(text, rust=False):
+    """Remove `//` line comments (including `///` and `//!` doc
+    comments) and `/* ... */` block comments from Rust/Go source,
+    keeping string and character literals so anchors that cite string
+    literals still match. Conservative scanner: `"` strings (with
+    backslash escapes), Go backtick raw strings, and Rust `'<char>'`
+    literals never open a comment."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(text[i:j])
+            i = j
+        elif ch == "`" and not rust:
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(text[i:j])
+            i = j
+        elif (rust and ch == "'" and i + 2 < n and text[i + 2] == "'"
+                and text[i + 1] != "\n"):
+            out.append(text[i:i + 3])  # a '<char>' literal
+            i += 3
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _code_text(root, rel_path):
+    """The CODE text of `rel_path` under `root`: comments and docstrings
+    removed, so an anchor's identifier must appear as code — a comment-
+    only mention of a missing identifier does not keep the tripwire green
+    (R2-DriftTripwireOverclaim). Files whose language has no comment
+    syntax to strip (e.g. the JSON contract artifacts) are returned
+    as-is — the substring check is exact there."""
+    path = root / rel_path
+    text = path.read_text(encoding="utf-8", errors="replace")
+    suffix = path.suffix
+    if suffix == ".py":
+        return _strip_python_non_code(text)
+    if suffix in (".rs", ".go"):
+        return _strip_c_style_comments(text, rust=suffix == ".rs")
+    return text
 
 
 class ContractShapeTest(unittest.TestCase):
@@ -187,12 +289,39 @@ class KindCoherenceTest(unittest.TestCase):
                 "jev-audio refusal %r must carry an exit code"
                 % refusal["name"])
 
+    def test_upstream_passthrough_is_separate_from_named_refusals(self):
+        # R2-ContractPassthroughRefusalAmbiguity: `named_refusals` keeps
+        # its refusals list strictly JAI-issued refusals; the upstream's
+        # own 429 pass-through — not a JAI refusal — lives in a separate,
+        # clearly named field with its honest note, never inside the
+        # refusals list.
+        named = self.contract["provider_kinds"]["omlx"]["guarantees"][
+            "named_refusals"]
+        passthrough = named.get("upstream_passthrough")
+        self.assertIsInstance(
+            passthrough, dict,
+            "omlx must represent the upstream 429 pass-through in a "
+            "separate field, never inside the refusals list")
+        self.assertEqual(passthrough.get("status"), 429)
+        note = passthrough.get("note")
+        self.assertIsInstance(note, str)
+        self.assertTrue(note.strip(),
+                        "the pass-through must carry its honest note")
+        refusal_names = [refusal["name"] for refusal in named["refusals"]]
+        self.assertNotIn(passthrough.get("name"), refusal_names,
+                         "the pass-through is not a JAI-issued refusal")
+        for refusal in named["refusals"]:
+            self.assertNotIn(
+                "passthrough", refusal.get("name", "").lower(),
+                "a refusal entry must not be an upstream pass-through")
+
 
 class EvidenceAnchorTest(unittest.TestCase):
     """Every declared evidence anchor must exist: the file is present
-    under the repo root and the cited identifier occurs in that file. A
-    renamed function, moved file or deleted test fails here instead of
-    silently rotting the contract."""
+    under the repo root and the cited identifier occurs in that file AS
+    CODE — a comment or docstring mention does not count. A renamed
+    function, moved file or deleted test fails here instead of silently
+    rotting the contract."""
 
     @classmethod
     def setUpClass(cls):
@@ -216,15 +345,13 @@ class EvidenceAnchorTest(unittest.TestCase):
         absent = []
         for kind_id, category, anchor in _collect_anchors(self.contract):
             identifier = anchor["identifier"]
-            text = (REPO_ROOT / anchor["path"]).read_text(
-                encoding="utf-8", errors="replace")
-            if identifier not in text:
-                absent.append("%s/%s: %r not found in %s"
+            if identifier not in _code_text(REPO_ROOT, anchor["path"]):
+                absent.append("%s/%s: %r not found as code in %s"
                              % (kind_id, category, identifier,
                                 anchor["path"]))
         self.assertEqual(absent, [],
                          "evidence anchors cite identifiers that do not "
-                         "exist in their file: %s" % absent)
+                         "exist as code in their file: %s" % absent)
 
     def test_every_anchor_carries_path_and_identifier(self):
         for kind_id, category, anchor in _collect_anchors(self.contract):
@@ -236,6 +363,68 @@ class EvidenceAnchorTest(unittest.TestCase):
                 and anchor["identifier"],
                 "%s/%s anchor %r must carry an identifier"
                 % (kind_id, category, anchor["path"]))
+
+
+class AnchorCodeCheckTest(unittest.TestCase):
+    """R2-DriftTripwireOverclaim: the anchor check pins identifiers AS
+    CODE — a comment or docstring mention of a missing identifier does
+    not keep the tripwire green. The fixtures exercise the same
+    `_code_text` helper the anchor test uses, against a temp root."""
+
+    def write(self, root, rel_path, content):
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def test_comment_or_docstring_only_mentions_do_not_count(self):
+        with tempfile.TemporaryDirectory(prefix="jai-anchor-probe.") as tmp:
+            root = Path(tmp)
+            self.write(root, "mod.py",
+                       "def live():\n"
+                       "    '''gone_helper is only in a docstring.'''\n"
+                       "# gone_helper is also only in a comment.\n"
+                       "live()\n")
+            self.write(root, "mod.rs",
+                       "//! gone_helper2 is only in a module doc comment.\n"
+                       "/// gone_helper2 is only in a doc comment.\n"
+                       "// gone_helper2 is only in a line comment.\n"
+                       "/* gone_helper2 is only in a block comment. */\n"
+                       "fn live() {}\n")
+            self.write(root, "main.go",
+                       "// gone_helper3 is only in a comment.\n"
+                       "/* gone_helper3 is only in a block comment. */\n"
+                       "package main\n")
+            for rel_path, identifier in (("mod.py", "gone_helper"),
+                                         ("mod.rs", "gone_helper2"),
+                                         ("main.go", "gone_helper3")):
+                self.assertNotIn(
+                    identifier, _code_text(root, rel_path),
+                    "%s: a comment-only mention must not count as code"
+                    % rel_path)
+            # The code itself still counts.
+            self.assertIn("live", _code_text(root, "mod.py"))
+            self.assertIn("fn live", _code_text(root, "mod.rs"))
+            self.assertIn("package main", _code_text(root, "main.go"))
+
+    def test_string_literals_are_code_and_survive_the_strip(self):
+        # Anchors cite string literals (Go refusal codes, dict keys) as
+        # code: the strip removes comments and docstrings only, never
+        # literals that are part of an expression.
+        with tempfile.TemporaryDirectory(prefix="jai-anchor-probe.") as tmp:
+            root = Path(tmp)
+            self.write(root, "literal.go",
+                       'package main\n\n'
+                       'const kept = "kept_code"\n'
+                       '// "gone_code" is only in a comment.\n')
+            self.write(root, "literal.py",
+                       'DATA = {"kept_key": 1}\n'
+                       '# "gone_key" is only in a comment.\n')
+            go = _code_text(root, "literal.go")
+            self.assertIn('"kept_code"', go)
+            self.assertNotIn('"gone_code"', go)
+            py = _code_text(root, "literal.py")
+            self.assertIn('"kept_key"', py)
+            self.assertNotIn('"gone_key"', py)
 
 
 if __name__ == "__main__":

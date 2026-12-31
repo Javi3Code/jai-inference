@@ -1,7 +1,7 @@
 {
   "contract": "provider-guarantees",
   "version": "v1",
-  "notes": "Machine-readable declaration of the cross-cutting guarantee vocabulary JAI offers across the three provider kinds — omlx (HTTP proxy), nan (HTTP relay) and jev-audio (one-shot-cli wrapper) — documented in docs/provider-contract.md §8 (verification backlog V2, S4 of odd/tasks/pending-improvements-wave.md). The contract uniform the guarantees JAI offers, never the engines: each kind declares, per guarantee category, what it provides today, and every entry carries concrete evidence anchors (repo-relative file paths plus the test/function identifier cited in that file). scripts/test_provider_guarantees.py is the drift tripwire: it validates this shape/vocabulary and that every anchor exists, so a renamed function, moved file or deleted test fails the suite instead of silently rotting the contract. Additive-only rule per the provider contract §9: existing fields keep their meaning; new kinds, categories, refusals or anchors may be added in later versions, never removed or redefined. Anchors cite code and tests as they are today; a guarantee claim that an anchor no longer supports is a contract defect, fixed in the same work unit.",
+  "notes": "Machine-readable declaration of the cross-cutting guarantee vocabulary JAI offers across the three provider kinds — omlx (HTTP proxy), nan (HTTP relay) and jev-audio (one-shot-cli wrapper) — documented in docs/provider-contract.md §8 (verification backlog V2, S4 of odd/tasks/pending-improvements-wave.md). The contract uniform the guarantees JAI offers, never the engines: each kind declares, per guarantee category, what it provides today, and every entry carries concrete evidence anchors (repo-relative file paths plus the test/function identifier cited in that file, as code — a comment or docstring mention does not count). scripts/test_provider_guarantees.py is the drift tripwire: it validates this shape/vocabulary and that every anchor exists, so a renamed function, moved file or deleted test fails the suite instead of silently rotting the contract. Additive-only rule per the provider contract §9: existing fields keep their meaning; new kinds, categories, refusals or anchors may be added in later versions, never removed or redefined. Anchors cite code and tests as they are today; a guarantee claim that an anchor no longer supports is a contract defect, fixed in the same work unit.",
   "guarantee_vocabulary": [
     "limits_admission",
     "named_refusals",
@@ -35,7 +35,7 @@
           ]
         },
         "named_refusals": {
-          "claim": "Proxy refusals are {\"error\": {\"message\"}} — no type/code field — named on the wire by HTTP status: the lease shed answers 503 (Retry-After: 1 on the Overloaded shed), the loop-guard Stop verdict answers 409 without a slot or the upstream, and an upstream 429 passes through with the upstream's own Retry-After.",
+          "claim": "JAI-issued refusals are {\"error\": {\"message\"}} — no type/code field — named on the wire by HTTP status: the lease shed answers 503 (Retry-After: 1 on the Overloaded shed), the loop-guard Stop verdict answers 409 without a slot or the upstream. The upstream's own 429 is NOT a JAI-issued refusal: it passes through untouched with the upstream's own Retry-After (separate field `upstream_passthrough`).",
           "refusals": [
             {
               "name": "lease_shed",
@@ -46,13 +46,13 @@
               "name": "loop_guard_stop",
               "status": 409,
               "note": "the loop-guard Stop verdict: 409 + {\"error\": {\"message\": reason}} + X-Omlx-Loop-Guard: stop, without a slot or the upstream."
-            },
-            {
-              "name": "upstream_rate_limited_passthrough",
-              "status": 429,
-              "note": "not a proxy refusal: the upstream's 429 passes through with its own Retry-After (passthrough_headers)."
             }
           ],
+          "upstream_passthrough": {
+            "name": "upstream_rate_limited_passthrough",
+            "status": 429,
+            "note": "not a JAI-issued refusal: the upstream's 429 passes through untouched with the upstream's own Retry-After (passthrough_headers); the proxy issues no refusal of its own here."
+          },
           "evidence": [
             {
               "path": "providers/omlx/src/serve/forward.rs",

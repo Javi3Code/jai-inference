@@ -42,13 +42,16 @@ stdlib-only, hermetic HOME via a fresh temp dir per test):
   JSON that merely carries `preset_version` + `providers`, a document
   without the marker, a wrong version or an invalid providers schema is
   the same `not-a-preset` refusal, file intact;
-- the legacy refusal (R4-UninstallOldArtifactRefusal) is actionable:
-  a legacy markerless preset written by the baseline version of this
+- the legacy refusal (R4-UninstallOldArtifactRefusal) is actionable and
+  strictly scoped (R2-LegacyForeignOwnershipAmbiguity): the exact 4-key
+  baseline artifact (`preset_version` + `registry_source` + `note` +
+  `providers`, no marker) written by the baseline version of this
   script is still refused (`not-a-preset`, byte-intact, never
   auto-deleted) but with a distinct detail naming the legacy shape and
   the exact non-destructive migration step, while foreign JSON —
-  including a `preset_version` + `providers` document with invalid or
-  missing sections — keeps the existing generic refusal;
+  including the minimal two-key `preset_version` + `providers` shape and
+  documents with invalid or missing sections — keeps the existing
+  generic refusal;
 - every artifact the script writes carries the managed marker (R2), in
   the create run and the `--dry-run` plan alike, without breaking the
   idempotent re-run;
@@ -543,10 +546,12 @@ class LegacyBaselineRefusalTest(PresetTestBase):
     legacy markerless preset written by the baseline version of this
     script — the strict ownership refusal (R1-001) is unchanged — but the
     refusal is actionable: a distinct detail names the legacy shape and
-    the exact non-destructive migration step. Foreign JSON — including a
-    `preset_version` + `providers` document with invalid/missing
-    sections — keeps the existing generic refusal. Neither case ever
-    deletes the target."""
+    the exact non-destructive migration step. The legacy classification is
+    strictly the exact 4-key baseline artifact (R2-
+    LegacyForeignOwnershipAmbiguity): foreign JSON — including the
+    minimal two-key `preset_version` + `providers` shape and documents
+    with invalid/missing sections — keeps the existing generic refusal.
+    Neither case ever deletes the target."""
 
     # Markers that ONLY the actionable legacy refusal carries — the
     # generic detail already names the managed marker field and the
@@ -621,17 +626,21 @@ class LegacyBaselineRefusalTest(PresetTestBase):
         self.assert_actionable_legacy_refusal(
             (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
 
-    def test_uninstall_refuses_a_two_key_legacy_shape_with_the_actionable_message(self):
-        # The two identifying keys alone (`preset_version` +
-        # `providers`), structurally valid sections, no marker: the same
-        # actionable legacy refusal.
+    def test_uninstall_refuses_a_two_key_shape_generically_as_foreign(self):
+        # R2-LegacyForeignOwnershipAmbiguity: the minimal two-key shape
+        # (`preset_version` + `providers` alone) is NOT the baseline's
+        # rendered artifact — the baseline wrote the four keys together.
+        # It is foreign JSON — the same shape the R1-001 foreign case
+        # names — and keeps the existing generic not-a-preset refusal,
+        # never the actionable legacy message. Only the exact 4-key
+        # baseline artifact gets the actionable refusal (pinned above).
         doc = {"preset_version": 1,
                "providers": {"mflux": {
                    "provider": "mflux",
                    "shape": "one-shot-cli",
                    "declaration": "providers/mflux/local-profile.json",
                    "models": [{"model_id": FIXTURE_PACK_A}]}}}
-        self.assert_actionable_legacy_refusal(
+        self.assert_generic_refusal(
             (json.dumps(doc) + "\n").encode("utf-8"))
 
     def test_uninstall_refuses_foreign_json_with_invalid_sections_generically(self):

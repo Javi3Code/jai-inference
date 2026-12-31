@@ -38,13 +38,18 @@ WHAT THIS SCRIPT IS AND IS NOT:
   this script writes — plus strict schema validation (the exact
   `preset_version`, a `providers` mapping of structurally valid
   sections). Foreign JSON that merely carries `preset_version` +
-  `providers` is NOT managed and is refused. An artifact written by an
-  older (baseline) version of this script — the baseline preset shape,
-  no marker — is refused too, with a DISTINCT actionable detail naming
-  the legacy shape and the exact non-destructive migration step (re-run
+  `providers` is NOT managed and is refused. The ONLY shape that gets
+  the distinct, actionable legacy refusal is the exact 4-key baseline
+  artifact — `preset_version` + `registry_source` + `note` +
+  `providers`, structurally valid sections, no marker — written by an
+  older (baseline) version of this script: its refusal detail names the
+  legacy shape and the exact non-destructive migration step (re-run
   this script with the same declaration flags so the artifact is
   rewritten atomically with the marker, or delete-and-recreate with the
-  same flags); it is never auto-deleted.
+  same flags); it is never auto-deleted. The minimal two-key shape
+  (`preset_version` + `providers` alone) is NOT the baseline's rendered
+  artifact — it is foreign JSON (the same shape the R1-001 foreign case
+  names) and keeps the generic refusal.
 - Every read of an arbitrary target before parsing is BOUNDED and total:
   a 1 MiB size cap is enforced before parsing, and OS/decode errors are
   handled before parsing — an oversized or undecodable target is the same
@@ -111,11 +116,13 @@ Exit codes / output contract:
                          that is not a managed preset artifact — no
                          managed marker or a strict-schema failure, and an
                          oversized target is refused by the read cap before
-                         parsing; the target is left intact. A legacy
-                         markerless preset written by the baseline version
-                         of this script is refused with a distinct
-                         actionable detail — the legacy shape plus the
-                         exact non-destructive migration step — never
+                         parsing; the target is left intact. The exact
+                         4-key baseline artifact written by the baseline
+                         version of this script (`preset_version` +
+                         `registry_source` + `note` + `providers`, no
+                         marker) is refused with a distinct actionable
+                         detail — the legacy shape plus the exact
+                         non-destructive migration step — never
                          auto-deleted), `invalid-declaration`
                          (a catalog declaration is unreadable, oversized
                          or malformed)
@@ -163,22 +170,24 @@ VALID_SHAPES = ("resident-server", "one-shot-cli")
 MANAGED_MARKER_FIELD = "managed_by"
 MANAGED_MARKER_VALUE = "scripts/local-install-preset.py"
 
-# The exact top-level key sets the BASELINE versions of this script
-# rendered: the two identifying keys alone (`preset_version` +
-# `providers`), and the baseline's full rendered document — the two
-# identifying keys plus the informational `registry_source`/`note` fields
-# the baseline wrote. A document whose keys are exactly one of these
-# sets, with the exact `preset_version` and structurally valid sections
-# and NO managed marker, is a legacy artifact written by the baseline
-# script (R4-UninstallOldArtifactRefusal): `--uninstall` still refuses it
-# (the strict ownership refusal R1-001 is unchanged, the target is never
-# auto-deleted) but with a distinct, actionable migration detail. Any
-# other key set — arbitrary foreign JSON, invalid sections, a marker that
-# is not the documented value — is foreign and keeps the generic refusal.
-LEGACY_PRESET_KEY_SETS = (
-    frozenset({"preset_version", "providers"}),
-    frozenset({"preset_version", "registry_source", "note", "providers"}),
-)
+# The exact top-level key set of the ONLY legacy artifact shape: the
+# baseline's full rendered document — `preset_version` plus the
+# informational `registry_source`/`note` fields and `providers`. A
+# document whose keys are exactly this set, with the exact
+# `preset_version`, structurally valid sections and NO managed marker,
+# is a legacy artifact written by the baseline script
+# (R4-UninstallOldArtifactRefusal): `--uninstall` still refuses it (the
+# strict ownership refusal R1-001 is unchanged, the target is never
+# auto-deleted) but with a distinct, actionable migration detail. The
+# minimal two-key shape (`preset_version` + `providers` alone) is NOT
+# the baseline's rendered artifact — it is foreign JSON
+# (R2-LegacyForeignOwnershipAmbiguity; the same shape the R1-001
+# foreign case names) and keeps the generic refusal. Any other key set
+# — arbitrary foreign JSON, invalid sections, a marker that is not the
+# documented value — is foreign too.
+LEGACY_BASELINE_KEY_SET = frozenset({
+    "preset_version", "registry_source", "note", "providers",
+})
 
 # The read cap on any arbitrary target read before JSON parse (the
 # --uninstall target, a catalog declaration): bounded and total — an
@@ -188,13 +197,17 @@ MAX_TARGET_BYTES = 1024 * 1024  # 1 MiB
 
 
 def read_bounded(path):
-    """Read at most MAX_TARGET_BYTES from `path` and decode it as UTF-8.
-    Bounded and total: the size cap is enforced BEFORE parsing (an
-    oversized target raises OSError — the read never grows past the cap),
-    and OS errors and decode errors (UnicodeDecodeError, a ValueError)
-    propagate to the caller, which turns them into the named refusal for
-    the path (`invalid-declaration` for a catalog declaration,
-    `not-a-preset` for an uninstall target) — never a traceback."""
+    """Read from `path`, bounded, and decode it as UTF-8. The probe reads
+    at most MAX_TARGET_BYTES + 1 bytes — one byte past the cap is the
+    oversize probe that tells "at the cap" from "over the cap" without
+    reading an arbitrary target whole — and a target exceeding the cap
+    raises OSError (refused, never truncated); the content returned is
+    never more than MAX_TARGET_BYTES. Bounded and total: the size cap is
+    enforced BEFORE parsing, and OS errors and decode errors
+    (UnicodeDecodeError, a ValueError) propagate to the caller, which
+    turns them into the named refusal for the path
+    (`invalid-declaration` for a catalog declaration, `not-a-preset` for
+    an uninstall target) — never a traceback."""
     with open(path, "rb") as handle:
         data = handle.read(MAX_TARGET_BYTES + 1)
     if len(data) > MAX_TARGET_BYTES:
@@ -391,20 +404,21 @@ def _is_valid_managed_document(doc):
 
 def _is_legacy_baseline_document(doc):
     """True when `doc` is the exact shape a BASELINE version of this
-    script wrote: a JSON object whose top-level keys are exactly one of
-    the baseline key sets (the two identifying keys alone, or the
-    baseline's full rendered document with the informational
-    `registry_source`/`note` fields), carrying the exact `preset_version`
-    and a `providers` mapping whose sections pass the same strict schema
+    script wrote: a JSON object whose top-level keys are exactly the
+    baseline's rendered key set (`preset_version` + `registry_source` +
+    `note` + `providers`), carrying the exact `preset_version` and a
+    `providers` mapping whose sections pass the same strict schema
     validation — and NO `managed_by` marker. Such a document is a legacy
     artifact, never written by the current write path; the strict
     ownership refusal (R1-001) still rejects it, but its refusal detail
-    is actionable (R4)."""
+    is actionable (R4). The minimal two-key shape (`preset_version` +
+    `providers` alone) is NOT this legacy shape — it is foreign
+    (R2-LegacyForeignOwnershipAmbiguity) and keeps the generic refusal."""
     if not isinstance(doc, dict):
         return False
     if MANAGED_MARKER_FIELD in doc:
         return False
-    if frozenset(doc) not in LEGACY_PRESET_KEY_SETS:
+    if frozenset(doc) != LEGACY_BASELINE_KEY_SET:
         return False
     version = doc.get("preset_version")
     if (not isinstance(version, int) or isinstance(version, bool)
@@ -427,12 +441,15 @@ def classify_uninstall_target(path):
 
     - "managed": this script's managed document — the managed marker plus
       strict schema validation (the ownership check R1-001 / R2);
-    - "legacy-baseline": the baseline preset shape written by the
-      baseline versions of this script with NO managed marker (R4) —
-      refused with the distinct, actionable migration detail, never
-      auto-deleted;
+    - "legacy-baseline": the exact 4-key baseline artifact
+      (`preset_version` + `registry_source` + `note` + `providers`,
+      structurally valid sections) written by the baseline versions of
+      this script with NO managed marker (R4) — refused with the
+      distinct, actionable migration detail, never auto-deleted;
     - "foreign": any other target — unreadable, oversized, undecodable,
-      unparseable, or not a baseline/managed shape — refused with the
+      unparseable, or not a baseline/managed shape (including the
+      minimal two-key `preset_version` + `providers` shape, which is
+      foreign, R2-LegacyForeignOwnershipAmbiguity) — refused with the
       existing generic detail.
 
     Only "managed" is removable; the other two are refused and left
@@ -559,19 +576,23 @@ def main(argv=None):
         if out.exists():
             # Remove ONLY a managed preset artifact — any other existing
             # target is refused by name and left byte-intact (never
-            # auto-deleted). A legacy markerless preset written by the
-            # baseline version of this script (R4) keeps the strict
-            # ownership refusal (R1-001) but gets a distinct, actionable
-            # migration detail; foreign JSON keeps the generic refusal.
+            # auto-deleted). A legacy artifact — the exact 4-key baseline
+            # shape written by the baseline version of this script (R4) —
+            # keeps the strict ownership refusal (R1-001) but gets a
+            # distinct, actionable migration detail; foreign JSON —
+            # including the minimal two-key `preset_version` +
+            # `providers` shape (R2-LegacyForeignOwnershipAmbiguity) —
+            # keeps the generic refusal.
             status = classify_uninstall_target(out)
             if status == "legacy-baseline":
                 _fail("not-a-preset",
                       "the artifact path %s is a legacy local-install "
                       "preset written by the baseline version of this "
-                      "script: it carries the baseline preset shape "
-                      "(preset_version + providers with structurally "
-                      "valid sections) but no managed-marker document — "
-                      "the field %r with the exact value %r. --uninstall "
+                      "script: it carries the baseline's rendered shape "
+                      "(preset_version + registry_source + note + "
+                      "providers with structurally valid sections) but no "
+                      "managed-marker document — the field %r with the "
+                      "exact value %r. --uninstall "
                       "removes only the managed artifact, so it refuses "
                       "this target and leaves it byte-intact (it is never "
                       "auto-deleted). Non-destructive migration: re-run "
