@@ -35,10 +35,29 @@ stdlib-only, hermetic HOME via a fresh temp dir per test):
 - `--uninstall` refuses a target that is not a managed preset artifact
   (`not-a-preset`) and leaves it byte-intact — it removes ONLY the real
   managed artifact, at the default path or under `--out`;
+- the uninstall ownership check (R1-001 / R2) accepts ONLY a preset
+  actually written by the script: the managed marker (`managed_by` with
+  the documented exact value) plus strict schema validation (exact
+  preset version, providers mapping of valid sections/entries). Foreign
+  JSON that merely carries `preset_version` + `providers`, a document
+  without the marker, a wrong version or an invalid providers schema is
+  the same `not-a-preset` refusal, file intact;
+- every artifact the script writes carries the managed marker (R2), in
+  the create run and the `--dry-run` plan alike, without breaking the
+  idempotent re-run;
+- reading an arbitrary `--out` target before JSON parse is bounded and
+  total (R3-001): an oversized target is refused by the size cap before
+  parsing (never read whole), and an invalid-UTF-8 target is the same
+  named refusal — no unbounded `read_text`, no traceback;
 - the repo-write guard resolves the CONTAINING directory too: an `--out`
   whose parent resolves inside the checkout is refused even when the path
   text looks external, and an in-checkout symlink pointing outside is
-  refused so no write can land inside the checkout.
+  refused so no write can land inside the checkout;
+- the check-install symlink probe (R3-002) never depends on a fixed
+  pre-existing path name: run against an isolated prefix that ALREADY
+  carries a `repo-link` entry, the verifier's symlinked-parent guard check
+  still passes, the pre-existing entry is untouched, and no probe
+  directory is left behind.
 
 Stdlib only — no pytest, no third-party dependency, matching the repo's
 portable python suites.
@@ -60,6 +79,16 @@ SCRIPT = REPO_ROOT / "scripts" / "local-install-preset.py"
 FIXTURE_PACK_A = "fixture-org/pack-a"
 FIXTURE_PACK_B = "fixture-org/pack-b"
 FIXTURE_CLI = "fixture-generate-family"
+
+# The managed marker: the dedicated field the script renders into every
+# artifact it writes and emits with the atomic write, with this documented
+# exact value — the ownership signal the uninstall check accepts.
+MANAGED_MARKER_FIELD = "managed_by"
+MANAGED_MARKER_VALUE = "scripts/local-install-preset.py"
+
+# The documented read cap on an arbitrary target read before JSON parse
+# (the script's MAX_TARGET_BYTES): the bounded-read tests pin it.
+MAX_TARGET_BYTES = 1024 * 1024
 
 
 class PresetTestBase(unittest.TestCase):
@@ -385,6 +414,233 @@ class ValidationTest(PresetTestBase):
         self.run_script("--model", "mflux", expect=2)
         self.run_script("--model", "=%s" % FIXTURE_PACK_A, expect=2)
         self.run_script("--model", "mflux=", expect=2)
+
+
+class UninstallOwnershipTest(PresetTestBase):
+    """R1-001 / R2-ManagedPresetCheckTooWeak: the uninstall ownership
+    check accepts ONLY a preset actually written by the script — the
+    managed marker plus strict schema validation. Foreign JSON that
+    merely carries `preset_version` + `providers` is refused with the
+    existing not-managed refusal (`not-a-preset`), file byte-intact."""
+
+    def foreign_document(self):
+        """A plausible foreign document: the same top-level shape the
+        script renders, minus the managed marker."""
+        return {
+            "preset_version": 1,
+            "registry_source": "the host's model registry (external"
+                               " to this repository)",
+            "note": "a foreign document that merely looks like the preset",
+            "providers": {
+                "mflux": {
+                    "provider": "mflux",
+                    "shape": "one-shot-cli",
+                    "declaration": "providers/mflux/local-profile.json",
+                    "models": [{"model_id": FIXTURE_PACK_A}],
+                },
+            },
+        }
+
+    def assert_refused_and_intact(self, blob):
+        """--uninstall must refuse the target by name and leave it
+        byte-intact: the existing not-managed refusal behavior."""
+        stray = self.home / "stray-preset.json"
+        stray.write_bytes(blob)
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertTrue(stray.is_file(),
+                        "the refusal must leave the target intact")
+        self.assertEqual(blob, stray.read_bytes(),
+                         "the refusal must not modify the target")
+
+    def test_uninstall_refuses_foreign_json_with_preset_version_and_providers(self):
+        # The R1-001 case verbatim: valid-looking JSON carrying ONLY
+        # `preset_version` + `providers` is NOT a managed preset — the
+        # old check accepted any JSON with those two keys.
+        doc = {"preset_version": 1,
+               "providers": {"mflux": {
+                   "provider": "mflux",
+                   "shape": "one-shot-cli",
+                   "declaration": "providers/mflux/local-profile.json",
+                   "models": [{"model_id": FIXTURE_PACK_A}]}}}
+        self.assert_refused_and_intact(
+            (json.dumps(doc) + "\n").encode("utf-8"))
+
+    def test_uninstall_refuses_a_document_without_the_managed_marker(self):
+        # The marker is the ownership signal: the full written body
+        # (version, registry_source, note, valid providers) WITHOUT the
+        # marker is still refused — it was not written by this script.
+        doc = self.foreign_document()
+        self.assertNotIn(MANAGED_MARKER_FIELD, doc)
+        self.assert_refused_and_intact(
+            (json.dumps(doc) + "\n").encode("utf-8"))
+
+    def test_uninstall_refuses_a_wrong_preset_version(self):
+        # Strict schema: the marker alone is not enough — the preset
+        # version must be the exact value this script writes.
+        doc = self.foreign_document()
+        doc[MANAGED_MARKER_FIELD] = MANAGED_MARKER_VALUE
+        doc["preset_version"] = 2
+        self.assert_refused_and_intact(
+            (json.dumps(doc) + "\n").encode("utf-8"))
+
+    def test_uninstall_refuses_an_invalid_providers_schema(self):
+        # Strict schema: every providers shape below is invalid — a
+        # non-mapping, a section without a valid shape, a blank
+        # model_id, an absolute entry binary, a non-string argv token.
+        marker = {MANAGED_MARKER_FIELD: MANAGED_MARKER_VALUE}
+        base = dict(marker, preset_version=1)
+        valid_section = {
+            "provider": "mflux",
+            "shape": "one-shot-cli",
+            "declaration": "providers/mflux/local-profile.json",
+            "models": [{"model_id": FIXTURE_PACK_A}],
+        }
+        invalid = [
+            dict(base, providers=[]),  # providers is not a mapping
+            dict(base, providers={"mflux": dict(valid_section,
+                                                 shape="resident-server")}),
+            # shape contradicts the section's own models/served_models
+            dict(base, providers={"mflux": dict(valid_section,
+                 models=[{"model_id": "  "}])}),  # blank model_id
+            dict(base, providers={"mflux": dict(valid_section,
+                 models=[{"model_id": FIXTURE_PACK_A,
+                          "entry": {"binary": "/usr/local/bin/x",
+                                    "argv_template":
+                                        ["--model", "{model_id}"]}}])}),
+            dict(base, providers={"mflux": dict(valid_section,
+                 models=[{"model_id": FIXTURE_PACK_A,
+                          "entry": {"binary": FIXTURE_CLI,
+                                    "argv_template": [""]}}])}),
+        ]
+        for doc in invalid:
+            self.assert_refused_and_intact(
+                (json.dumps(doc) + "\n").encode("utf-8"))
+
+    def test_uninstall_removes_the_artifact_the_script_wrote(self):
+        # PRESERVE half: the real managed artifact — written by the
+        # script, carrying the marker — is still removed under --out.
+        custom = self.home / "custom" / "local-install.json"
+        self.run_script("--out", str(custom),
+                        "--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
+        doc = json.loads(custom.read_text(encoding="utf-8"))
+        self.assertEqual(doc.get(MANAGED_MARKER_FIELD), MANAGED_MARKER_VALUE)
+        proc = self.run_script("--uninstall", "--out", str(custom), expect=0)
+        self.assertFalse(custom.exists())
+        self.assertIn("uninstalled", proc.stdout)
+
+
+class ManagedMarkerTest(PresetTestBase):
+    """R2: write_atomic emits the managed marker — every artifact the
+    script writes carries the dedicated field with the documented exact
+    value, without breaking the idempotent re-run."""
+
+    def test_written_artifact_carries_the_managed_marker(self):
+        self.run_script("--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
+        doc = self.load_artifact()
+        self.assertEqual(doc.get(MANAGED_MARKER_FIELD), MANAGED_MARKER_VALUE)
+        # The marker is the first field of the rendered document.
+        self.assertEqual(next(iter(doc)), MANAGED_MARKER_FIELD)
+
+    def test_dry_run_plan_carries_the_managed_marker(self):
+        proc = self.run_script("--dry-run", "--model",
+                               "mflux=%s" % FIXTURE_PACK_A, expect=0)
+        plan = json.loads(proc.stdout[proc.stdout.index("{"):])
+        self.assertEqual(plan.get(MANAGED_MARKER_FIELD), MANAGED_MARKER_VALUE)
+
+    def test_the_marker_does_not_break_idempotency(self):
+        # PRESERVE: with the marker in place, the re-run still reports
+        # unchanged and rewrites nothing (byte-identical, same mtime).
+        self.run_script("--model", "mflux=%s" % FIXTURE_PACK_A, expect=0)
+        before = self.artifact.read_bytes()
+        stat_before = self.artifact.stat()
+        proc = self.run_script("--model", "mflux=%s" % FIXTURE_PACK_A,
+                               expect=0)
+        self.assertIn("unchanged", proc.stdout)
+        self.assertEqual(before, self.artifact.read_bytes())
+        self.assertEqual(stat_before.st_mtime_ns,
+                         self.artifact.stat().st_mtime_ns)
+
+
+class BoundedReadTest(PresetTestBase):
+    """R3-001: reading an arbitrary `--out` target before JSON parse is
+    bounded and total: a size cap is enforced BEFORE parsing (never an
+    unbounded read_text of an arbitrary target), and decode/OS errors are
+    handled before parsing — the same named refusal, never a traceback."""
+
+    def test_uninstall_refuses_an_oversized_target_without_reading_it_whole(self):
+        # A target that WOULD parse if read whole (valid JSON padded
+        # past the documented cap) must never be read whole: the size
+        # cap refuses it before parsing, file intact.
+        doc = json.dumps({"preset_version": 1, "providers": {}})
+        blob = (doc + " " * (MAX_TARGET_BYTES + 1)).encode("utf-8")
+        stray = self.home / "huge-preset.json"
+        stray.write_bytes(blob)
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertEqual(blob, stray.read_bytes(),
+                         "the refusal must not modify the oversized target")
+
+    def test_uninstall_refuses_an_invalid_utf8_target(self):
+        # A decode error before parsing is the same named refusal — the
+        # target is never unlinked and no traceback surfaces.
+        stray = self.home / "binary-preset.json"
+        stray.write_bytes(b'\xff\xfe\x00{"preset_version": 1, '
+                         b'"providers": {}}')
+        proc = self.run_script("--uninstall", "--out", str(stray), expect=2)
+        self.assertIn("not-a-preset", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertTrue(stray.is_file())
+
+
+class CheckInstallSymlinkProbeTest(unittest.TestCase):
+    """R3-002: the check-install.sh symlink probe must not depend on a
+    fixed pre-existing path name — it uses an isolated/unique probe path
+    and cleans it up. The behavioral probe: seed the isolated prefix with
+    a PRE-EXISTING `repo-link` entry (what a user-supplied `--home DIR`
+    can carry) and run the verifier. A fixed-name probe collides with it;
+    the unique probe never touches it and leaves nothing behind."""
+
+    def test_symlink_probe_never_depends_on_a_fixed_path_name(self):
+        iso = Path(tempfile.mkdtemp(prefix="jai-check-install-probe-test."))
+        self.addCleanup(shutil.rmtree, iso, True)
+        seeded = iso / "repo-link"  # the fixed name, pre-existing
+        seeded.mkdir()
+        sentinel = seeded / "must-survive"
+        sentinel.write_text("do not clobber\n", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "check-install.sh"),
+             "--home", str(iso)],
+            capture_output=True, text=True, cwd=str(REPO_ROOT))
+        combined = proc.stdout + proc.stderr
+        # The symlinked-parent guard check must still pass (the probe
+        # still exercises the repo-write refusal through a symlink).
+        self.assertIn(
+            "ok   local install preset: an --out under a symlinked "
+            "in-checkout parent is refused (repo-write)",
+            combined,
+            "the symlinked-parent refusal check must pass even when "
+            "the prefix carries a pre-existing repo-link entry:\n%s"
+            % combined)
+        self.assertNotIn(
+            "FAIL local install preset: the repo-write guard did not "
+            "refuse the symlinked-parent destination", combined)
+        # The pre-existing fixed-name entry is untouched: nothing was
+        # written through it, and no link was created inside it.
+        self.assertEqual("do not clobber\n",
+                         sentinel.read_text(encoding="utf-8"))
+        self.assertFalse((seeded / "local-install.json").exists(),
+                         "the probe must not write through the "
+                         "pre-existing fixed-name entry")
+        self.assertFalse((seeded / "scripts").exists(),
+                         "the probe must not create a link inside the "
+                         "pre-existing fixed-name entry")
+        # The probe cleans itself up: no leftover probe directory.
+        leftovers = sorted(p.name for p in iso.iterdir()
+                           if p.name.startswith("probe."))
+        self.assertEqual([], leftovers)
 
 
 class HelpTest(PresetTestBase):

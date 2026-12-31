@@ -32,6 +32,21 @@ WHAT THIS SCRIPT IS AND IS NOT:
   a sibling file, never anything else), and it refuses a target that is
   not a managed preset document (the named error `not-a-preset`, leaving
   the file byte-intact); it is a clean no-op when the artifact is absent.
+  A managed preset document is one carrying the MANAGED MARKER — the
+  dedicated field `managed_by` with the exact value
+  `scripts/local-install-preset.py`, the first field of every artifact
+  this script writes — plus strict schema validation (the exact
+  `preset_version`, a `providers` mapping of structurally valid
+  sections). Foreign JSON that merely carries `preset_version` +
+  `providers` is NOT managed and is refused; an artifact written by an
+  older version of this script (no marker) is refused too — re-run the
+  script with the same declaration to rewrite it with the marker.
+- Every read of an arbitrary target before parsing is BOUNDED and total:
+  a 1 MiB size cap is enforced before parsing, and OS/decode errors are
+  handled before parsing — an oversized or undecodable target is the same
+  named refusal (`not-a-preset` for an uninstall target,
+  `invalid-declaration` for a catalog declaration), never an unbounded
+  `read_text` of an arbitrary target and never a traceback.
 
 The profile catalog is read from the repository at run time (every
 `providers/*/local-profile.json`): the catalog carries repo facts (provider
@@ -89,9 +104,12 @@ Exit codes / output contract:
                          id declared twice), `uninstall-flags`
                          (--uninstall with declaration flags),
                          `not-a-preset` (--uninstall on an existing target
-                         that is not a managed preset artifact — refused,
-                         the target left intact), `invalid-declaration`
-                         (a catalog declaration is unreadable or malformed)
+                         that is not a managed preset artifact — no
+                         managed marker or a strict-schema failure, and an
+                         oversized target is refused by the read cap before
+                         parsing; the target is left intact), `invalid-declaration`
+                         (a catalog declaration is unreadable, oversized
+                         or malformed)
   write failure          exit 1, stdout `PRESET FAIL reason=write-failed`
 
 Stdlib only — no third-party dependency, matching the repo's portable
@@ -127,6 +145,37 @@ ENTRY_ARGV_TEMPLATE = ["--model", "{model_id}"]
 
 VALID_SHAPES = ("resident-server", "one-shot-cli")
 
+# The managed marker: the dedicated field build_document renders into
+# every artifact and write_atomic emits — the ownership signal
+# is_managed_preset checks on --uninstall (R1-001 / R2). The value is
+# the documented exact string; foreign JSON that merely carries
+# `preset_version` + `providers`, a document without the marker, or any
+# document failing the strict schema is NOT managed and is refused.
+MANAGED_MARKER_FIELD = "managed_by"
+MANAGED_MARKER_VALUE = "scripts/local-install-preset.py"
+
+# The read cap on any arbitrary target read before JSON parse (the
+# --uninstall target, a catalog declaration): bounded and total — an
+# oversized target is refused without being read whole, never an
+# unbounded read_text of an arbitrary target (R3-001).
+MAX_TARGET_BYTES = 1024 * 1024  # 1 MiB
+
+
+def read_bounded(path):
+    """Read at most MAX_TARGET_BYTES from `path` and decode it as UTF-8.
+    Bounded and total: the size cap is enforced BEFORE parsing (an
+    oversized target raises OSError — the read never grows past the cap),
+    and OS errors and decode errors (UnicodeDecodeError, a ValueError)
+    propagate to the caller, which turns them into the named refusal for
+    the path (`invalid-declaration` for a catalog declaration,
+    `not-a-preset` for an uninstall target) — never a traceback."""
+    with open(path, "rb") as handle:
+        data = handle.read(MAX_TARGET_BYTES + 1)
+    if len(data) > MAX_TARGET_BYTES:
+        raise OSError("target exceeds the %d-byte read cap"
+                      % MAX_TARGET_BYTES)
+    return data.decode("utf-8")
+
 
 def default_artifact_path():
     """The managed artifact's default location: outside every repository,
@@ -152,7 +201,7 @@ def load_catalog():
     for profile_path in sorted(PROVIDERS_DIR.glob("*/local-profile.json")):
         declaration = str(profile_path.relative_to(REPO_ROOT))
         try:
-            doc = json.loads(profile_path.read_text(encoding="utf-8"))
+            doc = json.loads(read_bounded(profile_path))
         except (OSError, ValueError) as error:
             _fail("invalid-declaration",
                   "cannot read %s: %s" % (declaration, error))
@@ -200,7 +249,9 @@ def build_document(catalog, models, entries):
     profiles record their served model ids under `served_models` (they
     resolve them from their own declaration, never from the one-shot
     preset). Models are sorted by id so the rendering never depends on
-    flag order."""
+    flag order. The document carries the managed marker as its first
+    field — the ownership signal write_atomic emits with every artifact
+    it writes."""
     providers = {}
     declared = set(models) | {provider for provider, _ in entries}
     for provider in sorted(declared):
@@ -218,6 +269,7 @@ def build_document(catalog, models, entries):
             section["served_models"] = model_ids
         providers[provider] = section
     return {
+        MANAGED_MARKER_FIELD: MANAGED_MARKER_VALUE,
         "preset_version": PRESET_VERSION,
         "registry_source": REGISTRY_SOURCE,
         "note": NOTE,
@@ -232,19 +284,104 @@ def render(document):
                        sort_keys=False) + "\n").encode("utf-8")
 
 
+def _valid_models_list(models):
+    """A one-shot-cli `models` list under the strict schema: each entry
+    validates under the same guards run.py's `_validated_model_entry`
+    applies — a non-blank `model_id` string, and an `entry` override
+    with a non-blank, non-absolute `binary` and a non-empty
+    `argv_template` list of non-blank strings."""
+    if not isinstance(models, list):
+        return False
+    for model in models:
+        if not isinstance(model, dict):
+            return False
+        model_id = model.get("model_id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return False
+        entry = model.get("entry")
+        if entry is None:
+            continue
+        if (not isinstance(entry, dict)
+                or not isinstance(entry.get("binary"), str)
+                or not entry.get("binary").strip()
+                or "/" in entry.get("binary")
+                or not isinstance(entry.get("argv_template"), list)
+                or not entry.get("argv_template")
+                or not all(isinstance(token, str) and token.strip()
+                           for token in entry["argv_template"])):
+            return False
+    return True
+
+
+def _valid_section(provider_id, section):
+    """One `providers` section under the strict schema: the section keys
+    build_document renders — `provider` matching its mapping key, a
+    valid `shape`, a non-blank `declaration`, and the shape's own list
+    (`models` for a one-shot-cli, `served_models` for a resident-server)
+    present and valid."""
+    if not isinstance(section, dict):
+        return False
+    if section.get("provider") != provider_id:
+        return False
+    shape = section.get("shape")
+    if shape not in VALID_SHAPES:
+        return False
+    declaration = section.get("declaration")
+    if not isinstance(declaration, str) or not declaration.strip():
+        return False
+    if shape == "one-shot-cli":
+        return "models" in section and _valid_models_list(section["models"])
+    served = section.get("served_models")
+    return (isinstance(served, list)
+            and all(isinstance(model_id, str) and model_id.strip()
+                    for model_id in served))
+
+
+def _is_valid_managed_document(doc):
+    """Strict schema validation of a candidate managed document: the
+    managed marker with the documented exact value, the exact
+    `preset_version` (an integer — never a bool or a float that happens
+    to compare equal), and a `providers` mapping of structurally valid
+    sections — the shape build_document renders and write_atomic emits.
+    """
+    if not isinstance(doc, dict):
+        return False
+    if doc.get(MANAGED_MARKER_FIELD) != MANAGED_MARKER_VALUE:
+        return False
+    version = doc.get("preset_version")
+    if (not isinstance(version, int) or isinstance(version, bool)
+            or version != PRESET_VERSION):
+        return False
+    providers = doc.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    for provider_id, section in providers.items():
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            return False
+        if not _valid_section(provider_id, section):
+            return False
+    return True
+
+
 def is_managed_preset(path):
-    """True only when `path` holds THIS script's managed document: a JSON
-    object carrying the preset's own `preset_version` and `providers`
-    keys. `--uninstall` refuses (the named error `not-a-preset`) anything
-    that is not this shape, so it can never unlink an arbitrary file that
-    merely happens to sit at the selected --out.
+    """True only when `path` holds THIS script's managed document: a
+    JSON object carrying the managed marker (`managed_by` with the
+    documented exact value), the exact `preset_version`, and a
+    `providers` mapping whose sections pass strict schema validation.
+    The marker is the ownership signal (R1-001 / R2): foreign JSON that
+    merely carries `preset_version` + `providers` — or any document
+    failing the strict schema, written by any other tool or an older
+    version of this script — is NOT managed, so `--uninstall` refuses it
+    (the named error `not-a-preset`) and leaves it byte-intact. The read
+    is bounded and total (R3-001): an oversized target is refused without
+    being read whole, and OS/decode errors are the same refusal, never a
+    traceback.
     """
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(read_bounded(path))
     except (OSError, ValueError):
         return False
-    return isinstance(doc, dict) and "preset_version" in doc \
-        and "providers" in doc
+    return _is_valid_managed_document(doc)
 
 
 def check_destination(path):
@@ -278,7 +415,10 @@ def write_atomic(path, data):
     """Write the artifact atomically: a temp file in the destination
     directory + rename — the directory entry is replaced in one step and
     a failed write never leaves a partial artifact. This is the script's
-    ONLY write; nothing else is created, anywhere."""
+    ONLY write; nothing else is created, anywhere. The data written is
+    the rendered managed document — it carries the managed marker
+    (`managed_by`), so every artifact this write emits is an uninstall
+    target the strict ownership check accepts."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".local-install-", suffix=".tmp",
                                dir=str(path.parent))
@@ -341,9 +481,13 @@ def main(argv=None):
             if not is_managed_preset(out):
                 _fail("not-a-preset",
                       "the artifact path %s is not a managed local-install "
-                      "preset (no preset_version/providers document); "
-                      "--uninstall removes only the managed artifact and "
-                      "leaves everything else intact" % out)
+                      "preset (it carries no managed-marker document — the "
+                      "field %r with the exact value %r, plus the exact "
+                      "preset_version and a valid providers mapping — "
+                      "written by this script); --uninstall removes only "
+                      "the managed artifact and leaves everything else "
+                      "intact"
+                      % (out, MANAGED_MARKER_FIELD, MANAGED_MARKER_VALUE))
             out.unlink()  # removes ONLY the managed artifact, nothing else
             sys.stdout.write("PRESET OK uninstalled %s\n" % out)
         else:

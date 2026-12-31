@@ -666,16 +666,25 @@ check_local_install_preset() {
 
     # The repo-write guard resolves the CONTAINING directory too:
     # an --out whose parent is a symlink into the checkout is refused even
-    # when the path text looks external.
-    ln -sfn "$REPO_ROOT/scripts" "$ISO/repo-link"
-    capture "$OUT_PRESET_SYMLINK_PARENT" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
-        --out "$ISO/repo-link/local-install.json" --model "mflux=fixture-org/pack-a"
-    if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=repo-write" "$OUT_PRESET_SYMLINK_PARENT" \
-        && [ ! -e "$REPO_ROOT/scripts/local-install.json" ]; then
-        ok "local install preset: an --out under a symlinked in-checkout parent is refused (repo-write)"
+    # when the path text looks external. The probe path is isolated and
+    # unique (a fresh mktemp directory inside the isolated prefix) — never
+    # a fixed pre-existing name that a user-supplied --home directory can
+    # already carry — and it is removed after the probe.
+    probe_dir="$(mktemp -d "$ISO/probe.XXXXXX")" || probe_dir=""
+    if [ -z "$probe_dir" ]; then
+        fail "local install preset: could not create a unique symlink probe directory"
     else
-        fail "local install preset: the repo-write guard did not refuse the symlinked-parent destination"
-        sed -e 's/^/    | /' "$OUT_PRESET_SYMLINK_PARENT"
+        ln -s "$REPO_ROOT/scripts" "$probe_dir/repo-link"
+        capture "$OUT_PRESET_SYMLINK_PARENT" env HOME="$PRESET_HOME" "$PRESET_PY" "$PRESET_SCRIPT" \
+            --out "$probe_dir/repo-link/local-install.json" --model "mflux=fixture-org/pack-a"
+        if [ "$CAPTURE_STATUS" -eq 2 ] && grep -qF "reason=repo-write" "$OUT_PRESET_SYMLINK_PARENT" \
+            && [ ! -e "$REPO_ROOT/scripts/local-install.json" ]; then
+            ok "local install preset: an --out under a symlinked in-checkout parent is refused (repo-write)"
+        else
+            fail "local install preset: the repo-write guard did not refuse the symlinked-parent destination"
+            sed -e 's/^/    | /' "$OUT_PRESET_SYMLINK_PARENT"
+        fi
+        rm -rf "$probe_dir"
     fi
 
     # The declaration guards: every rejection is named, never a silent drop
