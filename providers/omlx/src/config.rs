@@ -745,9 +745,10 @@ impl LoopGuardConfig {
         // signal, and the cycle detector's prerequisite — its
         // min_history — is max_period * min_repetitions - 1 (the current
         // signal is the one entry beyond the history). The block is
-        // refused when the prerequisite exceeds the retained history:
-        // prerequisite > 64, i.e. product at most 65 == prerequisite
-        // <= 64 — otherwise the selected detector would be gated out
+        // refused when the prerequisite exceeds the retained history —
+        // prerequisite > 64, i.e. product > 65 — and accepted when the
+        // prerequisite fits it: prerequisite <= 64, i.e. product <= 65.
+        // Without the check the selected detector would be gated out
         // forever while /stats listed it active (advisory R3-001/R4-1).
         // checked_mul keeps the detail honest for any min_repetitions
         // (R2-001/R2-004): an overflowing product is refused with a
@@ -3781,8 +3782,9 @@ mod tests {
     /// `LOOP_GUARD_HISTORY` (64) signal entries BEFORE the current signal,
     /// and the cycle detector's prerequisite (`min_history`) is
     /// `max_period * min_repetitions - 1` — the block is refused when the
-    /// prerequisite exceeds the retained history: product at most 65 ==
-    /// prerequisite <= 64 (prerequisite > 64). A refused block names the
+    /// prerequisite exceeds the retained history — prerequisite > 64,
+    /// i.e. product > 65 — and accepted when the prerequisite fits it:
+    /// prerequisite <= 64, i.e. product <= 65. A refused block names the
     /// offending keys and the bound, because otherwise the selected
     /// detector would be gated out forever while `/stats` listed it
     /// active (advisory R3-001/R4-1). The crate's own `max_period <= 32`
