@@ -45,18 +45,23 @@ stays local and unpublished.
   State lives outside the repository at
   `~/.local/share/mflux-oneshot/admission.json` (overridable with
   `MFLUX_ADMISSION_STATE`; cap overridable with `MFLUX_MAX_CONCURRENT`).
-  Refusal accounting is complete and named: every refusal — the
+  Refusal accounting is named and honest: every refusal — the
   concurrency cap held, a state lock held elsewhere beyond the bounded
   wait (`lock_timeout`), or an OS failure creating/opening the state
   lock or writing the state (`state_error`) — surfaces as the named
   admission refusal (exit 5, refusal receipt, the runtime never
-  contacted), never a bare traceback; `concurrency_cap` refusals
-  increment the state file's counter under the lock, while a
-  `lock_timeout` refusal — which by definition runs without the held
-  lock — appends to a SEPARATE append-only counter file
-  (`<state>.locktimeouts`, one record per refusal, NEVER the leases
-  list — the lease list is never rewritten unlocked), and the reported
-  `refused_total` folds both counters; a failed acquire leaves no
+  contacted), never a bare traceback. The durable counters include
+  EXACTLY the refusals they can persist: `concurrency_cap` refusals
+  increment the state file's counter under the lock; a `lock_timeout`
+  refusal — which by definition runs without the held lock — increments
+  a DEDICATED bounded counter file (`<state>.locktimeouts`: a single
+  small JSON document, atomically replaced under its OWN separate lock,
+  bounded in size and read cost, NEVER the leases list and NEVER
+  touching the state file), and the reported `refused_total` folds both
+  counters. A `state_error` refusal is surfaced (stderr + refusal
+  receipt) but NOT durably counted: the OS failure that caused the
+  refusal is precisely why the state surface — and any counter in it —
+  is unavailable, so no count is pretended. A failed acquire leaves no
   stale lease or state behind (every state write is atomic).
 
 ## The installed set lives in the local preset

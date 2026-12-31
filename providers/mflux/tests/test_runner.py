@@ -955,23 +955,27 @@ class RunnerTest(unittest.TestCase):
             self.assertFalse(self.receipt.exists())
 
     def test_acquire_os_error_is_a_named_admission_refusal(self):
-        # An OS failure creating/opening the admission state lock (the
-        # state directory is read-only, so the lock file cannot be
-        # created): the named admission refusal `state_error` — exit 5,
+        # An OS failure on the admission state-lock path (lock open /
+        # mkdir): the named admission refusal `state_error` — exit 5,
         # refusal receipt, the runtime never contacted — never a bare
         # traceback, and no stale lease or state is left behind.
-        ro = self.dir / "ro-state"
-        ro.mkdir()
-        os.chmod(str(ro), 0o500)
-        self.addCleanup(lambda: os.chmod(str(ro), 0o700))
-        state = ro / "admission.json"
-        with mock.patch.dict(os.environ,
-                             {admission.STATE_ENV_VAR: str(state)}):
+        # R3-003: the OSError is INJECTED deterministically on the lock
+        # path — the same branch a read-only state directory would
+        # take — so the test proves the `state_error` branch regardless
+        # of privilege (a chmod-based failure would NOT fail in a
+        # root-like environment where chmod grants no denial).
+        injected = OSError(13, "Permission denied")
+
+        def failing_state_lock(path):
+            raise injected
+
+        with mock.patch.object(admission, "_state_lock", failing_state_lock):
             code, out, err = self._run("--model", MODEL_A,
                                        "--receipt", str(self.receipt))
         self.assertEqual(code, 5, err)
         self.assertEqual(out, "")
         self.assertIn("admission refused", err)
+        self.assertIn("admission state unavailable", err)
         self.assertIn("runtime not started", err)
         self.assertNotIn("Traceback", err)
         doc = json.loads(self.receipt.read_text())
@@ -983,19 +987,49 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         # No stale lease or state: neither the state file nor its lock
         # sibling was created.
-        self.assertFalse(state.exists())
-        self.assertFalse((ro / "admission.json.lock").exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.dir / "admission.json.lock").exists())
+        # R2-001: a `state_error` refusal increments NO durable counter
+        # — the state surface is unavailable (the refusal IS that OS
+        # failure), so the docs state exactly which refusals the
+        # durable counters include; nothing is pretended. The refusal
+        # still surfaces via stderr and the refusal receipt.
+        self.assertFalse(Path(str(self.state) + ".locktimeouts").exists())
+        self.assertEqual(admission.status()["refused_total"], 0)
+
+    def test_state_error_refusal_detail_is_bounded(self):
+        # R2-002: the bounded-text limit covers BOTH uses — the
+        # release-failure warning AND the `state_error` refusal detail:
+        # a pathological OSError message is truncated in the refusal
+        # message, never floods stderr, and the bound has a name that
+        # covers both uses.
+        huge = OSError("x" * 500)
+
+        def failing_state_lock(path):
+            raise huge
+
+        with mock.patch.object(admission, "_state_lock", failing_state_lock):
+            with self.assertRaises(admission.AdmissionRefused) as ctx:
+                admission.acquire(1, state_file=str(self.state))
+        self.assertEqual(ctx.exception.reason, "state_error")
+        message = str(ctx.exception)
+        self.assertIn("[truncated", message)
+        self.assertNotIn("x" * 250, message)
+        self.assertLess(len(message), 400)
+        # The bound's name covers both uses (warning texts AND the
+        # state_error refusal detail) — R2-002.
+        self.assertEqual(admission.BOUNDED_ERROR_TEXT_LIMIT, 200)
 
     @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
     def test_lock_timeout_refusal_increments_the_durable_counter(self):
         # The state lock held elsewhere beyond the bounded wait refuses
-        # with `lock_timeout` — and, like every other admission refusal,
-        # the refusal is durably COUNTED: in the SEPARATE append-only
-        # lock-timeout counter (one JSON record per refusal, NEVER the
-        # state file's leases list), folded into the reported
-        # refused_total. The lock is held through a second open file
-        # description (flock locks are per description, so the contention
-        # is real in-process); the bounded wait is shrunk for the test.
+        # with `lock_timeout` — and the refusal is durably COUNTED: in
+        # the DEDICATED bounded lock-timeout counter (one small JSON
+        # document under its own lock, NEVER the state file's leases
+        # list), folded into the reported refused_total. The lock is
+        # held through a second open file description (flock locks are
+        # per description, so the contention is real in-process); the
+        # bounded wait is shrunk for the test.
         self.state.write_text(json.dumps(
             {"leases": [], "refused_total": 0}))
         before = self.state.read_bytes()
@@ -1009,14 +1043,12 @@ class RunnerTest(unittest.TestCase):
             with self.assertRaises(admission.AdmissionRefused) as ctx:
                 admission.acquire(1, state_file=str(self.state))
         self.assertEqual(ctx.exception.reason, "lock_timeout")
-        # The refusal is counted — durably — in the separate append-only
-        # counter file and folded into the reported refused_total.
+        # The refusal is counted — durably — in the DEDICATED bounded
+        # counter file (a single small JSON document) and folded into
+        # the reported refused_total.
         counter = Path(str(self.state) + ".locktimeouts")
-        records = [json.loads(line)
-                   for line in counter.read_text(encoding="utf-8")
-                   .splitlines() if line.strip()]
-        self.assertEqual(len(records), 1)
-        self.assertIn("ts", records[0])
+        doc = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(doc, {"lock_timeout_refused_total": 1})
         self.assertEqual(admission.status()["refused_total"], 1)
         # The state file itself was NEVER rewritten by the refusal
         # accounting (the reviewed race): byte-identical, the leases
@@ -1028,7 +1060,7 @@ class RunnerTest(unittest.TestCase):
         # End to end through run.main: the held lock makes the runner's
         # acquire refuse with `lock_timeout` — exit 5, refusal receipt
         # naming the reason, the runtime never contacted — and the
-        # separate append-only counter records the refusal.
+        # dedicated bounded counter records the refusal.
         self.state.write_text(json.dumps(
             {"leases": [], "refused_total": 0}))
         before = self.state.read_bytes()
@@ -1050,12 +1082,14 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(doc["admission"]["refused"])
         self.assertEqual(doc["admission"]["reason"], "lock_timeout")
         self.assertFalse(self.marker.exists())
-        # The refusal is durably counted in the separate append-only
+        # The refusal is durably counted in the dedicated bounded
         # counter and folded into the reported refused_total; the state
         # file itself was NEVER rewritten by the accounting.
         self.assertEqual(admission.status()["refused_total"], 1)
         counter = Path(str(self.state) + ".locktimeouts")
         self.assertTrue(counter.exists())
+        self.assertEqual(json.loads(counter.read_text(encoding="utf-8")),
+                         {"lock_timeout_refused_total": 1})
         self.assertEqual(self.state.read_bytes(), before)
 
     @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
@@ -1065,7 +1099,8 @@ class RunnerTest(unittest.TestCase):
         # lock holder's saved lease list under contention. Pin the fix
         # at the mechanism level: the lock-timeout refusal accounting
         # must NEVER read or write the state file — it counts in the
-        # separate append-only counter instead — so the holder's leases
+        # dedicated bounded counter (its own lock, atomic replace) instead
+        # — so the holder's leases
         # survive by construction and the refusal is still counted.
         self.state.write_text(json.dumps({"leases": [], "refused_total": 0}))
         holder = os.open(str(self.state) + ".lock",
@@ -1135,6 +1170,79 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(state["refused_total"], 0)
         # The waiter's refusal is still durably counted.
         self.assertEqual(admission.status()["refused_total"], 1)
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_counter_is_bounded_under_many_refusals(self):
+        # R3-002 / R4-LockTimeoutCounterLoad: the counter is BOUNDED in
+        # storage AND read cost: many lock_timeout refusals leave a
+        # SINGLE small JSON document (atomic replace under its own
+        # dedicated lock), never an unbounded append-only file that
+        # status() would read and parse whole on every call. The
+        # counter NEVER carries leases, and the state file is never
+        # touched by the accounting.
+        self.state.write_text(json.dumps(
+            {"leases": [], "refused_total": 0}))
+        before = self.state.read_bytes()
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        refusals = 30
+        with mock.patch.object(admission, "LOCK_WAIT_S", 0.03), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.005):
+            for _ in range(refusals):
+                with self.assertRaises(admission.AdmissionRefused) as ctx:
+                    admission.acquire(1, state_file=str(self.state))
+                self.assertEqual(ctx.exception.reason, "lock_timeout")
+        counter = Path(str(self.state) + ".locktimeouts")
+        # Bounded storage: one small document, regardless of refusal count.
+        self.assertLess(counter.stat().st_size, 512)
+        doc = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(doc, {"lock_timeout_refused_total": refusals})
+        # The counter NEVER carries leases — only the count.
+        self.assertEqual(sorted(doc), ["lock_timeout_refused_total"])
+        # Bounded read cost: status() reads that one bounded document.
+        self.assertEqual(admission.status()["refused_total"], refusals)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_counter_lock_contention_warns_and_keeps_the_refusal(self):
+        # R3-001 discipline: the counter write is COMPLETE or the loss
+        # is never SILENT. The counter has its OWN dedicated lock; if
+        # that lock is held beyond the bounded counter wait, the count
+        # is NOT recorded — but a bounded stderr warning surfaces, and
+        # the named lock_timeout refusal itself still stands (a counter
+        # I/O failure never replaces the named refusal).
+        self.state.write_text(json.dumps(
+            {"leases": [], "refused_total": 0}))
+        counter_lock = os.open(str(self.state) + ".locktimeouts.lock",
+                               os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(counter_lock, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(counter_lock, fcntl.LOCK_UN),
+                                 os.close(counter_lock)))
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        err = io.StringIO()
+        with mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.01), \
+                mock.patch.object(admission, "COUNTER_LOCK_WAIT_S", 0.1), \
+                mock.patch.object(admission, "COUNTER_LOCK_POLL_S", 0.01), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(admission.AdmissionRefused) as ctx:
+                admission.acquire(1, state_file=str(self.state))
+        self.assertEqual(ctx.exception.reason, "lock_timeout")
+        self.assertIn("could not record the admission refusal",
+                      err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        # The count was NOT recorded this time (warned, never silent)...
+        self.assertEqual(admission.status()["refused_total"], 0)
+        # ...and the state file was never touched by the accounting.
+        self.assertEqual(json.loads(self.state.read_text()),
+                         {"leases": [], "refused_total": 0})
 
     def test_subprocess_oserror_is_a_named_runtime_failure(self):
         # An OSError from the exec itself (the resolved binary vanished

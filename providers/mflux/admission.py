@@ -18,15 +18,20 @@ counter):
   exceeds ITS OWN effective TTL or (POSIX) its owner pid is dead; each
   stored lease is judged with its own stored ``ttl_s`` (a short-bound
   caller never reclaims a still-alive long-bound lease);
-- a durable refusal counter ``refused_total`` persisted atomically with
-  the reclaimed lease list — EVERY refusal counts: concurrency-cap
-  refusals increment the state file's counter UNDER the lock; a
+- durable refusal accounting that states EXACTLY which refusals the
+  durable counters include: concurrency-cap refusals increment the
+  state file's ``refused_total`` counter UNDER the lock; a
   lock-timeout refusal (which by definition runs WITHOUT the state
-  lock) appends to a SEPARATE append-only counter file
-  (``<state>.locktimeouts``) that carries ONLY refusal records — never
-  leases — so a timed-out waiter can never rewrite the lock holder's
-  lease list; ``status()`` folds both counters into the reported
-  ``refused_total``;
+  lock) increments a DEDICATED bounded counter file
+  (``<state>.locktimeouts``: ONE small JSON document, atomically
+  replaced under its OWN separate lock, NEVER carrying leases and
+  NEVER touching the state file) — so a timed-out waiter can never
+  rewrite the lock holder's lease list and the counter is bounded in
+  storage AND read cost; a ``state_error`` refusal is surfaced (named
+  refusal + refusal receipt + stderr) but NOT durably counted — the OS
+  failure that caused it is exactly why the state surface, and any
+  counter in it, is unavailable — so no count is pretended;
+  ``status()`` folds both counters into the reported ``refused_total``;
 - OS failures creating/opening the state lock or writing the state
   surface as the named refusal ``state_error`` (``AdmissionRefused``),
   never a bare traceback, leaving no stale lease or state behind;
@@ -45,10 +50,13 @@ with ``MFLUX_ADMISSION_STATE``), holding ``{"leases": [...],
 ``{pid, started_at, run_id, ttl_s}`` (``ttl_s`` is the effective TTL used
 for staleness — per-lease observability). Writes are atomic; a missing or
 corrupt file reads as ``(0 leases, 0)``. A lock-timeout refusal is
-recorded in a SEPARATE append-only counter file (``<state>.locktimeouts``,
-one JSON record per line, NEVER carrying leases) so the lock holder's
-lease list is never rewritten unlocked; ``status()`` folds it into the
-reported ``refused_total``.
+recorded in a SEPARATE, DEDICATED bounded counter file
+(``<state>.locktimeouts``: a single small JSON document
+``{"lock_timeout_refused_total": N}`` replaced atomically under its
+own separate lock — bounded size and read cost, NEVER carrying leases,
+NEVER touching the state file) so the lock holder's lease list is never
+rewritten unlocked; ``status()`` folds it into the reported
+``refused_total``.
 
 Stdlib only — no new dependencies.
 """
@@ -96,11 +104,22 @@ CAP_ENV_VAR = "MFLUX_MAX_CONCURRENT"
 LOCK_WAIT_S = 10.0
 LOCK_POLL_S = 0.05
 
-# Bound on warning text for an admission I/O failure (the release-failure
-# warning and the ``state_error`` refusal detail): a pathological
-# OSError message must not flood stderr — the same bounded-excerpt
-# discipline the runner applies to CLI output in its receipt.
-RELEASE_WARNING_LIMIT = 200
+# Bound on any bounded admission stderr text — it covers BOTH uses
+# (R2-002): the release-failure warning AND the ``state_error`` refusal
+# detail (the AdmissionRefused message), plus the lock-timeout-counter
+# recording warning: a pathological OSError message must not flood
+# stderr — the same bounded-excerpt discipline the runner applies to
+# CLI output in its receipt.
+BOUNDED_ERROR_TEXT_LIMIT = 200
+
+# Bound on the DEDICATED lock-timeout-counter lock wait: the counter
+# has its OWN lock (never the state lock, never carried by leases), so
+# the count never contends with the lease cycle; the increment is a
+# short read→+1→atomic-replace cycle, so the wait is short and bounded
+# — a counter lock contention or I/O failure warns (bounded) and never
+# replaces the named lock_timeout refusal.
+COUNTER_LOCK_WAIT_S = 1.0
+COUNTER_LOCK_POLL_S = 0.02
 
 # Process groups / pid liveness probes exist on POSIX only; the same
 # marker decides whether pid liveness can be probed with os.kill(pid, 0)
@@ -113,10 +132,10 @@ def _bounded_error_text(exc: BaseException) -> str:
     message must not flood stderr (the same bounded-excerpt discipline
     the runner applies to CLI output in its receipt)."""
     text = str(exc) or type(exc).__name__
-    if len(text) > RELEASE_WARNING_LIMIT:
-        text = (text[:RELEASE_WARNING_LIMIT]
+    if len(text) > BOUNDED_ERROR_TEXT_LIMIT:
+        text = (text[:BOUNDED_ERROR_TEXT_LIMIT]
                 + "... [truncated %d chars]"
-                % (len(text) - RELEASE_WARNING_LIMIT))
+                % (len(text) - BOUNDED_ERROR_TEXT_LIMIT))
     return text
 
 
@@ -227,16 +246,18 @@ def _load(path: Path) -> tuple[list, int]:
     return [], 0
 
 
-def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
+def _write_json_atomic(path: Path, doc) -> None:
     """Temp file + os.replace in the same directory: readers never see a
-    partial state file, and a failed write leaves no residue."""
+    partial file, and a failed write leaves no residue. The write is
+    COMPLETE or raises: the buffered writer writes every byte of the
+    record or fails — never a single ``os.write`` whose short-write
+    count could be silently accepted (the R3-001 discipline)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent),
                                prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"leases": leases, "refused_total": refused_total},
-                      f, indent=2, ensure_ascii=False)
+            json.dump(doc, f, indent=2, ensure_ascii=False)
             f.write("\n")
         os.replace(tmp, path)
     except BaseException:
@@ -245,6 +266,14 @@ def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
         except OSError:
             pass
         raise
+
+
+def _save_atomic(path: Path, leases: list, refused_total: int) -> None:
+    """Persist the admission state (leases + the concurrency-refusal
+    counter) atomically — the same complete-write discipline as
+    ``_write_json_atomic``."""
+    _write_json_atomic(path,
+                       {"leases": leases, "refused_total": refused_total})
 
 
 @contextlib.contextmanager
@@ -323,7 +352,8 @@ def status() -> dict:
     uses, so this block can never disagree with the cap check. The
     reported ``refused_total`` FOLDS both durable counters: the state
     file's (concurrency-cap refusals, written under the lock) plus the
-    separate append-only lock-timeout counter (never carrying leases)."""
+    DEDICATED bounded lock-timeout counter (a single small document
+    under its own lock, never carrying leases — bounded read cost)."""
     path = state_path()
     leases, refused_total = _load(path)
     now = time.time()
@@ -349,9 +379,13 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     Normative staleness rule (single source): a lease is stale when its
     age exceeds ``ttl_s`` OR its owner pid is dead (POSIX liveness
     probe); lazy reclaim drops exactly those leases before the cap check.
-    The runtime must not be contacted until this returns. Every refusal
-    increments the durable ``refused_total`` counter, persisted atomically
-    with the reclaimed lease list.
+    The runtime must not be contacted until this returns. A
+    concurrency-cap refusal increments the durable ``refused_total``
+    counter, persisted atomically with the reclaimed lease list; a
+    ``lock_timeout`` refusal increments the dedicated bounded
+    lock-timeout counter (below); a ``state_error`` refusal is NOT
+    durably counted — the state surface is unavailable, which IS the
+    refusal — and surfaces only as the named refusal and its receipt.
 
     The whole read→check→write cycle runs under the inter-process state
     lock, so concurrent processes can never both pass the cap check; the
@@ -370,9 +404,10 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     opening the state lock (or writing the state) surfaces as
     ``AdmissionRefused(reason="state_error")``, leaving no stale lease or
     state behind (every state write is atomic); a ``lock_timeout``
-    refusal is durably counted like every other admission refusal — in
-    the SEPARATE append-only lock-timeout counter (never the state file,
-    never the leases list), folded into the reported ``refused_total``."""
+    refusal is durably counted in the DEDICATED bounded lock-timeout
+    counter (``<state>.locktimeouts``: one small JSON document, atomic
+    replace under its own separate lock — never the state file, never
+    the leases list), folded into the reported ``refused_total``."""
     if timeout_s is not None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(
@@ -402,11 +437,12 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
             _save_atomic(path, kept, refused_total)
     except AdmissionRefused as exc:
         if exc.reason == "lock_timeout":
-            # A lock-timeout refusal is counted like every other
-            # admission refusal — appended to the SEPARATE lock-timeout
-            # counter (best-effort, WITHOUT the state lock: it could not
-            # be acquired). The state file and its leases list are NEVER
-            # touched unlocked — the reviewed race.
+            # A lock-timeout refusal is durably counted — in the
+            # DEDICATED bounded lock-timeout counter, under its OWN
+            # separate lock: the state lock could not be acquired, and
+            # the state file and its leases list are NEVER touched
+            # unlocked (the reviewed race). Best-effort: a counter I/O
+            # failure warns (bounded) and never replaces the refusal.
             _record_lock_timeout_refusal(path)
         raise
     except OSError as exc:
@@ -420,34 +456,106 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     return lease
 
 
+class _CounterLockTimeout(Exception):
+    """Internal signal: the DEDICATED lock-timeout-counter lock was held
+    beyond the bounded counter wait — the count is NOT recorded, and the
+    loss is surfaced as a bounded stderr warning, never silent (the
+    R3-001 discipline: a count is never silently lost)."""
+
+
 def _lock_timeout_counter_path(path: Path) -> Path:
-    """The durable lock-timeout refusal counter: a SEPARATE append-only
-    file (``<state>.locktimeouts``) carrying ONLY refusal records —
-    NEVER leases — so a timed-out waiter can never rewrite the lock
-    holder's lease list (the reviewed race, R2-001 /
-    R4-LockTimeoutCounterRace)."""
+    """The durable lock-timeout refusal counter: a SEPARATE, DEDICATED
+    bounded counter file (``<state>.locktimeouts``) holding ONE small
+    JSON document — NEVER leases, NEVER the state file's content — so a
+    timed-out waiter can never rewrite the lock holder's lease list
+    (the reviewed race, R2-001 / R4-LockTimeoutCounterRace) and the
+    counter is bounded in storage AND read cost (R3-002 /
+    R4-LockTimeoutCounterLoad)."""
     return path.with_name(path.name + ".locktimeouts")
+
+
+@contextlib.contextmanager
+def _counter_lock(counter: Path):
+    """The DEDICATED inter-process lock guarding the lock-timeout
+    counter's read→+1→atomic-replace cycle — a SEPARATE lock file
+    (``<counter>.lock``), NEVER the state lock, so the counter
+    accounting can never contend with or clobber the lease cycle. The
+    wait is bounded (COUNTER_LOCK_WAIT_S): contention beyond the bound
+    raises ``_CounterLockTimeout`` (the count is then NOT recorded —
+    warned, never silent). Like the state lock this is ADVISORY
+    (single-host flock semantics); on platforms without ``fcntl`` it
+    degrades to a no-op (single-process semantics only)."""
+    if fcntl is None:
+        yield
+        return
+    counter.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = counter.with_name(counter.name + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        deadline = time.monotonic() + COUNTER_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                # Retry ONLY lock contention — flock LOCK_NB raises
+                # BlockingIOError / EWOULDBLOCK while the lock is held.
+                # Any other OSError is a real fault: re-raise it (the
+                # caller warns, bounded).
+                contention = (isinstance(exc, BlockingIOError)
+                              or exc.errno in (errno.EWOULDBLOCK,
+                                               errno.EAGAIN))
+                if not contention:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise _CounterLockTimeout()
+                time.sleep(COUNTER_LOCK_POLL_S)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _load_lock_timeout_count(counter: Path) -> int:
+    """Read the bounded counter document; a missing, unreadable or
+    malformed file reads as 0. Because every write is a COMPLETE atomic
+    replace (``_write_json_atomic``), a torn record can never occur and
+    never accumulate: the next refusal rewrites the document
+    completely."""
+    try:
+        doc = json.loads(counter.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if isinstance(doc, dict):
+        count = doc.get("lock_timeout_refused_total")
+        if (isinstance(count, int) and not isinstance(count, bool)
+                and count >= 0):
+            return count
+    return 0
 
 
 def _record_lock_timeout_refusal(path: Path) -> None:
     """Record a ``lock_timeout`` refusal in the durable counter WITHOUT
     the state lock and WITHOUT ever rewriting the state file: the
-    increment is a single atomic append (``O_APPEND`` + one ``write``)
-    to the SEPARATE append-only counter file, which carries ONLY refusal
-    records — never leases — so a timed-out waiter can never clobber the
-    lock holder's saved lease list, and concurrent appenders each land
-    their own record (no lost updates, no read-modify-write). Best-effort
-    like the release path: an I/O failure here must never replace the
-    named refusal and surfaces as a bounded stderr warning."""
+    increment is a read→+1→COMPLETE-atomic-replace of the SINGLE small
+    counter document (``<state>.locktimeouts``), serialized by its OWN
+    dedicated lock — never leases, never the state file, so a timed-out
+    waiter can never clobber the lock holder's saved lease list and
+    concurrent recorders can never lose an update. The write is COMPLETE
+    or raises (no short-write is silently accepted, R3-001); a counter
+    lock contention or I/O failure is best-effort like the release
+    path: it surfaces as a bounded stderr warning and never replaces the
+    named refusal — the count is never silently lost."""
     counter = _lock_timeout_counter_path(path)
-    record = json.dumps({"ts": time.time()}) + "\n"
     try:
-        fd = os.open(str(counter), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                     0o644)
-        try:
-            os.write(fd, record.encode("utf-8"))
-        finally:
-            os.close(fd)
+        with _counter_lock(counter):
+            count = _load_lock_timeout_count(counter)
+            _write_json_atomic(counter,
+                               {"lock_timeout_refused_total": count + 1})
+    except _CounterLockTimeout:
+        sys.stderr.write(
+            "mflux: warning: could not record the admission refusal "
+            "(best-effort): the refusal counter lock was held beyond "
+            "%gs\n" % COUNTER_LOCK_WAIT_S)
     except OSError as exc:
         sys.stderr.write(
             "mflux: warning: could not record the admission refusal "
@@ -455,28 +563,12 @@ def _record_lock_timeout_refusal(path: Path) -> None:
 
 
 def _lock_timeout_refusal_count(path: Path) -> int:
-    """Count the durable lock-timeout refusal records in the separate
-    append-only counter file — folded into ``status()``'s reported
-    ``refused_total``. A missing, unreadable or corrupt file counts 0;
-    only COMPLETE JSON-object records count — a torn (partial) final
-    record from a crashed write is never counted, and the append-only
-    file is never rewritten or truncated."""
-    try:
-        raw = _lock_timeout_counter_path(path).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return 0
-    count = 0
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict):
-            count += 1
-    return count
+    """The durable lock-timeout refusal count folded into ``status()``'s
+    reported ``refused_total``: the counter document is a SINGLE small
+    JSON object, so the read is bounded no matter how many refusals
+    were recorded (R3-002 / R4-LockTimeoutCounterLoad). A missing,
+    unreadable or malformed document counts 0."""
+    return _load_lock_timeout_count(_lock_timeout_counter_path(path))
 
 
 def _warn_release_failure(exc: BaseException) -> None:
