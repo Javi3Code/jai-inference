@@ -45,8 +45,9 @@ Usage:
                     identity is also on the stdout result line)
   --timeout         wall-clock bound for the CLI child in seconds
                     (default: the admission module's run bound); a
-                    timeout ends the run with the named reason
-                    `runtime-timeout`
+                    non-finite value (NaN, infinity) is a validation
+                    error (exit 2); a timeout ends the run with the
+                    named reason `runtime-timeout`
   --max-concurrent  admission cap override (else MFLUX_MAX_CONCURRENT,
                     else 1); invalid values exit 2
   --profile         the declaration file (default: local-profile.json
@@ -69,7 +70,8 @@ The preset fallback applies ONLY when the declaration's `models` is
 ABSENT or an EMPTY list: a
 `models` list that is present and non-empty IS the declared set and
 must be well-formed — a non-list `models`, a non-object entry, a
-missing or blank `model_id`, or a malformed per-model `entry` is the
+missing or blank `model_id`, a malformed per-model `entry`, or an
+`argv_template` token that is not a string is the
 named error `invalid-profile`, never a preset fallback and never a
 success.
 
@@ -81,10 +83,13 @@ Exit codes / output contract (pinned by tests/test_runner.py):
                        install preset is missing, unreadable or malformed),
                        `cli-absent` (the resolved entry binary is not on
                        PATH),
-                       `runtime-failed` (the CLI exited non-zero; the
-                       receipt carries the real exit status),
+                       `runtime-failed` (the CLI exited non-zero, or
+                       could not be executed — an exec `OSError`; the
+                       receipt carries the real exit status or the
+                       failed attempt),
                        `runtime-timeout` (the CLI exceeded its bound)
-  validation error     exit 2 (usage errors, invalid cap)
+  validation error     exit 2 (usage errors, invalid cap, non-finite
+                       `--timeout`)
   admission refusal    exit 5, stdout empty, stderr
                        `admission refused: <why>; runtime not started` —
                        the CLI was NEVER contacted; with --receipt a
@@ -96,6 +101,7 @@ error warns on stderr and the run's result line still stands.
 """
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -185,6 +191,11 @@ def _load_profile(path):
             or not entry.get("argv_template")):
         _fail("invalid-profile",
               "one-shot-cli entry must declare {binary, argv_template}")
+    if any(not isinstance(token, str)
+           for token in entry["argv_template"]):
+        _fail("invalid-profile",
+              "one-shot-cli entry's argv_template tokens must be strings "
+              "(a non-string token is never passed to the CLI)")
     return profile
 
 
@@ -211,6 +222,12 @@ def _validated_model_entry(model, source):
         _fail("invalid-profile",
               "%s has a malformed per-model entry (an `entry` override "
               "needs {binary, argv_template})" % source)
+    if entry is not None and any(
+            not isinstance(token, str)
+            for token in entry["argv_template"]):
+        _fail("invalid-profile",
+              "%s has a malformed per-model entry (argv_template tokens "
+              "must be strings)" % source)
     return model["model_id"], entry
 
 
@@ -226,9 +243,10 @@ def _resolve_model_id(profile, requested):
     ids + per-model entries) is resolved from the local-only install
     preset. A `models` list that is present and NON-EMPTY is the
     declared set (the classic shape) and must be well-formed: a non-list
-    `models`, a non-object entry, a missing or blank `model_id`, or a
-    malformed per-model `entry` is the named error `invalid-profile` —
-    never a fallback to the preset and never a success.
+    `models`, a non-object entry, a missing or blank `model_id`, a
+    malformed per-model `entry`, or an `argv_template` token that is not
+    a string is the named error `invalid-profile` — never a fallback to
+    the preset and never a success.
 
     Returns `(model_id, entry_or_None)`: the per-model `entry` override
     (a dict with binary + argv_template) when the resolved entry declares
@@ -389,6 +407,9 @@ def main(argv=None):
     parser.add_argument("--profile", default=str(DEFAULT_PROFILE),
                         help="the profile declaration file")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout):
+        parser.error("--timeout must be a finite number of seconds "
+                     "(NaN and infinity are refused)")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
 
@@ -450,6 +471,7 @@ def main(argv=None):
         timed_out = False
         exit_status = None
         out_raw = err_raw = None
+        exec_error = None
         try:
             proc = subprocess.run(argv, capture_output=True,
                                   timeout=args.timeout)
@@ -460,6 +482,13 @@ def main(argv=None):
             # output captured so far still lands in the receipt.
             timed_out = True
             out_raw, err_raw = exc.stdout, exc.stderr
+        except OSError as exc:
+            # The exec itself failed (the resolved binary vanished or
+            # became non-executable between PATH resolution and exec, or
+            # the OS refused the fork): the named runtime failure
+            # `runtime-failed` on the existing runtime-failure
+            # exit/receipt path — never an uncaught traceback.
+            exec_error = exc
         latency_ms = (time.monotonic() - started) * 1000.0
         receipt = {
             "receipt_version": RECEIPT_VERSION,
@@ -478,6 +507,9 @@ def main(argv=None):
             "stderr": _excerpt(err_raw),
         }
         _emit_receipt(receipt, args.receipt)
+        if exec_error is not None:
+            _fail("runtime-failed",
+                  "the declared CLI could not be executed: %s" % exec_error)
         if timed_out:
             _fail("runtime-timeout",
                   "the declared CLI exceeded the %gs run bound"

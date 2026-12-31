@@ -19,7 +19,12 @@ counter):
   stored lease is judged with its own stored ``ttl_s`` (a short-bound
   caller never reclaims a still-alive long-bound lease);
 - a durable refusal counter ``refused_total`` persisted atomically with
-  the reclaimed lease list;
+  the reclaimed lease list — EVERY refusal counts, including a
+  lock-timeout refusal (its increment recorded best-effort without the
+  held lock);
+- OS failures creating/opening the state lock or writing the state
+  surface as the named refusal ``state_error`` (``AdmissionRefused``),
+  never a bare traceback, leaving no stale lease or state behind;
 - a lease TTL DERIVED from the configured run bound when the caller
   supplies one (``timeout_s + LEASE_GRACE_S``) — a lease is never stale
   while its owner pid is alive and its age is within the TTL.
@@ -82,7 +87,8 @@ CAP_ENV_VAR = "MFLUX_MAX_CONCURRENT"
 LOCK_WAIT_S = 10.0
 LOCK_POLL_S = 0.05
 
-# Bound on the release-failure warning text: a pathological
+# Bound on warning text for an admission I/O failure (the release-failure
+# warning and the ``state_error`` refusal detail): a pathological
 # OSError message must not flood stderr — the same bounded-excerpt
 # discipline the runner applies to CLI output in its receipt.
 RELEASE_WARNING_LIMIT = 200
@@ -93,16 +99,34 @@ RELEASE_WARNING_LIMIT = 200
 _POSIX = hasattr(os, "killpg")
 
 
-class AdmissionRefused(Exception):
-    """Refuse BEFORE contacting the runtime: either the concurrency cap
-    is held (reason ``"concurrency_cap"``) or the state lock could not be
-    acquired within ``LOCK_WAIT_S`` (reason ``"lock_timeout"``)."""
+def _bounded_error_text(exc: BaseException) -> str:
+    """Bounded text for an exception's message: a pathological OSError
+    message must not flood stderr (the same bounded-excerpt discipline
+    the runner applies to CLI output in its receipt)."""
+    text = str(exc) or type(exc).__name__
+    if len(text) > RELEASE_WARNING_LIMIT:
+        text = (text[:RELEASE_WARNING_LIMIT]
+                + "... [truncated %d chars]"
+                % (len(text) - RELEASE_WARNING_LIMIT))
+    return text
 
-    def __init__(self, cap, active, reason="concurrency_cap"):
+
+class AdmissionRefused(Exception):
+    """Refuse BEFORE contacting the runtime: the concurrency cap is held
+    (reason ``"concurrency_cap"``), the state lock could not be acquired
+    within ``LOCK_WAIT_S`` (reason ``"lock_timeout"``), or the admission
+    state lock / state write failed with an OS error (reason
+    ``"state_error"``)."""
+
+    def __init__(self, cap, active, reason="concurrency_cap", cause=None):
         if reason == "lock_timeout":
             super().__init__(
                 f"admission state lock held elsewhere beyond "
                 f"{LOCK_WAIT_S:g}s")
+        elif reason == "state_error":
+            super().__init__(
+                "admission state unavailable (%s)"
+                % _bounded_error_text(cause))
         elif cap is None and active is None:
             # A refusal constructed without cap/active (e.g. an unknown
             # reason) must never print "None" — the jev-audio precedent.
@@ -325,7 +349,14 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
     derived ttl_s applies to the CALLER's own new lease only: lazy
     reclaim judges each STORED lease with its own stored ``ttl_s``, so a
     short-bound caller never reclaims a still-alive long-bound lease.
-    ``timeout_s`` must be a finite positive number."""
+    ``timeout_s`` must be a finite positive number.
+
+    Named failures, never a bare traceback: an OS failure creating or
+    opening the state lock (or writing the state) surfaces as
+    ``AdmissionRefused(reason="state_error")``, leaving no stale lease or
+    state behind (every state write is atomic); a ``lock_timeout``
+    refusal is recorded in the durable ``refused_total`` counter like
+    every other admission refusal."""
     if timeout_s is not None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(
@@ -333,26 +364,61 @@ def acquire(max_concurrent=DEFAULT_MAX_CONCURRENT, *, state_file=None,
         ttl_s = timeout_s + LEASE_GRACE_S
     path = Path(state_file) if state_file is not None else state_path()
     run_id = run_id or uuid.uuid4().hex[:12]
-    with _state_lock(path):
-        # Sample the clock INSIDE the lock: the age check must see the
-        # same instant the lease list was read under the lock.
-        now = time.time() if now is None else now
-        leases, refused_total = _load(path)
-        # Judge each stored lease's staleness with THAT lease's own
-        # effective ttl_s — the caller-derived ttl_s belongs to the
-        # caller's own new lease only.
-        kept = [l for l in leases
-                if not _is_stale(l, now, _effective_ttl(l))]
-        if len(kept) >= max_concurrent:
-            # Refusal is a durable resource decision: persist the counter
-            # with the (possibly reclaimed) lease list before raising.
-            _save_atomic(path, kept, refused_total + 1)
-            raise AdmissionRefused(max_concurrent, len(kept))
-        lease = {"pid": os.getpid(), "started_at": now,
-                 "run_id": run_id, "ttl_s": ttl_s}
-        kept.append(lease)
-        _save_atomic(path, kept, refused_total)
+    try:
+        with _state_lock(path):
+            # Sample the clock INSIDE the lock: the age check must see the
+            # same instant the lease list was read under the lock.
+            now = time.time() if now is None else now
+            leases, refused_total = _load(path)
+            # Judge each stored lease's staleness with THAT lease's own
+            # effective ttl_s — the caller-derived ttl_s belongs to the
+            # caller's own new lease only.
+            kept = [l for l in leases
+                    if not _is_stale(l, now, _effective_ttl(l))]
+            if len(kept) >= max_concurrent:
+                # Refusal is a durable resource decision: persist the counter
+                # with the (possibly reclaimed) lease list before raising.
+                _save_atomic(path, kept, refused_total + 1)
+                raise AdmissionRefused(max_concurrent, len(kept))
+            lease = {"pid": os.getpid(), "started_at": now,
+                     "run_id": run_id, "ttl_s": ttl_s}
+            kept.append(lease)
+            _save_atomic(path, kept, refused_total)
+    except AdmissionRefused as exc:
+        if exc.reason == "lock_timeout":
+            # A lock-timeout refusal is recorded in the durable counter
+            # like every other admission refusal — best-effort, WITHOUT
+            # the state lock (it could not be acquired).
+            _record_lock_timeout_refusal(path)
+        raise
+    except OSError as exc:
+        # An OS failure creating/opening the state lock (or writing the
+        # state): the NAMED admission refusal ``state_error`` — never a
+        # bare traceback — and no stale lease or state is left behind:
+        # every state write here is atomic, so a failed write leaves the
+        # previous state untouched and no new lease exists.
+        raise AdmissionRefused(None, None, reason="state_error",
+                               cause=exc) from exc
     return lease
+
+
+def _record_lock_timeout_refusal(path: Path) -> None:
+    """Record a ``lock_timeout`` refusal in the durable counter WITHOUT
+    the state lock — it could not be acquired, which is why the run
+    refused. The increment is an atomic read-modify-write (``_load``
+    never sees a partial state, ``_save_atomic`` leaves no residue),
+    best-effort like the release path: an I/O failure here must never
+    replace the named refusal and surfaces as a bounded stderr warning.
+    Under sustained lock contention the increment can race the lock
+    holder's own read→check→write cycle; the refusal stands regardless —
+    ``refused_total`` is durable observability, never a cap decision."""
+    try:
+        leases, refused_total = _load(path)
+        _save_atomic(path, leases, refused_total + 1)
+    except OSError as exc:
+        sys.stderr.write(
+            "mflux: warning: could not record the admission refusal "
+            "(best-effort): %s\n" % _bounded_error_text(exc))
 
 
 def _warn_release_failure(exc: BaseException) -> None:
@@ -363,14 +429,10 @@ def _warn_release_failure(exc: BaseException) -> None:
     reclaimed lazily by the TTL / dead-pid rules at the next acquire.
     The warning text is bounded like the runner's receipt excerpts: a
     pathological OSError message must not flood stderr."""
-    text = str(exc) or type(exc).__name__
-    if len(text) > RELEASE_WARNING_LIMIT:
-        text = (text[:RELEASE_WARNING_LIMIT]
-                + "... [truncated %d chars]"
-                % (len(text) - RELEASE_WARNING_LIMIT))
     sys.stderr.write(
         "mflux: warning: admission lease release failed (best-effort; "
-        "the lease is reclaimed lazily at the next acquire): %s\n" % text)
+        "the lease is reclaimed lazily at the next acquire): %s\n"
+        % _bounded_error_text(exc))
 
 
 def release(lease: dict, *, state_file=None) -> None:

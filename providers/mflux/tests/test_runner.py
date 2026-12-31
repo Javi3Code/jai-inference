@@ -31,6 +31,10 @@ precedent for 2/5, the neutrino-2 probe precedent for the named reasons):
                        runtime not started`, refusal receipt written
 """
 import contextlib
+try:
+    import fcntl  # POSIX flock — the admission state lock precedent
+except ImportError:  # non-POSIX: the lock-timeout tests skip
+    fcntl = None
 import io
 import json
 import os
@@ -858,6 +862,203 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("[truncated", text)
         self.assertNotIn("x" * 250, text)
         self.assertLess(len(text), 400)
+
+    # --- The five pending advisories (odd S2 / T2) --------------------------
+    #
+    # Each advisory is pinned through the public entry points (run.main /
+    # admission.acquire) with the named-error and exit-code conventions of
+    # providers/mflux/README.md: validation errors exit 2, named failures
+    # exit 1, admission refusals exit 5 with a refusal receipt and the
+    # runtime never contacted.
+
+    def test_non_finite_timeout_is_a_validation_error(self):
+        # --timeout accepts only finite numbers: NaN and infinity are
+        # refused as validation errors (exit 2) like the <= 0 refusal —
+        # never passed through to the lease or the CLI child.
+        for bad in ("nan", "NaN", "inf", "-inf", "Infinity"):
+            with self.subTest(timeout=bad):
+                code, out, err = self._run("--model", MODEL_A,
+                                           "--timeout", bad,
+                                           "--receipt", str(self.receipt))
+                self.assertEqual(code, 2, err)
+                self.assertEqual(out, "")
+                self.assertIn("--timeout", err)
+                self.assertNotIn("Traceback", err)
+                # Nothing was contacted or written; no admission state.
+                self.assertFalse(self.marker.exists())
+                self.assertFalse(self.receipt.exists())
+                self.assertFalse(self.state.exists())
+
+    def test_nonpositive_timeout_is_still_a_validation_error(self):
+        # The previous <= 0 refusal holds after the finiteness guard.
+        for bad in ("0", "-1"):
+            with self.subTest(timeout=bad):
+                code, out, err = self._run("--model", MODEL_A,
+                                          "--timeout", bad)
+                self.assertEqual(code, 2, err)
+                self.assertIn("--timeout", err)
+                self.assertFalse(self.marker.exists())
+                self.assertFalse(self.state.exists())
+
+    def test_non_string_argv_tokens_are_invalid_profile(self):
+        # A non-string argv_template token — in the declaration's entry,
+        # in a declared per-model entry, or in a preset per-model entry —
+        # is the named error `invalid-profile`, never a Python
+        # TypeError/AttributeError leaking from the argv build.
+        good_entry = {"binary": ENTRY_A["binary"],
+                      "argv_template": ["--model", "{model_id}"]}
+        bad_entry = {"binary": ENTRY_A["binary"],
+                     "argv_template": ["--model", 42]}
+        base = json.loads(PROFILE.read_text())
+        # (profile entry, declared models, preset models): the
+        # "declaration entry" case rides the DEFAULT entry (a preset
+        # model WITHOUT a per-model override), so the malformed
+        # declaration entry is the one the argv build would use.
+        cases = {
+            "declaration entry": (bad_entry, [],
+                                  [{"model_id": MODEL_A}]),
+            "declared model entry": (good_entry,
+                                     [{"model_id": MODEL_A,
+                                       "entry": bad_entry}],
+                                     [{"model_id": MODEL_A,
+                                       "entry": ENTRY_A}]),
+        }
+        for name, (entry, models, preset_models) in cases.items():
+            with self.subTest(case=name):
+                doc = json.loads(json.dumps(base))
+                doc["entry"] = entry
+                doc["models"] = models
+                path = self.dir / ("profile-%s.json"
+                                   % name.replace(" ", "_"))
+                path.write_text(json.dumps(doc))
+                self._write_preset(preset_models)
+                code, out, err = self._run("--model", MODEL_A,
+                                           "--profile", str(path))
+                self.assertEqual(code, 1, out)
+                self.assertIn("RUN FAIL reason=invalid-profile", out)
+                self.assertIn("argv_template", out)
+                self.assertIn("must be strings", out)
+                self.assertNotIn("Traceback", out + err)
+                self.assertFalse(self.marker.exists())
+                self.assertFalse(self.receipt.exists())
+        # The preset per-model entry is validated with the same guards.
+        with self.subTest(case="preset model entry"):
+            self._write_preset([{"model_id": MODEL_A,
+                                 "entry": bad_entry}])
+            code, out, err = self._run("--model", MODEL_A)
+            self.assertEqual(code, 1, out)
+            self.assertIn("RUN FAIL reason=invalid-profile", out)
+            self.assertIn("argv_template", out)
+            self.assertIn("must be strings", out)
+            self.assertNotIn("Traceback", out + err)
+            self.assertFalse(self.marker.exists())
+            self.assertFalse(self.receipt.exists())
+
+    def test_acquire_os_error_is_a_named_admission_refusal(self):
+        # An OS failure creating/opening the admission state lock (the
+        # state directory is read-only, so the lock file cannot be
+        # created): the named admission refusal `state_error` — exit 5,
+        # refusal receipt, the runtime never contacted — never a bare
+        # traceback, and no stale lease or state is left behind.
+        ro = self.dir / "ro-state"
+        ro.mkdir()
+        os.chmod(str(ro), 0o500)
+        self.addCleanup(lambda: os.chmod(str(ro), 0o700))
+        state = ro / "admission.json"
+        with mock.patch.dict(os.environ,
+                             {admission.STATE_ENV_VAR: str(state)}):
+            code, out, err = self._run("--model", MODEL_A,
+                                       "--receipt", str(self.receipt))
+        self.assertEqual(code, 5, err)
+        self.assertEqual(out, "")
+        self.assertIn("admission refused", err)
+        self.assertIn("runtime not started", err)
+        self.assertNotIn("Traceback", err)
+        doc = json.loads(self.receipt.read_text())
+        self.assertEqual(
+            doc["admission"],
+            {"refused": True, "reason": "state_error",
+             "cap": None, "active": None})
+        self.assertEqual(doc["exit_status"], 5)
+        self.assertFalse(self.marker.exists())
+        # No stale lease or state: neither the state file nor its lock
+        # sibling was created.
+        self.assertFalse(state.exists())
+        self.assertFalse((ro / "admission.json.lock").exists())
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_refusal_increments_the_durable_counter(self):
+        # The state lock held elsewhere beyond the bounded wait refuses
+        # with `lock_timeout` — and, like every other admission refusal,
+        # the refusal is recorded in the durable counter. The lock is
+        # held through a second open file description (flock locks are
+        # per description, so the contention is real in-process); the
+        # bounded wait is shrunk for the test.
+        self.state.write_text(json.dumps(
+            {"leases": [], "refused_total": 0}))
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        with mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.01):
+            with self.assertRaises(admission.AdmissionRefused) as ctx:
+                admission.acquire(1, state_file=str(self.state))
+        self.assertEqual(ctx.exception.reason, "lock_timeout")
+        doc = json.loads(self.state.read_text())
+        self.assertEqual(doc["refused_total"], 1)
+        self.assertEqual(doc["leases"], [])
+
+    @unittest.skipIf(fcntl is None, "flock unavailable (non-POSIX)")
+    def test_lock_timeout_refusal_at_runner_level_is_named_and_counted(self):
+        # End to end through run.main: the held lock makes the runner's
+        # acquire refuse with `lock_timeout` — exit 5, refusal receipt
+        # naming the reason, the runtime never contacted — and the
+        # durable counter records the refusal.
+        self.state.write_text(json.dumps(
+            {"leases": [], "refused_total": 0}))
+        holder = os.open(str(self.state) + ".lock",
+                         os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(lambda: (fcntl.flock(holder, fcntl.LOCK_UN),
+                                 os.close(holder)))
+        with mock.patch.object(admission, "LOCK_WAIT_S", 0.2), \
+                mock.patch.object(admission, "LOCK_POLL_S", 0.01):
+            code, out, err = self._run("--model", MODEL_A,
+                                       "--receipt", str(self.receipt))
+        self.assertEqual(code, 5, err)
+        self.assertEqual(out, "")
+        self.assertIn("admission refused", err)
+        self.assertIn("runtime not started", err)
+        self.assertNotIn("Traceback", err)
+        doc = json.loads(self.receipt.read_text())
+        self.assertTrue(doc["admission"]["refused"])
+        self.assertEqual(doc["admission"]["reason"], "lock_timeout")
+        self.assertFalse(self.marker.exists())
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["refused_total"], 1)
+
+    def test_subprocess_oserror_is_a_named_runtime_failure(self):
+        # An OSError from the exec itself (the resolved binary vanished
+        # or became non-executable, or the OS refused the fork) is the
+        # named runtime failure `runtime-failed` on the existing
+        # runtime-failure exit/receipt path — never an uncaught
+        # traceback — and the lease is still released.
+        with mock.patch("run.subprocess.run",
+                        side_effect=OSError(2, "Exec format error")):
+            code, out, err = self._run("--model", MODEL_A,
+                                       "--receipt", str(self.receipt))
+        self.assertEqual(code, 1, out)
+        self.assertIn("RUN FAIL reason=runtime-failed", out)
+        self.assertNotIn("Traceback", out + err)
+        doc = json.loads(self.receipt.read_text())
+        self.assertIsNone(doc["exit_status"])
+        self.assertFalse(doc["timeout"]["exceeded"])
+        self.assertFalse(doc["admission"]["refused"])
+        # The child never ran; the lease did not leak.
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self._leases(), [])
 
 
 if __name__ == "__main__":

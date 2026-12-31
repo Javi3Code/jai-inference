@@ -25,9 +25,14 @@ stays local and unpublished.
   runtime actually exposes — with `{model_id}` filled from the CALLER's
   id, and writes a JSON receipt carrying the engine-scoped identity
   `<provider>+<model-id>`. Named failures, never a fallback:
-  `model-absent`, `invalid-profile`, `cli-absent`, `runtime-failed`,
-  `runtime-timeout` (exit 1), validation errors (exit 2), admission
-  refusal (exit 5 with a refusal receipt, the runtime never contacted).
+  `model-absent`, `invalid-profile` (the declaration or the local
+  install preset is missing, unreadable or malformed — a non-string
+  `argv_template` token is malformed, never a Python
+  `TypeError`/`AttributeError`), `cli-absent`, `runtime-failed` (the
+  CLI exited non-zero or could not be executed — an exec `OSError`),
+  `runtime-timeout` (exit 1), validation errors (exit 2 — usage
+  errors, invalid cap, non-finite `--timeout`), admission refusal
+  (exit 5 with a refusal receipt, the runtime never contacted).
 - `admission.py` — the self-contained one-shot admission lease. The
   discipline mirrors the documented precedent
   `providers/jev-audio/jev_audio/admission.py` (durable cap, refusal
@@ -40,6 +45,16 @@ stays local and unpublished.
   State lives outside the repository at
   `~/.local/share/mflux-oneshot/admission.json` (overridable with
   `MFLUX_ADMISSION_STATE`; cap overridable with `MFLUX_MAX_CONCURRENT`).
+  Refusal accounting is complete and named: every refusal — the
+  concurrency cap held, a state lock held elsewhere beyond the bounded
+  wait (`lock_timeout`), or an OS failure creating/opening the state
+  lock or writing the state (`state_error`) — surfaces as the named
+  admission refusal (exit 5, refusal receipt, the runtime never
+  contacted), never a bare traceback; `concurrency_cap` and
+  `lock_timeout` refusals both increment `refused_total` (the
+  lock-timeout increment is recorded best-effort, without the held
+  lock), and a failed acquire leaves no stale lease or state behind
+  (every state write is atomic).
 
 ## The installed set lives in the local preset
 
@@ -61,7 +76,9 @@ local-only install preset:
   accepts either shape at either path. The per-model `entry` override
   is the schema's per-model / per-family entry mechanism; a model
   without an override runs through the profile's declared default entry;
-- a missing or malformed preset is the named error `invalid-profile`;
+- a missing or malformed preset is the named error `invalid-profile`
+  (malformed covers a non-string `argv_template` token — rejected at
+  entry validation, never as a Python `TypeError`/`AttributeError`);
   a model id absent from the preset is the named error `model-absent`,
   checked BEFORE any admission state is touched and before the CLI is
   contacted.
